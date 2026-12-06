@@ -67,9 +67,12 @@ pub fn monitor(addr: SocketAddr) -> Monitor {
     }
 }
 
-/// Like [`serve_tls`], but the server offers session resumption, as most
-/// real servers do, and records whether each handshake was a full one.
-pub async fn serve_tls_resumable() -> (
+/// Like [`serve_tls`], but the server speaks only `version` and offers
+/// session resumption, as most real servers do: TLS 1.3 tickets, or TLS 1.2
+/// session IDs. It records whether each handshake was a full one.
+pub async fn serve_tls_resumable(
+    version: &'static rustls::SupportedProtocolVersion,
+) -> (
     SocketAddr,
     Vec<u8>,
     Arc<std::sync::Mutex<Vec<rustls::HandshakeKind>>>,
@@ -81,7 +84,7 @@ pub async fn serve_tls_resumable() -> (
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(&[version])
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(vec![cert.der().clone()], key.into())
