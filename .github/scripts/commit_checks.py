@@ -42,18 +42,26 @@ def noreply_login(email):
     return match.group(1).casefold() if match else None
 
 
-def privacy_problems(commit):
-    """Messages for each author/committer field that exposes a protected account."""
+def privacy_problems(commit, actor=""):
+    """Messages for each author/committer field that exposes a protected account.
+
+    `actor` is the login that pushed or opened the change. A commit identity that
+    GitHub links to no account is treated as the actor's, so a protected account
+    committing with an unlinked private email is still caught.
+    """
     protected = _protected()
     problems = []
     for field in ("author", "committer"):
         raw = commit["commit"][field]
         name, email = raw.get("name") or "", raw.get("email") or ""
-        if (name, email) == WEB_FLOW:
+        if field == "committer" and (name, email) == WEB_FLOW:
             continue
         linked = ((commit.get(field) or {}).get("login") or "").casefold()
         email_login = noreply_login(email)
-        if not {linked, email_login, name.casefold()} & protected.keys():
+        claimed = {linked, email_login, name.casefold()}
+        if not linked:
+            claimed.add(actor.casefold())
+        if not claimed & protected.keys():
             continue
         public = (
             email_login in protected
@@ -65,20 +73,33 @@ def privacy_problems(commit):
     return problems
 
 
-def dco_problems(commit):
-    """A message when a commit lacks a sign-off matching its author email."""
+def trailer_block(message):
+    """The final paragraph of a commit message, where Git trailers live."""
+    paragraphs = re.split(r"\n[ \t]*\n", (message or "").strip())
+    return paragraphs[-1] if len(paragraphs) > 1 else ""
+
+
+def dco_problems(commit, actor=""):
+    """A message when a commit lacks a sign-off trailer matching its author email."""
     if len(commit.get("parents") or []) > 1:
         return []  # merge commits carry no new authored change
     if ((commit.get("author") or {}).get("login") or "").endswith("[bot]"):
         return []  # dependency bots cannot certify the DCO
     email = (commit["commit"]["author"].get("email") or "").casefold()
-    for name, address in SIGNOFF.findall(commit["commit"].get("message") or ""):
+    for name, address in SIGNOFF.findall(trailer_block(commit["commit"].get("message"))):
         if name and address.casefold() == email:
             return []
     return ["has no Signed-off-by line matching its author email; amend with `git commit -s`"]
 
 
 CHECKS = {"privacy": privacy_problems, "dco": dco_problems}
+
+
+def event_actor(event_name, event):
+    """The login responsible for the commits: the PR author, else the sender."""
+    if event_name in ("pull_request", "pull_request_target"):
+        return (event["pull_request"].get("user") or {}).get("login") or ""
+    return (event.get("sender") or {}).get("login") or ""
 
 
 def commit_range(event_name, event, api):
@@ -182,6 +203,16 @@ def self_test():
     web["commit"]["committer"] = {"name": "GitHub", "email": "noreply@github.com"}
     web["committer"] = None
     assert privacy_problems(web) == []
+    # The web-flow identity is accepted only as committer.
+    spoof = commit(display, noreply, login)
+    spoof["commit"]["author"] = {"name": "GitHub", "email": "noreply@github.com"}
+    spoof["author"] = None
+    assert privacy_problems(spoof, login) == ["has a non-public author identity; use your public name and GitHub noreply email"]
+    # An unlinked private identity is attributed to the protected actor.
+    assert len(privacy_problems(commit("Real Name", "private@example.invalid"), login)) == 2
+    assert privacy_problems(commit("Real Name", "private@example.invalid"), "contributor") == []
+    assert privacy_problems(commit("Contributor", "c@example.invalid", "contributor"), login) == []
+    assert privacy_problems(commit(display, noreply), login) == []
 
     signed = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=signed)) == []
@@ -191,9 +222,18 @@ def self_test():
     assert len(dco_problems(commit("E", "dev@example.invalid", message="x\nSigned-off-by: <dev@example.invalid>"))) == 1
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message="Merge", parents=2)) == []
     assert dco_problems(commit("dependabot[bot]", "bot@example.invalid", "dependabot[bot]")) == []
+    # A sign-off quoted in the body, not in the trailer block, does not count.
+    quoted = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\n\nMore notes.\n"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=quoted))) == 1
+    subject_only = "Signed-off-by: Example Dev <dev@example.invalid>"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=subject_only))) == 1
+    trailers = "Fix\n\nBody.\n\nCo-Authored-By: Bot <b@example.invalid>\nSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=trailers)) == []
 
     pr = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
     assert commit_range("pull_request_target", pr, None) == ("a" * 40, "b" * 40)
+    assert event_actor("pull_request_target", {"pull_request": {"user": {"login": "x"}}, "sender": {"login": "y"}}) == "x"
+    assert event_actor("push", {"sender": {"login": "y"}}) == "y"
     assert commit_range("push", {"deleted": True}, None) is None
     repo = {"default_branch": "main"}
     first = {"before": ZERO, "after": "b" * 40, "ref": "refs/heads/main", "repository": repo}
@@ -237,9 +277,10 @@ def main(argv):
         print("Branch deleted: no commits to check.")
         return 0
     commits = collect(*selected, api)
+    actor = event_actor(os.environ["GITHUB_EVENT_NAME"], event)
     failures = 0
     for commit in commits:
-        for problem in CHECKS[argv[1]](commit):
+        for problem in CHECKS[argv[1]](commit, actor):
             print(f"::error::Commit {commit['sha'][:12]} {problem}.")
             failures += 1
     print(f"Checked {len(commits)} commits: {failures} problems.")

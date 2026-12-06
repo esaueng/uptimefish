@@ -3,7 +3,8 @@ name: DCO
 on:
   # Same base-branch policy as the commit privacy check.
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    # edited covers a base-branch change, which changes the commits checked.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read

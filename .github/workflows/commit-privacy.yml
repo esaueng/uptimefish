@@ -5,7 +5,8 @@ on:
   # request cannot change the check that judges it. Nothing from the pull
   # request is checked out or run; commit metadata comes from the API.
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    # edited covers a base-branch change, which changes the commits checked.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: ["**"]
 
