@@ -23,8 +23,10 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 /// Most redirects followed before a check fails.
 pub const MAX_REDIRECTS: usize = 10;
 
-pub(crate) fn client(config: &Config) -> Result<Client, Box<dyn Error + Send + Sync>> {
-    Ok(Client::builder()
+/// The HTTP client, and whether it caches verified certificate chains.
+pub(crate) fn client(config: &Config) -> Result<(Client, bool), Box<dyn Error + Send + Sync>> {
+    let (tls, caches_chains) = tls_config(config)?;
+    let client = Client::builder()
         .user_agent(config.user_agent.as_str())
         // Redirects are followed by hand, to check every hop.
         .redirect(redirect::Policy::none())
@@ -36,14 +38,17 @@ pub(crate) fn client(config: &Config) -> Result<Client, Box<dyn Error + Send + S
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
         .referer(false)
-        .tls_backend_preconfigured(tls_config(config)?)
-        .build()?)
+        .tls_backend_preconfigured(tls)
+        .build()?;
+    Ok((client, caches_chains))
 }
 
 /// The TLS setup reqwest would build by default (the platform verifier, with
 /// any extra roots), except that verified chains are cached where that is
-/// safe: see [`CachingVerifier`].
-fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + Send + Sync>> {
+/// safe: see [`CachingVerifier`]. Also says whether they are.
+fn tls_config(
+    config: &Config,
+) -> Result<(rustls::ClientConfig, bool), Box<dyn Error + Send + Sync>> {
     let extra_roots = config
         .extra_root_certs
         .iter()
@@ -54,13 +59,19 @@ fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + S
             Ok(der)
         })
         .collect::<Result<Vec<_>, rustls::Error>>()?;
-    // A provider the process installed wins, as it does for reqwest.
-    let provider = CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    // A provider the process installed wins, as it does for reqwest. Its
+    // verdicts on a chain may change at run time, so they are not cached.
+    let (provider, stock) = match CryptoProvider::get_default() {
+        Some(installed) => (installed.clone(), false),
+        None => (
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            true,
+        ),
+    };
     let platform: Arc<dyn ServerCertVerifier> =
         Arc::new(platform_verifier(extra_roots, &provider)?);
-    let verifier: Arc<dyn ServerCertVerifier> = if verify_cache::ENABLED {
+    let caches_chains = verify_cache::ENABLED && stock;
+    let verifier: Arc<dyn ServerCertVerifier> = if caches_chains {
         Arc::new(CachingVerifier::new(platform))
     } else {
         platform
@@ -71,7 +82,7 @@ fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + S
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tls)
+    Ok((tls, caches_chains))
 }
 
 #[cfg(not(target_os = "android"))]

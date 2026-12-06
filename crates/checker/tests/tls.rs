@@ -55,6 +55,14 @@ async fn a_cached_chain_does_not_vouch_for_another_certificate() {
     let mut config = Config::new(LocationId(1), Network::Any);
     config.extra_root_certs = vec![cert];
     let checker = Checker::new(config).unwrap();
+    assert_eq!(
+        checker.caches_verified_chains(),
+        cfg!(all(
+            unix,
+            not(target_os = "android"),
+            not(target_vendor = "apple")
+        ))
+    );
     for _ in 0..3 {
         let result = checker.check(&monitor(trusted_addr), now).await;
         assert_eq!(result.outcome, Outcome::Up { status: Some(200) });

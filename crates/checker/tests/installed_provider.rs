@@ -70,6 +70,7 @@ async fn a_chain_the_installed_provider_now_rejects_fails() {
     let mut config = Config::new(LocationId(1), Network::Any);
     config.extra_root_certs = vec![cert];
     let checker = Checker::new(config).unwrap();
+    assert!(!checker.caches_verified_chains());
 
     let result = checker.check(&common::monitor(addr), now).await;
     assert_eq!(result.outcome, Outcome::Up { status: Some(200) });
