@@ -69,12 +69,15 @@ impl Config {
 #[error("could not build the checker: {0}")]
 pub struct BuildError(#[source] Box<dyn Error + Send + Sync>);
 
-/// Runs checks. Cheap to clone; clones share clients and the DNS server pool.
+/// Runs checks. Cheap to clone; clones share clients, the DNS server pool and
+/// the cache of resolved check targets.
 #[derive(Clone)]
 pub struct Checker {
     client: reqwest::Client,
     tls: TlsConnector,
     dns: Option<dns::Resolver>,
+    /// Resolves the targets of HTTP, TCP and TLS checks, with a cache.
+    targets: resolve::Targets,
     caches_chains: bool,
     config: Config,
 }
@@ -95,7 +98,8 @@ enum Measurement {
 
 impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
-        let (client, caches_chains) = http::client(&config).map_err(BuildError)?;
+        let targets = resolve::Targets::new(config.network);
+        let (client, caches_chains) = http::client(&config, targets.clone()).map_err(BuildError)?;
         let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
         let dns = match dns::resolver(config.dns_upstream) {
             Ok(resolver) => Some(resolver),
@@ -106,6 +110,7 @@ impl Checker {
             client,
             tls,
             dns,
+            targets,
             caches_chains,
             config,
         })
@@ -199,7 +204,7 @@ impl Checker {
                 .map(Measurement::Http),
             Check::Json { http, json } => self.check_json(http, json).await.map(Measurement::Http),
             Check::Tcp(tcp) => {
-                resolve::connect(&tcp.host, tcp.port, self.config.network).await?;
+                self.targets.connect(&tcp.host, tcp.port).await?;
                 Ok(Measurement::Reachable)
             }
             Check::Dns(dns) => {
@@ -207,8 +212,7 @@ impl Checker {
                 Ok(Measurement::Reachable)
             }
             Check::Tls(tls) => {
-                let (days_remaining, expiring) =
-                    tls::check(&self.tls, tls, self.config.network).await?;
+                let (days_remaining, expiring) = tls::check(&self.tls, tls, &self.targets).await?;
                 Ok(Measurement::Tls {
                     days_remaining,
                     expiring,
