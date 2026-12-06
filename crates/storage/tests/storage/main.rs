@@ -9,6 +9,7 @@ mod incidents;
 mod isolation;
 mod migrations;
 mod monitors;
+mod observations;
 mod pages;
 mod races;
 mod results;

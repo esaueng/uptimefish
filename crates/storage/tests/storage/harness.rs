@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tempfile::TempDir;
 use uptimeworker_core::{
     Check, HttpCheck, Interval, JsonExpect, JsonMatch, KeywordMatch, Monitor, MonitorId, Timestamp,
@@ -91,6 +92,58 @@ impl Backend {
         }
     }
 
+    /// Makes every later insert or update of `table` fail, with a trigger
+    /// added over a separate connection. For tests of what a transaction
+    /// leaves behind when one of its writes fails.
+    pub async fn fail_writes_to(&self, table: &str) {
+        match &self.kind {
+            Kind::Sqlite(dir) => {
+                let options =
+                    SqliteConnectOptions::new().filename(dir.path().join("uptimeworker.db"));
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
+                for event in ["INSERT", "UPDATE"] {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "CREATE TRIGGER fail_{event}_{table} BEFORE {event} ON {table} \
+                         BEGIN SELECT RAISE(ABORT, 'injected failure'); END"
+                    )))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                pool.close().await;
+            }
+            Kind::Postgres { url, schema } => {
+                let options = PgConnectOptions::from_str(url)
+                    .unwrap()
+                    .options([("search_path", schema)]);
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "CREATE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(AssertSqlSafe(format!(
+                    "CREATE TRIGGER fail_write_{table} BEFORE INSERT OR UPDATE ON {table} \
+                     FOR EACH ROW EXECUTE FUNCTION fail_write()"
+                )))
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+        }
+    }
+
     pub async fn finish(self) {
         drop(self.store);
         if let Kind::Postgres { url, schema } = self.kind {
@@ -147,6 +200,38 @@ macro_rules! suite {
     };
 }
 pub(crate) use suite;
+
+/// Like [`suite`], for behaviours that also need the [`Backend`], as
+/// `async fn(&Backend)`.
+macro_rules! backend_suite {
+    ($($name:ident),* $(,)?) => {
+        mod sqlite_backend {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    let backend = $crate::harness::Backend::sqlite().await;
+                    super::$name(&backend).await;
+                    backend.finish().await;
+                }
+            )*
+        }
+
+        mod postgres_backend {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    let Some(backend) = $crate::harness::Backend::postgres().await else {
+                        eprintln!("{} is not set; skipping", $crate::harness::POSTGRES_URL);
+                        return;
+                    };
+                    super::$name(&backend).await;
+                    backend.finish().await;
+                }
+            )*
+        }
+    };
+}
+pub(crate) use backend_suite;
 
 /// 2026-01-01T00:00:00Z, a day and hour boundary.
 pub const BASE: i64 = 1_767_225_600_000;

@@ -1,39 +1,79 @@
-//! Applying an observation to a monitor's state, and the incident it opens
-//! or resolves.
+//! Applying an observation to a monitor's state, storing it, and the
+//! incident it opens or resolves.
 //!
 //! The state in memory only advances once storage has committed the write
 //! that goes with it. A failed write leaves the previous state, so the next
-//! result repeats the transition and retries the write. See the crate docs
-//! for the crash-consistency argument.
+//! result repeats the change and retries the write. See the crate docs for
+//! the crash-consistency argument.
+//!
+//! A check result is stored only together with, or after, the state that
+//! counts it:
+//!
+//! - Without a transition, the result and the state it led to are one write,
+//!   [`Store::record_observation`]. Every failure changes the state (its
+//!   count and time), so every heartbeat miss goes this way. A passing
+//!   result that leaves the state as it was is appended on its own, since
+//!   there is nothing to keep in step.
+//! - A transition writes the incident and the state in one transaction, and
+//!   the result is appended once that commits, after its alert is handed
+//!   off, so a slow or stuck append never holds back the alert.
+//!
+//! So the saved state always counts every stored failure, and loading a
+//! monitor can trust it alone.
 
-use uptimeworker_core::{Incident, MonitorState, Outcome, Timestamp, Transition};
-use uptimeworker_storage::{ConflictKind, MonitorRecord, StorageError};
+use uptimeworker_core::{
+    CheckResult, Incident, MonitorId, MonitorState, Outcome, Timestamp, Transition,
+};
+use uptimeworker_storage::{ConflictKind, MonitorRecord, Result, StorageError};
 
 use crate::alert::{Alert, AlertKind};
 use crate::store::Store;
 
-/// Applies `outcome`, observed at `at`, to `state` and persists the change.
-/// Returns the alert to send, if any.
+/// What applying one observation leaves for the caller to do.
+pub(crate) struct Applied {
+    /// The alert to send.
+    pub alert: Option<Alert>,
+    /// Whether a transition committed whose check result still has to be
+    /// appended, with [`append`], once the alert is on its way.
+    pub append_result: bool,
+}
+
+impl Applied {
+    const NOTHING: Self = Self {
+        alert: None,
+        append_result: false,
+    };
+}
+
+/// Applies `outcome`, observed at `at`, to `state` and persists the change
+/// along with `result`, the check result to store, if any.
 pub(crate) async fn observe(
     store: &dyn Store,
     record: &MonitorRecord,
     state: &mut MonitorState,
+    result: Option<&CheckResult>,
     outcome: &Outcome,
     at: Timestamp,
-) -> Option<Alert> {
+) -> Applied {
     let monitor = &record.monitor;
     let mut next = *state;
     let transition = next.observe(outcome, at, monitor.failure_threshold);
     match transition {
         None => {
-            if next != *state
-                && let Err(error) = store.save_state(monitor.id, &next).await
-            {
-                // Later writes carry the same counters, so keep going.
-                tracing::warn!(%error, "could not save the monitor state");
+            let saved = if next != *state {
+                save(store, monitor.id, result, &next).await
+            } else if let Some(result) = result {
+                store.append_result(result).await
+            } else {
+                Ok(())
+            };
+            match saved {
+                Ok(()) => *state = next,
+                // Neither the result nor the state was stored, so the
+                // observation is not counted; the next one retries.
+                Err(error) => tracing::warn!(%error, "could not store the observation"),
             }
-            *state = next;
-            None
+            Applied::NOTHING
         }
         Some(Transition::Down { at, cause }) => {
             let incident = Incident {
@@ -46,32 +86,35 @@ pub(crate) async fn observe(
                 Ok(opened) => {
                     *state = next;
                     tracing::info!(incident = %opened.id, cause = %cause, "monitor down");
-                    Some(Alert::new(
-                        record,
-                        Some(opened.id),
-                        AlertKind::Down {
-                            cause,
-                            started_at: at,
-                        },
-                    ))
+                    Applied {
+                        alert: Some(Alert::new(
+                            record,
+                            Some(opened.id),
+                            AlertKind::Down {
+                                cause,
+                                started_at: at,
+                            },
+                        )),
+                        append_result: result.is_some(),
+                    }
                 }
                 Err(StorageError::Conflict(ConflictKind::OpenIncident)) => {
                     // An incident is already open, so this outage was already
                     // reported. Adopt it without a second alert.
-                    match store.save_state(monitor.id, &next).await {
+                    match save(store, monitor.id, result, &next).await {
                         Ok(()) => {
                             *state = next;
                             tracing::info!("monitor down; incident already open");
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "could not save the monitor state");
+                            tracing::warn!(%error, "could not store the observation");
                         }
                     }
-                    None
+                    Applied::NOTHING
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not open an incident; will retry");
-                    None
+                    Applied::NOTHING
                 }
             }
         }
@@ -84,20 +127,47 @@ pub(crate) async fn observe(
                         Some(r) => tracing::info!(incident = %r.id, "monitor recovered"),
                         None => tracing::warn!("monitor recovered with no open incident"),
                     }
-                    Some(Alert::new(
-                        record,
-                        resolved.map(|r| r.id),
-                        AlertKind::Recovered {
-                            started_at,
-                            resolved_at: at,
-                        },
-                    ))
+                    Applied {
+                        alert: Some(Alert::new(
+                            record,
+                            resolved.map(|r| r.id),
+                            AlertKind::Recovered {
+                                started_at,
+                                resolved_at: at,
+                            },
+                        )),
+                        append_result: result.is_some(),
+                    }
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not resolve the incident; will retry");
-                    None
+                    Applied::NOTHING
                 }
             }
         }
+    }
+}
+
+/// Saves `state`, with `result` in the same transaction if there is one.
+async fn save(
+    store: &dyn Store,
+    monitor: MonitorId,
+    result: Option<&CheckResult>,
+    state: &MonitorState,
+) -> Result<()> {
+    match result {
+        Some(result) => store.record_observation(result, state).await,
+        None => store.save_state(monitor, state).await,
+    }
+}
+
+/// Appends the result of a transition whose write has committed. If this
+/// fails, the result is missing from history but the saved state still
+/// counts it.
+pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) {
+    if let Some(result) = result
+        && let Err(error) = store.append_result(result).await
+    {
+        tracing::warn!(%error, "could not store the check result");
     }
 }

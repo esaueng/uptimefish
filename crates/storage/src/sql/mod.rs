@@ -417,6 +417,17 @@ impl Storage for Store {
         incidents::save_state(&mut conn, monitor, state).await
     }
 
+    async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        // The append's shared lock keeps the monitor until the commit. If it
+        // is already gone, the append skips the result and saving the state
+        // fails with `NotFound`, which rolls the transaction back.
+        results::append(&mut tx, result).await?;
+        incidents::save_state(&mut tx, result.monitor, state).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
         incidents::states(&self.pool, None).await
     }

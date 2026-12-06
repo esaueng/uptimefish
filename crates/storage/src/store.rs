@@ -279,6 +279,14 @@ pub trait Storage: Send + Sync + 'static {
     /// Saves the state machine's state after a result.
     async fn save_state(&self, monitor: MonitorId, state: &MonitorState) -> Result<()>;
 
+    /// Appends one result, updating its hourly rollup, and saves the state
+    /// it led to for the result's monitor, in one transaction: if either
+    /// write fails, neither happens. `NotFound` if the monitor is gone, and
+    /// then nothing is written. The engine uses this for every result that
+    /// changes the state without opening or resolving an incident, so a
+    /// stored result is never missing from the saved state.
+    async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()>;
+
     /// Every saved state, for the engine at startup.
     async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>>;
 

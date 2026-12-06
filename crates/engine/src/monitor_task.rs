@@ -222,13 +222,14 @@ impl MonitorTask {
     /// when the process stops in between, or reported while the write that
     /// recovers the monitor failed.
     ///
-    /// The ping clears the failures only if it is newer than every record of
-    /// them: the state's last failure time, the start of any open outage,
-    /// and any stored result. The state and the result of a miss are written
-    /// separately, and either write can fail, so both are checked; a result
-    /// row only ever holds a ping back, so pruning results never lets one
-    /// through. A state saved without a failure time, with failures counted
-    /// and no outage, cannot tell, so its ping is not replayed.
+    /// The ping clears the failures only if it is newer than both the state's
+    /// last failure time and the start of any open outage. The saved state
+    /// is enough: a miss's result is stored only with or after the state
+    /// that counts it (see [`pipeline`]), and the state in memory never
+    /// counts a miss the saved one does not. So results, which retention
+    /// prunes, are not consulted. A state saved without a failure time, with
+    /// failures counted and no outage, cannot tell, so its ping is not
+    /// replayed.
     async fn apply_stored_ping(&mut self) {
         let Some(record) = self.record.clone() else {
             return;
@@ -255,16 +256,6 @@ impl MonitorTask {
         }
         if failed_at.is_some_and(|at| at >= ping) {
             return;
-        }
-        let store = &self.shared.store;
-        match store.has_result_since(record.account, self.id, ping).await {
-            Ok(false) => {}
-            Ok(true) => return,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the last result; will retry");
-                self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
-                return;
-            }
         }
         let now = self.shared.clock.now();
         tracing::debug!("applying a stored heartbeat ping");
@@ -419,7 +410,9 @@ impl MonitorTask {
         self.set_next(next);
     }
 
-    /// Stores `result`, if any, then applies `outcome` and sends any alert.
+    /// Applies `outcome`, stores it with `result`, if any, and sends any
+    /// alert. A transition's alert is handed off before its result is
+    /// appended, so a stuck append, cut short at shutdown, cannot lose it.
     async fn process(
         &mut self,
         record: &MonitorRecord,
@@ -427,14 +420,14 @@ impl MonitorTask {
         outcome: &Outcome,
         at: Timestamp,
     ) {
-        if let Some(result) = result
-            && let Err(error) = self.shared.store.append_result(result).await
-        {
-            tracing::warn!(%error, "could not store the check result");
-        }
         let store = &*self.shared.store;
-        if let Some(alert) = pipeline::observe(store, record, &mut self.state, outcome, at).await {
+        let state = &mut self.state;
+        let applied = pipeline::observe(store, record, state, result, outcome, at).await;
+        if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
+        }
+        if applied.append_result {
+            pipeline::append(store, result).await;
         }
     }
 
