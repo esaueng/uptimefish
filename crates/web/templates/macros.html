@@ -1,0 +1,42 @@
+{#- Form fields with a label, an optional hint and an inline error. `name`
+    is the field's form name; ids are derived from it. -#}
+{% macro input(name, label, value, kind, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}</label>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
+  <input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro secret(name, label, keep, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}</label>
+  {% if keep %}<p class="hint" id="h-{{ name }}">Stored and hidden. Leave blank to keep it.</p>{% else %}{% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}{% endif %}
+  <input id="f-{{ name }}" name="{{ name }}" type="password" value="" autocomplete="off" spellcheck="false"{% if keep %} placeholder="••••••••"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro textarea(name, label, value, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}</label>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
+  <textarea id="f-{{ name }}" name="{{ name }}" rows="3"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>{{ value }}</textarea>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro checkbox(name, label, on, hint) %}
+<div class="field check">
+  <input id="f-{{ name }}" name="{{ name }}" type="checkbox" value="on"{% if on %} checked{% endif %}>
+  <label for="f-{{ name }}">{{ label }}{% if !hint.is_empty() %} <span class="hint">{{ hint }}</span>{% endif %}</label>
+</div>
+{% endmacro %}
+
+{% macro form_error(errors) %}
+{% if let Some(message) = errors.get("") %}<div class="notice error" role="alert">{{ message }}</div>{% endif %}
+{% if !errors.is_empty() %}{% if errors.get("").is_none() %}<div class="notice error" role="alert">Please correct the fields marked below.</div>{% endif %}{% endif %}
+{% endmacro %}
+
+{% macro status(view) %}<span class="status status-{{ view.class }}"><span class="status-icon" aria-hidden="true">{{ view.icon }}</span>{{ view.label }}</span>{% endmacro %}

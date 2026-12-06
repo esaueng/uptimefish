@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Incidents</h1>
+{% if incidents.is_empty() %}
+<section class="empty-state card">
+  <h2>{% if page > 1 %}No more incidents{% else %}No incidents{% endif %}</h2>
+  <p>An incident opens when a monitor goes down and closes when it recovers.</p>
+</section>
+{% else %}
+<div class="table-wrap card">
+<table>
+  <thead><tr><th scope="col">Status</th><th scope="col">Monitor</th><th scope="col">Cause</th><th scope="col">Started</th><th scope="col" class="num">Duration</th></tr></thead>
+  <tbody>
+  {% for incident in incidents %}
+  <tr>
+    <td data-label="Status">{% if incident.open %}<span class="badge badge-down"><span aria-hidden="true">▼</span> Ongoing</span>{% else %}<span class="badge badge-up"><span aria-hidden="true">▲</span> Resolved</span>{% endif %}</td>
+    <td data-label="Monitor"><a href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a></td>
+    <td data-label="Cause"><a href="/incidents/{{ incident.id }}">{{ incident.cause }}</a></td>
+    <td data-label="Started">{{ incident.started }}</td>
+    <td data-label="Duration" class="num">{{ incident.duration }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+<nav class="pager" aria-label="Pages">
+  {% if page > 1 %}<a class="button subtle" href="/incidents?page={{ page - 1 }}">Newer</a>{% endif %}
+  {% if has_more %}<a class="button subtle" href="/incidents?page={{ page + 1 }}">Older</a>{% endif %}
+</nav>
+{% endblock %}

@@ -1,0 +1,328 @@
+//! Forms change data, report errors inline and never echo secrets.
+
+use axum::http::StatusCode;
+use uptimeworker_storage::{ChannelId, Role};
+
+use crate::harness::{OWNER, PASSWORD, app};
+
+#[tokio::test]
+async fn invalid_monitor_forms_show_inline_errors() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let response = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&[
+            ("name", ""),
+            ("type", "http"),
+            ("interval", "5"),
+            ("timeout", "10"),
+            ("failure_threshold", "1"),
+            ("url", "not a url"),
+        ])
+        .send()
+        .await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response.text.contains("aria-invalid=\"true\""),
+        "{}",
+        response.text
+    );
+    assert!(response.text.contains("not a url"), "keeps what was typed");
+    let account = app.account_of(OWNER).await;
+    assert!(app.store.monitors(account).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pause_resume_and_delete() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let paused = app
+        .post(&format!("/monitors/{id}/pause"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(paused.redirect().is_some(), "{}", paused.text);
+    assert!(app.store.monitor(account, id).await.unwrap().monitor.paused);
+    let page = app
+        .get(&format!("/monitors/{id}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(page.text.contains("Paused"));
+    assert!(page.text.contains("/resume"));
+    app.post(&format!("/monitors/{id}/resume"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(!app.store.monitor(account, id).await.unwrap().monitor.paused);
+
+    let confirm = app
+        .get(&format!("/monitors/{id}/delete"))
+        .cookie(&owner)
+        .send()
+        .await;
+    confirm.ok();
+    assert!(confirm.text.contains("Site"));
+    let deleted = app
+        .post(&format!("/monitors/{id}/delete"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert_eq!(deleted.redirect(), Some("/"));
+    assert!(app.store.monitor(account, id).await.is_err());
+    let gone = app
+        .get(&format!("/monitors/{id}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn channel_secrets_are_write_only() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let created = app
+        .post("/channels")
+        .cookie(&owner)
+        .form(&[
+            ("name", "Ops chat"),
+            ("kind", "telegram"),
+            ("enabled", "on"),
+            ("bot_token", "123456:SECRET-bot-token"),
+            ("chat_id", "-100200300"),
+        ])
+        .send()
+        .await;
+    assert_eq!(created.redirect(), Some("/channels"), "{}", created.text);
+    let channel = app.store.channels(account).await.unwrap().remove(0);
+    let id = channel.id;
+    for path in ["/channels".to_owned(), format!("/channels/{id}/edit")] {
+        let page = app.get(&path).cookie(&owner).send().await;
+        page.ok();
+        assert!(!page.text.contains("SECRET-bot-token"), "{path}");
+    }
+    let edit = app
+        .get(&format!("/channels/{id}/edit"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(
+        edit.text.contains("-100200300"),
+        "non-secret fields are shown"
+    );
+
+    // A blank secret keeps the stored one.
+    let updated = app
+        .post(&format!("/channels/{id}"))
+        .cookie(&owner)
+        .form(&[
+            ("name", "Ops"),
+            ("kind", "telegram"),
+            ("enabled", "on"),
+            ("bot_token", ""),
+            ("chat_id", "-1"),
+        ])
+        .send()
+        .await;
+    assert_eq!(updated.redirect(), Some("/channels"), "{}", updated.text);
+    let channel = app.store.channel(account, id).await.unwrap();
+    assert_eq!(channel.name, "Ops");
+    assert_eq!(
+        channel.config.expose()["bot_token"],
+        "123456:SECRET-bot-token"
+    );
+    assert_eq!(channel.config.expose()["chat_id"], "-1");
+
+    // Changing kind needs the new kind's secrets; errors don't echo them.
+    let invalid = app
+        .post(&format!("/channels/{id}"))
+        .cookie(&owner)
+        .form(&[
+            ("name", "Ops"),
+            ("kind", "slack"),
+            ("url", ""),
+            ("bot_token", "another-SECRET"),
+        ])
+        .send()
+        .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!invalid.text.contains("SECRET"));
+
+    // Link the channel to a monitor.
+    let monitor = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let value = id.to_string();
+    let linked = app
+        .post(&format!("/monitors/{monitor}/channels"))
+        .cookie(&owner)
+        .form(&[("channel", &value)])
+        .send()
+        .await;
+    assert!(linked.redirect().is_some(), "{}", linked.text);
+    let links = app.store.monitor_channels(account, monitor).await.unwrap();
+    assert_eq!(
+        links.into_iter().map(|c| c.id).collect::<Vec<ChannelId>>(),
+        [id]
+    );
+
+    let deleted = app
+        .post(&format!("/channels/{id}/delete"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert_eq!(deleted.redirect(), Some("/channels"));
+    assert!(app.store.channels(account).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tokens_are_shown_once() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let created = app
+        .post("/tokens")
+        .cookie(&owner)
+        .form(&[
+            ("name", "CI"),
+            ("read_only", "on"),
+            ("expires_in_days", "30"),
+        ])
+        .send()
+        .await;
+    created.ok();
+    let token = created.created_token();
+    let list = app.get("/tokens").cookie(&owner).send().await;
+    list.ok();
+    assert!(list.text.contains("CI"));
+    assert!(!list.text.contains(&token));
+    // The token works for the API.
+    let api = app
+        .get("/api/v1/monitors")
+        .header("authorization", &format!("Bearer {token}"))
+        .send()
+        .await;
+    api.ok();
+}
+
+#[tokio::test]
+async fn users_and_passwords() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let user = app
+        .store
+        .user_by_email("viewer@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    let promoted = app
+        .post(&format!("/users/{}", user.id))
+        .cookie(&owner)
+        .form(&[
+            ("email", "viewer@example.com"),
+            ("role", "admin"),
+            ("password", ""),
+        ])
+        .send()
+        .await;
+    assert_eq!(promoted.redirect(), Some("/users"), "{}", promoted.text);
+    let user = app.store.user(user.account, user.id).await.unwrap();
+    assert_eq!(user.role, Role::Admin);
+
+    let wrong = app
+        .post("/account/password")
+        .cookie(&viewer)
+        .form(&[
+            ("current_password", "nope"),
+            ("new_password", "a brand new passphrase"),
+            ("confirm_password", "a brand new passphrase"),
+        ])
+        .send()
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mismatch = app
+        .post("/account/password")
+        .cookie(&viewer)
+        .form(&[
+            ("current_password", PASSWORD),
+            ("new_password", "a brand new passphrase"),
+            ("confirm_password", "something else entirely"),
+        ])
+        .send()
+        .await;
+    assert_eq!(mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let changed = app
+        .post("/account/password")
+        .cookie(&viewer)
+        .form(&[
+            ("current_password", PASSWORD),
+            ("new_password", "a brand new passphrase"),
+            ("confirm_password", "a brand new passphrase"),
+        ])
+        .send()
+        .await;
+    assert!(changed.redirect().is_some(), "{}", changed.text);
+    let login = app
+        .post("/login")
+        .form(&[
+            ("email", "viewer@example.com"),
+            ("password", "a brand new passphrase"),
+        ])
+        .send()
+        .await;
+    assert_eq!(login.status, StatusCode::NO_CONTENT);
+
+    let deleted = app
+        .post(&format!("/users/{}/delete", user.id))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert_eq!(deleted.redirect(), Some("/users"), "{}", deleted.text);
+    assert!(
+        app.store
+            .user_by_email("viewer@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn incident_notes_are_added() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let incident = app.incident(id).await;
+    let empty = app
+        .post(&format!("/incidents/{}/notes", incident.id))
+        .cookie(&owner)
+        .form(&[("body", "   ")])
+        .send()
+        .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let added = app
+        .post(&format!("/incidents/{}/notes", incident.id))
+        .cookie(&owner)
+        .form(&[("body", "Rolled back the deploy.")])
+        .send()
+        .await;
+    assert!(added.redirect().is_some(), "{}", added.text);
+    let page = app
+        .get(&format!("/incidents/{}", incident.id))
+        .cookie(&owner)
+        .send()
+        .await;
+    page.ok();
+    assert!(page.text.contains("Rolled back the deploy."));
+    assert!(page.text.contains(OWNER));
+}

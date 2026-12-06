@@ -1,0 +1,122 @@
+//! Who is signed in, for pages.
+
+use axum::extract::{FromRequestParts, OptionalFromRequestParts};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use uptimeworker_api::auth::{CurrentUser, HTMX_HEADER};
+use uptimeworker_storage::Role;
+
+use crate::error::WebError;
+use crate::state::WebState;
+
+/// The signed-in user of a page request. Only a session cookie counts: a
+/// request with an API token, or with no valid session, is sent to the login
+/// page, with the page it asked for to return to.
+#[derive(Debug, Clone)]
+pub(crate) struct SignedIn(pub CurrentUser);
+
+impl SignedIn {
+    /// 403 unless the user may change data.
+    pub(crate) fn require_admin(&self) -> Result<(), WebError> {
+        Ok(self.0.require(Role::Admin)?)
+    }
+}
+
+impl std::ops::Deref for SignedIn {
+    type Target = CurrentUser;
+
+    fn deref(&self) -> &CurrentUser {
+        &self.0
+    }
+}
+
+impl FromRequestParts<WebState> for SignedIn {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &WebState,
+    ) -> Result<Self, Self::Rejection> {
+        match <CurrentUser as OptionalFromRequestParts<WebState>>::from_request_parts(parts, state)
+            .await
+        {
+            Ok(Some(user)) if user.is_session() => Ok(Self(user)),
+            Ok(_) => Err(to_login(parts)),
+            Err(error) => Err(WebError::from(error).into_response()),
+        }
+    }
+}
+
+/// Sends a signed-out request to the login page: htmx requests with
+/// `HX-Redirect`, page loads with a redirect that returns to the page
+/// after login.
+fn to_login(parts: &Parts) -> Response {
+    if is_htmx(&parts.headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("hx-redirect", HeaderValue::from_static("/login"))],
+        )
+            .into_response();
+    }
+    if parts.method != axum::http::Method::GET {
+        return Redirect::to("/login").into_response();
+    }
+    let next = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+    if next == "/" {
+        return Redirect::to("/login").into_response();
+    }
+    let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+    Redirect::to(&format!("/login?next={next}")).into_response()
+}
+
+/// Whether htmx made the request.
+pub(crate) fn is_htmx(headers: &HeaderMap) -> bool {
+    headers
+        .get(HTMX_HEADER)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+}
+
+/// Where to go after a successful form post. htmx follows `HX-Redirect`
+/// with a full page load; other clients get a 303.
+pub(crate) fn see_other(headers: &HeaderMap, to: &str) -> Response {
+    if is_htmx(headers)
+        && let Ok(value) = HeaderValue::from_str(to)
+    {
+        return (StatusCode::NO_CONTENT, [("hx-redirect", value)]).into_response();
+    }
+    Redirect::to(to).into_response()
+}
+
+/// A path to return to after login: a local path only, never another site
+/// (`//evil.example`) or a backslash trick.
+pub(crate) fn safe_next(next: Option<&str>) -> &str {
+    match next {
+        Some(next)
+            if next.starts_with('/')
+                && !next.starts_with("//")
+                && !next.contains('\\')
+                && !next.chars().any(char::is_control) =>
+        {
+            next
+        }
+        _ => "/",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_paths_stay_local() {
+        assert_eq!(
+            safe_next(Some("/monitors/3?range=7d")),
+            "/monitors/3?range=7d"
+        );
+        for bad in ["//evil.example", "https://evil.example", "/\\evil", "", "x"] {
+            assert_eq!(safe_next(Some(bad)), "/", "{bad:?}");
+        }
+        assert_eq!(safe_next(None), "/");
+    }
+}

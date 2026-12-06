@@ -1,1 +1,147 @@
-//! Server-rendered dashboard and status pages: axum handlers and Askama templates.
+//! Server-rendered dashboard and public status pages: axum handlers and
+//! Askama templates.
+//!
+//! [`router`] serves everything a browser sees: first-run setup, login, the
+//! dashboard and its management pages for signed-in users, public status
+//! pages, and the static assets they load. It shares the API's state, so the
+//! server merges it with [`uptimeworker_api::router`] over one
+//! [`ApiState`](uptimeworker_api::ApiState):
+//!
+//! ```ignore
+//! let app = uptimeworker_api::router(api_state.clone())
+//!     .merge(uptimeworker_web::router(WebState::new(api_state)));
+//! ```
+//!
+//! # Rendering
+//!
+//! Pages are HTML rendered on the server by Askama templates in
+//! `templates/`, which are compiled into the binary and type-checked against
+//! the view structs here. Askama escapes every value for HTML; `|safe` is
+//! never applied to data. Interactivity comes from vendored htmx: forms
+//! submit through it, the dashboard polls a fragment, and monitor and
+//! channel forms swap in the fields for the chosen type. Response-time
+//! charts are drawn by vendored uPlot from a JSON endpoint. There is no
+//! JavaScript build step: `assets/` is embedded with `include_bytes!` and
+//! served under a content-hashed path, see [`assets`].
+//!
+//! # Security
+//!
+//! - **Sign-in** reuses the API's session cookie, login rate limits and
+//!   password rules ([`uptimeworker_api::auth`]). Pages accept a session
+//!   only, never an API token, and send signed-out visitors to the login
+//!   page.
+//! - **Writes** go through [`uptimeworker_api::actions`], the same functions
+//!   the JSON API's endpoints call, so validation, limits, roles and engine
+//!   notifications are identical. Viewers get pages without edit controls,
+//!   and their writes are refused by the server.
+//! - **CSRF**: every POST must pass the API's
+//!   [`check_csrf`](uptimeworker_api::auth::check_csrf). Forms are submitted
+//!   by htmx, which sends `HX-Request: true`, a header no cross-site form can
+//!   send, and the request's origin must be this site.
+//! - **Headers**: every response carries a strict Content Security Policy
+//!   with no inline scripts or styles, `X-Content-Type-Options: nosniff` and
+//!   `Referrer-Policy: same-origin`, and signed-in pages are `no-store`. See
+//!   [`CONTENT_SECURITY_POLICY`].
+//!
+//! # Status pages
+//!
+//! A published status page is public at `/status/{slug}`, and at `/` when
+//! the request's `Host` is the page's custom hostname. It shows the page's
+//! listed monitors by display name only, never their targets or settings,
+//! with 90 days of daily uptime and recent incidents, and may be cached for
+//! 30 seconds. Unpublished pages answer 404.
+
+pub mod assets;
+mod auth;
+mod error;
+mod format;
+mod forms;
+mod layout;
+mod pages;
+mod security;
+mod state;
+
+pub use security::CONTENT_SECURITY_POLICY;
+pub use state::WebState;
+
+use axum::Router;
+use axum::routing::{get, post};
+
+/// The dashboard, status pages and assets. Merge it with the API's router;
+/// see the crate docs.
+pub fn router(state: WebState) -> Router {
+    use pages::{account, auth as login, channels, dashboard, incidents, monitors, public};
+    use pages::{status_pages, tokens, users};
+
+    Router::new()
+        .route("/", get(dashboard::home))
+        .route("/fragments/monitors", get(dashboard::rows))
+        .route("/setup", get(login::setup_form).post(login::setup))
+        .route("/login", get(login::login_form).post(login::login))
+        .route("/logout", post(login::logout))
+        .route("/account", get(account::show))
+        .route("/account/password", post(account::change_password))
+        .route("/monitors/new", get(monitors::new_form))
+        .route("/monitors", post(monitors::create))
+        .route("/monitors/check-fields", get(monitors::check_fields))
+        .route("/monitors/{id}", get(monitors::show).post(monitors::update))
+        .route("/monitors/{id}/edit", get(monitors::edit_form))
+        .route("/monitors/{id}/series.json", get(monitors::series))
+        .route("/monitors/{id}/pause", post(monitors::pause))
+        .route("/monitors/{id}/resume", post(monitors::resume))
+        .route(
+            "/monitors/{id}/delete",
+            get(monitors::confirm_delete).post(monitors::delete),
+        )
+        .route("/monitors/{id}/ping-token", post(monitors::new_ping_token))
+        .route("/monitors/{id}/channels", post(monitors::set_channels))
+        .route("/incidents", get(incidents::list))
+        .route("/incidents/{id}", get(incidents::show))
+        .route("/incidents/{id}/notes", post(incidents::add_note))
+        .route("/channels", get(channels::list).post(channels::create))
+        .route("/channels/new", get(channels::new_form))
+        .route("/channels/fields", get(channels::fields))
+        .route("/channels/{id}", post(channels::update))
+        .route("/channels/{id}/edit", get(channels::edit_form))
+        .route(
+            "/channels/{id}/delete",
+            get(channels::confirm_delete).post(channels::delete),
+        )
+        .route("/channels/{id}/test", post(channels::test))
+        .route(
+            "/status-pages",
+            get(status_pages::list).post(status_pages::create),
+        )
+        .route("/status-pages/new", get(status_pages::new_form))
+        .route("/status-pages/{id}", post(status_pages::update))
+        .route("/status-pages/{id}/edit", get(status_pages::edit_form))
+        .route(
+            "/status-pages/{id}/delete",
+            get(status_pages::confirm_delete).post(status_pages::delete),
+        )
+        .route("/tokens", get(tokens::list).post(tokens::create))
+        .route(
+            "/tokens/{id}/delete",
+            get(tokens::confirm_delete).post(tokens::delete),
+        )
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/new", get(users::new_form))
+        .route("/users/{id}", post(users::update))
+        .route("/users/{id}/edit", get(users::edit_form))
+        .route(
+            "/users/{id}/delete",
+            get(users::confirm_delete).post(users::delete),
+        )
+        .route("/status/{slug}", get(public::by_slug))
+        .route("/assets/{version}/{*path}", get(assets::serve))
+        .fallback(error::not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security::csrf_layer,
+        ))
+        .layer(axum::middleware::map_response(security::headers))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            state.api().config().max_body_bytes,
+        ))
+        .with_state(state)
+}

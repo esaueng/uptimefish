@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<h1>API tokens</h1>
+<p class="summary">Tokens let scripts use the REST API as you, with your role. Send them as <code>Authorization: Bearer uw_…</code>.</p>
+{% if let Some((name, secret)) = created %}
+<section class="card notice success" role="status" aria-labelledby="created-heading">
+  <h2 id="created-heading">Token “{{ name }}” created</h2>
+  <p><strong>Copy it now.</strong> It is shown only once; only a hash of it is stored.</p>
+  <p><code class="secret" tabindex="0">{{ secret }}</code></p>
+</section>
+{% endif %}
+<section class="card">
+  <h2>New token</h2>
+  {% call m::form_error(errors) %}{% endcall %}
+  <form method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
+    <div class="row">
+      {% call m::input("name", "Name", form_name, "text", "What uses it, such as CI deploys.", errors) %}{% endcall %}
+      {% call m::input("expires_in_days", "Expires after (days)", form_days, "number", "1 to 3650. Blank never expires.", errors) %}{% endcall %}
+    </div>
+    {% call m::checkbox("read_only", "Read only", form_read_only, "Can read but not change anything.") %}{% endcall %}
+    <button type="submit" class="button primary">Create token</button>
+  </form>
+</section>
+<section class="card">
+  <h2>Tokens</h2>
+  {% if tokens.is_empty() %}<p class="meta">No tokens yet.</p>{% else %}
+  <div class="table-wrap">
+  <table class="compact">
+    <thead><tr><th scope="col">Name</th><th scope="col">User</th><th scope="col">Access</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+    <tbody>
+    {% for token in tokens %}
+    <tr>
+      <td data-label="Name">{{ token.name }}</td>
+      <td data-label="User">{{ token.user }}</td>
+      <td data-label="Access">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</td>
+      <td data-label="Created">{{ token.created }}</td>
+      <td data-label="Last used">{{ token.last_used }}</td>
+      <td data-label="Expires">{{ token.expires }}</td>
+      <td><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete">Delete</a></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,11 +1,53 @@
 # assets
 
-Vendored front-end files, served from inside the binary: htmx for
-interactivity and uPlot for charts. There is no npm, Vite or other front-end
-build step.
+Front-end files served from inside the binary: htmx for interactivity and
+uPlot for charts, plus the dashboard's own stylesheet and chart script.
+There is no npm, Vite or other front-end build step.
 
-Each file is pinned to an exact upstream version. Record the version, source
-URL and SHA-256 of every vendored file here when it is added.
+`src/assets.rs` embeds every file with `include_bytes!` and serves it at
+`/assets/{version}/{name}`, where `version` is a hash of all of them, with
+`Cache-Control: public, max-age=31536000, immutable` and an `ETag`.
 
-| File | Version | Source | SHA-256 |
-| --- | --- | --- | --- |
+## Our files
+
+| File | Purpose |
+| --- | --- |
+| `app.css` | Hand-written styles: CSS variables, light and dark themes. |
+| `app.js` | Draws response-time charts with uPlot from `data-series` URLs. The CSP allows no inline scripts, so this is a static file. |
+
+## Vendored files
+
+Each file is an unmodified copy of a pinned upstream release. The SHA-256
+values are checked against the embedded bytes by a unit test in
+`src/assets.rs`; update both when upgrading.
+
+| File | Version | Source | SHA-256 | Licence |
+| --- | --- | --- | --- | --- |
+| `vendor/htmx-2.0.11/htmx.min.js` | htmx 2.0.11 | <https://github.com/bigskysoftware/htmx/releases/download/v2.0.11/htmx.min.js> (also `dist/htmx.min.js` in the npm package `htmx.org@2.0.11`) | `d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717` | 0BSD, `vendor/htmx-2.0.11/LICENSE` |
+| `vendor/uplot-1.6.32/uPlot.iife.min.js` | uPlot 1.6.32 | <https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/dist/uPlot.iife.min.js> (also in the npm package `uplot@1.6.32`) | `19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f` | MIT, `vendor/uplot-1.6.32/LICENSE` |
+| `vendor/uplot-1.6.32/uPlot.min.css` | uPlot 1.6.32 | <https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/dist/uPlot.min.css> (also in the npm package `uplot@1.6.32`) | `df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04` | MIT, `vendor/uplot-1.6.32/LICENSE` |
+
+The licence files are the ones in the same npm packages (SHA-256
+`d3d2456f76414f2456104660ebd65aff1c04cd7966b942bdabd63f3cdb316a38` for htmx,
+`8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd` for uPlot).
+
+### How the files were verified
+
+Downloads are treated as untrusted until they match the published release
+through two independent channels:
+
+1. The npm tarballs `htmx.org-2.0.11.tgz` and `uplot-1.6.32.tgz` were
+   checked against the `dist.integrity` SHA-512 that the npm registry
+   publishes for those versions.
+2. The files extracted from them were compared byte for byte with the copies
+   at the GitHub release (htmx) and the git tag (uPlot) listed above. Both
+   matched.
+
+### Content Security Policy
+
+Both libraries run under `script-src 'self'; style-src 'self'` without
+changes. uPlot sets styles through the CSSOM, which the policy allows, and
+needs `uPlot.min.css` loaded as a stylesheet. htmx would insert a `<style>`
+element for its loading indicators, so the `htmx-config` meta tag in
+`templates/base.html` turns that off (`includeIndicatorStyles: false`), as
+well as `eval`-based features (`allowEval: false`).

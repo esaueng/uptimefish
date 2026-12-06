@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{ title }}</title>
+<link rel="stylesheet" href="{{ asset("app.css") }}">
+</head>
+<body class="public">
+<a class="skip-link" href="#main">Skip to content</a>
+<main id="main" class="wrap narrow-wrap" tabindex="-1">
+  <header class="public-head">
+    <h1>{{ title }}</h1>
+    {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
+  </header>
+  <section class="overall overall-{{ overall.class }}" role="status">
+    <span class="status-icon" aria-hidden="true">{{ overall.icon }}</span> {{ overall.label }}
+  </section>
+
+  {% if !monitors.is_empty() %}
+  <section class="card" aria-labelledby="services-heading">
+    <h2 id="services-heading" class="visually-hidden">Services</h2>
+    <ul class="services">
+      {% for monitor in monitors %}
+      <li class="service">
+        <div class="service-head">
+          <span class="service-name">{{ monitor.name }}</span>
+          <span class="status status-{{ monitor.status.class }}"><span class="status-icon" aria-hidden="true">{{ monitor.status.icon }}</span>{{ monitor.status.label }}</span>
+        </div>
+        <div class="bars" role="img" aria-label="{{ monitor.uptime }} uptime over the last 90 days">
+          {% for bar in monitor.bars %}<span class="bar bar-{{ bar.class }}" title="{{ bar.title }}"></span>{% endfor %}
+        </div>
+        <div class="bars-legend meta"><span>{{ first_day }}</span><span>{{ monitor.uptime }} uptime</span><span>Today</span></div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  <section aria-labelledby="incidents-heading">
+    <h2 id="incidents-heading">Incidents</h2>
+    {% if incidents.is_empty() %}
+    <p class="meta">No incidents in the last 14 days.</p>
+    {% else %}
+    <ul class="public-incidents">
+      {% for incident in incidents %}
+      <li class="card incident incident-{% if incident.open %}open{% else %}resolved{% endif %}">
+        <h3>{{ incident.monitor }}: {{ incident.cause }}</h3>
+        <p class="meta">
+          {% if incident.open %}<span class="badge badge-down"><span aria-hidden="true">▼</span> Ongoing</span> since {{ incident.started }} ({{ incident.duration }}){% else %}<span class="badge badge-up"><span aria-hidden="true">▲</span> Resolved</span> {{ incident.started }}{% if let Some(resolved) = incident.resolved %} to {{ resolved }}{% endif %} ({{ incident.duration }}){% endif %}
+        </p>
+        {% if !incident.notes.is_empty() %}
+        <ol class="notes">
+          {% for (at, body) in incident.notes %}<li class="note"><p class="meta">{{ at }}</p><p class="note-body">{{ body }}</p></li>{% endfor %}
+        </ol>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  <footer class="public-foot meta">Updated {{ updated }} · Powered by UptimeWorker</footer>
+</main>
+</body>
+</html>

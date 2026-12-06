@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a></nav>
+<h1>{{ layout.title }}</h1>
+{% call m::form_error(errors) %}{% endcall %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
+  <div class="row">
+    {% call m::input("title", "Title", form.title, "text", "Such as Acme status.", errors) %}{% endcall %}
+    {% call m::input("slug", "Slug", form.slug, "text", "The page's address: /status/your-slug. Lowercase letters, digits and hyphens.", errors) %}{% endcall %}
+  </div>
+  {% call m::textarea("description", "Description", form.description, "Optional. Shown under the title.", errors) %}{% endcall %}
+  {% call m::input("custom_hostname", "Custom hostname", form.custom_hostname, "text", "Optional, such as status.example.com. Point its DNS at this server to serve the page at its root.", errors) %}{% endcall %}
+  {% call m::checkbox("published", "Published", form.published, "Unpublished pages are not shown to anyone.") %}{% endcall %}
+  <fieldset class="group">
+    <legend>Monitors</legend>
+    {% if let Some(message) = errors.get("monitors") %}<p class="error">{{ message }}</p>{% endif %}
+    {% if form.monitors.is_empty() %}
+    <p class="meta">Create monitors first, then list them here.</p>
+    {% else %}
+    <p class="hint">Tick the monitors to show. Lower positions come first. The display name replaces the monitor's name on the page.</p>
+    <div class="table-wrap">
+    <table class="compact page-monitors">
+      <thead><tr><th scope="col">Show</th><th scope="col">Monitor</th><th scope="col">Position</th><th scope="col">Display name</th></tr></thead>
+      <tbody>
+      {% for choice in form.monitors %}
+      <tr>
+        <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
+        <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
+        <td><input class="narrow-input" type="number" min="1" name="position_{{ choice.id }}" value="{{ choice.position }}" aria-label="Position of {{ choice.name }}"></td>
+        <td><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Display name of {{ choice.name }}"></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% endif %}
+  </fieldset>
+  <div class="actions">
+    <button type="submit" class="button primary">Save status page</button>
+    <a class="button subtle" href="/status-pages">Cancel</a>
+  </div>
+</form>
+{% endblock %}

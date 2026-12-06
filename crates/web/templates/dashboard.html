@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Monitors</h1>
+    <p class="summary" aria-live="polite">
+      <span class="count count-up">{{ counts.up }} up</span>
+      <span class="count count-down">{{ counts.down }} down</span>
+      <span class="count count-paused">{{ counts.paused }} paused</span>
+      <span class="count count-pending">{{ counts.pending }} pending</span>
+    </p>
+  </div>
+  {% if layout.can_edit() %}<a class="button primary" href="/monitors/new">New monitor</a>{% endif %}
+</div>
+{% if rows.is_empty() %}
+<section class="empty-state card">
+  <h2>No monitors yet</h2>
+  {% if layout.can_edit() %}
+  <p>Add a website, API, port, DNS record, certificate or cron job to watch.</p>
+  <p><a class="button primary" href="/monitors/new">Create your first monitor</a></p>
+  {% else %}
+  <p>An owner or admin can add monitors.</p>
+  {% endif %}
+</section>
+{% else %}
+<div class="table-wrap card">
+<table class="monitors">
+  <caption class="visually-hidden">Monitors, refreshed every 30 seconds</caption>
+  <thead>
+    <tr>
+      <th scope="col">Status</th>
+      <th scope="col">Monitor</th>
+      <th scope="col" class="num">Uptime (24h)</th>
+      <th scope="col" class="num">Response</th>
+      <th scope="col" class="spark-col">Last 24h</th>
+    </tr>
+  </thead>
+  {% include "dashboard_rows.html" %}
+</table>
+</div>
+{% endif %}
+{% endblock %}
