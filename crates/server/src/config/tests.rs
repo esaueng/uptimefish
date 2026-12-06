@@ -50,6 +50,14 @@ fn defaults_alone_give_a_local_instance() {
         config.retention.deliveries,
         Duration::from_secs(400 * 86_400)
     );
+    assert_eq!(
+        config.retention.unconfirmed_subscribers,
+        Duration::from_secs(7 * 86_400)
+    );
+    assert_eq!(
+        config.auth.subscription_link,
+        Duration::from_secs(48 * 3600)
+    );
     assert!(config.smtp.is_none());
     assert!(!config.auth.allow_signup);
     assert_eq!(config.auth.session_idle, Duration::from_secs(168 * 3600));
@@ -94,6 +102,7 @@ fn reads_every_key_from_a_file() {
         results_days = 30
         rollups_days = 365
         deliveries_days = 60
+        unconfirmed_subscribers_days = 3
 
         [smtp]
         host = "smtp.example.com"
@@ -106,6 +115,7 @@ fn reads_every_key_from_a_file() {
         allow_signup = true
         session_idle_hours = 12
         session_absolute_days = 7
+        subscription_link_hours = 24
 
         [log]
         level = "debug"
@@ -136,6 +146,18 @@ fn reads_every_key_from_a_file() {
     assert_eq!(smtp.credentials.as_ref().unwrap().password, "smtp-pw");
     assert!(config.auth.allow_signup);
     assert_eq!(config.auth.session_idle, Duration::from_secs(12 * 3600));
+    assert_eq!(
+        config.retention.unconfirmed_subscribers,
+        Duration::from_secs(3 * 86_400)
+    );
+    assert_eq!(
+        config.auth.subscription_link,
+        Duration::from_secs(24 * 3600)
+    );
+    assert_eq!(
+        config.api_config().subscription_confirm_ttl,
+        Duration::from_secs(24 * 3600)
+    );
     assert_eq!(config.log.format, LogFormat::Json);
 
     let api = config.api_config();

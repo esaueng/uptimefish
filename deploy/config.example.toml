@@ -47,9 +47,12 @@ results_days = 90
 rollups_days = 400
 # Days to keep the alert delivery log.
 deliveries_days = 400
+# Days to keep status-page subscribers who never confirmed their address.
+unconfirmed_subscribers_days = 7
 
-# Outgoing email for alerts and account mail. Optional: leave the whole
-# section out to disable email.
+# Outgoing email for alerts, account mail and status-page subscribers.
+# Optional: leave the whole section out to disable email; status pages then
+# offer no email subscriptions.
 # [smtp]
 # host = "smtp.example.com"
 # # "starttls" (the default), "tls" (implicit TLS) or "none".
@@ -71,6 +74,8 @@ allow_signup = false
 session_idle_hours = 168
 # Sign a session out this many days after login, in use or not.
 session_absolute_days = 30
+# Hours a status-page subscriber's confirmation link works.
+subscription_link_hours = 48
 
 [log]
 # error, warn, info, debug or trace, or a tracing filter such as

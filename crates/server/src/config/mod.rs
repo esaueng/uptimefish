@@ -92,6 +92,9 @@ pub struct AuthConfig {
     pub session_idle: Duration,
     /// Sessions end this long after login. Default 30 days.
     pub session_absolute: Duration,
+    /// Status-page subscription confirmation links work this long.
+    /// Default 48 hours.
+    pub subscription_link: Duration,
 }
 
 /// `[log]`.
@@ -307,6 +310,11 @@ impl Config {
                 raw.retention.deliveries_days,
                 400,
             )?,
+            unconfirmed_subscribers: days(
+                "retention.unconfirmed_subscribers_days",
+                raw.retention.unconfirmed_subscribers_days,
+                7,
+            )?,
         };
 
         let smtp = raw.smtp.map(validate_smtp).transpose()?;
@@ -325,6 +333,13 @@ impl Config {
                 raw.auth.session_absolute_days,
                 30,
             )?,
+            subscription_link: Duration::from_secs(
+                u64::from(at_least_one(
+                    "auth.subscription_link_hours",
+                    raw.auth.subscription_link_hours,
+                    48,
+                )?) * 3600,
+            ),
         };
 
         let log = LogConfig {
@@ -361,6 +376,7 @@ impl Config {
         config.session_idle = self.auth.session_idle;
         config.session_absolute = self.auth.session_absolute;
         config.client_ip_header = self.server.trusted_proxy_header.clone();
+        config.subscription_confirm_ttl = self.auth.subscription_link;
         config
     }
 
@@ -521,6 +537,11 @@ impl fmt::Display for Redacted<'_> {
         writeln!(f, "results_days = {}", days(c.retention.results))?;
         writeln!(f, "rollups_days = {}", days(c.retention.rollups))?;
         writeln!(f, "deliveries_days = {}", days(c.retention.deliveries))?;
+        writeln!(
+            f,
+            "unconfirmed_subscribers_days = {}",
+            days(c.retention.unconfirmed_subscribers)
+        )?;
         if let Some(smtp) = &c.smtp {
             writeln!(f, "\n[smtp]")?;
             writeln!(f, "host = {}", quote(&smtp.host))?;
@@ -548,6 +569,11 @@ impl fmt::Display for Redacted<'_> {
             f,
             "session_absolute_days = {}",
             days(c.auth.session_absolute)
+        )?;
+        writeln!(
+            f,
+            "subscription_link_hours = {}",
+            c.auth.subscription_link.as_secs() / 3600
         )?;
         writeln!(f, "\n[log]")?;
         writeln!(f, "level = {}", quote(&c.log.level))?;
