@@ -23,6 +23,7 @@ fn up(monitor: MonitorId, at: i64, latency_ms: u64) -> CheckResult {
         started_at: ts(at),
         elapsed: Duration::from_millis(latency_ms),
         outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
     }
 }
 
@@ -32,6 +33,7 @@ fn down(monitor: MonitorId, at: i64) -> CheckResult {
         location: LocationId(2),
         started_at: ts(at),
         elapsed: Duration::from_millis(10_000),
+        tls_days_remaining: None,
         outcome: Outcome::Down {
             failure: Failure::Status { code: 503 },
         },
@@ -59,7 +61,7 @@ fn uptime(checks: u64, up: u64) -> Uptime {
 
 async fn results_are_listed_newest_first(store: Arc<dyn Storage>) {
     let (acme, id) = setup(&*store).await;
-    let batch: Vec<CheckResult> = (0..5)
+    let mut batch: Vec<CheckResult> = (0..5)
         .map(|i| {
             if i == 2 {
                 down(id, BASE + i * MINUTE)
@@ -68,6 +70,9 @@ async fn results_are_listed_newest_first(store: Arc<dyn Storage>) {
             }
         })
         .collect();
+    // TLS days remaining round-trips, including the largest value.
+    batch[3].tls_days_remaining = Some(42);
+    batch[4].tls_days_remaining = Some(u32::MAX);
     // A result for a deleted monitor is dropped, not an error.
     let mut with_stale = batch.clone();
     with_stale.push(up(MonitorId(999_999), BASE, 1));

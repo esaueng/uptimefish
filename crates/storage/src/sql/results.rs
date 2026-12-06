@@ -34,8 +34,8 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> 
     };
     sqlx::query(
         "INSERT INTO check_results \
-         (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
+         tls_days_remaining) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(monitor)
     .bind(sql_id(result.location.get()))
@@ -44,6 +44,7 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> 
     .bind(up)
     .bind(status)
     .bind(failure)
+    .bind(result.tls_days_remaining.map(i64::from))
     .execute(&mut *conn)
     .await?;
     sqlx::query(
@@ -78,6 +79,7 @@ struct ResultRow {
     up: bool,
     status_code: Option<i64>,
     failure: Option<Json<Failure>>,
+    tls_days_remaining: Option<i64>,
 }
 
 impl ResultRow {
@@ -101,6 +103,11 @@ impl ResultRow {
             started_at: time(self.started_at),
             elapsed: Duration::from_millis(u64::try_from(self.elapsed_ms).unwrap_or(0)),
             outcome,
+            tls_days_remaining: self
+                .tls_days_remaining
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| StorageError::bad_value("TLS days remaining"))?,
         })
     }
 }
@@ -113,8 +120,8 @@ pub(super) async fn list(
 ) -> Result<Vec<CheckResult>> {
     let (limit, offset) = page.sql();
     let rows: Vec<ResultRow> = sqlx::query_as(
-        "SELECT monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure \
-         FROM check_results WHERE monitor_id = $1 AND started_at >= $2 AND started_at < $3 \
+        "SELECT monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
+         tls_days_remaining FROM check_results WHERE monitor_id = $1 AND started_at >= $2 AND started_at < $3 \
          ORDER BY started_at DESC, id DESC LIMIT $4 OFFSET $5",
     )
     .bind(sql_id(monitor.get()))
