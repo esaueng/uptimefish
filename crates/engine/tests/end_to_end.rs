@@ -1,0 +1,417 @@
+//! The engine with real parts: SQLite storage, the checker against a local
+//! mock target, and the dispatcher posting to a local mock webhook.
+//!
+//! These use real time, because network I/O and Tokio's paused clock do not
+//! mix. The clock starts just before each monitor's first slot, so the first
+//! check runs at once instead of up to an interval later.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use uptimeworker_checker::{Checker, Config, Network};
+use uptimeworker_core::schedule::first_due;
+use uptimeworker_core::{
+    Check, Failure, HeartbeatCheck, HttpCheck, Interval, LocationId, Monitor, MonitorId, Timestamp,
+};
+use uptimeworker_engine::{
+    CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MonotonicClock,
+    SystemClock,
+};
+use uptimeworker_notify::Dispatcher;
+use uptimeworker_storage::{
+    AccountId, ChannelConfig, ChannelInput, IncidentRecord, Page, SqliteStore, Storage,
+};
+use url::Url;
+
+/// A tiny HTTP server answering each request with the next scripted status,
+/// then `fallback`, and keeping the request bodies.
+#[derive(Clone)]
+struct Mock {
+    addr: SocketAddr,
+    statuses: Arc<Mutex<VecDeque<u16>>>,
+    fallback: Arc<Mutex<u16>>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Mock {
+    async fn start(fallback: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = Self {
+            addr: listener.local_addr().unwrap(),
+            statuses: Arc::default(),
+            fallback: Arc::new(Mutex::new(fallback)),
+            bodies: Arc::default(),
+        };
+        let server = mock.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(server.clone().serve(stream));
+            }
+        });
+        mock
+    }
+
+    fn url(&self, path: &str) -> Url {
+        Url::parse(&format!("http://{}{path}", self.addr)).unwrap()
+    }
+
+    fn script(&self, statuses: &[u16]) {
+        self.statuses.lock().unwrap().extend(statuses);
+    }
+
+    fn set(&self, status: u16) {
+        *self.fallback.lock().unwrap() = status;
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap().clone()
+    }
+
+    async fn serve(self, mut stream: tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + length {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        if length > 0
+            && let Ok(body) = serde_json::from_slice(&buf[header_end..header_end + length])
+        {
+            self.bodies.lock().unwrap().push(body);
+        }
+        let status = self
+            .statuses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(*self.fallback.lock().unwrap());
+        let response =
+            format!("HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+}
+
+struct Setup {
+    store: Arc<SqliteStore>,
+    account: AccountId,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        let account = store
+            .ensure_default_account(SystemClock.now())
+            .await
+            .unwrap()
+            .id;
+        Self { store, account }
+    }
+
+    async fn monitor(&self, check: Check, threshold: u32, created_at: Timestamp) -> MonitorId {
+        let monitor = Monitor {
+            id: MonitorId(0),
+            name: "shop".into(),
+            check,
+            interval: Interval::MIN,
+            timeout: Duration::from_secs(5),
+            failure_threshold: NonZeroU32::new(threshold).unwrap(),
+            paused: false,
+        };
+        let record = self
+            .store
+            .create_monitor(self.account, &monitor, None, created_at)
+            .await
+            .unwrap();
+        record.monitor.id
+    }
+
+    async fn webhooks(&self, monitor: MonitorId, hooks: &[Url]) {
+        let mut ids = Vec::new();
+        for url in hooks {
+            let input = ChannelInput {
+                name: "hook".into(),
+                kind: "webhook".into(),
+                config: ChannelConfig::new(json!({"kind": "webhook", "url": url})),
+                enabled: true,
+            };
+            let channel = self
+                .store
+                .create_channel(self.account, &input, SystemClock.now())
+                .await
+                .unwrap();
+            ids.push(channel.id);
+        }
+        self.store
+            .set_monitor_channels(self.account, monitor, &ids)
+            .await
+            .unwrap();
+    }
+
+    /// Starts an engine whose clock begins just before `monitor`'s first slot.
+    fn start(&self, monitor: MonitorId) -> Running {
+        let slot = first_due(monitor, Interval::MIN, SystemClock.now());
+        let start = Timestamp::from_unix_millis(slot.as_unix_millis() - 200);
+        self.start_at(MonotonicClock::starting_at(start))
+    }
+
+    fn start_at(&self, clock: MonotonicClock) -> Running {
+        let mut config = EngineConfig::new(LocationId(1));
+        config.retry.initial_backoff = Duration::from_millis(100);
+        config.shutdown_grace = Duration::from_secs(5);
+        let checker = Checker::new(Config::new(LocationId(1), Network::Any)).unwrap();
+        let dispatcher =
+            Arc::new(Dispatcher::new(Network::Any, Duration::from_secs(5), None).unwrap());
+        let engine = Engine::new(
+            config,
+            self.store.clone(),
+            checker,
+            dispatcher,
+            Arc::new(clock),
+        )
+        .unwrap();
+        let handle = engine.handle();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(engine.run(shutdown.clone()));
+        Running {
+            handle,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn incidents(&self, monitor: MonitorId) -> Vec<IncidentRecord> {
+        self.store
+            .monitor_incidents(self.account, monitor, Page::first(100))
+            .await
+            .unwrap()
+    }
+
+    /// (ok, error code) for every delivery, oldest first.
+    async fn deliveries(&self) -> Vec<(bool, Option<String>)> {
+        let mut log = self
+            .store
+            .deliveries(self.account, Page::first(100))
+            .await
+            .unwrap();
+        log.reverse();
+        log.into_iter().map(|d| (d.ok, d.error_code)).collect()
+    }
+}
+
+struct Running {
+    handle: EngineHandle,
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<(), EngineError>>,
+}
+
+impl Running {
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// Waits up to ten seconds for `condition`.
+async fn eventually<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..500 {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_outage_opens_an_incident_and_retries_the_webhook() {
+    let target = Mock::start(503).await;
+    let flaky = Mock::start(200).await;
+    flaky.script(&[500]);
+    let rejects = Mock::start(400).await;
+    let setup = Setup::new().await;
+    let check = Check::Http(HttpCheck::get(target.url("/health")));
+    let id = setup.monitor(check, 1, SystemClock.now()).await;
+    setup
+        .webhooks(id, &[flaky.url("/hook"), rejects.url("/hook")])
+        .await;
+    let engine = setup.start(id);
+
+    eventually("two attempts at the flaky webhook", || async {
+        flaky.bodies().len() == 2
+    })
+    .await;
+    let incidents = setup.incidents(id).await;
+    assert_eq!(incidents.len(), 1);
+    assert!(incidents[0].incident.is_open());
+    assert_eq!(incidents[0].incident.cause, Failure::Status { code: 503 });
+    let body = &flaky.bodies()[1];
+    assert_eq!(body["event"], "monitor_down");
+    assert_eq!(body["monitor"]["id"], id.get());
+    assert_eq!(body["failure"]["code"], 503);
+
+    // The 400 is permanent: one attempt only.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rejects.bodies().len(), 1);
+    let mut log = setup.deliveries().await;
+    log.sort();
+    assert_eq!(
+        log,
+        vec![
+            (false, Some("http_rejected".into())),
+            (false, Some("http_unavailable".into())),
+            (true, None),
+        ]
+    );
+    let stats = engine.handle.stats();
+    assert_eq!(stats.monitors_scheduled, 1);
+    assert_eq!(stats.notifications_sent, 1);
+    assert_eq!(stats.notification_failures, 1);
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_engine_does_not_reopen_or_realert() {
+    let target = Mock::start(503).await;
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Http(HttpCheck::get(target.url("/")));
+    let id = setup.monitor(check, 1, SystemClock.now()).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+
+    let first = setup.start(id);
+    eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
+    first.stop().await;
+    let states = setup.store.states().await.unwrap();
+    assert_eq!(states.len(), 1);
+    assert!(states[0].1.outage_since.is_some());
+
+    // The second engine checks again, still failing.
+    let second = setup.start(id);
+    eventually("a check by the second engine", || async {
+        second.handle.stats().checks_completed == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(setup.incidents(id).await.len(), 1);
+    assert_eq!(hook.bodies().len(), 1);
+    second.stop().await;
+
+    // Recovery on a third run closes the one incident.
+    target.set(200);
+    let third = setup.start(id);
+    eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
+    assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
+    let incidents = setup.incidents(id).await;
+    assert_eq!(incidents.len(), 1);
+    assert!(!incidents[0].incident.is_open());
+    third.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overdue_heartbeat_goes_down_and_a_ping_recovers_it() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    });
+    // Created a full interval ago and never pinged: already overdue.
+    let created = Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() - 25_000);
+    let id = setup.monitor(check, 1, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    // Real time, so the ping below lines up with the engine's clock.
+    let engine = setup.start_at(MonotonicClock::new());
+
+    eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
+    assert_eq!(hook.bodies()[0]["event"], "monitor_down");
+    assert_eq!(hook.bodies()[0]["failure"]["kind"], "heartbeat_overdue");
+    assert_eq!(
+        setup.incidents(id).await[0].incident.cause,
+        Failure::HeartbeatOverdue
+    );
+    assert!(setup.incidents(id).await[0].incident.is_open());
+
+    // The API stores the ping, then tells the engine.
+    let at = SystemClock.now();
+    setup.store.record_ping(id, at).await.unwrap();
+    engine.handle.heartbeat(id, at);
+    eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
+    assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
+    assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_replays_only_pings_newer_than_the_last_miss() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    });
+    let created = Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() - 25_000);
+    let id = setup.monitor(check, 2, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    let failures = || async {
+        let states = setup.store.states().await.unwrap();
+        states
+            .into_iter()
+            .find_map(|(monitor, state)| (monitor == id).then_some(state.consecutive_failures))
+    };
+
+    // Overdue at once: one miss of two, no alert.
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the first miss", || async { failures().await == Some(1) }).await;
+    engine.stop().await;
+    assert!(hook.bodies().is_empty());
+
+    // A ping from before that miss is no reason to clear it.
+    let old = Timestamp::from_unix_millis(created.as_unix_millis() + 1_000);
+    setup.store.record_ping(id, old).await.unwrap();
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
+    assert_eq!(hook.bodies()[0]["event"], "monitor_down");
+    engine.stop().await;
+
+    // A ping stored after it, but never reported, recovers on restart.
+    setup
+        .store
+        .record_ping(id, SystemClock.now())
+        .await
+        .unwrap();
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
+    assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
+    assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}

@@ -186,6 +186,7 @@ async fn state_is_saved_and_loaded(store: Arc<dyn Storage>) {
         consecutive_failures: 3,
         since: Some(ts(10)),
         outage_since: Some(ts(10)),
+        last_failure_at: Some(ts(10)),
     };
     store.save_state(a, &MonitorState::new()).await.unwrap();
     store.save_state(a, &down).await.unwrap();

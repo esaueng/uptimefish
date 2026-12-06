@@ -314,6 +314,7 @@ async fn incidents_and_notes() {
                 consecutive_failures: 2,
                 since: Some(started),
                 outage_since: Some(started),
+                last_failure_at: Some(started),
             },
         )
         .await
