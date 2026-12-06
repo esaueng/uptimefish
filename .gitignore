@@ -1,2 +1,6 @@
 /target
 __pycache__/
+
+# Local deployment secrets made from the deploy/ examples.
+/deploy/.env
+/deploy/secrets/
