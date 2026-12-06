@@ -53,5 +53,6 @@ jobs:
             REVISION=${{ github.sha }}
           cache-from: |
             type=gha,scope=docker-amd64
+            type=gha,scope=docker-arm64
             type=gha,scope=docker-release
           cache-to: type=gha,scope=docker-release,mode=max
