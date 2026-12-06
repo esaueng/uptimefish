@@ -491,10 +491,11 @@ async fn serve_mock(args: MockArgs) -> Result<(), String> {
         delay: args.delay,
         tls: None,
     };
-    if let Some(path) = &args.cert_out {
+    let mut cert = None;
+    if args.cert_out.is_some() {
         let (config, der) = mock::self_signed(args.tls_names.clone())?;
-        std::fs::write(path, der).map_err(|e| format!("--cert-out {}: {e}", path.display()))?;
         options.tls = Some(config);
+        cert = Some(der);
     }
     let scheme = if options.tls.is_some() {
         "https"
@@ -504,6 +505,11 @@ async fn serve_mock(args: MockArgs) -> Result<(), String> {
     let bound = mock::serve(args.listen, options)
         .await
         .map_err(|e| e.to_string())?;
+    // Written only once the port is ours, so a second mock that fails to
+    // bind cannot replace the certificate of the one already serving.
+    if let (Some(path), Some(der)) = (&args.cert_out, cert) {
+        std::fs::write(path, der).map_err(|e| format!("--cert-out {}: {e}", path.display()))?;
+    }
     eprintln!(
         "mock target listening on {scheme}://{bound}/, answering after {} ms",
         args.delay.as_millis()
