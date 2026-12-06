@@ -281,6 +281,10 @@ fn failure(cause: Failure) -> FailureDetails {
     let (kind, description) = match cause {
         Failure::Timeout => ("timeout", "The check timed out."),
         Failure::Dns => ("dns", "The host name could not be resolved."),
+        Failure::DnsMismatch => (
+            "dns_mismatch",
+            "The DNS answer did not contain the expected records.",
+        ),
         Failure::Connect => (
             "connect",
             "The connection could not be established or was lost.",
@@ -288,6 +292,14 @@ fn failure(cause: Failure) -> FailureDetails {
         Failure::Tls => (
             "tls",
             "The TLS connection or certificate validation failed.",
+        ),
+        Failure::TlsExpiringSoon => (
+            "tls_expiring_soon",
+            "The TLS certificate expires within the configured number of days.",
+        ),
+        Failure::HeartbeatOverdue => (
+            "heartbeat_overdue",
+            "No heartbeat ping arrived before the deadline.",
         ),
         Failure::Protocol => ("protocol", "The target sent an invalid response."),
         Failure::BlockedAddress => ("blocked_address", "The destination address is not allowed."),
@@ -327,6 +339,24 @@ mod tests {
             id: MonitorId(9),
             name: "Example".into(),
             target: "example.com".into(),
+        }
+    }
+
+    #[test]
+    fn newer_failure_kinds_have_stable_names() {
+        for (cause, kind) in [
+            (Failure::DnsMismatch, "dns_mismatch"),
+            (Failure::TlsExpiringSoon, "tls_expiring_soon"),
+            (Failure::HeartbeatOverdue, "heartbeat_overdue"),
+        ] {
+            let event = Event::new(EventKind::Down {
+                monitor: monitor(),
+                cause,
+                started_at: Timestamp::EPOCH,
+            });
+            let payload: Value = serde_json::from_slice(&event.webhook_body().unwrap()).unwrap();
+            assert_eq!(payload["failure"]["kind"], kind);
+            assert!(!event.text().body.contains("The check failed."));
         }
     }
 
