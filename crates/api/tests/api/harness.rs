@@ -57,6 +57,7 @@ impl MonitorEvents for Recorder {
 
 pub struct App {
     pub router: Router,
+    pub state: ApiState,
     pub store: Arc<dyn Storage>,
     pub clock: Arc<ManualClock>,
     pub events: Arc<Recorder>,
@@ -86,7 +87,8 @@ pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
         .with_clock(clock.clone())
         .with_events(events.clone());
     App {
-        router: router(state),
+        router: router(state.clone()),
+        state,
         store,
         clock,
         events,

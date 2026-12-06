@@ -5,6 +5,8 @@ use serde_json::json;
 
 use crate::harness::{PASSWORD, app, http_monitor};
 
+use std::future::Future;
+
 #[tokio::test]
 async fn viewers_only_read() {
     let app = app().await;
@@ -164,4 +166,83 @@ async fn resetting_a_password_logs_the_user_out() {
     app.login("viewer@example.com", "reset by owner")
         .await
         .expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
+async fn own_password_needs_the_current_one() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let me = app.get("/api/v1/me").auth(&owner).send().await;
+    let my_id = me.body["user"]["id"].as_u64().unwrap();
+    app.patch(&format!("/api/v1/users/{my_id}"))
+        .auth(&owner)
+        .json(json!({ "password": "set without the old one" }))
+        .send()
+        .await
+        .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    app.login(crate::harness::OWNER_EMAIL, PASSWORD)
+        .await
+        .expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
+async fn concurrent_demotions_keep_an_owner() {
+    let app = app().await;
+    let first = app.setup_owner().await;
+    let second = app.user(&first, "o2@example.com", "owner").await;
+    let users = app.get("/api/v1/users").auth(&first).send().await;
+    let ids: Vec<u64> = users.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["id"].as_u64().unwrap())
+        .collect();
+    // Each owner demotes the other at the same time.
+    let a = app
+        .patch(&format!("/api/v1/users/{}", ids[1]))
+        .auth(&first)
+        .json(json!({ "role": "admin" }))
+        .send();
+    let b = app
+        .patch(&format!("/api/v1/users/{}", ids[0]))
+        .auth(&second)
+        .json(json!({ "role": "admin" }))
+        .send();
+    let (a, b) = join(a, b).await;
+    let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422], "{} / {}", a.text, b.text);
+    let users = app.get("/api/v1/users").auth(&first).send().await;
+    let owners = users.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["role"] == "owner")
+        .count();
+    assert_eq!(owners, 1);
+}
+
+/// Polls both futures concurrently on this task.
+async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (Box::pin(a), Box::pin(b));
+    let (mut ra, mut rb) = (None, None);
+    std::future::poll_fn(|cx| {
+        if ra.is_none()
+            && let std::task::Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            ra = Some(v);
+        }
+        if rb.is_none()
+            && let std::task::Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            rb = Some(v);
+        }
+        if ra.is_some() && rb.is_some() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    (ra.unwrap(), rb.unwrap())
 }

@@ -33,6 +33,7 @@ struct Inner {
     clock: Arc<dyn Clock>,
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
+    user_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ApiState {
@@ -46,6 +47,7 @@ impl ApiState {
                 clock: Arc::new(SystemClock),
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
+                user_changes: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
     }
@@ -91,6 +93,14 @@ impl ApiState {
 
     pub(crate) fn limiters(&self) -> &Limiters {
         &self.inner.limiters
+    }
+
+    /// Held while changing or deleting a user, so two changes cannot both
+    /// pass the "keep one owner" check and then both remove an owner. It
+    /// serialises one process; a hosted platform running several API
+    /// processes manages its owners through its own console.
+    pub(crate) async fn lock_user_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.user_changes.lock().await
     }
 }
 

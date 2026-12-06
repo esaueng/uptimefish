@@ -190,6 +190,8 @@ pub(super) struct UserChange {
 }
 
 /// `PATCH /users/{id}`. Setting another user's password logs them out.
+/// Users change their own password with `POST /me/password`, which needs
+/// the current one.
 pub(super) async fn update(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
@@ -197,6 +199,19 @@ pub(super) async fn update(
     Json(body): Json<UserChange>,
 ) -> Result<Response, ApiError> {
     let account = current.account();
+    if body.password.is_some() && UserId(id) == current.user.id {
+        return Err(ApiError::invalid(
+            "change your own password with POST /api/v1/me/password",
+        ));
+    }
+    let password_hash = match body.password {
+        Some(password) => {
+            validate_password(&password)?;
+            Some(hash_password(password).await?)
+        }
+        None => None,
+    };
+    let _guard = state.lock_user_changes().await;
     let target = state.storage().user(account, UserId(id)).await?;
     let role = body.role.map(Role::from);
     if target.role == Role::Owner || role == Some(Role::Owner) {
@@ -208,13 +223,6 @@ pub(super) async fn update(
     {
         return Err(last_owner());
     }
-    let password_hash = match body.password {
-        Some(password) => {
-            validate_password(&password)?;
-            Some(hash_password(password).await?)
-        }
-        None => None,
-    };
     let reset_password = password_hash.is_some();
     let update = UserUpdate {
         email: body.email.map(|email| email.trim().to_owned()),
@@ -225,7 +233,7 @@ pub(super) async fn update(
         .storage()
         .update_user(account, target.id, &update, state.now())
         .await?;
-    if reset_password && user.id != current.user.id {
+    if reset_password {
         state
             .storage()
             .delete_user_sessions(account, user.id)
@@ -240,6 +248,7 @@ pub(super) async fn delete(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    let _guard = state.lock_user_changes().await;
     let target = state.storage().user(current.account(), UserId(id)).await?;
     if target.id == current.user.id {
         return Err(ApiError::invalid("you cannot delete yourself"));
