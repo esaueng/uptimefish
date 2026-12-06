@@ -17,13 +17,16 @@
 //!
 //! - [`uptime`](crate::Storage::uptime) reads rollups for the whole hours in
 //!   the range and raw rows for the partial hours at either end, so it is
-//!   exact while raw rows for the ends are kept.
+//!   exact while raw rows for the ends are kept. Once some of an end hour's
+//!   raw rows are pruned, that hour's rollup is counted whole instead, which
+//!   may include checks just outside the range but never drops the hour.
 //! - [`series`](crate::Storage::series) does the same per bucket when the
-//!   bucket width is a whole number of hours, and reads raw rows otherwise.
-//!
-//! Each of these is one SQL statement, so rollups and raw rows are read from
-//! the same snapshot.
+//!   bucket width is a whole number of hours, and reads raw rows otherwise,
+//!   so narrower buckets only cover times whose raw rows are kept.
 //! - [`daily_uptime`](crate::Storage::daily_uptime) reads rollups only.
+//!
+//! `uptime` and `series` are each one SQL statement, so rollups and raw rows
+//! are read from the same snapshot.
 //!
 //! Latency figures cover up checks only, so a timeout does not show as a
 //! latency spike.

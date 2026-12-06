@@ -206,7 +206,9 @@ pub trait Storage: Send + Sync + 'static {
         page: Page,
     ) -> Result<Vec<CheckResult>>;
 
-    /// Checks and up checks in `range`.
+    /// Checks and up checks in `range`. Exact while raw results for the
+    /// partial hours at either end are kept; see [`crate::results`] for what
+    /// happens once they are pruned.
     async fn uptime(
         &self,
         account: AccountId,
