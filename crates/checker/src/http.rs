@@ -1,7 +1,7 @@
 //! HTTP, keyword and JSON checks.
 
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Method, Response, StatusCode, redirect};
+use reqwest::{Certificate, Client, Method, Response, StatusCode, redirect};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::time::Instant;
@@ -28,6 +28,10 @@ pub struct Config {
     pub network: Network,
     pub max_body_bytes: usize,
     pub user_agent: String,
+    /// DER certificates trusted as roots in addition to the built-in ones:
+    /// for agents that check services behind a private CA, and for the
+    /// benchmark's self-signed target. Empty by default.
+    pub extra_root_certs: Vec<Vec<u8>>,
 }
 
 impl Config {
@@ -37,12 +41,13 @@ impl Config {
             network,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             user_agent: concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")).to_owned(),
+            extra_root_certs: Vec::new(),
         }
     }
 }
 
 /// The HTTP client could not be built, for example because the TLS
-/// configuration failed to load.
+/// configuration failed to load or an extra root certificate is invalid.
 #[derive(Debug, Error)]
 #[error("could not build the HTTP client")]
 pub struct BuildError(#[source] reqwest::Error);
@@ -56,6 +61,12 @@ pub struct Checker {
 
 impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
+        let extra_roots = config
+            .extra_root_certs
+            .iter()
+            .map(|der| Certificate::from_der(der))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(BuildError)?;
         let client = Client::builder()
             .user_agent(config.user_agent.as_str())
             // Redirects are followed by hand, to check every hop.
@@ -68,6 +79,7 @@ impl Checker {
             .pool_max_idle_per_host(0)
             .retry(reqwest::retry::never())
             .referer(false)
+            .tls_certs_merge(extra_roots)
             .build()
             .map_err(BuildError)?;
         Ok(Self { client, config })

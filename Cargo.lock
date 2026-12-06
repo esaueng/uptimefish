@@ -1579,8 +1579,11 @@ version = "0.0.0"
 name = "uptimeworker-bench"
 version = "0.0.0"
 dependencies = [
+ "rcgen",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "uptimeworker-checker",
  "uptimeworker-core",
  "url",
@@ -1591,11 +1594,13 @@ name = "uptimeworker-checker"
 version = "0.0.0"
 dependencies = [
  "hyper",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "uptimeworker-core",
  "url",
 ]
