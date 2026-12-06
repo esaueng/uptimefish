@@ -432,3 +432,23 @@ async fn signup_is_off_by_default() {
         .await
         .expect(StatusCode::CONFLICT, "email_taken");
 }
+
+#[tokio::test]
+async fn a_login_racing_a_password_change_gets_no_session() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    // What a login read just before the password changed.
+    let stale = app.store.user_by_email(OWNER_EMAIL).await.unwrap().unwrap();
+    app.post("/api/v1/me/password")
+        .auth(&owner)
+        .json(json!({ "current_password": PASSWORD, "new_password": "a new password" }))
+        .send()
+        .await
+        .expect(StatusCode::NO_CONTENT, "");
+    let error =
+        uptimeworker_api::auth::start_session(&app.state, &stale, &axum::http::HeaderMap::new())
+            .await
+            .unwrap_err();
+    assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(error.code(), "invalid_credentials");
+}

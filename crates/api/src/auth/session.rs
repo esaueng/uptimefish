@@ -58,7 +58,8 @@ pub(crate) fn expiry(config: &ApiConfig, created: Timestamp, now: Timestamp) -> 
 }
 
 /// Logs `user` in: deletes the session the request carried, if any, creates
-/// a new one and returns the `Set-Cookie` value to send.
+/// a new one and returns the `Set-Cookie` value to send. Fails with 401,
+/// leaving no session, if the user's password changed since `user` was read.
 pub async fn start_session(
     state: &ApiState,
     user: &User,
@@ -69,16 +70,21 @@ pub async fn start_session(
         state.storage().delete_session(&TokenHash::of(old)).await?;
     }
     let token = random_token()?;
+    let hash = TokenHash::of(&token);
     let now = state.now();
     state
         .storage()
-        .create_session(
-            user.id,
-            &TokenHash::of(&token),
-            now,
-            expiry(config, now, now),
-        )
+        .create_session(user.id, &hash, now, expiry(config, now, now))
         .await?;
+    // A password change that committed after `user` was read has already
+    // deleted the user's sessions, but not this one. Re-read after
+    // inserting: either the change is visible here, or its deletion runs
+    // after the insert and removes the session.
+    let current = state.storage().user(user.account, user.id).await;
+    if !current.is_ok_and(|current| current.password_hash == user.password_hash) {
+        state.storage().delete_session(&hash).await?;
+        return Err(invalid_credentials());
+    }
     let max_age = config.session_absolute.as_secs();
     cookie(config, &token, max_age)
 }
@@ -143,11 +149,15 @@ pub async fn verify_login(
         limiters.login_account.reset(&account_key);
         return Ok(user);
     }
-    Err(ApiError::new(
+    Err(invalid_credentials())
+}
+
+fn invalid_credentials() -> ApiError {
+    ApiError::new(
         axum::http::StatusCode::UNAUTHORIZED,
         "invalid_credentials",
         "the email or password is incorrect",
-    ))
+    )
 }
 
 #[cfg(test)]

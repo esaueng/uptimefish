@@ -110,7 +110,7 @@ A user is `{id, email, role, created_at, updated_at}`.
 | `GET /users` | | users |
 | `POST /users` | `{email, password, role}` | 201 user |
 | `GET /users/{id}` | | user |
-| `PATCH /users/{id}` | `{email?, role?, password?}` | user. A new password logs that user out |
+| `PATCH /users/{id}` | `{email?, role?, password?}` | user. A new password logs that user out; your own password changes only through `POST /me/password` |
 | `DELETE /users/{id}` | | 204. Also deletes their sessions and tokens |
 | `GET /tokens` | | tokens, without secrets |
 | `POST /tokens` | `{name, read_only?, expires_in_days?}` | 201 token with `token`, the secret, shown once |
