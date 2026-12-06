@@ -85,16 +85,11 @@ impl MonitorState {
         if self.status == Status::Paused {
             return None;
         }
+        self.backfill_outage(at);
         match outcome.failure() {
             None => {
                 self.consecutive_failures = 0;
-                // A Down state saved without `outage_since` dates its outage
-                // from `since`.
-                let outage = self.outage_since.take().or(match self.status {
-                    Status::Down => Some(self.since.unwrap_or(at)),
-                    _ => None,
-                });
-                if let Some(down_since) = outage {
+                if let Some(down_since) = self.outage_since.take() {
                     self.set(Status::Up, at);
                     Some(Transition::Recovered { at, down_since })
                 } else {
@@ -124,6 +119,7 @@ impl MonitorState {
     /// resumed and passes a check.
     pub fn pause(&mut self, at: Timestamp) {
         if self.status != Status::Paused {
+            self.backfill_outage(at);
             self.set(Status::Paused, at);
             self.consecutive_failures = 0;
         }
@@ -133,6 +129,14 @@ impl MonitorState {
     pub fn resume(&mut self, at: Timestamp) {
         if self.status == Status::Paused {
             self.set(Status::Pending, at);
+        }
+    }
+
+    /// A Down state saved before `outage_since` existed, or built by hand,
+    /// dates its outage from `since`, so the outage is still closed later.
+    fn backfill_outage(&mut self, at: Timestamp) {
+        if self.status == Status::Down && self.outage_since.is_none() {
+            self.outage_since = Some(self.since.unwrap_or(at));
         }
     }
 
@@ -305,5 +309,26 @@ mod tests {
                 down_since: ts(5)
             })
         );
+
+        // Paused and resumed before its first check: still one Recovered.
+        let legacy = r#"{"status":"down","consecutive_failures":4,"since":5}"#;
+        let mut s: MonitorState = serde_json::from_str(legacy).unwrap();
+        s.pause(ts(6));
+        s.resume(ts(7));
+        assert_eq!(s.observe(&DOWN, ts(8), n(1)), None);
+        assert_eq!(
+            s.observe(&UP, ts(9), n(1)),
+            Some(Transition::Recovered {
+                at: ts(9),
+                down_since: ts(5)
+            })
+        );
+        let mut s: MonitorState = serde_json::from_str(legacy).unwrap();
+        s.pause(ts(6));
+        s.resume(ts(7));
+        assert!(matches!(
+            s.observe(&UP, ts(8), n(1)),
+            Some(Transition::Recovered { down_since, .. }) if down_since == ts(5)
+        ));
     }
 }
