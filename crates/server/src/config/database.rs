@@ -151,24 +151,34 @@ fn is_known_postgres_parameter(key: &str) -> bool {
 }
 
 /// Whether `dir` is a directory this process can create files in. Probes by
-/// creating a new file with a name unique to this process and removing it:
-/// the only write outside a database path the binary makes, and it never
-/// opens a file it did not create.
+/// creating a new file under a random name and removing it: the only write
+/// outside a database path the binary makes. Only a file this call created
+/// counts, so a leftover probe never makes a directory look writable, and
+/// no existing file is ever opened or removed.
 fn data_dir_usable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".uptimeworker-write-test-{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            std::fs::remove_file(&probe).ok();
-            true
-        }
-        // Left by an earlier process with the same id: still writable here.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
-        Err(_) => false,
-    }
+    (0..PROBE_ATTEMPTS).any(|_| {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).is_ok()
+            && probe(&dir.join(format!(
+                ".uptimeworker-write-test-{}",
+                u64::from_le_bytes(suffix)
+            )))
+            .is_ok()
+    })
+}
+
+/// Names tried before deciding a directory is not writable. Each name is
+/// random, so only a directory that refuses new files fails them all.
+const PROBE_ATTEMPTS: usize = 3;
+
+/// Creates `path`, which must not exist yet, and removes it.
+fn probe(path: &Path) -> std::io::Result<()> {
+    drop(OpenOptions::new().write(true).create_new(true).open(path)?);
+    std::fs::remove_file(path).ok();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,19 +246,16 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_never_touches_existing_files() {
+    fn the_probe_never_touches_or_counts_existing_files() {
         let dir = tempfile::tempdir().unwrap();
-        let probe = dir
-            .path()
-            .join(format!(".uptimeworker-write-test-{}", std::process::id()));
-        let other = dir.path().join(".uptimeworker-write-test");
-        for file in [&probe, &other] {
-            std::fs::write(file, "keep me").unwrap();
-        }
+        let existing = dir.path().join(".uptimeworker-write-test-1");
+        std::fs::write(&existing, "keep me").unwrap();
+        // An existing name is a failure, not proof of write access.
+        let error = probe(&existing).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(data_dir_usable(dir.path()));
-        for file in [&probe, &other] {
-            assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
-        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
