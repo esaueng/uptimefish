@@ -47,6 +47,9 @@ const USAGE: &str = "usage:
                          [--check http|keyword|json] [--target URL]
   uptimeworker-bench mock [--listen ADDR]";
 
+/// Longest run, which keeps every deadline far from overflow.
+const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 3600);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Http,
@@ -100,8 +103,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             }
             "--duration" => {
                 run.duration = Duration::from_secs(number()?);
-                if run.duration.is_zero() {
-                    return Err("--duration must be at least 1".into());
+                if run.duration.is_zero() || run.duration > MAX_DURATION {
+                    return Err("--duration must be between 1 and 604800 (7 days)".into());
                 }
             }
             "--concurrency" => {
@@ -196,16 +199,31 @@ struct Sample {
     result: CheckResult,
 }
 
+/// What a dispatched check task reports.
+enum Event {
+    Ran(Sample),
+    /// The task first ran after the window closed, so it did not check.
+    Late,
+}
+
 #[derive(Default)]
 struct Totals {
     up: u64,
+    late: u64,
     failures: BTreeMap<String, u64>,
     lag: Samples,
     latency: Samples,
 }
 
 impl Totals {
-    fn add(&mut self, sample: Sample) {
+    fn add(&mut self, event: Event) {
+        let sample = match event {
+            Event::Ran(sample) => sample,
+            Event::Late => {
+                self.late += 1;
+                return;
+            }
+        };
         self.lag.push(sample.lag);
         self.latency.push(sample.result.elapsed);
         match sample.result.outcome.failure() {
@@ -253,11 +271,11 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     let checker =
         Checker::new(Config::new(LocationId(0), Network::Any)).map_err(|e| e.to_string())?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Sample>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let collector = tokio::spawn(async move {
         let mut totals = Totals::default();
-        while let Some(sample) = rx.recv().await {
-            totals.add(sample);
+        while let Some(event) = rx.recv().await {
+            totals.add(event);
         }
         totals
     });
@@ -280,7 +298,6 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         .map(|Reverse((due, _))| slots_before(*due, end, step))
         .sum();
     let permits = Arc::new(Semaphore::new(args.concurrency));
-    let mut started = 0u64;
     let mut skipped_slots = 0u64;
     while let Some(Reverse((due, i))) = queue.pop() {
         if due >= end {
@@ -302,16 +319,16 @@ async fn run(args: RunArgs) -> Result<Value, String> {
                     .sum::<u64>();
             break;
         }
-        started += 1;
         let (checker, all, tx) = (checker.clone(), monitors.clone(), tx.clone());
         tokio::spawn(async move {
-            // Measured when the task first runs, so time spent waiting for a
-            // worker thread counts as lag.
-            let lag = Instant::now().saturating_duration_since(clock.at(due));
-            let started_at = clock.now();
-            let result = checker.check(&all[i], started_at).await;
+            let Some(lag) = admit(clock, due, end) else {
+                drop(permit);
+                let _ = tx.send(Event::Late);
+                return;
+            };
+            let result = checker.check(&all[i], clock.now()).await;
             drop(permit);
-            let _ = tx.send(Sample { lag, result });
+            let _ = tx.send(Event::Ran(Sample { lag, result }));
         });
         let next = next_due(monitors[i].id, args.interval, due, clock.now());
         skipped_slots += slots_before(
@@ -328,7 +345,10 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     let wall = clock.origin.elapsed().as_secs_f64();
     let window = args.duration.as_secs_f64();
     let cpu = cpu_before.zip(proc::cpu_seconds()).map(|(a, b)| b - a);
+    // Every admitted check reports once it finishes.
     let completed = totals.up + totals.failures.values().sum::<u64>();
+    let started = completed;
+    let skipped_slots = skipped_slots + totals.late;
     let round = |x: f64| (x * 100.0).round() / 100.0;
 
     Ok(json!({
@@ -359,6 +379,17 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         "cpu_percent_of_one_core": cpu.map(|c| round(c / wall * 100.0)),
         "peak_rss_mib": proc::peak_rss_mib().map(round),
     }))
+}
+
+/// Decides, when a dispatched check task first runs, whether it may still
+/// start: `Some(lag)` inside the window, `None` once it has closed. Measuring
+/// here counts time spent waiting for a worker thread as lag.
+fn admit(clock: Clock, due: Timestamp, end: Timestamp) -> Option<Duration> {
+    let now = Instant::now();
+    if clock.now() >= end {
+        return None;
+    }
+    Some(now.saturating_duration_since(clock.at(due)))
 }
 
 /// Scheduling time, read from the monotonic clock and expressed as a
@@ -457,6 +488,9 @@ mod tests {
         assert!(parse_run(&strings(&["--interval", "5"])).is_err());
         assert!(parse_run(&strings(&["--concurrency", "0"])).is_err());
         assert!(parse_run(&strings(&["--duration", "0"])).is_err());
+        assert!(parse_run(&strings(&["--duration", "604801"])).is_err());
+        assert!(parse_run(&strings(&["--duration", "18446744073709551615"])).is_err());
+        assert!(parse_run(&strings(&["--duration", "604800"])).is_ok());
         assert!(parse_run(&strings(&["--monitors"])).is_err());
         assert!(parse_run(&strings(&["--bogus", "1"])).is_err());
     }
@@ -558,6 +592,23 @@ mod tests {
             "{report:#}"
         );
         assert!(report["wall_s"].as_f64().unwrap() >= 2.0, "{report:#}");
+    }
+
+    #[test]
+    fn a_task_that_first_runs_after_the_window_does_not_check() {
+        let ts = Timestamp::from_unix_millis;
+        let origin = Instant::now();
+        let clock = Clock {
+            origin: origin
+                .checked_sub(Duration::from_millis(50))
+                .unwrap_or(origin),
+            start: ts(0),
+        };
+        // The window ended at 10 ms; the task runs about 50 ms in.
+        assert_eq!(admit(clock, ts(5), ts(10)), None);
+        // Inside the window it runs, with the time since its slot as lag.
+        let lag = admit(clock, ts(5), ts(60_000)).unwrap();
+        assert!(lag >= Duration::from_millis(40), "{lag:?}");
     }
 
     #[test]
