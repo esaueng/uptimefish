@@ -5,12 +5,17 @@ mod harness;
 
 mod accounts;
 mod channels;
+mod dashboard;
 mod incidents;
 mod isolation;
+mod labels;
+mod maintenance;
 mod migrations;
 mod monitors;
 mod observations;
 mod pages;
 mod races;
 mod results;
+mod sections;
 mod settings;
+mod subscribers;
