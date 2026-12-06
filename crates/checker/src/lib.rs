@@ -114,8 +114,10 @@ impl Checker {
     /// Whether HTTPS checks reuse verified certificate chains, which saves
     /// most of a check's CPU. Only on Unix targets other than Apple's and
     /// Android, where the platform verifier trusts a fixed set of roots, and
-    /// only while the process has not installed a rustls `CryptoProvider` of
-    /// its own, whose verdicts could change at run time.
+    /// only if the process had not installed a rustls `CryptoProvider` of its
+    /// own when this checker was built: that provider's verdicts could change
+    /// at run time. A checker built before such an install keeps its own
+    /// provider, and its cache.
     pub fn caches_verified_chains(&self) -> bool {
         self.caches_chains
     }
