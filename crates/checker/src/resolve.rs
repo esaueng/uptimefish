@@ -8,6 +8,8 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::net::TcpStream;
+use uptimeworker_core::Failure;
 
 use crate::network::Network;
 
@@ -30,23 +32,54 @@ impl Resolve for PolicyResolver {
         let network = self.network;
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|_| DnsFailed)?
-                .collect();
-            if addrs.is_empty() {
-                return Err(DnsFailed.into());
-            }
-            let allowed: Vec<SocketAddr> = addrs
-                .into_iter()
-                .filter(|addr| network.allows(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
-                return Err(Blocked.into());
-            }
+            let allowed = resolve_host(&host, 0, network).await.map_err(|e| match e {
+                ResolveError::Dns => Box::new(DnsFailed) as Box<dyn Error + Send + Sync>,
+                ResolveError::Blocked => Box::new(Blocked),
+            })?;
             Ok(Box::new(allowed.into_iter()) as Addrs)
         })
     }
+}
+
+enum ResolveError {
+    Dns,
+    Blocked,
+}
+
+async fn resolve_host(
+    host: &str,
+    port: u16,
+    network: Network,
+) -> Result<Vec<SocketAddr>, ResolveError> {
+    // The tuple form uses an IP literal directly and resolves only names.
+    let mut addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| ResolveError::Dns)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ResolveError::Dns);
+    }
+    addrs.retain(|addr| network.allows(addr.ip()));
+    if addrs.is_empty() {
+        return Err(ResolveError::Blocked);
+    }
+    Ok(addrs)
+}
+
+/// Connects using only the socket addresses the policy just approved.
+pub(crate) async fn connect(host: &str, port: u16, network: Network) -> Result<TcpStream, Failure> {
+    let addrs = resolve_host(host, port, network)
+        .await
+        .map_err(|e| match e {
+            ResolveError::Dns => Failure::Dns,
+            ResolveError::Blocked => Failure::BlockedAddress,
+        })?;
+    TcpStream::connect(addrs.as_slice())
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::TimedOut => Failure::Timeout,
+            _ => Failure::Connect,
+        })
 }
 
 /// The name did not resolve. Carries no resolver text, which can echo

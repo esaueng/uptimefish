@@ -1,12 +1,13 @@
 //! What to check, and how often.
 //!
-//! Launch check types: HTTP status, keyword (text present or absent in the
-//! body) and JSON (a value at a JSON Pointer). Further types are added to
-//! [`Check`] without breaking existing ones.
+//! Active checks probe a target. Passive heartbeat monitors use their last
+//! ping, or their creation time, to determine when a ping is overdue.
 
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use rustls_pki_types::{DnsName, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -14,7 +15,7 @@ use url::Url;
 
 use crate::id::MonitorId;
 use crate::schedule::Interval;
-use crate::time::millis;
+use crate::time::{Timestamp, millis};
 
 /// Shortest allowed per-check timeout.
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -24,6 +25,16 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_HEADERS: usize = 32;
 /// Longest keyword or JSON Pointer, in bytes.
 pub const MAX_PATTERN_BYTES: usize = 1024;
+/// Longest DNS name without the optional trailing dot, in bytes.
+pub const MAX_DNS_NAME_BYTES: usize = 253;
+/// Most expected values for one DNS check.
+pub const MAX_DNS_EXPECTED_VALUES: usize = 32;
+/// Longest expected DNS value, in bytes.
+pub const MAX_DNS_EXPECTED_VALUE_BYTES: usize = 1024;
+/// Largest TLS expiry threshold, in days.
+pub const MAX_TLS_MIN_DAYS: u32 = 3650;
+/// Longest extra time a heartbeat allows after the interval.
+pub const MAX_HEARTBEAT_GRACE: Duration = Duration::from_secs(86_400);
 
 /// A configured monitor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,19 +65,118 @@ pub enum Check {
     },
     /// Up when the status is accepted and the body is JSON matching the rule.
     Json { http: HttpCheck, json: JsonMatch },
+    /// Up when a TCP connection is made.
+    Tcp(TcpCheck),
+    /// Up when DNS returns the requested records.
+    Dns(DnsCheck),
+    /// Up when the server presents a valid certificate with enough time remaining.
+    Tls(TlsCheck),
+    /// Up while a ping is due in the future.
+    Heartbeat(HeartbeatCheck),
 }
 
 impl Check {
-    /// The HTTP request every launch check type makes.
-    pub fn http(&self) -> &HttpCheck {
+    /// The request settings for an HTTP-based check.
+    pub fn http(&self) -> Option<&HttpCheck> {
         match self {
-            Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => http,
+            Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => {
+                Some(http)
+            }
+            Check::Tcp(_) | Check::Dns(_) | Check::Tls(_) | Check::Heartbeat(_) => None,
         }
     }
 
-    /// Whether the check needs the response body.
+    /// Whether the check needs the HTTP response body.
     pub fn reads_body(&self) -> bool {
-        !matches!(self, Check::Http(_))
+        matches!(self, Check::Keyword { .. } | Check::Json { .. })
+    }
+
+    /// Whether the checker sends a probe for this monitor.
+    pub fn is_active(&self) -> bool {
+        match self {
+            Check::Http(_)
+            | Check::Keyword { .. }
+            | Check::Json { .. }
+            | Check::Tcp(_)
+            | Check::Dns(_)
+            | Check::Tls(_) => true,
+            Check::Heartbeat(_) => false,
+        }
+    }
+}
+
+/// A TCP endpoint. Hosts use ASCII DNS names or unbracketed IP addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpCheck {
+    pub host: String,
+    pub port: u16,
+}
+
+/// A lookup through the checker's configured DNS resolver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsCheck {
+    /// An absolute ASCII DNS name. The trailing dot may be omitted.
+    pub name: String,
+    pub record_type: DnsRecordType,
+    /// All these values must be present. An empty list accepts any answer of
+    /// the requested type. IPs compare as addresses, CNAME and NS as DNS names,
+    /// MX as `preference exchange`, and TXT as the concatenated string bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_values: Vec<String>,
+}
+
+/// DNS record types supported by a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DnsRecordType {
+    A,
+    Aaaa,
+    Cname,
+    Mx,
+    Txt,
+    Ns,
+}
+
+/// A TLS endpoint and its certificate expiry requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsCheck {
+    /// Address or name used to connect, in the same form as [`TcpCheck::host`].
+    pub host: String,
+    #[serde(default = "default_tls_port")]
+    pub port: u16,
+    /// DNS name used for both SNI and certificate verification when set.
+    /// Otherwise the certificate is verified against `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    /// The leaf must be valid for strictly more than this many 24-hour days.
+    pub min_days_remaining: u32,
+}
+
+const fn default_tls_port() -> u16 {
+    443
+}
+
+/// Extra time after a heartbeat monitor's interval before a ping is overdue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatCheck {
+    /// Grace period in milliseconds in the serialized form.
+    #[serde(with = "millis")]
+    pub grace: Duration,
+}
+
+impl HeartbeatCheck {
+    /// First instant at which the heartbeat is overdue. A monitor that has
+    /// never received a ping starts its first interval at creation.
+    pub fn overdue_at(
+        &self,
+        interval: Interval,
+        created_at: Timestamp,
+        last_ping: Option<Timestamp>,
+    ) -> Timestamp {
+        last_ping
+            .unwrap_or(created_at)
+            .saturating_add(interval.duration())
+            .saturating_add(self.grace)
     }
 }
 
@@ -273,6 +383,22 @@ pub enum ValidationError {
         "the JSON Pointer must be empty or start with '/', use only the escapes ~0 and ~1, and be at most 1024 bytes"
     )]
     InvalidJsonPointer,
+    #[error("the host must be an ASCII DNS hostname or an unbracketed IP address")]
+    InvalidHost,
+    #[error("the port must be between 1 and 65535")]
+    InvalidPort,
+    #[error("the lookup name must be a valid ASCII DNS name")]
+    InvalidDnsName,
+    #[error("at most {MAX_DNS_EXPECTED_VALUES} expected DNS values are allowed")]
+    TooManyDnsExpectedValues,
+    #[error("an expected DNS value is longer than {MAX_DNS_EXPECTED_VALUE_BYTES} bytes")]
+    DnsExpectedValueTooLong,
+    #[error("the SNI override must be an ASCII DNS hostname")]
+    InvalidSni,
+    #[error("minimum TLS days remaining must be between 0 and {MAX_TLS_MIN_DAYS}")]
+    TlsMinDaysOutOfRange,
+    #[error("heartbeat grace must be between zero and one day")]
+    HeartbeatGraceOutOfRange,
 }
 
 impl Monitor {
@@ -281,16 +407,19 @@ impl Monitor {
         if self.name.trim().is_empty() {
             return Err(ValidationError::EmptyName);
         }
-        if !(MIN_TIMEOUT..=MAX_TIMEOUT).contains(&self.timeout) {
-            return Err(ValidationError::TimeoutOutOfRange);
+        if self.check.is_active() {
+            if !(MIN_TIMEOUT..=MAX_TIMEOUT).contains(&self.timeout) {
+                return Err(ValidationError::TimeoutOutOfRange);
+            }
+            if self.timeout >= self.interval.duration() {
+                return Err(ValidationError::TimeoutNotBelowInterval);
+            }
         }
-        if self.timeout >= self.interval.duration() {
-            return Err(ValidationError::TimeoutNotBelowInterval);
-        }
-        let http = self.check.http();
-        validate_http(http)?;
-        if self.check.reads_body() && http.method != HttpMethod::Get {
-            return Err(ValidationError::BodyNeedsGet);
+        if let Some(http) = self.check.http() {
+            validate_http(http)?;
+            if self.check.reads_body() && http.method != HttpMethod::Get {
+                return Err(ValidationError::BodyNeedsGet);
+            }
         }
         match &self.check {
             Check::Http(_) => {}
@@ -305,9 +434,74 @@ impl Monitor {
                     return Err(ValidationError::InvalidJsonPointer);
                 }
             }
+            Check::Tcp(tcp) => validate_endpoint(&tcp.host, tcp.port)?,
+            Check::Dns(dns) => validate_dns(dns)?,
+            Check::Tls(tls) => {
+                validate_endpoint(&tls.host, tls.port)?;
+                if tls.sni.as_deref().is_some_and(|sni| {
+                    !valid_dns_name(sni, false) || DnsName::try_from(sni).is_err()
+                }) {
+                    return Err(ValidationError::InvalidSni);
+                }
+                if tls.sni.is_none() && ServerName::try_from(tls.host.as_str()).is_err() {
+                    return Err(ValidationError::InvalidHost);
+                }
+                if tls.min_days_remaining > MAX_TLS_MIN_DAYS {
+                    return Err(ValidationError::TlsMinDaysOutOfRange);
+                }
+            }
+            Check::Heartbeat(heartbeat) => {
+                if heartbeat.grace > MAX_HEARTBEAT_GRACE {
+                    return Err(ValidationError::HeartbeatGraceOutOfRange);
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn validate_endpoint(host: &str, port: u16) -> Result<(), ValidationError> {
+    if host.parse::<IpAddr>().is_err() && !valid_dns_name(host, false) {
+        return Err(ValidationError::InvalidHost);
+    }
+    if port == 0 {
+        return Err(ValidationError::InvalidPort);
+    }
+    Ok(())
+}
+
+fn validate_dns(dns: &DnsCheck) -> Result<(), ValidationError> {
+    if !valid_dns_name(&dns.name, true) {
+        return Err(ValidationError::InvalidDnsName);
+    }
+    if dns.expected_values.len() > MAX_DNS_EXPECTED_VALUES {
+        return Err(ValidationError::TooManyDnsExpectedValues);
+    }
+    if dns
+        .expected_values
+        .iter()
+        .any(|value| value.len() > MAX_DNS_EXPECTED_VALUE_BYTES)
+    {
+        return Err(ValidationError::DnsExpectedValueTooLong);
+    }
+    Ok(())
+}
+
+fn valid_dns_name(name: &str, for_lookup: bool) -> bool {
+    if for_lookup && name == "." {
+        return true;
+    }
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.len() <= MAX_DNS_NAME_BYTES
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || (for_lookup && b == b'_'))
+        })
 }
 
 /// RFC 6901: empty, or starting with `/`, with `~` only in `~0` and `~1`.
@@ -628,5 +822,190 @@ mod tests {
         assert_eq!(value["timeout"], 10_000);
         assert_eq!(value["interval"], 60);
         assert_eq!(serde_json::from_value::<Monitor>(value).unwrap(), m);
+    }
+
+    #[test]
+    fn deserializes_legacy_http_keyword_and_json_monitors() {
+        let request = json!({
+            "url": "https://example.com/health",
+            "method": "GET",
+            "headers": [],
+            "accepted_status": [{"min": 200, "max": 299}],
+            "follow_redirects": true
+        });
+        let mut http = request.clone();
+        http["type"] = json!("http");
+        for (check, reads_body) in [
+            (http, false),
+            (
+                json!({"type": "keyword", "http": request, "keyword": {
+                    "text": "ok", "case_sensitive": false, "present": true
+                }}),
+                true,
+            ),
+            (
+                json!({"type": "json", "http": request, "json": {
+                    "pointer": "/ok", "expect": {"kind": "equals", "value": true}
+                }}),
+                true,
+            ),
+        ] {
+            let value = json!({
+                "id": 1, "name": "Legacy", "check": check, "interval": 60,
+                "timeout": 10_000, "failure_threshold": 1, "paused": false
+            });
+            let monitor = serde_json::from_value::<Monitor>(value.clone()).unwrap();
+            assert_eq!(monitor.validate(), Ok(()));
+            assert!(monitor.check.is_active());
+            assert!(monitor.check.http().is_some());
+            assert_eq!(monitor.check.reads_body(), reads_body);
+            assert_eq!(serde_json::to_value(monitor).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn validates_endpoints_and_tls_settings() {
+        let tcp = |host: &str, port| {
+            monitor(Check::Tcp(TcpCheck {
+                host: host.into(),
+                port,
+            }))
+        };
+        assert_eq!(tcp("2001:db8::1", 65_535).validate(), Ok(()));
+        assert_eq!(tcp("localhost", 1).validate(), Ok(()));
+        assert_eq!(
+            tcp("example.com", 0).validate(),
+            Err(ValidationError::InvalidPort)
+        );
+        for host in [
+            "",
+            "[::1]",
+            "https://example.com",
+            "example.com:443",
+            "a..test",
+        ] {
+            assert_eq!(
+                tcp(host, 443).validate(),
+                Err(ValidationError::InvalidHost),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            tcp(&"a".repeat(64), 80).validate(),
+            Err(ValidationError::InvalidHost)
+        );
+        let mut check: TlsCheck = serde_json::from_value(json!({
+            "host": "192.0.2.1", "min_days_remaining": 14
+        }))
+        .unwrap();
+        assert_eq!(check.port, 443);
+        assert_eq!(check.sni, None);
+        check.sni = Some("www.example.com".into());
+        assert_eq!(monitor(Check::Tls(check.clone())).validate(), Ok(()));
+        check.sni = Some("127.0.0.1".into());
+        assert_eq!(
+            monitor(Check::Tls(check.clone())).validate(),
+            Err(ValidationError::InvalidSni)
+        );
+        check.sni = Some("example.123".into());
+        assert_eq!(
+            monitor(Check::Tls(check.clone())).validate(),
+            Err(ValidationError::InvalidSni)
+        );
+        check.sni = None;
+        check.host = "example.123".into();
+        assert_eq!(
+            monitor(Check::Tls(check.clone())).validate(),
+            Err(ValidationError::InvalidHost)
+        );
+        check.host = "192.0.2.1".into();
+        check.min_days_remaining = MAX_TLS_MIN_DAYS + 1;
+        assert_eq!(
+            monitor(Check::Tls(check)).validate(),
+            Err(ValidationError::TlsMinDaysOutOfRange)
+        );
+    }
+
+    #[test]
+    fn validates_dns_lookup_and_expectation_limits() {
+        let check = serde_json::from_value::<Check>(json!({
+            "type": "dns", "name": "selector._domainkey.example.com.", "record_type": "TXT"
+        }))
+        .unwrap();
+        assert_eq!(monitor(check.clone()).validate(), Ok(()));
+        let Check::Dns(mut dns) = check else {
+            panic!("expected DNS check")
+        };
+        assert_eq!(dns.record_type, DnsRecordType::Txt);
+        assert!(dns.expected_values.is_empty());
+        for name in [
+            "example..com",
+            "example.com..",
+            "-example.com",
+            "example-.com",
+            "example com",
+        ] {
+            dns.name = name.into();
+            assert_eq!(
+                monitor(Check::Dns(dns.clone())).validate(),
+                Err(ValidationError::InvalidDnsName),
+                "{name}"
+            );
+        }
+        dns.name = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        ]
+        .join(".");
+        assert_eq!(
+            monitor(Check::Dns(dns.clone())).validate(),
+            Err(ValidationError::InvalidDnsName)
+        );
+        dns.name.pop();
+        dns.name.push('.');
+        assert_eq!(monitor(Check::Dns(dns.clone())).validate(), Ok(()));
+        dns.expected_values = vec!["v".into(); MAX_DNS_EXPECTED_VALUES + 1];
+        assert_eq!(
+            monitor(Check::Dns(dns.clone())).validate(),
+            Err(ValidationError::TooManyDnsExpectedValues)
+        );
+        dns.expected_values = vec!["é".repeat(MAX_DNS_EXPECTED_VALUE_BYTES / 2 + 1)];
+        assert_eq!(
+            monitor(Check::Dns(dns)).validate(),
+            Err(ValidationError::DnsExpectedValueTooLong)
+        );
+    }
+
+    #[test]
+    fn heartbeat_deadline_uses_creation_or_the_last_ping() {
+        let heartbeat = HeartbeatCheck {
+            grace: Duration::from_millis(500),
+        };
+        let ts = Timestamp::from_unix_millis;
+        let interval = Interval::MIN;
+        assert_eq!(heartbeat.overdue_at(interval, ts(1_000), None), ts(21_500));
+        assert_eq!(
+            heartbeat.overdue_at(interval, ts(1_000), Some(ts(15_000))),
+            ts(35_500)
+        );
+        assert_eq!(
+            heartbeat.overdue_at(interval, ts(i64::MAX - 1), None),
+            ts(i64::MAX)
+        );
+        let mut monitor = monitor(Check::Heartbeat(heartbeat));
+        monitor.timeout = Duration::ZERO;
+        assert_eq!(monitor.validate(), Ok(()));
+        assert!(!monitor.check.is_active());
+        assert!(!monitor.check.reads_body());
+        assert_eq!(monitor.check.http(), None);
+        monitor.check = Check::Heartbeat(HeartbeatCheck {
+            grace: MAX_HEARTBEAT_GRACE + Duration::from_millis(1),
+        });
+        assert_eq!(
+            monitor.validate(),
+            Err(ValidationError::HeartbeatGraceOutOfRange)
+        );
     }
 }

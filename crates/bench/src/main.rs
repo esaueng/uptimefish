@@ -7,7 +7,7 @@
 //! ```text
 //! uptimeworker-bench run [--monitors N] [--interval SECS] [--duration SECS]
 //!                        [--concurrency N] [--timeout MS]
-//!                        [--check http|keyword|json] [--target URL]
+//!                        [--check http|keyword|json|tcp] [--target URL]
 //! uptimeworker-bench mock [--listen ADDR]
 //! ```
 //!
@@ -35,16 +35,16 @@ use uptimeworker_checker::{Checker, Config, Network};
 use uptimeworker_core::schedule::{first_due, next_due};
 use uptimeworker_core::{
     Check, CheckResult, HttpCheck, Interval, JsonExpect, JsonMatch, KeywordMatch, LocationId,
-    Monitor, MonitorId, Timestamp,
+    Monitor, MonitorId, TcpCheck, Timestamp,
 };
-use url::Url;
+use url::{Host, Url};
 
 use crate::stats::Samples;
 
 const USAGE: &str = "usage:
   uptimeworker-bench run [--monitors N] [--interval SECS] [--duration SECS]
                          [--concurrency N] [--timeout MS]
-                         [--check http|keyword|json] [--target URL]
+                         [--check http|keyword|json|tcp] [--target URL]
   uptimeworker-bench mock [--listen ADDR]";
 
 /// Longest run, which keeps every deadline far from overflow.
@@ -55,6 +55,7 @@ enum Kind {
     Http,
     Keyword,
     Json,
+    Tcp,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     "http" => Kind::Http,
                     "keyword" => Kind::Keyword,
                     "json" => Kind::Json,
+                    "tcp" => Kind::Tcp,
                     other => return Err(format!("--check: unknown type {other}")),
                 }
             }
@@ -138,12 +140,11 @@ fn now() -> Timestamp {
     Timestamp::from_unix_millis(millis)
 }
 
-fn make_check(kind: Kind, target: &Url) -> Check {
-    let http = HttpCheck::get(target.clone());
-    match kind {
-        Kind::Http => Check::Http(http),
+fn make_check(kind: Kind, target: Url) -> Result<Check, String> {
+    Ok(match kind {
+        Kind::Http => Check::Http(HttpCheck::get(target)),
         Kind::Keyword => Check::Keyword {
-            http,
+            http: HttpCheck::get(target),
             keyword: KeywordMatch {
                 text: "ok".into(),
                 case_sensitive: true,
@@ -151,13 +152,24 @@ fn make_check(kind: Kind, target: &Url) -> Check {
             },
         },
         Kind::Json => Check::Json {
-            http,
+            http: HttpCheck::get(target),
             json: JsonMatch {
                 pointer: "/status".into(),
                 expect: JsonExpect::Equals("ok".into()),
             },
         },
-    }
+        Kind::Tcp => {
+            let host = match target.host().ok_or("TCP --target needs a host")? {
+                Host::Domain(domain) => domain.to_owned(),
+                Host::Ipv4(ip) => ip.to_string(),
+                Host::Ipv6(ip) => ip.to_string(),
+            };
+            let port = target
+                .port_or_known_default()
+                .ok_or("TCP --target needs a port")?;
+            Check::Tcp(TcpCheck { host, port })
+        }
+    })
 }
 
 /// Starts the mock on its own runtime, so it does not compete for the
@@ -252,12 +264,13 @@ async fn run(args: RunArgs) -> Result<Value, String> {
             (url, "in-process mock".to_owned())
         }
     };
+    let check = make_check(args.kind, target)?;
     let monitors: Arc<Vec<Monitor>> = Arc::new(
         (0..args.monitors)
             .map(|i| Monitor {
                 id: MonitorId(i),
                 name: format!("bench-{i}"),
-                check: make_check(args.kind, &target),
+                check: check.clone(),
                 interval: args.interval,
                 timeout: args.timeout,
                 failure_threshold: NonZeroU32::MIN,
@@ -498,7 +511,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn short_run_against_the_mock() {
         // 400 monitors on a 20 s grid: about 20 fall due per second.
-        for kind in [Kind::Http, Kind::Json] {
+        for kind in [Kind::Http, Kind::Json, Kind::Tcp] {
             let report = run(RunArgs {
                 monitors: 400,
                 interval: Interval::from_secs(20).unwrap(),
@@ -517,6 +530,25 @@ mod tests {
             assert_eq!(checks["started"], checks["up"], "{report:#}");
             assert_eq!(checks["skipped_slots"], 0, "{report:#}");
         }
+    }
+
+    #[test]
+    fn tcp_target_uses_the_url_host_and_port() {
+        let run = parse_run(&strings(&[
+            "--check",
+            "tcp",
+            "--target",
+            "tcp://[::1]:8080/",
+        ]))
+        .unwrap();
+        assert_eq!(
+            make_check(run.kind, run.target.unwrap()).unwrap(),
+            Check::Tcp(TcpCheck {
+                host: "::1".into(),
+                port: 8080
+            }),
+        );
+        assert!(make_check(Kind::Tcp, "tcp://example.com".parse().unwrap()).is_err());
     }
 
     /// A target that answers after `delay`.

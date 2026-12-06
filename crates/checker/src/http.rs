@@ -3,131 +3,71 @@
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method, Response, StatusCode, redirect};
 use serde_json::Value;
-use thiserror::Error;
-use tokio::time::Instant;
-use uptimeworker_core::{
-    Check, CheckResult, Failure, HttpCheck, HttpMethod, JsonMiss, LocationId, Monitor, Outcome,
-    Timestamp,
-};
+use uptimeworker_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, KeywordMatch};
 use url::{Host, Url};
 
 use crate::classify::classify;
-use crate::network::Network;
 use crate::resolve::PolicyResolver;
+use crate::{Checker, Config};
 
 /// Largest body read for keyword and JSON checks.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 /// Most redirects followed before a check fails.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// How a [`Checker`] behaves.
-#[derive(Debug, Clone)]
-pub struct Config {
-    /// Recorded on every result.
-    pub location: LocationId,
-    pub network: Network,
-    pub max_body_bytes: usize,
-    pub user_agent: String,
-}
-
-impl Config {
-    pub fn new(location: LocationId, network: Network) -> Self {
-        Self {
-            location,
-            network,
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            user_agent: concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")).to_owned(),
-        }
-    }
-}
-
-/// The HTTP client could not be built, for example because the TLS
-/// configuration failed to load.
-#[derive(Debug, Error)]
-#[error("could not build the HTTP client")]
-pub struct BuildError(#[source] reqwest::Error);
-
-/// Runs checks. Cheap to clone; clones share one client.
-#[derive(Debug, Clone)]
-pub struct Checker {
-    client: Client,
-    config: Config,
+pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .user_agent(config.user_agent.as_str())
+        // Redirects are followed by hand, to check every hop.
+        .redirect(redirect::Policy::none())
+        // A proxy would connect on the check's behalf, past the policy.
+        .no_proxy()
+        .dns_resolver(PolicyResolver::new(config.network))
+        // Every check opens a fresh connection, so it measures and
+        // catches DNS, connect and TLS failures each time.
+        .pool_max_idle_per_host(0)
+        .retry(reqwest::retry::never())
+        .referer(false)
+        .build()
 }
 
 impl Checker {
-    pub fn new(config: Config) -> Result<Self, BuildError> {
-        let client = Client::builder()
-            .user_agent(config.user_agent.as_str())
-            // Redirects are followed by hand, to check every hop.
-            .redirect(redirect::Policy::none())
-            // A proxy would connect on the check's behalf, past the policy.
-            .no_proxy()
-            .dns_resolver(PolicyResolver::new(config.network))
-            // Every check opens a fresh connection, so it measures and
-            // catches DNS, connect and TLS failures each time.
-            .pool_max_idle_per_host(0)
-            .retry(reqwest::retry::never())
-            .referer(false)
-            .build()
-            .map_err(BuildError)?;
-        Ok(Self { client, config })
-    }
-
-    /// Runs one check of `monitor`. Never fails: problems become a
-    /// [`Failure`] in the result. The caller validates monitors and skips
-    /// paused ones.
-    pub async fn check(&self, monitor: &Monitor, started_at: Timestamp) -> CheckResult {
-        let start = Instant::now();
-        let result = tokio::time::timeout(monitor.timeout, self.run(&monitor.check)).await;
-        let elapsed = start.elapsed();
-        let outcome = match result {
-            // Finishing after the deadline, such as parsing a body that
-            // arrived just in time, still counts as too slow.
-            _ if elapsed > monitor.timeout => Outcome::Down {
-                failure: Failure::Timeout,
-            },
-            Ok(Ok(status)) => Outcome::Up {
-                status: Some(status),
-            },
-            Ok(Err(failure)) => Outcome::Down { failure },
-            Err(_) => Outcome::Down {
-                failure: Failure::Timeout,
-            },
-        };
-        CheckResult {
-            monitor: monitor.id,
-            location: self.config.location,
-            started_at,
-            elapsed,
-            outcome,
-        }
-    }
-
-    async fn run(&self, check: &Check) -> Result<u16, Failure> {
-        let http = check.http();
+    pub(crate) async fn check_http(&self, http: &HttpCheck) -> Result<Response, Failure> {
         let response = self.fetch(http).await?;
         let status = response.status().as_u16();
         if !http.accepts(status) {
             return Err(Failure::Status { code: status });
         }
-        match check {
-            Check::Http(_) => {}
-            Check::Keyword { keyword, .. } => {
-                let body = self.read_body(response).await?;
-                if !keyword.matches(&String::from_utf8_lossy(&body)) {
-                    return Err(Failure::Keyword);
-                }
-            }
-            Check::Json { json, .. } => {
-                let body = self.read_body(response).await?;
-                let document: Value =
-                    serde_json::from_slice(&body).map_err(|_| Failure::InvalidJson)?;
-                json.evaluate(&document).map_err(|miss| match miss {
-                    JsonMiss::Missing => Failure::JsonMissing,
-                    JsonMiss::Mismatch => Failure::JsonMismatch,
-                })?;
-            }
+        Ok(response)
+    }
+
+    pub(crate) async fn check_keyword(
+        &self,
+        http: &HttpCheck,
+        keyword: &KeywordMatch,
+    ) -> Result<u16, Failure> {
+        let response = self.check_http(http).await?;
+        let status = response.status().as_u16();
+        let body = self.read_body(response).await?;
+        if !keyword.matches(&String::from_utf8_lossy(&body)) {
+            return Err(Failure::Keyword);
         }
+        Ok(status)
+    }
+
+    pub(crate) async fn check_json(
+        &self,
+        http: &HttpCheck,
+        json: &JsonMatch,
+    ) -> Result<u16, Failure> {
+        let response = self.check_http(http).await?;
+        let status = response.status().as_u16();
+        let body = self.read_body(response).await?;
+        let document: Value = serde_json::from_slice(&body).map_err(|_| Failure::InvalidJson)?;
+        json.evaluate(&document).map_err(|miss| match miss {
+            JsonMiss::Missing => Failure::JsonMissing,
+            JsonMiss::Mismatch => Failure::JsonMismatch,
+        })?;
         Ok(status)
     }
 
@@ -252,6 +192,9 @@ fn redirect_target(current: &Url, response: &Response) -> Result<Option<Url>, Fa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uptimeworker_core::LocationId;
+
+    use crate::Network;
 
     #[test]
     fn every_hop_is_checked_against_the_policy() {
