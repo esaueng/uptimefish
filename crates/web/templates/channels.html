@@ -1,26 +1,26 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1>Notification channels</h1>
-    <p class="summary">Where alerts go when a monitor goes down or recovers. Choose which monitors use each channel on the monitor's page.</p>
+<div class="card flush">
+  <div class="card-head">
+    <div><h2>Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers. Choose which monitors use each channel on the monitor's page.</p></div>
+    {% if layout.can_edit() %}<a class="button primary small" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
   </div>
-  {% if layout.can_edit() %}<a class="button primary" href="/channels/new">New channel</a>{% endif %}
-</div>
 {% if channels.is_empty() %}
-<section class="empty-state card"><h2>No channels yet</h2><p>Add email, Slack, Discord, Telegram, Microsoft Teams, Pushover, ntfy or a webhook.</p></section>
+<section class="empty-state"><span class="empty-icon">{% call i::icon("send") %}{% endcall %}</span><h2>No channels yet</h2><p>Add email, Slack, Discord, Telegram, Microsoft Teams, Pushover, ntfy or a webhook.</p></section>
 {% else %}
-<ul class="card-list">
+<ul class="list">
   {% for channel in channels %}
-  <li class="card row-card">
-    <div class="row-main">
-      <span class="row-title">{{ channel.name }}</span>
-      <span class="meta">{{ channel.kind }}{% if !channel.enabled %} · <span class="badge">Disabled</span>{% endif %}</span>
+  <li>
+    <span class="dot dot-sm {% if channel.enabled %}dot-up{% else %}dot-paused{% endif %}" aria-hidden="true"></span>
+    <div class="grow">
+      <span class="title">{{ channel.name }}</span>
+      <div class="sub"><span>{{ channel.kind }}</span>{% if !channel.enabled %}<span class="badge">Disabled</span>{% endif %}</div>
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
       <form method="post" action="/channels/{{ channel.id }}/test" hx-post="/channels/{{ channel.id }}/test" hx-target="#test-{{ channel.id }}" hx-swap="innerHTML">
-        <button type="submit" class="button small">Send test</button>
+        <button type="submit" class="button small">{% call i::icon("send") %}{% endcall %}Send test</button>
       </form>
       <a class="button small" href="/channels/{{ channel.id }}/edit">Edit</a>
       <a class="button small danger-outline" href="/channels/{{ channel.id }}/delete">Delete</a>
@@ -31,4 +31,5 @@
   {% endfor %}
 </ul>
 {% endif %}
+</div>
 {% endblock %}

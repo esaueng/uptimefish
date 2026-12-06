@@ -1,10 +1,15 @@
 //! Public status pages.
 //!
-//! Everything here is read with the page's own account and only for the
-//! monitors the page lists, so a page can never show another account's data
-//! or an unlisted monitor. Monitors appear under their display name (or
-//! their name, when the page sets none) and nothing else about them: no
-//! URL, host, check type or setting.
+//! The page itself — sections, each monitor's status, uptime and bars,
+//! maintenance and the overall status — is the API's
+//! [`public_page`](actions::public_page), the same view
+//! `GET /api/v1/public/status-pages/{slug}` returns, so the two never
+//! disagree. It reads only the page's own account and the monitors it
+//! lists, and shows each under its display name and nothing else: no URL,
+//! host, check type or setting. Incidents are added here, the same way.
+//!
+//! Pages are cached by shared caches, so nothing here depends on the
+//! request's cookies: the theme is applied by `theme-init.js`.
 
 use std::time::Duration;
 
@@ -12,35 +17,42 @@ use askama::Template;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
-use uptimeworker_core::{MonitorId, Status, Timestamp};
-use uptimeworker_storage::{DayUptime, Page, StatusPage, Uptime};
+use uptimeworker_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
+use uptimeworker_core::{MonitorId, Timestamp};
+use uptimeworker_storage::{BarWindow, Page, StatusPage, Uptime};
 
-use super::{StatusView, html, states, status_of};
+use super::{StatusView, html};
 use crate::assets;
 use crate::error::{WebError, sentence};
 use crate::format;
 use crate::state::WebState;
+use crate::strip::{Square, square};
 
 /// Status pages may be cached briefly, by browsers and shared caches.
 pub(crate) const CACHE_CONTROL: &str = "public, max-age=30";
-/// Days of uptime bars.
-const DAYS: u32 = 90;
 /// How far back resolved incidents are listed.
 const RECENT: Duration = Duration::from_secs(14 * 86_400);
 /// Most incidents listed.
 const MAX_INCIDENTS: usize = 20;
+const HOUR_MS: i64 = 3_600_000;
 
-/// One day's bar.
-pub(crate) struct Bar {
-    pub class: &'static str,
-    pub title: String,
-}
-
+/// One monitor's row.
 pub(crate) struct PublicMonitor {
     pub name: String,
     pub status: StatusView,
+    /// Uptime over the squares' window: `98.7%`.
     pub uptime: String,
-    pub bars: Vec<Bar>,
+    /// How long it was up in the window: `23h 42m up`.
+    pub up_for: String,
+    pub squares: Vec<Square>,
+}
+
+/// A titled group of monitors. An empty name shows no heading.
+pub(crate) struct Section {
+    pub name: String,
+    pub monitors: Vec<PublicMonitor>,
+    /// How many are up.
+    pub up: usize,
 }
 
 pub(crate) struct PublicIncident {
@@ -53,10 +65,23 @@ pub(crate) struct PublicIncident {
     pub notes: Vec<(String, String)>,
 }
 
+/// A maintenance window that affects the page, in progress or planned.
+pub(crate) struct PublicMaintenance {
+    pub title: String,
+    pub description: String,
+    pub active: bool,
+    pub starts: String,
+    pub ends: String,
+    /// The page's monitors it covers, by display name.
+    pub monitors: String,
+}
+
 /// The page's overall status.
 pub(crate) struct Overall {
+    /// `up`, `partial`, `down`, `maint` or `pending`.
     pub class: &'static str,
     pub label: &'static str,
+    /// The banner's icon.
     pub icon: &'static str,
 }
 
@@ -66,15 +91,31 @@ struct PublicPage {
     title: String,
     description: String,
     overall: Overall,
-    monitors: Vec<PublicMonitor>,
-    incidents: Vec<PublicIncident>,
-    first_day: String,
+    sections: Vec<Section>,
+    /// `24` hourly or `90` daily squares.
+    squares: usize,
+    axis_start: &'static str,
+    open: Vec<PublicIncident>,
+    past: Vec<PublicIncident>,
+    maintenance: Vec<PublicMaintenance>,
+    /// Where the email sign-up form posts, when subscriptions are on and
+    /// the server can send email.
+    subscribe: Option<String>,
+    updated_iso: String,
     updated: String,
 }
 
 impl PublicPage {
     fn asset(&self, name: &str) -> String {
         assets::url(name)
+    }
+
+    fn has_active_maintenance(&self) -> bool {
+        self.maintenance.iter().any(|window| window.active)
+    }
+
+    fn has_planned_maintenance(&self) -> bool {
+        self.maintenance.iter().any(|window| !window.active)
     }
 }
 
@@ -84,20 +125,26 @@ pub(crate) async fn by_slug(
     Path(slug): Path<String>,
 ) -> Result<Response, WebError> {
     let page = state.api().storage().status_page_by_slug(&slug).await?;
-    render(&state, page).await
+    render(&state, page, &format!("/status/{slug}")).await
 }
 
 /// `GET /` on a custom hostname.
 pub(crate) async fn by_hostname(state: &WebState, host: &str) -> Result<Response, WebError> {
     let page = state.api().storage().status_page_by_hostname(host).await?;
-    render(&state.clone(), page).await
+    render(state, page, "").await
 }
 
-async fn render(state: &WebState, page: Option<StatusPage>) -> Result<Response, WebError> {
+/// Renders a published page. `base` is the page's path: `/status/{slug}`,
+/// or empty at a custom hostname's root.
+async fn render(
+    state: &WebState,
+    page: Option<StatusPage>,
+    base: &str,
+) -> Result<Response, WebError> {
     let page = page
         .filter(|page| page.published)
         .ok_or_else(WebError::not_found)?;
-    let mut response = html(&build(state, &page).await?)?;
+    let mut response = html(&build(state, &page, base).await?)?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(CACHE_CONTROL),
@@ -105,43 +152,109 @@ async fn render(state: &WebState, page: Option<StatusPage>) -> Result<Response, 
     Ok(response)
 }
 
-async fn build(state: &WebState, page: &StatusPage) -> Result<PublicPage, WebError> {
+fn status_view(status: PublicStatus) -> StatusView {
+    use uptimeworker_core::Status;
+    match status {
+        PublicStatus::Up => StatusView::of(Status::Up),
+        PublicStatus::Down => StatusView::of(Status::Down),
+        PublicStatus::Pending => StatusView::of(Status::Pending),
+        PublicStatus::Paused => StatusView::of(Status::Paused),
+        PublicStatus::Maintenance => StatusView::MAINTENANCE,
+    }
+}
+
+/// A bar as a square, labelled with its hour or day.
+fn bar_square(bar: &PublicBar, by_hour: bool, now: Timestamp) -> Square {
+    let period = if by_hour {
+        let hour = bar.start.as_unix_millis().div_euclid(HOUR_MS);
+        let current = now.as_unix_millis().div_euclid(HOUR_MS);
+        let end = Timestamp::from_unix_millis((hour + 1) * HOUR_MS);
+        format!(
+            "{}–{} UTC",
+            format::clock(bar.start),
+            if hour == current {
+                "now".to_owned()
+            } else {
+                format::clock(end)
+            }
+        )
+    } else {
+        format::date(bar.start)
+    };
+    let uptime = Uptime {
+        checks: bar.uptime.checks,
+        up: bar.uptime.up,
+    };
+    square(&period, uptime, bar.maintenance_checks)
+}
+
+async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<PublicPage, WebError> {
     let storage = state.api().storage();
     let account = page.account;
     let now = state.api().now();
-    let listed = storage.status_page_monitors(account, page.id).await?;
+    let view = actions::public_page(state.api(), page).await?;
+    let by_hour = view.bar_window == BarWindow::Hours24;
+
+    let sections = view
+        .sections
+        .iter()
+        .filter(|section| !section.monitors.is_empty())
+        .map(|section| {
+            let monitors: Vec<PublicMonitor> = section
+                .monitors
+                .iter()
+                .map(|monitor| PublicMonitor {
+                    name: monitor.name.clone(),
+                    status: status_view(monitor.status),
+                    uptime: monitor
+                        .uptime
+                        .ratio
+                        .map_or_else(|| "–".to_owned(), |ratio| format::short_percent(ratio, 1)),
+                    up_for: up_for(monitor.time_up_ms, monitor.observed_ms),
+                    squares: monitor
+                        .bars
+                        .iter()
+                        .map(|bar| bar_square(bar, by_hour, now))
+                        .collect(),
+                })
+                .collect();
+            Section {
+                name: section.name.clone(),
+                up: monitors.iter().filter(|m| m.status.class == "up").count(),
+                monitors,
+            }
+        })
+        .collect();
+    let maintenance = view
+        .maintenance
+        .iter()
+        .map(|window| PublicMaintenance {
+            title: window.title.clone(),
+            description: window.description.clone(),
+            active: window.state == WindowState::Active,
+            starts: format::time(window.starts_at),
+            ends: format::time(window.ends_at),
+            monitors: window.monitors.join(", "),
+        })
+        .collect();
+
+    // Incidents of the listed monitors, under their display names.
     let records = storage.monitors(account).await?;
-    let states = states(storage.as_ref(), account).await?;
-
-    let mut monitors = Vec::with_capacity(listed.len());
-    let mut names: Vec<(MonitorId, String)> = Vec::with_capacity(listed.len());
-    let mut statuses = Vec::with_capacity(listed.len());
-    for entry in &listed {
-        let Some(record) = records.iter().find(|r| r.monitor.id == entry.monitor) else {
-            continue;
-        };
-        let name = entry
-            .display_name
-            .clone()
-            .unwrap_or_else(|| record.monitor.name.clone());
-        let status = status_of(record, states.get(&entry.monitor));
-        let days = storage
-            .daily_uptime(account, entry.monitor, DAYS, now)
-            .await?;
-        let total = days.iter().fold(Uptime::default(), |sum, day| Uptime {
-            checks: sum.checks + day.uptime.checks,
-            up: sum.up + day.uptime.up,
-        });
-        monitors.push(PublicMonitor {
-            name: name.clone(),
-            status: StatusView::of(status),
-            uptime: format::uptime(total),
-            bars: days.iter().map(bar).collect(),
-        });
-        names.push((entry.monitor, name));
-        statuses.push(status);
-    }
-
+    let names: Vec<(MonitorId, String)> = storage
+        .status_page_sections(account, page.id)
+        .await?
+        .into_iter()
+        .flat_map(|section| section.monitors)
+        .filter_map(|entry| {
+            let record = records.iter().find(|r| r.monitor.id == entry.monitor)?;
+            Some((
+                entry.monitor,
+                entry
+                    .display_name
+                    .unwrap_or_else(|| record.monitor.name.clone()),
+            ))
+        })
+        .collect();
     let mut incidents = Vec::new();
     for (id, name) in &names {
         let recent = storage
@@ -179,67 +292,57 @@ async fn build(state: &WebState, page: &StatusPage) -> Result<PublicPage, WebErr
     // Open incidents first, then newest first.
     incidents.sort_by_key(|(started, incident)| (!incident.open, std::cmp::Reverse(*started)));
     incidents.truncate(MAX_INCIDENTS);
+    let (open, past): (Vec<_>, Vec<_>) = incidents
+        .into_iter()
+        .map(|(_, incident)| incident)
+        .partition(|incident| incident.open);
 
-    let first_day =
-        Timestamp::from_unix_millis(now.as_unix_millis() - i64::from(DAYS - 1) * 86_400_000);
     Ok(PublicPage {
         title: page.title.clone(),
         description: page.description.clone(),
-        overall: overall(&statuses),
-        monitors,
-        incidents: incidents
-            .into_iter()
-            .map(|(_, incident)| incident)
-            .collect(),
-        first_day: format::date(first_day),
-        updated: format::time(now),
+        overall: overall(view.status),
+        sections,
+        squares: if by_hour { 24 } else { 90 },
+        axis_start: if by_hour { "24h ago" } else { "90 days ago" },
+        open,
+        past,
+        maintenance,
+        subscribe: view
+            .subscriptions_available
+            .then(|| format!("{base}/subscribe")),
+        updated_iso: format::iso(now),
+        updated: format::ago_words(now, now),
     })
 }
 
-/// A day's bar: its colour class and a description for its tooltip.
-fn bar(day: &DayUptime) -> Bar {
-    let class = match day.uptime.ratio() {
-        None => "none",
-        Some(ratio) if ratio >= 0.999 => "good",
-        Some(ratio) if ratio >= 0.95 => "warn",
-        Some(_) => "bad",
-    };
-    let title = match day.uptime.ratio() {
-        None => format!("{}: no data", format::date(day.day)),
-        Some(_) => format!(
-            "{}: {} uptime",
-            format::date(day.day),
-            format::uptime(day.uptime)
-        ),
-    };
-    Bar { class, title }
+/// How long a monitor was up in the window, from the API's estimate:
+/// `24h up`, `23h 42m up`, `89d 4h up`, or `no data`.
+fn up_for(time_up_ms: u64, observed_ms: u64) -> String {
+    if observed_ms == 0 {
+        return "no data".to_owned();
+    }
+    let secs = time_up_ms / 1000;
+    if secs >= 2 * 86_400 {
+        return format!("{} up", format::duration(Duration::from_secs(secs)));
+    }
+    // Hours up to 48 and whole minutes: 24h, 23h 42m.
+    match (secs / 3_600, secs % 3_600 / 60) {
+        (hours, 0) => format!("{hours}h up"),
+        (0, minutes) => format!("{minutes}m up"),
+        (hours, minutes) => format!("{hours}h {minutes}m up"),
+    }
 }
 
-/// All up, some down, or all down; paused and pending monitors do not
-/// count.
-fn overall(statuses: &[Status]) -> Overall {
-    let watched = statuses
-        .iter()
-        .filter(|status| matches!(status, Status::Up | Status::Down))
-        .count();
-    let down = statuses.iter().filter(|s| **s == Status::Down).count();
-    match down {
-        0 => Overall {
-            class: "up",
-            label: "All systems operational",
-            icon: "▲",
-        },
-        down if down == watched => Overall {
-            class: "down",
-            label: "Major outage",
-            icon: "▼",
-        },
-        _ => Overall {
-            class: "partial",
-            label: "Partial outage",
-            icon: "▼",
-        },
-    }
+/// The banner for the page's overall status.
+fn overall(status: OverallStatus) -> Overall {
+    let (class, label, icon) = match status {
+        OverallStatus::Operational => ("up", "All systems operational", "check"),
+        OverallStatus::PartialOutage => ("partial", "Partial outage", "alert"),
+        OverallStatus::MajorOutage => ("down", "Major outage", "x"),
+        OverallStatus::Maintenance => ("maint", "Maintenance in progress", "wrench"),
+        OverallStatus::Unknown => ("pending", "Checking services", "clock"),
+    };
+    Overall { class, label, icon }
 }
 
 #[cfg(test)]
@@ -247,23 +350,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overall_status() {
-        assert_eq!(overall(&[]).class, "up");
-        assert_eq!(overall(&[Status::Up, Status::Paused]).class, "up");
-        assert_eq!(overall(&[Status::Up, Status::Down]).class, "partial");
-        assert_eq!(overall(&[Status::Down, Status::Pending]).class, "down");
+    fn overall_banners_say_it_in_words() {
+        assert_eq!(overall(OverallStatus::Operational).class, "up");
+        assert_eq!(overall(OverallStatus::Maintenance).icon, "wrench");
+        assert_eq!(overall(OverallStatus::Unknown).label, "Checking services");
     }
 
     #[test]
-    fn bars() {
-        let day = |checks, up| DayUptime {
-            day: Timestamp::EPOCH,
-            uptime: Uptime { checks, up },
-        };
-        assert_eq!(bar(&day(0, 0)).class, "none");
-        assert_eq!(bar(&day(1000, 1000)).class, "good");
-        assert_eq!(bar(&day(1000, 990)).class, "warn");
-        assert_eq!(bar(&day(10, 5)).class, "bad");
-        assert_eq!(bar(&day(4, 4)).title, "1970-01-01: 100.00% uptime");
+    fn up_time_in_words() {
+        let hour = 3_600_000;
+        assert_eq!(up_for(0, 0), "no data");
+        assert_eq!(up_for(24 * hour, 24 * hour), "24h up");
+        assert_eq!(
+            up_for(23 * hour + 41 * 60_000 + 59_999, 24 * hour),
+            "23h 41m up"
+        );
+        assert_eq!(up_for(30 * 60_000, hour), "30m up");
+        assert_eq!(
+            up_for(89 * 24 * hour + 4 * hour, 90 * 24 * hour),
+            "89d 4h up"
+        );
     }
 }

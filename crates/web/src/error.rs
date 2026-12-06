@@ -30,6 +30,10 @@ impl WebError {
     pub(crate) fn not_found() -> Self {
         Self::Api(ApiError::not_found())
     }
+
+    pub(crate) fn bad_request(message: &'static str) -> Self {
+        Self::Api(ApiError::bad_request(message))
+    }
 }
 
 #[derive(Template)]

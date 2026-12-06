@@ -5,9 +5,12 @@ pub(crate) mod auth;
 pub(crate) mod channels;
 pub(crate) mod dashboard;
 pub(crate) mod incidents;
+pub(crate) mod maintenance;
 pub(crate) mod monitors;
 pub(crate) mod public;
+pub(crate) mod shell;
 pub(crate) mod status_pages;
+pub(crate) mod subscriptions;
 pub(crate) mod tokens;
 pub(crate) mod users;
 
@@ -46,6 +49,13 @@ pub(crate) struct StatusView {
 }
 
 impl StatusView {
+    /// A monitor in a maintenance window: its checks run but do not count.
+    pub(crate) const MAINTENANCE: Self = Self {
+        class: "maint",
+        label: "In maintenance",
+        icon: "⚒",
+    };
+
     pub(crate) fn of(status: Status) -> Self {
         let (class, label, icon) = match status {
             Status::Up => ("up", "Up", "▲"),

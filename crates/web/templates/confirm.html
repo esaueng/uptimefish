@@ -1,10 +1,11 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
 <section class="card narrow">
   <h1>{{ layout.title }}</h1>
-  <p>{{ message }}</p>
-  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="actions">
-    <button type="submit" class="button danger">{{ button }}</button>
+  <p class="meta">{{ message }}</p>
+  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="form-actions">
+    <button type="submit" class="button danger">{% call i::icon("trash") %}{% endcall %}{{ button }}</button>
     <a class="button subtle" href="{{ cancel }}">Cancel</a>
   </form>
 </section>

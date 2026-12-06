@@ -71,6 +71,10 @@ pub(crate) struct MonitorForm {
     pub sni: String,
     pub min_days: String,
     pub grace: String,
+    /// The group's name; blank for none.
+    pub group: String,
+    /// Tag names, comma-separated.
+    pub tags: String,
 }
 
 impl MonitorForm {

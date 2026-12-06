@@ -1,0 +1,16 @@
+{% import "icons.html" as i -%}
+{% if query.is_empty() %}
+{% include "search_commands.html" %}
+{% else if groups.is_empty() %}
+<p class="palette-empty" role="status">Nothing matches “{{ query }}”.</p>
+<ul class="palette-list" id="palette-list" role="listbox" aria-label="Results"></ul>
+{% else %}
+<ul class="palette-list" id="palette-list" role="listbox" aria-label="Results for {{ query }}">
+{% for group in groups %}
+  <li role="presentation" class="palette-group micro">{{ group.label }}</li>
+  {% for hit in group.hits %}
+  <li role="presentation"><a id="{{ hit.id }}" role="option" href="{{ hit.href }}">{% if let Some(dot) = hit.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% else %}{% call i::icon(hit.icon) %}{% endcall %}{% endif %}<span>{{ hit.title }}</span><span class="meta">{{ hit.detail }}</span></a></li>
+  {% endfor %}
+{% endfor %}
+</ul>
+{% endif %}

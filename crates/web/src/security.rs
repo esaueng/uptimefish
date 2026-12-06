@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use uptimeworker_api::auth::check_csrf;
 
 use crate::error::WebError;
+use crate::pages::subscriptions::is_public_post;
 use crate::state::WebState;
 
 /// The Content Security Policy on every response. Scripts, styles and
@@ -43,13 +44,16 @@ pub(crate) async fn headers(mut response: Response) -> Response {
 
 /// Refuses state-changing requests that fail the API's CSRF check, with an
 /// HTML 403. Unlike the API, a bearer token does not exempt a request,
-/// because web routes only accept session cookies.
+/// because web routes only accept session cookies. The visitors' email
+/// subscription routes are exempt: they use no session (see
+/// [`subscriptions`](crate::pages::subscriptions)).
 pub(crate) async fn csrf_layer(
     State(state): State<WebState>,
     request: Request,
     next: Next,
 ) -> Response {
     if !request.method().is_safe()
+        && !is_public_post(request.uri().path())
         && let Err(error) = check_csrf(state.api().config(), request.headers())
     {
         return WebError::from(error).into_response();

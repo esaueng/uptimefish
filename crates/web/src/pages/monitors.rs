@@ -13,8 +13,11 @@ use serde::Deserialize;
 use serde_json::json;
 use uptimeworker_api::actions::{self, PingSecret};
 use uptimeworker_core::{Check, MonitorId, Timestamp};
-use uptimeworker_storage::{ChannelId, MonitorRecord, Page, TimeRange};
+use uptimeworker_storage::{
+    ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
+};
 
+use super::dashboard::When;
 use super::incidents::{IncidentRow, incident_rows};
 use super::{Confirm, StatusView, html, html_with, states, status_of};
 use crate::auth::{SignedIn, see_other};
@@ -22,12 +25,14 @@ use crate::error::{WebError, sentence};
 use crate::format;
 use crate::forms::FieldErrors;
 use crate::forms::channel::kind_label as channel_kind_label;
+use crate::forms::labels::{self, Labels};
 use crate::forms::monitor::{MonitorForm, kind_label, target};
 use crate::layout::Layout;
 use crate::state::WebState;
+use crate::strip::{self, CheckKind, Strip, StripCheck};
 
-/// Recent checks shown on a monitor's page.
-const RECENT_CHECKS: u32 = 20;
+/// Recent checks listed on a monitor's page; the strip shows more.
+const RECENT_CHECKS: usize = 15;
 /// Incidents shown on a monitor's page.
 const RECENT_INCIDENTS: u32 = 10;
 
@@ -148,8 +153,10 @@ struct MonitorPage {
     kind: &'static str,
     target: String,
     status: StatusView,
-    since: Option<String>,
+    since: Option<When>,
     paused: bool,
+    strip: Strip,
+    avg: Option<String>,
     ranges: Vec<RangeLink>,
     range_label: &'static str,
     series_url: String,
@@ -160,6 +167,20 @@ struct MonitorPage {
     tls_days: Option<u32>,
     ping: Option<PingView>,
     channels: Vec<ChannelLink>,
+    group: Option<String>,
+    tags: Vec<String>,
+    /// The maintenance window it is in, or the next one planned.
+    maintenance: Option<MaintenanceNote>,
+}
+
+/// A maintenance window, as the monitor's page mentions it.
+struct MaintenanceNote {
+    id: u64,
+    title: String,
+    /// In the window now; otherwise it is planned.
+    active: bool,
+    /// When it ends if active, otherwise when it starts.
+    at: String,
 }
 
 #[derive(Template)]
@@ -171,6 +192,9 @@ struct FormPage {
     action: String,
     cancel: String,
     editing: bool,
+    /// Existing group and tag names, suggested by the fields.
+    groups: Vec<String>,
+    tag_names: Vec<String>,
 }
 
 /// The type-specific fields alone, swapped in when the type changes.
@@ -220,7 +244,7 @@ async fn monitor_page(
     for figure in RANGES {
         let uptime = storage.uptime(account, id, figure.ending(now)).await?;
         uptimes.push(Figure {
-            label: figure.label,
+            label: figure.key,
             value: format::uptime(uptime),
         });
     }
@@ -230,15 +254,49 @@ async fn monitor_page(
             account,
             id,
             RANGES[3].ending(now),
-            Page::first(RECENT_CHECKS),
+            Page::first(strip::STRIP_CHECKS as u32),
         )
         .await?;
+    let windows: Vec<MaintenanceWindow> = storage
+        .maintenance_windows(account, MaintenanceFilter::All, Page::first(200))
+        .await?
+        .into_iter()
+        .filter(|window| window.monitors.contains(&id))
+        .collect();
+    let in_window = |at: Timestamp| windows.iter().any(|window| window.is_active(at));
+    let strip_checks: Vec<StripCheck> = recent
+        .iter()
+        .rev()
+        .map(|result| StripCheck {
+            at: result.started_at,
+            kind: if in_window(result.started_at) {
+                CheckKind::Maintenance
+            } else if result.outcome.is_up() {
+                CheckKind::Up
+            } else {
+                CheckKind::Down
+            },
+            latency: result.elapsed,
+            detail: result
+                .outcome
+                .failure()
+                .map(|failure| sentence(&failure.to_string())),
+        })
+        .collect();
+    let up_latencies: Vec<Duration> = strip_checks
+        .iter()
+        .filter(|check| check.kind == CheckKind::Up)
+        .map(|check| check.latency)
+        .collect();
+    let avg = (monitor.check.is_active() && !up_latencies.is_empty())
+        .then(|| format::millis(up_latencies.iter().sum::<Duration>() / up_latencies.len() as u32));
     let tls_days = match monitor.check {
         Check::Tls(_) => recent.iter().find_map(|result| result.tls_days_remaining),
         _ => None,
     };
     let checks = recent
         .into_iter()
+        .take(RECENT_CHECKS)
         .map(|result| CheckRow {
             at: format::time(result.started_at),
             up: result.outcome.is_up(),
@@ -319,18 +377,47 @@ async fn monitor_page(
         },
     });
 
+    let maintenance = windows
+        .iter()
+        .filter(|window| window.is_active(now) || window.is_upcoming(now))
+        .min_by_key(|window| (!window.is_active(now), window.starts_at))
+        .map(|window| MaintenanceNote {
+            id: window.id.get(),
+            title: window.title.clone(),
+            active: window.is_active(now),
+            at: format::time(if window.is_active(now) {
+                window.ends_at
+            } else {
+                window.starts_at
+            }),
+        });
+    let status = if !monitor.paused && maintenance.as_ref().is_some_and(|note| note.active) {
+        StatusView::MAINTENANCE
+    } else {
+        StatusView::of(status_of(record, monitor_state))
+    };
+    let (group, tags) = Labels::of(state, account, id, record.group).await?;
     Ok(MonitorPage {
+        group: (!group.is_empty()).then_some(group),
+        tags: tags
+            .split(", ")
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        maintenance,
         layout: Layout::signed_in(monitor.name.clone(), "monitors", user),
         id: id.get(),
         name: monitor.name.clone(),
         kind: kind_label(&monitor.check),
         target: target(&monitor.check),
-        status: StatusView::of(status_of(record, monitor_state)),
+        status,
         since: monitor_state
             .and_then(|state| state.since)
             .filter(|_| !monitor.paused)
-            .map(format::time),
+            .map(|at| When::of(now, at)),
         paused: monitor.paused,
+        strip: strip::strip(&strip_checks, status.class),
+        avg,
         ranges: RANGES
             .into_iter()
             .map(|link| RangeLink {
@@ -379,10 +466,12 @@ pub(crate) async fn series(
 
 /// `GET /monitors/new?type=`.
 pub(crate) async fn new_form(
+    State(state): State<WebState>,
     user: SignedIn,
     Query(query): Query<TypeQuery>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in("New monitor", "monitors", &user),
         form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
@@ -390,6 +479,8 @@ pub(crate) async fn new_form(
         action: "/monitors".to_owned(),
         cancel: "/".to_owned(),
         editing: false,
+        groups,
+        tag_names,
     })
 }
 
@@ -413,6 +504,7 @@ pub(crate) async fn create(
     Form(form): Form<MonitorForm>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -423,11 +515,13 @@ pub(crate) async fn create(
                 action: "/monitors".to_owned(),
                 cancel: "/".to_owned(),
                 editing: false,
+                groups: groups.clone(),
+                tag_names: tag_names.clone(),
             },
         )
     };
-    let monitor = match form.to_monitor(MonitorId(0), false, None) {
-        Ok(monitor) => monitor,
+    let (monitor, labels) = match checked(&form, MonitorId(0), false, None) {
+        Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
     let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
@@ -437,11 +531,31 @@ pub(crate) async fn create(
         }
         Err(error) => return Err(error.into()),
     };
+    labels.apply(&state, &user, record.monitor.id).await?;
     let location = format!("/monitors/{}", record.monitor.id.get());
     match ping {
         // Shown once, so render it now rather than redirecting.
         Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
         None => Ok(see_other(&headers, &location)),
+    }
+}
+
+/// The form's monitor and labels, or every field error in both.
+fn checked(
+    form: &MonitorForm,
+    id: MonitorId,
+    paused: bool,
+    existing: Option<&uptimeworker_core::Monitor>,
+) -> Result<(uptimeworker_core::Monitor, Labels), FieldErrors> {
+    let monitor = form.to_monitor(id, paused, existing);
+    let labels = Labels::parse(&form.group, &form.tags);
+    match (monitor, labels) {
+        (Ok(monitor), Ok(labels)) => Ok((monitor, labels)),
+        (Err(mut errors), Err(more)) => {
+            errors.extend(more);
+            Err(errors)
+        }
+        (Err(errors), _) | (_, Err(errors)) => Err(errors),
     }
 }
 
@@ -475,13 +589,19 @@ pub(crate) async fn edit_form(
         .storage()
         .monitor(user.account(), MonitorId(id))
         .await?;
+    let mut form = MonitorForm::from_monitor(&record.monitor);
+    (form.group, form.tags) =
+        Labels::of(&state, user.account(), record.monitor.id, record.group).await?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in(format!("Edit {}", record.monitor.name), "monitors", &user),
-        form: MonitorForm::from_monitor(&record.monitor),
+        form,
         errors: FieldErrors::default(),
         action: format!("/monitors/{id}"),
         cancel: format!("/monitors/{id}"),
         editing: true,
+        groups,
+        tag_names,
     })
 }
 
@@ -500,6 +620,7 @@ pub(crate) async fn update(
         .storage()
         .monitor(user.account(), MonitorId(id))
         .await?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -514,15 +635,18 @@ pub(crate) async fn update(
                 action: format!("/monitors/{id}"),
                 cancel: format!("/monitors/{id}"),
                 editing: true,
+                groups: groups.clone(),
+                tag_names: tag_names.clone(),
             },
         )
     };
-    let monitor = match form.to_monitor(
+    let (monitor, labels) = match checked(
+        &form,
         MonitorId(id),
         existing.monitor.paused,
         Some(&existing.monitor),
     ) {
-        Ok(monitor) => monitor,
+        Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
     let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
@@ -532,6 +656,7 @@ pub(crate) async fn update(
         }
         Err(error) => return Err(error.into()),
     };
+    labels.apply(&state, &user, record.monitor.id).await?;
     let location = format!("/monitors/{id}");
     match ping {
         Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,

@@ -11,7 +11,17 @@ async fn served_with_types_and_long_caching() {
     let expected = [
         ("app.css", "text/css; charset=utf-8"),
         ("uplot.min.css", "text/css; charset=utf-8"),
+        ("favicon.svg", "image/svg+xml"),
+        ("theme-init.js", "text/javascript; charset=utf-8"),
         ("app.js", "text/javascript; charset=utf-8"),
+        ("theme.js", "text/javascript; charset=utf-8"),
+        ("menus.js", "text/javascript; charset=utf-8"),
+        ("time.js", "text/javascript; charset=utf-8"),
+        ("palette.js", "text/javascript; charset=utf-8"),
+        ("groups.js", "text/javascript; charset=utf-8"),
+        ("bulk.js", "text/javascript; charset=utf-8"),
+        ("chart.js", "text/javascript; charset=utf-8"),
+        ("public.js", "text/javascript; charset=utf-8"),
         ("htmx.min.js", "text/javascript; charset=utf-8"),
         ("uplot.min.js", "text/javascript; charset=utf-8"),
     ];

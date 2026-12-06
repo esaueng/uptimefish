@@ -35,9 +35,59 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/app.css"),
     },
     Asset {
+        name: "favicon.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/favicon.svg"),
+    },
+    Asset {
+        name: "theme-init.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/theme-init.js"),
+    },
+    Asset {
         name: "app.js",
         content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../assets/app.js"),
+        bytes: include_bytes!("../assets/js/app.js"),
+    },
+    Asset {
+        name: "theme.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/theme.js"),
+    },
+    Asset {
+        name: "menus.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/menus.js"),
+    },
+    Asset {
+        name: "time.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/time.js"),
+    },
+    Asset {
+        name: "palette.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/palette.js"),
+    },
+    Asset {
+        name: "groups.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/groups.js"),
+    },
+    Asset {
+        name: "bulk.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/bulk.js"),
+    },
+    Asset {
+        name: "chart.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/chart.js"),
+    },
+    Asset {
+        name: "public.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/public.js"),
     },
     Asset {
         name: "htmx.min.js",

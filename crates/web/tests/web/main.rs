@@ -5,7 +5,10 @@ mod harness;
 
 mod assets;
 mod auth;
+mod design;
+mod features;
 mod forms;
+mod lists;
 mod roles;
 mod security;
 mod status_pages;

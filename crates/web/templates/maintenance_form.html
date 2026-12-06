@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/maintenance">Maintenance</a></nav>
+<div class="page-head"><h1>{{ layout.title }}</h1></div>
+{% call m::form_error(errors) %}{% endcall %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
+  {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade.", errors) %}{% endcall %}
+  {% call m::textarea("description", "Description", form.description, "Optional. Status pages show it to visitors.", errors) %}{% endcall %}
+  <div class="row">
+    {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
+    {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
+  </div>
+  <fieldset class="group">
+    <legend>Monitors</legend>
+    {% if let Some(message) = errors.get("monitors") %}<p class="error" id="e-monitors">{{ message }}</p>{% endif %}
+    {% if form.monitors.is_empty() %}
+    <p class="meta">Create monitors first.</p>
+    {% else %}
+    <div class="checklist"{% if errors.has("monitors") %} aria-describedby="e-monitors"{% endif %}>
+      {% for choice in form.monitors %}
+      <label class="check"><input type="checkbox" name="monitor" value="{{ choice.id }}"{% if choice.checked %} checked{% endif %}>{{ choice.name }}</label>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </fieldset>
+  <div class="form-actions">
+    <button type="submit" class="button primary">{% if editing.is_some() %}Save changes{% else %}Schedule{% endif %}</button>
+    <a class="button subtle" href="/maintenance">Cancel</a>
+  </div>
+</form>
+{% endblock %}

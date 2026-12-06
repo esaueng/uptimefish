@@ -5,6 +5,7 @@
 //! in [`FieldErrors`], shown next to the field.
 
 pub(crate) mod channel;
+pub(crate) mod labels;
 pub(crate) mod monitor;
 
 use std::collections::BTreeMap;
@@ -25,6 +26,13 @@ impl FieldErrors {
         let mut errors = Self::default();
         errors.add("", message);
         errors
+    }
+
+    /// Adds `other`'s errors, keeping this one's for a field both have.
+    pub(crate) fn extend(&mut self, other: Self) {
+        for (field, message) in other.0 {
+            self.0.entry(field).or_insert(message);
+        }
     }
 
     pub(crate) fn get(&self, field: &str) -> Option<&str> {

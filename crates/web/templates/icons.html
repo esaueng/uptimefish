@@ -1,0 +1,43 @@
+{#- Icons: hand-drawn 24×24 strokes, drawn for this project (no third-party
+    set, so no licence to carry). Decorative: the control or text next to
+    each one says what it means. -#}
+{% macro icon(name) %}<svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+{%- if name == "search" %}<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+{%- else if name == "bell" %}<path d="M18 16v-5a6 6 0 0 0-12 0v5l-2 2h16z"/><path d="M10 21h4"/>
+{%- else if name == "settings" %}<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>
+{%- else if name == "sun" %}<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>
+{%- else if name == "moon" %}<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>
+{%- else if name == "system" %}<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>
+{%- else if name == "chevron-down" %}<path d="m6 9 6 6 6-6"/>
+{%- else if name == "chevron-right" %}<path d="m9 6 6 6-6 6"/>
+{%- else if name == "plus" %}<path d="M12 5v14M5 12h14"/>
+{%- else if name == "check" %}<path d="m5 12.5 4.5 4.5L19 7.5"/>
+{%- else if name == "x" %}<path d="M6 6l12 12M18 6 6 18"/>
+{%- else if name == "alert" %}<path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.5v.01"/>
+{%- else if name == "folder" %}<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+{%- else if name == "pause" %}<path d="M9 5v14M15 5v14"/>
+{%- else if name == "play" %}<path d="M7 4.5v15l12.5-7.5z"/>
+{%- else if name == "edit" %}<path d="M4 20h4L19.5 8.5l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>
+{%- else if name == "trash" %}<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>
+{%- else if name == "calendar" %}<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>
+{%- else if name == "logout" %}<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/>
+{%- else if name == "user" %}<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>
+{%- else if name == "users" %}<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/>
+{%- else if name == "mail" %}<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/>
+{%- else if name == "external" %}<path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+{%- else if name == "activity" %}<path d="M3 12h4l3-8 4 16 3-8h4"/>
+{%- else if name == "globe" %}<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
+{%- else if name == "key" %}<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>
+{%- else if name == "send" %}<path d="M21 3 3 10.5l7 3 3 7.5z"/><path d="m10 13.5 5-5"/>
+{%- else if name == "arrow-up" %}<path d="M12 19V5M6 11l6-6 6 6"/>
+{%- else if name == "arrow-down" %}<path d="M12 5v14M6 13l6 6 6-6"/>
+{%- else if name == "incident" %}<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/>
+{%- else if name == "enter" %}<path d="M20 5v7a2 2 0 0 1-2 2H5M9 10l-4 4 4 4"/>
+{%- else if name == "list" %}<path d="M9 6h11M9 12h11M9 18h11M4 6v.01M4 12v.01M4 18v.01"/>
+{%- else if name == "wrench" %}<path d="M15 3.5a5 5 0 0 0-4.6 6.8L3.5 17.2V20.5h3.3l6.9-6.9A5 5 0 0 0 20.5 9l-3 1.5-3-3z"/>
+{%- else if name == "copy" %}<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>
+{%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+{%- endif %}</svg>{% endmacro %}
+
+{#- The logo: a status dot with a pulse line through it. -#}
+{% macro logo() %}<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle class="bm-cloud" cx="16" cy="16" r="15"/><path class="bm-pulse" d="M5.5 17h5l2.5-6 4 11 2.5-5h7"/></svg>{% endmacro %}

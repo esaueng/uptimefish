@@ -1,22 +1,24 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
-<h1>Incidents</h1>
+<div class="page-head"><h1>Incidents</h1></div>
 {% if incidents.is_empty() %}
 <section class="empty-state card">
+  <span class="empty-icon">{% call i::icon("check") %}{% endcall %}</span>
   <h2>{% if page > 1 %}No more incidents{% else %}No incidents{% endif %}</h2>
   <p>An incident opens when a monitor goes down and closes when it recovers.</p>
 </section>
 {% else %}
-<div class="table-wrap card">
-<table>
+<div class="card flush table-wrap">
+<table class="stacked">
   <thead><tr><th scope="col">Status</th><th scope="col">Monitor</th><th scope="col">Cause</th><th scope="col">Started</th><th scope="col" class="num">Duration</th></tr></thead>
   <tbody>
   {% for incident in incidents %}
   <tr>
-    <td data-label="Status">{% if incident.open %}<span class="badge badge-down"><span aria-hidden="true">▼</span> Ongoing</span>{% else %}<span class="badge badge-up"><span aria-hidden="true">▲</span> Resolved</span>{% endif %}</td>
+    <td data-label="Status">{% if incident.open %}<span class="badge badge-down"><span class="dot dot-sm dot-down" aria-hidden="true"></span>Ongoing</span>{% else %}<span class="badge">Resolved</span>{% endif %}</td>
     <td data-label="Monitor"><a href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a></td>
     <td data-label="Cause"><a href="/incidents/{{ incident.id }}">{{ incident.cause }}</a></td>
-    <td data-label="Started">{{ incident.started }}</td>
+    <td data-label="Started" class="nowrap meta">{{ incident.started }}</td>
     <td data-label="Duration" class="num">{{ incident.duration }}</td>
   </tr>
   {% endfor %}
@@ -25,7 +27,7 @@
 </div>
 {% endif %}
 <nav class="pager" aria-label="Pages">
-  {% if page > 1 %}<a class="button subtle" href="/incidents?page={{ page - 1 }}">Newer</a>{% endif %}
-  {% if has_more %}<a class="button subtle" href="/incidents?page={{ page + 1 }}">Older</a>{% endif %}
+  <span>{% if page > 1 %}<a class="button small" href="/incidents?page={{ page - 1 }}">Newer</a>{% endif %}</span>
+  <span>{% if has_more %}<a class="button small" href="/incidents?page={{ page + 1 }}">Older</a>{% endif %}</span>
 </nav>
 {% endblock %}

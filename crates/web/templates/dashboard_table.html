@@ -1,0 +1,65 @@
+{% import "icons.html" as i %}
+{% import "strip.html" as s %}
+<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
+{% if !table.any %}
+<section class="empty-state">
+  <span class="empty-icon">{% call i::icon("activity") %}{% endcall %}</span>
+  <h2>No monitors yet</h2>
+  {% if table.can_edit %}
+  <p>Watch a website, API, port, DNS record, certificate or cron job.</p>
+  <a class="button primary" href="/monitors/new">{% call i::icon("plus") %}{% endcall %}Create your first monitor</a>
+  {% else %}
+  <p>An owner or admin can add monitors.</p>
+  {% endif %}
+</section>
+{% else if table.no_matches() %}
+<section class="empty-state">
+  <h2>No monitors match</h2>
+  <p>Try another search or filter.</p>
+  <a class="button" href="/">Show all monitors</a>
+</section>
+{% else %}
+<table class="mtable">
+  <caption class="visually-hidden">Monitors, refreshed every 30 seconds</caption>
+  <colgroup><col class="c-name"><col class="c-strip"><col class="c-24h"><col class="c-30d"><col class="c-avg"><col class="c-changed"></colgroup>
+  <thead>
+    <tr>
+      <th scope="col">Monitor</th>
+      <th scope="col">Recent checks</th>
+      <th scope="col" class="num">24h</th>
+      <th scope="col" class="num col-30d">30d</th>
+      <th scope="col" class="num col-avg">Avg</th>
+      <th scope="col" class="num">Changed</th>
+    </tr>
+  </thead>
+  {% for group in table.groups %}
+  <tbody id="group-{{ group.key }}"{% if group.collapsed %} class="collapsed"{% endif %}>
+    {% if group.header %}
+    <tr class="group-row">
+      <td><button type="button" class="group-toggle" data-group-toggle="{{ group.key }}" aria-expanded="{{ !group.collapsed }}">{% call i::icon("chevron-down") %}{% endcall %}<span class="dot dot-sm dot-{{ group.dot }}" aria-hidden="true"></span><span class="gname">{{ group.name }}</span> <span class="n">{{ group.rows.len() }}</span></button></td>
+      <td class="gstrip"><span class="gstate {{ group.state_class }}">{{ group.state }}</span></td>
+      <td class="num col-24h"><span class="n-pct {{ group.uptime.class }}">{{ group.uptime.text }}</span></td>
+      <td class="col-30d gempty"></td><td class="col-avg gempty"></td><td class="changed gempty"></td>
+    </tr>
+    {% endif %}
+    {% for row in group.rows %}
+    <tr class="mon-row{% if row.status.class == "paused" %} is-paused{% endif %}">
+      <td class="name-cell"><div class="cell">
+        {% if table.can_edit %}<input type="checkbox" class="select-box" form="bulk" name="id" value="{{ row.id }}" aria-label="Select {{ row.name }}">{% endif %}
+        <span class="dot dot-{{ row.status.class }}" role="img" aria-label="{{ row.status.label }}" title="{{ row.status.label }}"></span>
+        <a class="row-link" href="/monitors/{{ row.id }}">{{ row.name }}</a>
+        {% if row.alerts %}<span class="bell" role="img" aria-label="Alerts on" title="Alerts on">{% call i::icon("bell") %}{% endcall %}</span>{% endif %}
+        {% for tag in row.tags %}<span class="tag">{{ tag }}</span>{% endfor %}
+      </div></td>
+      <td class="strip-cell">{% call s::strip(row.strip) %}{% endcall %}</td>
+      <td class="num col-24h"><span class="n-pct {{ row.day.class }}">{{ row.day.text }}</span></td>
+      <td class="num col-30d">{{ row.month.text }}</td>
+      <td class="num col-avg">{% if let Some(avg) = row.avg %}{{ avg }} <span class="unit">ms</span>{% else %}–{% endif %}</td>
+      <td class="changed">{% if let Some(when) = row.changed %}<time datetime="{{ when.iso }}" data-relative title="{{ when.exact }}">{{ when.words }}</time>{% else %}–{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+  {% endfor %}
+</table>
+{% endif %}
+</div>

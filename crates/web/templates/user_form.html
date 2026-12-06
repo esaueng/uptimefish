@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/users">Users</a></nav>
-<h1>{{ layout.title }}</h1>
+
+<div class="page-head"><h2>{{ layout.title }}</h2></div>
 {% call m::form_error(errors) %}{% endcall %}
 <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form narrow" novalidate>
   {% call m::input("email", "Email", email, "email", "", errors) %}{% endcall %}
@@ -21,7 +21,7 @@
   {% else %}
   <p class="hint">Change your own password on <a href="/account">your account page</a>.</p>
   {% endif %}
-  <div class="actions">
+  <div class="form-actions">
     <button type="submit" class="button primary">{% if editing %}Save changes{% else %}Add user{% endif %}</button>
     <a class="button subtle" href="/users">Cancel</a>
   </div>

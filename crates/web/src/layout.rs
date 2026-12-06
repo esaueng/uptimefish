@@ -1,18 +1,22 @@
-//! What every page's frame needs: its title, the navigation and the
-//! signed-in user.
+//! What every page's frame needs: its title, the navigation, the theme and
+//! the signed-in user.
 
 use uptimeworker_api::auth::CurrentUser;
 use uptimeworker_storage::Role;
 
-use crate::assets;
+use crate::{assets, theme};
 
 /// The page frame, `layout` in every template.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     pub title: String,
-    /// The navigation entry to mark as current, such as `"monitors"`.
+    /// The navigation entry to mark as current, such as `"monitors"`, or a
+    /// settings page: `"channels"`, `"tokens"`, `"users"` or `"account"`.
     pub section: &'static str,
     pub user: Option<NavUser>,
+    /// `light` or `dark` when the person chose one; `None` follows the
+    /// system.
+    pub theme: Option<&'static str>,
 }
 
 /// The signed-in user, as the frame shows them.
@@ -24,6 +28,25 @@ pub(crate) struct NavUser {
     pub can_edit: bool,
 }
 
+impl NavUser {
+    /// The avatar's letter: the email's first letter or digit.
+    pub(crate) fn initial(&self) -> char {
+        self.email
+            .chars()
+            .find(char::is_ascii_alphanumeric)
+            .unwrap_or('?')
+            .to_ascii_uppercase()
+    }
+}
+
+/// The settings pages, shown as tabs under Settings.
+pub(crate) const SETTINGS: [(&str, &str, &str); 4] = [
+    ("channels", "/channels", "Notification channels"),
+    ("tokens", "/tokens", "API tokens"),
+    ("users", "/users", "Users"),
+    ("account", "/account", "Account"),
+];
+
 impl Layout {
     /// A frame without navigation, for signed-out pages and errors.
     pub(crate) fn bare(title: impl Into<String>) -> Self {
@@ -31,6 +54,7 @@ impl Layout {
             title: title.into(),
             section: "",
             user: None,
+            theme: theme::current(),
         }
     }
 
@@ -48,6 +72,7 @@ impl Layout {
                 role: current.role().as_str(),
                 can_edit: can_edit(current),
             }),
+            theme: theme::current(),
         }
     }
 
@@ -61,13 +86,34 @@ impl Layout {
         self.user.as_ref().is_some_and(|user| user.can_edit)
     }
 
-    /// `aria-current` for a navigation entry.
+    /// Whether this is one of the settings pages.
+    pub(crate) fn in_settings(&self) -> bool {
+        SETTINGS.iter().any(|(key, _, _)| *key == self.section)
+    }
+
+    /// `aria-current` for a navigation entry. `settings` matches every
+    /// settings page.
     pub(crate) fn current(&self, section: &str) -> &'static str {
-        if self.section == section {
+        if self.section == section || (section == "settings" && self.in_settings()) {
             "page"
         } else {
             "false"
         }
+    }
+
+    /// Settings tabs the user may open: viewers see their account and the
+    /// channels list only.
+    pub(crate) fn settings_tabs(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let admin = self.can_edit();
+        SETTINGS
+            .into_iter()
+            .filter(|(key, _, _)| admin || matches!(*key, "channels" | "account"))
+            .collect()
+    }
+
+    /// Whether the person chose `theme`, or the system theme for `system`.
+    pub(crate) fn theme_is(&self, theme: &str) -> bool {
+        self.theme.unwrap_or("system") == theme
     }
 }
 
