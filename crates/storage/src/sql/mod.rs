@@ -2,7 +2,8 @@
 //!
 //! This module is compiled twice, once inside [`crate::sqlite`] and once
 //! inside [`crate::postgres`], each of which defines `Db` (the sqlx database
-//! type) and `BEGIN_WRITE` (the statement that starts a write transaction)
+//! type), `BEGIN_WRITE` (the statement that starts a write transaction) and
+//! the row-locking statements `LOCK_MONITOR`, `SHARE_MONITOR` and `LOCK_PAGE`
 //! before including it with `#[path]`. Every query is plain SQL both
 //! databases accept, with `$1`-style parameters, so one copy of the code
 //! serves both without generic sqlx bounds or macros, and the shared test
@@ -23,7 +24,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
-use super::{BEGIN_WRITE, Db};
+use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, SHARE_MONITOR};
 use crate::error::{Result, StorageError};
 use crate::id::{
     AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
@@ -98,6 +99,17 @@ fn one(rows: u64) -> Result<()> {
 
 fn count(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+/// Runs a backend's row-locking statement for the row with id `id`, which
+/// holds until the transaction ends. `NotFound` if there is no such row.
+async fn lock_row(conn: &mut Conn, statement: &'static str, id: i64) -> Result<()> {
+    sqlx::query(statement)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .map(|_| ())
+        .ok_or(StorageError::NotFound)
 }
 
 /// `NotFound` unless the monitor exists in the account.

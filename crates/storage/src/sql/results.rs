@@ -6,26 +6,36 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
 
-use super::{Conn, Pool, id_from, ms, sql_id, time};
+use super::{Conn, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{Result, StorageError};
 use crate::results::{Totals, bucket_width, daily_window, uses_rollups};
 use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
 
 /// Inserts one result, unless its monitor is gone, and adds it to its hour's
-/// rollup.
+/// rollup. Takes a shared lock on the monitor first, so a concurrent delete
+/// either waits for this transaction or has already removed the monitor, and
+/// the result is skipped instead of failing the whole batch.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
+    let live = sqlx::query(SHARE_MONITOR)
+        .bind(monitor)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some();
+    if !live {
+        return Ok(());
+    }
     let started_at = ms(result.started_at);
     let elapsed = i64::try_from(result.elapsed.as_millis()).unwrap_or(i64::MAX);
     let (up, status, failure) = match &result.outcome {
         Outcome::Up { status } => (true, status.map(i64::from), None),
         Outcome::Down { failure } => (false, None, Some(Json(failure))),
     };
-    let inserted = sqlx::query(
+    sqlx::query(
         "INSERT INTO check_results \
          (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure) \
-         SELECT $1, $2, $3, $4, $5, $6, $7 WHERE EXISTS (SELECT 1 FROM monitors WHERE id = $1)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(monitor)
     .bind(sql_id(result.location.get()))
@@ -36,9 +46,6 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> 
     .bind(failure)
     .execute(&mut *conn)
     .await?;
-    if inserted.rows_affected() == 0 {
-        return Ok(());
-    }
     sqlx::query(
         "INSERT INTO check_rollups \
          (monitor_id, hour_start, checks, up, latency_sum_ms, latency_max_ms) \
@@ -142,53 +149,44 @@ impl TotalsRow {
     }
 }
 
-macro_rules! raw_totals {
-    () => {
-        "COUNT(*) AS checks, \
-         COALESCE(CAST(SUM(CASE WHEN up THEN 1 ELSE 0 END) AS BIGINT), 0) AS up_count, \
-         COALESCE(CAST(SUM(CASE WHEN up THEN elapsed_ms ELSE 0 END) AS BIGINT), 0) AS latency_sum, \
-         MAX(CASE WHEN up THEN elapsed_ms END) AS latency_max"
-    };
-}
-
-macro_rules! rollup_totals {
+/// Sums the columns [`hours_and_edges`] produces.
+macro_rules! totals {
     () => {
         "COALESCE(CAST(SUM(checks) AS BIGINT), 0) AS checks, \
-         COALESCE(CAST(SUM(up) AS BIGINT), 0) AS up_count, \
-         COALESCE(CAST(SUM(latency_sum_ms) AS BIGINT), 0) AS latency_sum, \
-         MAX(latency_max_ms) AS latency_max"
+         COALESCE(CAST(SUM(up_count) AS BIGINT), 0) AS up_count, \
+         COALESCE(CAST(SUM(latency_sum) AS BIGINT), 0) AS latency_sum, \
+         MAX(latency_max) AS latency_max"
     };
 }
 
-async fn raw_between(conn: &mut Conn, monitor: i64, from: i64, to: i64) -> Result<Totals> {
-    if from >= to {
-        return Ok(Totals::default());
-    }
-    let row: TotalsRow = sqlx::query_as(concat!(
-        "SELECT ",
-        raw_totals!(),
-        " FROM check_results WHERE monitor_id = $1 AND started_at >= $2 AND started_at < $3"
-    ))
-    .bind(monitor)
-    .bind(from)
-    .bind(to)
-    .fetch_one(conn)
-    .await?;
-    Ok(row.totals())
+/// One row per rollup hour in `[$2, $3)`, and one per raw result in the
+/// partial hours `[$6, $2)` and `[$3, $7)`, each keyed by bucket
+/// `k = (start - $4) / $5`. A single statement, so both sources come from the
+/// same snapshot.
+macro_rules! hours_and_edges {
+    () => {
+        "SELECT (hour_start - $4) / $5 AS k, checks, up AS up_count, \
+         latency_sum_ms AS latency_sum, latency_max_ms AS latency_max \
+         FROM check_rollups WHERE monitor_id = $1 AND hour_start >= $2 AND hour_start < $3 \
+         UNION ALL \
+         SELECT (started_at - $4) / $5, 1, CASE WHEN up THEN 1 ELSE 0 END, \
+         CASE WHEN up THEN elapsed_ms ELSE 0 END, CASE WHEN up THEN elapsed_ms END \
+         FROM check_results WHERE monitor_id = $1 \
+         AND ((started_at >= $6 AND started_at < $2) OR (started_at >= $3 AND started_at < $7))"
+    };
 }
 
-async fn rollups_between(conn: &mut Conn, monitor: i64, from: i64, to: i64) -> Result<Totals> {
-    let row: TotalsRow = sqlx::query_as(concat!(
-        "SELECT ",
-        rollup_totals!(),
-        " FROM check_rollups WHERE monitor_id = $1 AND hour_start >= $2 AND hour_start < $3"
-    ))
-    .bind(monitor)
-    .bind(from)
-    .bind(to)
-    .fetch_one(conn)
-    .await?;
-    Ok(row.totals())
+/// The whole hours of `range` that rollups serve, as `[first, last)`. With
+/// none, or without rollups, an empty span at the end, so raw rows cover the
+/// whole range.
+fn whole_hours(range: TimeRange, rollups: bool) -> (i64, i64) {
+    let (from, to) = (ms(range.from), ms(range.to));
+    let (first, last) = (ceil_to(from, HOUR_MS), floor_to(to, HOUR_MS));
+    if rollups && first < last {
+        (first, last)
+    } else {
+        (to, to)
+    }
 }
 
 /// Whole hours from rollups, partial hours at the ends from raw rows.
@@ -197,21 +195,28 @@ pub(super) async fn uptime(
     monitor: MonitorId,
     range: TimeRange,
 ) -> Result<Uptime> {
-    let monitor = sql_id(monitor.get());
-    let (from, to) = (ms(range.from), ms(range.to));
-    let (first_hour, last_hour) = (ceil_to(from, HOUR_MS), floor_to(to, HOUR_MS));
-    if first_hour >= last_hour {
-        return Ok(raw_between(conn, monitor, from, to).await?.uptime());
-    }
-    let whole = rollups_between(&mut *conn, monitor, first_hour, last_hour).await?;
-    let head = raw_between(&mut *conn, monitor, from, first_hour).await?;
-    let tail = raw_between(conn, monitor, last_hour, to).await?;
-    Ok(Uptime {
-        checks: [whole, head, tail].iter().map(|t| t.uptime().checks).sum(),
-        up: [whole, head, tail].iter().map(|t| t.uptime().up).sum(),
-    })
+    let (first, last) = whole_hours(range, true);
+    let row: TotalsRow = sqlx::query_as(concat!(
+        "SELECT ",
+        totals!(),
+        " FROM (",
+        hours_and_edges!(),
+        ") AS t"
+    ))
+    .bind(sql_id(monitor.get()))
+    .bind(first)
+    .bind(last)
+    .bind(0_i64)
+    .bind(1_i64)
+    .bind(ms(range.from))
+    .bind(ms(range.to))
+    .fetch_one(conn)
+    .await?;
+    Ok(row.totals().uptime())
 }
 
+/// Like [`uptime`], per bucket. Rollups serve whole hours only when the
+/// width is a whole number of hours, so each hour falls in one bucket.
 pub(super) async fn series(
     conn: &mut Conn,
     monitor: MonitorId,
@@ -219,33 +224,27 @@ pub(super) async fn series(
     width: Duration,
 ) -> Result<Vec<Bucket>> {
     let width = bucket_width(range, width)?;
-    let (from, to) = (ms(range.from), ms(range.to));
-    let origin = floor_to(from, width);
-    let query = if uses_rollups(width) {
-        sqlx::query_as(concat!(
-            "SELECT (hour_start - $4) / $5 AS k, ",
-            rollup_totals!(),
-            " FROM check_rollups WHERE monitor_id = $1 AND hour_start >= $2 AND hour_start < $3 \
-             GROUP BY k ORDER BY k"
-        ))
-        .bind(sql_id(monitor.get()))
-        .bind(floor_to(from, HOUR_MS))
-    } else {
-        sqlx::query_as(concat!(
-            "SELECT (started_at - $4) / $5 AS k, ",
-            raw_totals!(),
-            " FROM check_results WHERE monitor_id = $1 AND started_at >= $2 AND started_at < $3 \
-             GROUP BY k ORDER BY k"
-        ))
-        .bind(sql_id(monitor.get()))
-        .bind(from)
-    };
-    let rows: Vec<TotalsRow> = query
-        .bind(to)
-        .bind(origin)
-        .bind(width)
-        .fetch_all(conn)
-        .await?;
+    if range.from == range.to {
+        return Ok(Vec::new());
+    }
+    let origin = floor_to(ms(range.from), width);
+    let (first, last) = whole_hours(range, uses_rollups(width));
+    let rows: Vec<TotalsRow> = sqlx::query_as(concat!(
+        "SELECT k, ",
+        totals!(),
+        " FROM (",
+        hours_and_edges!(),
+        ") AS t GROUP BY k ORDER BY k"
+    ))
+    .bind(sql_id(monitor.get()))
+    .bind(first)
+    .bind(last)
+    .bind(origin)
+    .bind(width)
+    .bind(ms(range.from))
+    .bind(ms(range.to))
+    .fetch_all(conn)
+    .await?;
     Ok(rows
         .iter()
         .map(|row| row.totals().bucket(origin + row.k * width))
@@ -260,8 +259,10 @@ pub(super) async fn daily(
 ) -> Result<Vec<DayUptime>> {
     let (first, end) = daily_window(days, now)?;
     let rows: Vec<TotalsRow> = sqlx::query_as(concat!(
-        "SELECT (hour_start - $2) / $4 AS k, ",
-        rollup_totals!(),
+        "SELECT (hour_start - $2) / $4 AS k, \
+         COALESCE(CAST(SUM(checks) AS BIGINT), 0) AS checks, \
+         COALESCE(CAST(SUM(up) AS BIGINT), 0) AS up_count, \
+         CAST(0 AS BIGINT) AS latency_sum, CAST(NULL AS BIGINT) AS latency_max",
         " FROM check_rollups WHERE monitor_id = $1 AND hour_start >= $2 AND hour_start < $3 \
          GROUP BY k"
     ))

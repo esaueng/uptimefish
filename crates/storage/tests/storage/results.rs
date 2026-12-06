@@ -231,6 +231,45 @@ async fn aggregates_match_hand_computed_values(store: Arc<dyn Storage>) {
             bucket(BASE + 30 * MINUTE, 1, 0, None, None),
         ]
     );
+    // Hourly buckets count only checks inside the range, at both ends:
+    // [00:15, 01:00) raw, [01:00, 02:00) rollup, [02:00, 02:30) raw, which
+    // leaves out 00:10 and 02:59.
+    let hourly = Duration::from_secs(3_600);
+    assert_eq!(
+        store
+            .series(
+                acme,
+                id,
+                range(BASE + 15 * MINUTE, BASE + 2 * HOUR + 30 * MINUTE),
+                hourly
+            )
+            .await
+            .unwrap(),
+        [
+            bucket(BASE, 2, 1, Some(300), Some(300)),
+            bucket(BASE + HOUR, 1, 1, Some(200), Some(200)),
+        ]
+    );
+    // Inside one hour: raw rows only, and nothing after the end.
+    assert_eq!(
+        store
+            .series(acme, id, range(BASE, BASE + 15 * MINUTE), hourly)
+            .await
+            .unwrap(),
+        [bucket(BASE, 1, 1, Some(100), Some(100))]
+    );
+    assert!(
+        store
+            .series(
+                acme,
+                id,
+                range(BASE + 15 * MINUTE, BASE + 15 * MINUTE),
+                hourly
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         store
             .series(

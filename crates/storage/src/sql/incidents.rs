@@ -4,7 +4,7 @@ use sqlx::types::Json;
 use sqlx::{Executor, FromRow};
 use uptimeworker_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
 
-use super::{Conn, Db, Pool, id_from, ms, one, sql_id, time};
+use super::{Conn, Db, LOCK_MONITOR, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, IncidentId, NoteId};
 use crate::incident::check_note;
@@ -96,12 +96,11 @@ async fn by_id(conn: &mut Conn, id: i64) -> Result<IncidentRecord> {
 }
 
 /// `NotFound` if the monitor is gone; `Conflict(OpenIncident)` if one is open.
+/// Locks the monitor, so a concurrent resolve waits and then sees the
+/// incident.
 pub(super) async fn open(conn: &mut Conn, incident: &Incident) -> Result<IncidentRecord> {
     let monitor = sql_id(incident.monitor.get());
-    sqlx::query("SELECT 1 FROM monitors WHERE id = $1")
-        .bind(monitor)
-        .fetch_one(&mut *conn)
-        .await?;
+    lock_row(&mut *conn, LOCK_MONITOR, monitor).await?;
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO incidents (monitor_id, started_at, resolved_at, cause) \
          VALUES ($1, $2, $3, $4) RETURNING id",
@@ -116,12 +115,14 @@ pub(super) async fn open(conn: &mut Conn, incident: &Incident) -> Result<Inciden
 }
 
 /// Resolves the open incident, if any. A resolution time before the start,
-/// from clock skew between nodes, is moved up to the start.
+/// from clock skew between nodes, is moved up to the start. Locks the
+/// monitor like [`open`]; `NotFound` if it is gone.
 pub(super) async fn resolve(
     conn: &mut Conn,
     monitor: MonitorId,
     at: Timestamp,
 ) -> Result<Option<IncidentRecord>> {
+    lock_row(&mut *conn, LOCK_MONITOR, sql_id(monitor.get())).await?;
     let resolved: Option<(i64,)> = sqlx::query_as(
         "UPDATE incidents \
          SET resolved_at = CASE WHEN $1 < started_at THEN started_at ELSE $1 END \
