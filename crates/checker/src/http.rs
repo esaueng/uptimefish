@@ -14,7 +14,7 @@ use uptimeworker_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, Key
 use url::{Host, Url};
 
 use crate::classify::classify;
-use crate::resolve::PolicyResolver;
+use crate::resolve::Targets;
 use crate::verify_cache::{self, CachingVerifier};
 use crate::{Checker, Config};
 
@@ -24,7 +24,10 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 pub const MAX_REDIRECTS: usize = 10;
 
 /// The HTTP client, and whether it caches verified certificate chains.
-pub(crate) fn client(config: &Config) -> Result<(Client, bool), Box<dyn Error + Send + Sync>> {
+pub(crate) fn client(
+    config: &Config,
+    targets: Targets,
+) -> Result<(Client, bool), Box<dyn Error + Send + Sync>> {
     let (tls, caches_chains) = tls_config(config)?;
     let client = Client::builder()
         .user_agent(config.user_agent.as_str())
@@ -32,7 +35,7 @@ pub(crate) fn client(config: &Config) -> Result<(Client, bool), Box<dyn Error + 
         .redirect(redirect::Policy::none())
         // A proxy would connect on the check's behalf, past the policy.
         .no_proxy()
-        .dns_resolver(PolicyResolver::new(config.network))
+        .dns_resolver(targets)
         // Every check opens a fresh connection, so it measures and
         // catches DNS, connect and TLS failures each time.
         .pool_max_idle_per_host(0)
@@ -64,10 +67,7 @@ fn tls_config(
     // verdicts on a chain may change at run time, so they are not cached.
     let (provider, stock) = match CryptoProvider::get_default() {
         Some(installed) => (installed.clone(), false),
-        None => (
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            true,
-        ),
+        None => (Arc::new(crate::crypto::provider()), true),
     };
     let platform: Arc<dyn ServerCertVerifier> =
         Arc::new(platform_verifier(extra_roots, &provider)?);

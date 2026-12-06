@@ -4,15 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::client::Resumption;
-use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use uptimeworker_core::{Failure, TlsCheck};
 use x509_parser::parse_x509_certificate;
 
-use crate::network::Network;
-use crate::resolve::connect;
+use crate::resolve::Targets;
 
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
@@ -23,7 +21,7 @@ pub(crate) fn connector() -> Result<TlsConnector, rustls::Error> {
 }
 
 fn connector_with_roots(roots: RootCertStore) -> Result<TlsConnector, rustls::Error> {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(crate::crypto::provider()))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -35,9 +33,9 @@ fn connector_with_roots(roots: RootCertStore) -> Result<TlsConnector, rustls::Er
 pub(crate) async fn check(
     tls: &TlsConnector,
     check: &TlsCheck,
-    network: Network,
+    targets: &Targets,
 ) -> Result<(u32, bool), Failure> {
-    let stream = connect(&check.host, check.port, network).await?;
+    let stream = targets.connect(&check.host, check.port).await?;
     let name = check.sni.as_deref().unwrap_or(&check.host);
     let name = ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
     let stream = tls.connect(name, stream).await.map_err(|_| Failure::Tls)?;
@@ -65,6 +63,7 @@ mod tests {
 
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use rustls::ServerConfig;
+    use rustls::crypto::aws_lc_rs;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use time::OffsetDateTime;
     use tokio::net::TcpListener;
@@ -72,7 +71,7 @@ mod tests {
     use uptimeworker_core::{Check, Interval, LocationId, Monitor, MonitorId, Outcome, Timestamp};
 
     use super::*;
-    use crate::{Checker, Config};
+    use crate::{Checker, Config, Network};
 
     fn monitor(port: u16, sni: Option<&str>, min_days_remaining: u32) -> Monitor {
         Monitor {
