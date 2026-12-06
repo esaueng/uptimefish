@@ -352,8 +352,12 @@ async fn unchanged_edit_form_keeps_the_check() {
     let start = edit.text.find("name=\"expected_values\"").unwrap();
     let open = edit.text[start..].find('>').unwrap() + start + 1;
     let close = edit.text[open..].find("</textarea>").unwrap() + open;
-    let shown = &edit.text[open..close];
-    let shown = shown.strip_prefix('\n').unwrap_or(shown);
+    // Parsers first turn CRLF and CR into LF; templates checked out with
+    // CRLF line endings emit `\r\n` after the start tag.
+    let shown = edit.text[open..close]
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let shown = shown.strip_prefix('\n').unwrap_or(&shown);
     assert!(!shown.contains('&'), "{shown}");
     // Browsers post line breaks as CRLF.
     let posted = shown.replace('\n', "\r\n");
