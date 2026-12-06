@@ -142,10 +142,10 @@ pub(super) async fn series(
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct UptimeView {
-    checks: u64,
-    up: u64,
+    pub checks: u64,
+    pub up: u64,
     /// Up checks over all checks, or `null` with no checks.
-    ratio: Option<f64>,
+    pub ratio: Option<f64>,
 }
 
 impl From<Uptime> for UptimeView {
