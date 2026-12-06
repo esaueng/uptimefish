@@ -1,9 +1,9 @@
 //! Accounts, users, sessions and API tokens.
 
-use sqlx::{FromRow, Row};
+use sqlx::{Executor, FromRow, Row};
 use uptimeworker_core::Timestamp;
 
-use super::{Conn, DbRow, Pool, count, id_from, ms, one, sql_id, time};
+use super::{Conn, Db, DbRow, Pool, count, id_from, ms, one, sql_id, time};
 use crate::account::{check_name, email_key};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, ApiTokenId, SessionId, UserId};
@@ -102,15 +102,15 @@ impl UserRow {
     }
 }
 
-pub(super) async fn count_users(pool: &Pool) -> Result<u64> {
+pub(super) async fn count_users<'e>(executor: impl Executor<'e, Database = Db>) -> Result<u64> {
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
     Ok(count(n))
 }
 
-pub(super) async fn create_user(
-    pool: &Pool,
+pub(super) async fn create_user<'e>(
+    executor: impl Executor<'e, Database = Db>,
     account: AccountId,
     user: &NewUser,
     now: Timestamp,
@@ -127,7 +127,7 @@ pub(super) async fn create_user(
     .bind(user.password_hash.as_str())
     .bind(user.role.as_str())
     .bind(ms(now))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     row.into_user()
 }
