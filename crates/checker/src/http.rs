@@ -20,15 +20,6 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 /// Most redirects followed before a check fails.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// Headers dropped when a redirect leaves the monitor's origin, so a target
-/// cannot forward a customer's credentials elsewhere.
-const ORIGIN_BOUND_HEADERS: [HeaderName; 4] = [
-    header::AUTHORIZATION,
-    header::COOKIE,
-    header::PROXY_AUTHORIZATION,
-    header::HOST,
-];
-
 /// How a [`Checker`] behaves.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -89,7 +80,14 @@ impl Checker {
     /// paused ones.
     pub async fn check(&self, monitor: &Monitor, started_at: Timestamp) -> CheckResult {
         let start = Instant::now();
-        let outcome = match tokio::time::timeout(monitor.timeout, self.run(&monitor.check)).await {
+        let result = tokio::time::timeout(monitor.timeout, self.run(&monitor.check)).await;
+        let elapsed = start.elapsed();
+        let outcome = match result {
+            // Finishing after the deadline, such as parsing a body that
+            // arrived just in time, still counts as too slow.
+            _ if elapsed > monitor.timeout => Outcome::Down {
+                failure: Failure::Timeout,
+            },
             Ok(Ok(status)) => Outcome::Up {
                 status: Some(status),
             },
@@ -102,7 +100,7 @@ impl Checker {
             monitor: monitor.id,
             location: self.config.location,
             started_at,
-            elapsed: start.elapsed(),
+            elapsed,
             outcome,
         }
     }
@@ -142,10 +140,9 @@ impl Checker {
             HttpMethod::Head => Method::HEAD,
         };
         let headers = request_headers(&http.headers)?;
-        let mut cross_origin = headers.clone();
-        for name in &ORIGIN_BOUND_HEADERS {
-            cross_origin.remove(name);
-        }
+        // Any custom header may carry a key, such as X-API-Key, so none
+        // follow a redirect to another origin.
+        let cross_origin = HeaderMap::new();
         let origin = http.url.origin();
         let mut url = http.url.clone();
         for _ in 0..=MAX_REDIRECTS {
@@ -189,8 +186,19 @@ impl Checker {
         }
     }
 
-    /// Reads the body up to the size limit.
+    /// Reads the decoded body up to the size limit.
     async fn read_body(&self, mut response: Response) -> Result<Vec<u8>, Failure> {
+        // The client removes Content-Encoding when it decodes. One that is
+        // left is a coding it could not decode, and rules matched against
+        // encoded bytes could pass wrongly.
+        if response
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(Failure::Protocol);
+        }
         let max = self.config.max_body_bytes;
         if response
             .content_length()
@@ -254,6 +262,7 @@ mod tests {
         let public = Checker::new(Config::new(LocationId(1), Network::Public)).unwrap();
         let any = Checker::new(Config::new(LocationId(1), Network::Any)).unwrap();
         for url in [
+            "http://168.63.129.16/",
             "http://10.0.0.1/",
             "http://[fd00::1]/",
             "http://169.254.169.254/",

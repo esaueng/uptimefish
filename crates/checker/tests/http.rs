@@ -57,6 +57,19 @@ async fn handle(mut socket: TcpStream, port: u16) {
             tokio::time::sleep(Duration::from_secs(10)).await;
             response("200 OK", &[], b"")
         }
+        "/gzip-upper" => response(
+            "200 OK",
+            &[("Content-Encoding", "GZIP")],
+            &[
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 203, 47, 74, 202, 76, 73, 73, 205, 83, 40, 73,
+                173, 40, 1, 0, 69, 137, 76, 4, 14, 0, 0, 0,
+            ],
+        ),
+        "/unknown-coding" => response(
+            "200 OK",
+            &[("Content-Encoding", "x-custom")],
+            b"forbidden text",
+        ),
         "/garbage" => b"NOT HTTP AT ALL\r\n\r\n".to_vec(),
         "/close" => Vec::new(),
         p if p.starts_with("/redirect/") => {
@@ -228,15 +241,19 @@ async fn headers_and_credentials() {
             "{text}"
         );
     }
-    // A redirect to another origin drops credentials but keeps the rest.
-    assert_eq!(
-        failure(keyword(with_headers("/to-localhost"), "s3cret", false)).await,
-        None
-    );
+    // A redirect to another origin sends no custom headers at all, since
+    // any of them may carry a key. The user agent still goes.
+    for text in ["s3cret", "x-probe"] {
+        assert_eq!(
+            failure(keyword(with_headers("/to-localhost"), text, false)).await,
+            None,
+            "{text}"
+        );
+    }
     assert_eq!(
         failure(keyword(
             with_headers("/to-localhost"),
-            "x-probe: kept",
+            "user-agent: uptimeworker/",
             true
         ))
         .await,
@@ -288,6 +305,27 @@ async fn keyword_and_json() {
     assert_eq!(
         failure(keyword(get(&format!("{base}/big")), "a", true)).await,
         Some(Failure::BodyTooLarge)
+    );
+
+    // A body the client did not decode must not pass an absence rule by
+    // being matched as encoded bytes.
+    assert_eq!(
+        failure(keyword(
+            get(&format!("{base}/unknown-coding")),
+            "forbidden",
+            false
+        ))
+        .await,
+        Some(Failure::Protocol)
+    );
+    assert!(
+        failure(keyword(
+            get(&format!("{base}/gzip-upper")),
+            "forbidden",
+            false
+        ))
+        .await
+        .is_some()
     );
 }
 
