@@ -444,3 +444,48 @@ async fn shutdown_stops_listening_and_closes_the_database() {
     let db = app._dir.path().join("uptimeworker.db");
     std::fs::remove_file(&db).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
+    let app = Harness::start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let get = |path: String| {
+        http.get(format!("{}{path}", app.base))
+            .header("accept-encoding", "gzip")
+            .send()
+    };
+
+    // With no users, the dashboard sends visitors to first-run setup.
+    let home = get("/".into()).await.unwrap();
+    assert!(home.status().is_redirection(), "{}", home.status());
+    assert_eq!(home.headers()["location"], "/setup");
+    let setup = get("/setup".into()).await.unwrap();
+    assert_eq!(setup.status().as_u16(), 200);
+    assert!(
+        setup.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(setup.headers().contains_key("content-security-policy"));
+    assert!(setup.headers().contains_key("x-request-id"));
+    assert!(!setup.headers().contains_key("content-encoding"));
+
+    let script = get(uptimeworker_web::assets::url("htmx.min.js"))
+        .await
+        .unwrap();
+    assert_eq!(script.status().as_u16(), 200);
+    assert_eq!(script.headers()["content-encoding"], "gzip");
+
+    let api = get("/api/v1/setup".into()).await.unwrap();
+    assert_eq!(api.status().as_u16(), 200);
+    assert!(!api.headers().contains_key("content-encoding"));
+
+    // Unknown paths outside the API get the dashboard's 404.
+    let missing = get("/no-such-page".into()).await.unwrap();
+    assert_eq!(missing.status().as_u16(), 404);
+    app.running.shutdown().await.unwrap();
+}

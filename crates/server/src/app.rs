@@ -1,5 +1,5 @@
-//! The HTTP application: the API's routes, the readiness probe and the
-//! middleware around them.
+//! The HTTP application: the API, the web dashboard and status pages, the
+//! readiness probe, and the middleware around them.
 //!
 //! Every request gets an `x-request-id` (a client's own is kept), echoed in
 //! the response and recorded on its log span. Spans name the matched route,
@@ -30,6 +30,7 @@ use tower_http::trace::TraceLayer;
 use uptimeworker_api::ApiState;
 use uptimeworker_engine::EngineHandle;
 use uptimeworker_storage::Storage;
+use uptimeworker_web::WebState;
 
 /// How long the readiness probe waits for storage.
 const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -50,7 +51,9 @@ pub fn router(api: ApiState, health: Health) -> Router {
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
+    let web = uptimeworker_web::router(WebState::new(api.clone()));
     uptimeworker_api::router(api)
+        .merge(web)
         .merge(readyz)
         .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
         .layer(CatchPanicLayer::new())

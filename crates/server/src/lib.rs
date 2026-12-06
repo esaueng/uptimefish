@@ -1,6 +1,6 @@
 //! The single UptimeWorker binary for self-hosting.
 //!
-//! One process serves the API (and, once merged, the web dashboard) and runs
+//! One process serves the API, the web dashboard and status pages, and runs
 //! the check engine over one database: SQLite for self-hosting, or Postgres.
 //! The binary, `uptimeworker`, is in `main.rs`; this library holds
 //! everything it does, so integration tests can start the real server.
@@ -16,8 +16,9 @@
 //!    connects the API's change notifications to the engine
 //!    ([`events::EngineEvents`]), so edits and heartbeat pings take effect at
 //!    once;
-//! 4. builds the HTTP application ([`app::router`]): the API, `/readyz`,
-//!    request ids, request spans, panic recovery and asset compression;
+//! 4. builds the HTTP application ([`app::router`]): the API, the web UI,
+//!    `/readyz`, request ids, request spans, panic recovery and asset
+//!    compression;
 //! 5. listens, and runs the server and engine until shutdown.
 //!
 //! # Shutdown
