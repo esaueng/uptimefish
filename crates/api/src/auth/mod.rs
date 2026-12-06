@@ -7,6 +7,7 @@
 //! - [`start_session`], [`end_session`] and [`verify_login`] log users in
 //!   and out, for the dashboard's own forms; [`session_cookie_name`] names
 //!   the cookie.
+//! - [`client_ip`] is the address login rate limits are keyed by.
 //! - [`check_csrf`] is the check every cookie-authenticated, state-changing
 //!   request must pass. The API applies it to all of `/api/v1`; the
 //!   dashboard applies it to its own forms.
@@ -20,8 +21,9 @@ pub(crate) mod token;
 
 pub(crate) use csrf::csrf_layer;
 pub use csrf::{CSRF_HEADER, HTMX_HEADER, check_csrf};
+pub use current::client_ip;
+pub(crate) use current::role_rank;
 pub use current::{Admin, AuthMethod, CurrentUser, MinimumRole, Owner, RequireRole, Viewer};
-pub(crate) use current::{client_ip, role_rank};
 pub(crate) use password::verify_password;
 pub use password::{MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS, hash_password, validate_password};
 pub use session::{

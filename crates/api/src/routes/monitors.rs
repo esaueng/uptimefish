@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::time::millis;
 use uptimeworker_core::{Check, Interval, Monitor, MonitorId, MonitorState, Timestamp};
-use uptimeworker_storage::{MonitorRecord, TokenHash};
+use uptimeworker_storage::{MonitorRecord, Role, TokenHash};
 
 use super::List;
 use crate::auth::token::random_token;
@@ -83,10 +83,22 @@ pub(crate) struct MonitorView {
 }
 
 /// A newly issued ping token and the URL to call with it. Shown once.
-#[derive(Debug, Serialize)]
-pub(crate) struct PingSecret {
+#[derive(Debug, Clone, Serialize)]
+pub struct PingSecret {
     ping_url: String,
     ping_token: String,
+}
+
+impl PingSecret {
+    /// The URL a heartbeat job calls.
+    pub fn ping_url(&self) -> &str {
+        &self.ping_url
+    }
+
+    /// The token itself, the last part of the URL.
+    pub fn ping_token(&self) -> &str {
+        &self.ping_token
+    }
 }
 
 impl MonitorView {
@@ -178,13 +190,29 @@ pub(super) async fn create(
     current: RequireRole<Admin>,
     Json(input): Json<MonitorInput>,
 ) -> Result<Response, ApiError> {
-    let account = current.account();
     let monitor = input.into_monitor(MonitorId(0), false);
+    let (record, ping) = create_monitor(&state, &current, monitor).await?;
+    let mut view = MonitorView::new(record, None);
+    view.ping = ping;
+    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+}
+
+/// Creates a monitor for an owner or admin: validates it, applies the
+/// deployment's limits, stores it and tells the engine. `monitor.id` is
+/// ignored. A heartbeat monitor also gets a ping token, returned once.
+pub async fn create_monitor(
+    state: &ApiState,
+    current: &CurrentUser,
+    mut monitor: Monitor,
+) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
+    current.require(Role::Admin)?;
+    let account = current.account();
+    monitor.name = monitor.name.trim().to_owned();
     monitor.validate()?;
     let existing = state.storage().count_monitors(account).await?;
     state.config().limits.allow_new(&monitor, existing)?;
     let ping = if is_heartbeat(&monitor.check) {
-        Some(new_ping_token(&state)?)
+        Some(new_ping_token(state)?)
     } else {
         None
     };
@@ -198,9 +226,7 @@ pub(super) async fn create(
         )
         .await?;
     state.events().monitor_changed(record.monitor.id);
-    let mut view = MonitorView::new(record, None);
-    view.ping = ping.map(|(_, secret)| secret);
-    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+    Ok((record, ping.map(|(_, secret)| secret)))
 }
 
 /// `PUT /monitors/{id}`: replaces the settings. A monitor that becomes a
@@ -212,15 +238,35 @@ pub(super) async fn update(
     Path(id): Path<u64>,
     Json(input): Json<MonitorInput>,
 ) -> Result<Response, ApiError> {
+    let paused = input.paused;
+    let monitor = input.into_monitor(MonitorId(id), false);
+    let (record, ping) = update_monitor(&state, &current, monitor, paused).await?;
+    let mut view = view(&state, &current, record).await?;
+    view.ping = ping;
+    Ok(axum::Json(view).into_response())
+}
+
+/// Replaces the settings of the monitor `monitor.id` for an owner or admin,
+/// keeping its paused flag unless `paused` is given. A monitor that becomes
+/// a heartbeat monitor gets a ping token, returned once; one that stops
+/// being one loses it.
+pub async fn update_monitor(
+    state: &ApiState,
+    current: &CurrentUser,
+    mut monitor: Monitor,
+    paused: Option<bool>,
+) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let existing = state.storage().monitor(account, MonitorId(id)).await?;
-    let monitor = input.into_monitor(existing.monitor.id, existing.monitor.paused);
+    let existing = state.storage().monitor(account, monitor.id).await?;
+    monitor.name = monitor.name.trim().to_owned();
+    monitor.paused = paused.unwrap_or(existing.monitor.paused);
     monitor.validate()?;
     state.config().limits.allow_settings(&monitor)?;
     let now = state.now();
     let heartbeat = is_heartbeat(&monitor.check);
     let ping = if heartbeat && !existing.has_ping_token {
-        Some(new_ping_token(&state)?)
+        Some(new_ping_token(state)?)
     } else {
         None
     };
@@ -242,9 +288,7 @@ pub(super) async fn update(
         record.has_ping_token = false;
     }
     state.events().monitor_changed(monitor.id);
-    let mut view = view(&state, &current, record).await?;
-    view.ping = ping.map(|(_, secret)| secret);
-    Ok(axum::Json(view).into_response())
+    Ok((record, ping.map(|(_, secret)| secret)))
 }
 
 /// `DELETE /monitors/{id}`: also deletes its results and incidents.
@@ -253,13 +297,24 @@ pub(super) async fn delete(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
-    let id = MonitorId(id);
+    delete_monitor(&state, &current, MonitorId(id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Deletes a monitor, with its results and incidents, for an owner or
+/// admin, and tells the engine.
+pub async fn delete_monitor(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: MonitorId,
+) -> Result<(), ApiError> {
+    current.require(Role::Admin)?;
     state
         .storage()
         .delete_monitor(current.account(), id)
         .await?;
     state.events().monitor_removed(id);
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(())
 }
 
 /// `POST /monitors/{id}/pause`.
@@ -268,7 +323,8 @@ pub(super) async fn pause(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
-    set_paused(&state, &current, MonitorId(id), true).await
+    let record = set_paused(&state, &current, MonitorId(id), true).await?;
+    Ok(axum::Json(view(&state, &current, record).await?).into_response())
 }
 
 /// `POST /monitors/{id}/resume`.
@@ -277,15 +333,19 @@ pub(super) async fn resume(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
-    set_paused(&state, &current, MonitorId(id), false).await
+    let record = set_paused(&state, &current, MonitorId(id), false).await?;
+    Ok(axum::Json(view(&state, &current, record).await?).into_response())
 }
 
-async fn set_paused(
+/// Pauses or resumes a monitor for an owner or admin, telling the engine
+/// if that changed anything.
+pub async fn set_paused(
     state: &ApiState,
     current: &CurrentUser,
     id: MonitorId,
     paused: bool,
-) -> Result<Response, ApiError> {
+) -> Result<MonitorRecord, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
     let mut record = state.storage().monitor(account, id).await?;
     if record.monitor.paused != paused {
@@ -296,7 +356,7 @@ async fn set_paused(
             .await?;
         state.events().monitor_changed(id);
     }
-    Ok(axum::Json(view(state, current, record).await?).into_response())
+    Ok(record)
 }
 
 /// `POST /monitors/{id}/ping-token`: replaces a heartbeat monitor's ping
@@ -306,8 +366,21 @@ pub(super) async fn regenerate_ping_token(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    let secret = new_monitor_ping_token(&state, &current, MonitorId(id)).await?;
+    Ok(axum::Json(secret).into_response())
+}
+
+/// Replaces a heartbeat monitor's ping token for an owner or admin and
+/// returns the new one, the only time it is shown. The old token stops
+/// working at once.
+pub async fn new_monitor_ping_token(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: MonitorId,
+) -> Result<PingSecret, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let record = state.storage().monitor(account, MonitorId(id)).await?;
+    let record = state.storage().monitor(account, id).await?;
     if !is_heartbeat(&record.monitor.check) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -315,10 +388,10 @@ pub(super) async fn regenerate_ping_token(
             "only heartbeat monitors have a ping token",
         ));
     }
-    let (hash, secret) = new_ping_token(&state)?;
+    let (hash, secret) = new_ping_token(state)?;
     state
         .storage()
         .set_ping_token(account, record.monitor.id, Some(&hash), state.now())
         .await?;
-    Ok(axum::Json(secret).into_response())
+    Ok(secret)
 }

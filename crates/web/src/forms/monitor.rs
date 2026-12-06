@@ -1,0 +1,791 @@
+//! The monitor form, for every check type.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+use uptimeworker_core::{
+    Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, Interval, JsonExpect,
+    JsonMatch, KeywordMatch, Monitor, MonitorId, StatusRange, TcpCheck, TlsCheck, ValidationError,
+};
+use url::Url;
+
+use super::{
+    FieldErrors, SelectOption, checked, exact_lines, header_lines, header_text, lines, options,
+};
+
+/// Check types, as the form's `type` values.
+pub(crate) const CHECK_TYPES: &[(&str, &str)] = &[
+    ("http", "HTTP(S)"),
+    ("keyword", "Keyword on a page"),
+    ("json", "JSON value"),
+    ("tcp", "TCP port"),
+    ("dns", "DNS record"),
+    ("tls", "TLS certificate"),
+    ("heartbeat", "Heartbeat (cron job pings us)"),
+];
+
+const METHODS: &[(&str, &str)] = &[("GET", "GET"), ("HEAD", "HEAD")];
+
+const RECORD_TYPES: &[(&str, &str)] = &[
+    ("A", "A"),
+    ("AAAA", "AAAA"),
+    ("CNAME", "CNAME"),
+    ("MX", "MX"),
+    ("TXT", "TXT"),
+    ("NS", "NS"),
+];
+
+const JSON_EXPECTS: &[(&str, &str)] = &[
+    ("exists", "has any value"),
+    ("equals", "equals the value below"),
+];
+
+/// A monitor as the form's fields. Durations are in whole seconds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct MonitorForm {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub interval: String,
+    pub timeout: String,
+    pub failure_threshold: String,
+    pub url: String,
+    pub method: String,
+    pub headers: String,
+    pub accepted_status: String,
+    pub follow_redirects: Option<String>,
+    pub keyword: String,
+    pub keyword_case_sensitive: Option<String>,
+    pub keyword_absent: Option<String>,
+    pub json_pointer: String,
+    pub json_expect: String,
+    pub json_value: String,
+    pub host: String,
+    pub port: String,
+    pub dns_name: String,
+    pub record_type: String,
+    pub expected_values: String,
+    pub sni: String,
+    pub min_days: String,
+    pub grace: String,
+}
+
+impl MonitorForm {
+    /// A blank form for a new monitor of `kind`, with sensible defaults.
+    pub(crate) fn new(kind: &str) -> Self {
+        let kind = if CHECK_TYPES.iter().any(|(value, _)| *value == kind) {
+            kind
+        } else {
+            "http"
+        };
+        Self {
+            kind: kind.to_owned(),
+            interval: "60".into(),
+            timeout: "10".into(),
+            failure_threshold: "1".into(),
+            method: "GET".into(),
+            accepted_status: "200-299".into(),
+            follow_redirects: Some("on".into()),
+            json_expect: "exists".into(),
+            port: if kind == "tls" {
+                "443".into()
+            } else {
+                String::new()
+            },
+            record_type: "A".into(),
+            min_days: "14".into(),
+            grace: "300".into(),
+            ..Self::default()
+        }
+    }
+
+    /// The form for an existing monitor.
+    pub(crate) fn from_monitor(monitor: &Monitor) -> Self {
+        let mut form = Self::new(kind_of(&monitor.check));
+        form.name.clone_from(&monitor.name);
+        form.interval = monitor.interval.as_secs().to_string();
+        form.timeout = monitor.timeout.as_secs().to_string();
+        form.failure_threshold = monitor.failure_threshold.to_string();
+        if let Some(http) = monitor.check.http() {
+            form.url = http.url.to_string();
+            form.method = method_name(http.method).to_owned();
+            form.headers = header_text(&http.headers);
+            form.accepted_status = http
+                .accepted_status
+                .iter()
+                .map(|range| {
+                    if range.min == range.max {
+                        range.min.to_string()
+                    } else {
+                        format!("{}-{}", range.min, range.max)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            form.follow_redirects = http.follow_redirects.then(|| "on".to_owned());
+        }
+        match &monitor.check {
+            Check::Http(_) => {}
+            Check::Keyword { keyword, .. } => {
+                form.keyword.clone_from(&keyword.text);
+                form.keyword_case_sensitive = keyword.case_sensitive.then(|| "on".to_owned());
+                form.keyword_absent = (!keyword.present).then(|| "on".to_owned());
+            }
+            Check::Json { json, .. } => {
+                form.json_pointer.clone_from(&json.pointer);
+                match &json.expect {
+                    JsonExpect::Exists => form.json_expect = "exists".into(),
+                    JsonExpect::Equals(value) => {
+                        form.json_expect = "equals".into();
+                        form.json_value = value.to_string();
+                    }
+                }
+            }
+            Check::Tcp(tcp) => {
+                form.host.clone_from(&tcp.host);
+                form.port = tcp.port.to_string();
+            }
+            Check::Dns(dns) => {
+                form.dns_name.clone_from(&dns.name);
+                form.record_type = record_name(dns.record_type).to_owned();
+                form.expected_values = dns.expected_values.join("\n");
+            }
+            Check::Tls(tls) => {
+                form.host.clone_from(&tls.host);
+                form.port = tls.port.to_string();
+                form.sni = tls.sni.clone().unwrap_or_default();
+                form.min_days = tls.min_days_remaining.to_string();
+            }
+            Check::Heartbeat(heartbeat) => {
+                form.grace = heartbeat.grace.as_secs().to_string();
+            }
+        }
+        form
+    }
+
+    /// Whether this form's check fields equal `shown`'s, as a browser posts
+    /// them back (CRLF line breaks, outer spaces on single-line fields).
+    fn same_check_as(&self, shown: &Self) -> bool {
+        let text = |value: &str| value.replace("\r\n", "\n").replace('\r', "\n");
+        let http = || {
+            self.url.trim() == shown.url
+                && self.method == shown.method
+                && text(&self.headers).trim() == text(&shown.headers)
+                && self.accepted_status.trim() == shown.accepted_status
+                && self.follows_redirects() == shown.follows_redirects()
+        };
+        self.kind == shown.kind
+            && match self.kind.as_str() {
+                "http" => http(),
+                "keyword" => {
+                    http()
+                        && self.keyword == shown.keyword
+                        && self.keyword_case_sensitive() == shown.keyword_case_sensitive()
+                        && self.keyword_absent() == shown.keyword_absent()
+                }
+                "json" => {
+                    http()
+                        && self.json_pointer == shown.json_pointer
+                        && self.json_expect == shown.json_expect
+                        && (self.json_expect != "equals"
+                            || self.json_value.trim() == shown.json_value)
+                }
+                "tcp" => self.host.trim() == shown.host && self.port.trim() == shown.port,
+                "dns" => {
+                    self.dns_name.trim() == shown.dns_name
+                        && self.record_type == shown.record_type
+                        && text(&self.expected_values) == text(&shown.expected_values)
+                }
+                "tls" => {
+                    self.host.trim() == shown.host
+                        && self.port.trim() == shown.port
+                        && self.sni.trim() == shown.sni
+                        && self.min_days.trim() == shown.min_days
+                }
+                "heartbeat" => self.grace.trim() == shown.grace,
+                _ => false,
+            }
+    }
+
+    /// The type choices, with this form's selected.
+    pub(crate) fn type_options(&self) -> Vec<SelectOption> {
+        options(CHECK_TYPES, &self.kind)
+    }
+
+    pub(crate) fn method_options(&self) -> Vec<SelectOption> {
+        options(METHODS, &self.method)
+    }
+
+    pub(crate) fn record_options(&self) -> Vec<SelectOption> {
+        options(RECORD_TYPES, &self.record_type)
+    }
+
+    pub(crate) fn json_expect_options(&self) -> Vec<SelectOption> {
+        options(JSON_EXPECTS, &self.json_expect)
+    }
+
+    pub(crate) fn is_http(&self) -> bool {
+        matches!(self.kind.as_str(), "http" | "keyword" | "json")
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.kind != "heartbeat"
+    }
+
+    pub(crate) fn follows_redirects(&self) -> bool {
+        checked(self.follow_redirects.as_ref())
+    }
+
+    pub(crate) fn keyword_case_sensitive(&self) -> bool {
+        checked(self.keyword_case_sensitive.as_ref())
+    }
+
+    pub(crate) fn keyword_absent(&self) -> bool {
+        checked(self.keyword_absent.as_ref())
+    }
+
+    /// The monitor the form describes, or every field's problem. Runs
+    /// [`Monitor::validate`] too, so its errors show on their fields.
+    ///
+    /// When editing `existing`, fields posted back as the edit form showed
+    /// them keep their stored values, so saving an unchanged form changes
+    /// nothing. The form cannot show every value exactly: timeouts and grace
+    /// periods are whole seconds there, a JSON value is re-spelled, and a
+    /// TXT value containing a line break spans two lines.
+    pub(crate) fn to_monitor(
+        &self,
+        id: MonitorId,
+        paused: bool,
+        existing: Option<&Monitor>,
+    ) -> Result<Monitor, FieldErrors> {
+        let shown = existing.map(|monitor| (monitor, Self::from_monitor(monitor)));
+        let mut errors = FieldErrors::default();
+        let interval = number::<u32>(&self.interval, "interval", &mut errors).and_then(|secs| {
+            match Interval::from_secs(secs) {
+                Ok(interval) => Some(interval),
+                Err(error) => {
+                    errors.add("interval", sentence(&error.to_string()));
+                    None
+                }
+            }
+        });
+        let timeout = match &shown {
+            Some((existing, shown))
+                if !self.is_active() || self.timeout.trim() == shown.timeout =>
+            {
+                Some(existing.timeout)
+            }
+            _ if self.is_active() => {
+                number::<u64>(&self.timeout, "timeout", &mut errors).map(Duration::from_secs)
+            }
+            _ => Some(Duration::from_secs(10)),
+        };
+        let threshold = number::<u32>(&self.failure_threshold, "failure_threshold", &mut errors)
+            .and_then(|n| {
+                let threshold = NonZeroU32::new(n);
+                if threshold.is_none() {
+                    errors.add("failure_threshold", "Use 1 or more.");
+                }
+                threshold
+            });
+        let check = match &shown {
+            Some((existing, shown)) if self.same_check_as(shown) => Some(existing.check.clone()),
+            _ => self.check(&mut errors),
+        };
+        let (Some(interval), Some(timeout), Some(failure_threshold), Some(check)) =
+            (interval, timeout, threshold, check)
+        else {
+            return Err(errors);
+        };
+        let monitor = Monitor {
+            id,
+            name: self.name.trim().to_owned(),
+            check,
+            interval,
+            timeout,
+            failure_threshold,
+            paused,
+        };
+        if let Err(error) = monitor.validate() {
+            errors.add(field_of(&error), sentence(&error.to_string()));
+        }
+        if errors.is_empty() {
+            Ok(monitor)
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn check(&self, errors: &mut FieldErrors) -> Option<Check> {
+        match self.kind.as_str() {
+            "http" => self.http(errors).map(Check::Http),
+            "keyword" => {
+                let http = self.http(errors)?;
+                Some(Check::Keyword {
+                    http,
+                    keyword: KeywordMatch {
+                        text: self.keyword.clone(),
+                        case_sensitive: self.keyword_case_sensitive(),
+                        present: !self.keyword_absent(),
+                    },
+                })
+            }
+            "json" => {
+                let http = self.http(errors);
+                let expect = match self.json_expect.as_str() {
+                    "equals" => match serde_json::from_str::<Value>(self.json_value.trim()) {
+                        Ok(value) => Some(JsonExpect::Equals(value)),
+                        Err(_) => {
+                            errors.add(
+                                "json_value",
+                                "Enter a JSON value, such as true, 200 or \"ok\" with quotes.",
+                            );
+                            None
+                        }
+                    },
+                    _ => Some(JsonExpect::Exists),
+                };
+                Some(Check::Json {
+                    http: http?,
+                    json: JsonMatch {
+                        pointer: self.json_pointer.trim().to_owned(),
+                        expect: expect?,
+                    },
+                })
+            }
+            "tcp" => {
+                let port = self.port(errors)?;
+                Some(Check::Tcp(TcpCheck {
+                    host: self.host.trim().to_owned(),
+                    port,
+                }))
+            }
+            "dns" => {
+                let record_type = match self.record_type.as_str() {
+                    "AAAA" => DnsRecordType::Aaaa,
+                    "CNAME" => DnsRecordType::Cname,
+                    "MX" => DnsRecordType::Mx,
+                    "TXT" => DnsRecordType::Txt,
+                    "NS" => DnsRecordType::Ns,
+                    _ => DnsRecordType::A,
+                };
+                Some(Check::Dns(DnsCheck {
+                    name: self.dns_name.trim().to_owned(),
+                    record_type,
+                    // TXT values match byte for byte, outer spaces included.
+                    expected_values: if record_type == DnsRecordType::Txt {
+                        exact_lines(&self.expected_values)
+                    } else {
+                        lines(&self.expected_values)
+                    },
+                }))
+            }
+            "tls" => {
+                let port = self.port(errors);
+                let min_days = number::<u32>(&self.min_days, "min_days", errors);
+                let sni = self.sni.trim();
+                Some(Check::Tls(TlsCheck {
+                    host: self.host.trim().to_owned(),
+                    port: port?,
+                    sni: (!sni.is_empty()).then(|| sni.to_owned()),
+                    min_days_remaining: min_days?,
+                }))
+            }
+            "heartbeat" => {
+                let grace = number::<u64>(&self.grace, "grace", errors)?;
+                Some(Check::Heartbeat(HeartbeatCheck {
+                    grace: Duration::from_secs(grace),
+                }))
+            }
+            _ => {
+                errors.add("type", "Choose a check type.");
+                None
+            }
+        }
+    }
+
+    fn port(&self, errors: &mut FieldErrors) -> Option<u16> {
+        number::<u16>(&self.port, "port", errors)
+    }
+
+    fn http(&self, errors: &mut FieldErrors) -> Option<HttpCheck> {
+        let url = match Url::parse(self.url.trim()) {
+            Ok(url) => Some(url),
+            Err(_) => {
+                errors.add(
+                    "url",
+                    "Enter a full URL, such as https://example.com/health.",
+                );
+                None
+            }
+        };
+        let method = match self.method.as_str() {
+            "HEAD" => HttpMethod::Head,
+            _ => HttpMethod::Get,
+        };
+        let headers = match header_lines(&self.headers) {
+            Ok(headers) => Some(headers),
+            Err(message) => {
+                errors.add("headers", sentence(message));
+                None
+            }
+        };
+        let accepted_status = match status_ranges(&self.accepted_status) {
+            Some(ranges) => Some(ranges),
+            None => {
+                errors.add(
+                    "accepted_status",
+                    "Use status codes and ranges separated by commas, such as 200-299, 301.",
+                );
+                None
+            }
+        };
+        Some(HttpCheck {
+            url: url?,
+            method,
+            headers: headers?,
+            accepted_status: accepted_status?,
+            follow_redirects: self.follows_redirects(),
+        })
+    }
+}
+
+/// The form's `type` for a check.
+pub(crate) fn kind_of(check: &Check) -> &'static str {
+    match check {
+        Check::Http(_) => "http",
+        Check::Keyword { .. } => "keyword",
+        Check::Json { .. } => "json",
+        Check::Tcp(_) => "tcp",
+        Check::Dns(_) => "dns",
+        Check::Tls(_) => "tls",
+        Check::Heartbeat(_) => "heartbeat",
+    }
+}
+
+/// A short name for a check's type, for lists.
+pub(crate) fn kind_label(check: &Check) -> &'static str {
+    match check {
+        Check::Http(_) => "HTTP",
+        Check::Keyword { .. } => "Keyword",
+        Check::Json { .. } => "JSON",
+        Check::Tcp(_) => "TCP",
+        Check::Dns(_) => "DNS",
+        Check::Tls(_) => "TLS",
+        Check::Heartbeat(_) => "Heartbeat",
+    }
+}
+
+/// What a check looks at, for signed-in pages only: never on status pages.
+pub(crate) fn target(check: &Check) -> String {
+    match check {
+        Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => {
+            http.url.to_string()
+        }
+        Check::Tcp(tcp) => endpoint(&tcp.host, tcp.port),
+        Check::Dns(dns) => format!("{} {}", record_name(dns.record_type), dns.name),
+        Check::Tls(tls) => endpoint(tls.sni.as_deref().unwrap_or(&tls.host), tls.port),
+        Check::Heartbeat(_) => "Pinged by your job".to_owned(),
+    }
+}
+
+fn endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn method_name(method: HttpMethod) -> &'static str {
+    match method {
+        HttpMethod::Get => "GET",
+        HttpMethod::Head => "HEAD",
+    }
+}
+
+fn record_name(record: DnsRecordType) -> &'static str {
+    match record {
+        DnsRecordType::A => "A",
+        DnsRecordType::Aaaa => "AAAA",
+        DnsRecordType::Cname => "CNAME",
+        DnsRecordType::Mx => "MX",
+        DnsRecordType::Txt => "TXT",
+        DnsRecordType::Ns => "NS",
+    }
+}
+
+/// The form field a validation error belongs to.
+fn field_of(error: &ValidationError) -> &'static str {
+    match error {
+        ValidationError::EmptyName => "name",
+        ValidationError::UnsupportedScheme
+        | ValidationError::MissingHost
+        | ValidationError::UrlCredentials => "url",
+        ValidationError::TimeoutOutOfRange | ValidationError::TimeoutNotBelowInterval => "timeout",
+        ValidationError::NoAcceptedStatus | ValidationError::InvalidStatusRange => {
+            "accepted_status"
+        }
+        ValidationError::TooManyHeaders | ValidationError::InvalidHeader => "headers",
+        ValidationError::BodyNeedsGet => "method",
+        ValidationError::InvalidKeyword => "keyword",
+        ValidationError::InvalidJsonPointer => "json_pointer",
+        ValidationError::InvalidHost => "host",
+        ValidationError::InvalidPort => "port",
+        ValidationError::InvalidDnsName => "dns_name",
+        ValidationError::TooManyDnsExpectedValues | ValidationError::DnsExpectedValueTooLong => {
+            "expected_values"
+        }
+        ValidationError::InvalidSni => "sni",
+        ValidationError::TlsMinDaysOutOfRange => "min_days",
+        ValidationError::HeartbeatGraceOutOfRange => "grace",
+        _ => "",
+    }
+}
+
+/// `200-299, 301` as ranges; `None` if any part does not parse.
+fn status_ranges(text: &str) -> Option<Vec<StatusRange>> {
+    text.split([',', ' ', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('-') {
+            Some((min, max)) => Some(StatusRange {
+                min: min.trim().parse().ok()?,
+                max: max.trim().parse().ok()?,
+            }),
+            None => part.parse().ok().map(StatusRange::single),
+        })
+        .collect()
+}
+
+/// A whole number from a field, or a message on it.
+fn number<T: std::str::FromStr>(
+    text: &str,
+    field: &'static str,
+    errors: &mut FieldErrors,
+) -> Option<T> {
+    let parsed = text.trim().parse().ok();
+    if parsed.is_none() {
+        errors.add(field, "Enter a whole number.");
+    }
+    parsed
+}
+
+fn sentence(message: &str) -> String {
+    crate::error::sentence(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use uptimeworker_core::MonitorId;
+
+    use super::*;
+
+    fn monitor(check: Check) -> Monitor {
+        Monitor {
+            id: MonitorId(1),
+            name: "Example".into(),
+            check,
+            interval: Interval::from_secs(60).unwrap(),
+            timeout: Duration::from_secs(10),
+            failure_threshold: NonZeroU32::new(2).unwrap(),
+            paused: false,
+        }
+    }
+
+    fn http() -> HttpCheck {
+        HttpCheck {
+            url: Url::parse("https://example.com/health").unwrap(),
+            method: HttpMethod::Get,
+            headers: vec![("Accept".into(), "application/json".into())],
+            accepted_status: vec![StatusRange::SUCCESS, StatusRange::single(301)],
+            follow_redirects: false,
+        }
+    }
+
+    /// Every check type survives a trip through the form.
+    #[test]
+    fn every_type_round_trips() {
+        let checks = [
+            Check::Http(http()),
+            Check::Keyword {
+                http: http(),
+                keyword: KeywordMatch {
+                    text: "ok".into(),
+                    case_sensitive: true,
+                    present: false,
+                },
+            },
+            Check::Json {
+                http: http(),
+                json: JsonMatch {
+                    pointer: "/status".into(),
+                    expect: JsonExpect::Equals(serde_json::json!("ok")),
+                },
+            },
+            Check::Tcp(TcpCheck {
+                host: "db.example.com".into(),
+                port: 5432,
+            }),
+            Check::Dns(DnsCheck {
+                name: "example.com".into(),
+                record_type: DnsRecordType::Mx,
+                expected_values: vec!["mail.example.com.".into()],
+            }),
+            Check::Tls(TlsCheck {
+                host: "example.com".into(),
+                port: 443,
+                sni: Some("www.example.com".into()),
+                min_days_remaining: 21,
+            }),
+            Check::Heartbeat(HeartbeatCheck {
+                grace: Duration::from_secs(120),
+            }),
+        ];
+        assert_eq!(checks.len(), CHECK_TYPES.len());
+        for check in checks {
+            let original = monitor(check);
+            let form = MonitorForm::from_monitor(&original);
+            let parsed = form.to_monitor(MonitorId(1), false, None).unwrap();
+            assert_eq!(parsed, original, "{}", form.kind);
+        }
+    }
+
+    /// Values the form cannot show exactly survive saving an unchanged form.
+    #[test]
+    fn saving_unchanged_keeps_stored_values() {
+        let mut original = monitor(Check::Dns(DnsCheck {
+            name: "example.com".into(),
+            record_type: DnsRecordType::Txt,
+            expected_values: vec![" ready ".into(), "v=spf1 -all".into()],
+        }));
+        original.timeout = Duration::from_millis(2_500);
+        let mut form = MonitorForm::from_monitor(&original);
+        // As a browser posts a textarea back.
+        form.expected_values = form.expected_values.replace('\n', "\r\n");
+        form.name = "Renamed".into();
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
+        assert_eq!(parsed.check, original.check);
+        assert_eq!(parsed.timeout, original.timeout);
+        assert_eq!(parsed.name, "Renamed");
+
+        // An edited TXT value keeps its outer spaces.
+        form.expected_values = " ready \r\n  set ".into();
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
+        let Check::Dns(dns) = &parsed.check else {
+            panic!("not DNS");
+        };
+        assert_eq!(dns.expected_values, [" ready ", "  set "]);
+        assert_eq!(parsed.timeout, original.timeout);
+
+        // A changed timeout or JSON spelling still applies.
+        let mut json = monitor(Check::Json {
+            http: http(),
+            json: JsonMatch {
+                pointer: "/n".into(),
+                expect: JsonExpect::Equals(serde_json::json!(1.5)),
+            },
+        });
+        json.timeout = Duration::from_millis(2_500);
+        let mut form = MonitorForm::from_monitor(&json);
+        form.timeout = "3".into();
+        form.json_value = "2".into();
+        let parsed = form.to_monitor(json.id, false, Some(&json)).unwrap();
+        assert_eq!(parsed.timeout, Duration::from_secs(3));
+        assert_ne!(parsed.check, json.check);
+    }
+
+    /// TXT values with line breaks can't be shown one per line; an unchanged
+    /// save keeps them whole, even when splitting them would be invalid.
+    #[test]
+    fn saving_unchanged_keeps_multiline_txt_values() {
+        let mut values: Vec<String> = (1..32).map(|i| format!("v{i}")).collect();
+        values.push("line1\r\nline2\rline3\nline4".into());
+        let original = monitor(Check::Dns(DnsCheck {
+            name: "example.com".into(),
+            record_type: DnsRecordType::Txt,
+            expected_values: values,
+        }));
+        original.validate().unwrap();
+        let mut form = MonitorForm::from_monitor(&original);
+        // A textarea shows any line break as LF and posts each back as CRLF.
+        form.expected_values = form
+            .expected_values
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        form.name = "Renamed".into();
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
+        assert_eq!(parsed.check, original.check);
+        assert_eq!(parsed.name, "Renamed");
+    }
+
+    #[test]
+    fn errors_land_on_their_fields() {
+        let mut form = MonitorForm::new("http");
+        form.name = " ".into();
+        form.url = "not a url".into();
+        form.interval = "5".into();
+        form.accepted_status = "abc".into();
+        let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
+        assert!(errors.has("url"));
+        assert!(errors.has("interval"));
+        assert!(errors.has("accepted_status"));
+
+        let mut form = MonitorForm::new("http");
+        form.name = " ".into();
+        form.url = "ftp://example.com".into();
+        let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
+        assert!(errors.has("name"), "{errors:?}");
+
+        let mut form = MonitorForm::new("json");
+        form.name = "API".into();
+        form.url = "https://example.com".into();
+        form.json_expect = "equals".into();
+        form.json_value = "unquoted".into();
+        assert!(
+            form.to_monitor(MonitorId(0), false, None)
+                .unwrap_err()
+                .has("json_value")
+        );
+
+        let mut form = MonitorForm::new("tcp");
+        form.name = "DB".into();
+        form.host = "db.example.com".into();
+        form.port = "70000".into();
+        assert!(
+            form.to_monitor(MonitorId(0), false, None)
+                .unwrap_err()
+                .has("port")
+        );
+    }
+
+    #[test]
+    fn unknown_types_fall_back_to_http() {
+        assert_eq!(MonitorForm::new("gopher").kind, "http");
+        assert_eq!(MonitorForm::new("tls").port, "443");
+    }
+
+    #[test]
+    fn status_range_parsing() {
+        assert_eq!(
+            status_ranges("200-299, 301 418").unwrap(),
+            vec![
+                StatusRange::SUCCESS,
+                StatusRange::single(301),
+                StatusRange::single(418)
+            ]
+        );
+        assert!(status_ranges("2xx").is_none());
+        assert_eq!(status_ranges("").unwrap(), vec![]);
+    }
+}

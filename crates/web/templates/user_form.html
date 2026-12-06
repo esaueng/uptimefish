@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/users">Users</a></nav>
+<h1>{{ layout.title }}</h1>
+{% call m::form_error(errors) %}{% endcall %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form narrow" novalidate>
+  {% call m::input("email", "Email", email, "email", "", errors) %}{% endcall %}
+  <div class="field">
+    <label for="f-role">Role</label>
+    <select id="f-role" name="role">
+      {% for option in roles %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+    </select>
+  </div>
+  {% if password %}
+  {% if editing %}
+  {% call m::input("password", "New password", "", "password", "Optional. Setting one logs the user out everywhere.", errors) %}{% endcall %}
+  {% else %}
+  {% call m::input("password", "Password", "", "password", "At least 8 characters. Share it with them securely.", errors) %}{% endcall %}
+  {% endif %}
+  {% else %}
+  <p class="hint">Change your own password on <a href="/account">your account page</a>.</p>
+  {% endif %}
+  <div class="actions">
+    <button type="submit" class="button primary">{% if editing %}Save changes{% else %}Add user{% endif %}</button>
+    <a class="button subtle" href="/users">Cancel</a>
+  </div>
+</form>
+{% endblock %}

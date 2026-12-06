@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card narrow">
+  <h1>{{ layout.title }}</h1>
+  <p>{{ message }}</p>
+  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="actions">
+    <button type="submit" class="button danger">{{ button }}</button>
+    <a class="button subtle" href="{{ cancel }}">Cancel</a>
+  </form>
+</section>
+{% endblock %}

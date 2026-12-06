@@ -1,0 +1,19 @@
+{% import "macros.html" as m %}
+<tbody id="monitor-rows" hx-get="/fragments/monitors" hx-trigger="every 30s" hx-swap="outerHTML">
+{% for row in rows %}
+  <tr>
+    <td data-label="Status">{% call m::status(row.status) %}{% endcall %}</td>
+    <td data-label="Monitor" class="monitor-cell">
+      <a class="monitor-name" href="/monitors/{{ row.id }}">{{ row.name }}</a>
+      <span class="meta"><span class="kind">{{ row.kind }}</span> <span class="target">{{ row.target }}</span></span>
+    </td>
+    <td data-label="Uptime (24h)" class="num">{{ row.uptime }}</td>
+    <td data-label="Response" class="num">{{ row.last_response }}<span class="meta">{{ row.last_checked }}</span></td>
+    <td data-label="Last 24h" class="spark-col">
+      {% if let Some(points) = row.sparkline %}
+      <svg class="sparkline spark-{{ row.status.class }}" viewBox="0 0 100 24" preserveAspectRatio="none" role="img" aria-label="Response time over the last 24 hours"><polyline points="{{ points }}" /></svg>
+      {% else %}<span class="meta">No data</span>{% endif %}
+    </td>
+  </tr>
+{% endfor %}
+</tbody>

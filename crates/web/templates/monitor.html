@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a></nav>
+<div class="page-head">
+  <div>
+    <h1>{{ name }}</h1>
+    <p class="subtitle">{% call m::status(status) %}{% endcall %} <span class="kind">{{ kind }}</span> <span class="target">{{ target }}</span>{% if let Some(since) = since %} <span class="meta">since {{ since }}</span>{% endif %}</p>
+  </div>
+  {% if layout.can_edit() %}
+  <div class="actions">
+    <a class="button" href="/monitors/{{ id }}/edit">Edit</a>
+    {% if paused %}
+    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button">Resume</button></form>
+    {% else %}
+    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button">Pause</button></form>
+    {% endif %}
+    <a class="button danger-outline" href="/monitors/{{ id }}/delete">Delete</a>
+  </div>
+  {% endif %}
+</div>
+
+{% if let Some(ping) = ping %}
+<section class="card" aria-labelledby="ping-heading">
+  <h2 id="ping-heading">Ping URL</h2>
+  {% if ping.fresh %}
+  <div class="notice success" role="status"><strong>Copy this URL now.</strong> It is shown only once; only a hash of it is stored.</div>
+  <p><code class="secret" tabindex="0">{{ ping.url }}</code></p>
+  {% else %}
+  <p><code>{{ ping.url }}</code></p>
+  <p class="hint">{% if ping.has_token %}The full URL was shown when it was issued. Issue a new one if it was lost; the old one then stops working.{% else %}No ping URL is set.{% endif %}</p>
+  {% endif %}
+  <p>Your job calls it with GET, HEAD or POST each time it runs. Last ping: {{ ping.last_ping }}.</p>
+  {% if layout.can_edit() %}
+  <form method="post" action="/monitors/{{ id }}/ping-token" hx-boost="true" hx-push-url="false">
+    <button type="submit" class="button small">Issue a new ping URL</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="grid-figures" aria-label="Uptime">
+  {% for figure in uptimes %}
+  <div class="figure card"><span class="figure-label">Uptime, {{ figure.label }}</span><span class="figure-value">{{ figure.value }}</span></div>
+  {% endfor %}
+  {% if let Some(days) = tls_days %}
+  <div class="figure card"><span class="figure-label">Certificate expires in</span><span class="figure-value">{{ days }} days</span></div>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="chart-heading">
+  <div class="section-head">
+    <h2 id="chart-heading">Response time, last {{ range_label }}</h2>
+    <nav class="segmented" aria-label="Chart range">
+      {% for link in ranges %}<a href="{{ link.href }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>{% endfor %}
+    </nav>
+  </div>
+  <div class="chart" data-series="{{ series_url }}" role="img" aria-label="Average and slowest response time per interval over the last {{ range_label }}">
+    <p class="chart-fallback meta">Loading chart…</p>
+  </div>
+</section>
+
+<div class="columns">
+<section class="card" aria-labelledby="checks-heading">
+  <h2 id="checks-heading">Recent checks</h2>
+  {% if checks.is_empty() %}
+  <p class="meta">No checks yet.</p>
+  {% else %}
+  <div class="table-wrap">
+  <table class="compact">
+    <thead><tr><th scope="col">Time</th><th scope="col">Result</th><th scope="col" class="num">Took</th>{% if tls_days.is_some() %}<th scope="col" class="num">Cert days</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for check in checks %}
+    <tr>
+      <td>{{ check.at }}</td>
+      <td><span class="result {% if check.up %}result-up{% else %}result-down{% endif %}"><span aria-hidden="true">{% if check.up %}▲{% else %}▼{% endif %}</span> {{ check.outcome }}</span></td>
+      <td class="num">{{ check.elapsed }}</td>
+      {% if tls_days.is_some() %}<td class="num">{% if let Some(days) = check.tls_days %}{{ days }}{% else %}–{% endif %}</td>{% endif %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="incidents-heading">
+  <h2 id="incidents-heading">Incidents</h2>
+  {% if incidents.is_empty() %}
+  <p class="meta">No incidents. </p>
+  {% else %}
+  <ul class="incident-list">
+    {% for incident in incidents %}
+    <li>
+      <a href="/incidents/{{ incident.id }}">{{ incident.cause }}</a>
+      {% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge">Resolved</span>{% endif %}
+      <span class="meta">{{ incident.started }} · {{ incident.duration }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+</div>
+
+<div class="columns">
+<section class="card" aria-labelledby="settings-heading">
+  <h2 id="settings-heading">Settings</h2>
+  <dl class="pairs">
+    {% for figure in settings %}<dt>{{ figure.label }}</dt><dd>{{ figure.value }}</dd>{% endfor %}
+  </dl>
+</section>
+
+<section class="card" id="alerts" aria-labelledby="alerts-heading">
+  <h2 id="alerts-heading">Alerts</h2>
+  {% if channels.is_empty() %}
+  <p class="meta">No notification channels yet.{% if layout.can_edit() %} <a href="/channels/new">Add one</a>.{% endif %}</p>
+  {% else %}
+  {% if layout.can_edit() %}
+  <form method="post" action="/monitors/{{ id }}/channels" hx-boost="true" hx-push-url="false">
+    <fieldset class="plain">
+      <legend class="visually-hidden">Channels that alert for this monitor</legend>
+      {% for channel in channels %}
+      <div class="field check">
+        <input type="checkbox" id="channel-{{ channel.id }}" name="channel" value="{{ channel.id }}"{% if channel.linked %} checked{% endif %}>
+        <label for="channel-{{ channel.id }}">{{ channel.name }} <span class="meta">{{ channel.kind }}{% if !channel.enabled %}, disabled{% endif %}</span></label>
+      </div>
+      {% endfor %}
+    </fieldset>
+    <button type="submit" class="button small">Save alerts</button>
+  </form>
+  {% else %}
+  <ul class="plain-list">
+    {% for channel in channels %}{% if channel.linked %}<li>{{ channel.name }} <span class="meta">{{ channel.kind }}</span></li>{% endif %}{% endfor %}
+  </ul>
+  {% endif %}
+  {% endif %}
+</section>
+</div>
+{% endblock %}

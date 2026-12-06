@@ -1,0 +1,72 @@
+//! Embedded assets: types, caching and versioned URLs.
+
+use axum::http::StatusCode;
+use uptimeworker_web::assets::{self, ASSETS, CACHE_CONTROL};
+
+use crate::harness::app;
+
+#[tokio::test]
+async fn served_with_types_and_long_caching() {
+    let app = app().await;
+    let expected = [
+        ("app.css", "text/css; charset=utf-8"),
+        ("uplot.min.css", "text/css; charset=utf-8"),
+        ("app.js", "text/javascript; charset=utf-8"),
+        ("htmx.min.js", "text/javascript; charset=utf-8"),
+        ("uplot.min.js", "text/javascript; charset=utf-8"),
+    ];
+    assert_eq!(expected.len(), ASSETS.len());
+    for (name, content_type) in expected {
+        let response = app.get(&assets::url(name)).send().await;
+        response.ok();
+        assert_eq!(
+            response.header("content-type"),
+            Some(content_type),
+            "{name}"
+        );
+        assert_eq!(response.header("cache-control"), Some(CACHE_CONTROL));
+        assert_eq!(
+            CACHE_CONTROL, "public, max-age=31536000, immutable",
+            "the contract"
+        );
+        assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+        let etag = response.header("etag").unwrap().to_owned();
+        assert!(etag.starts_with('"') && etag.len() == 34, "{etag}");
+        let asset = ASSETS.iter().find(|a| a.name == name).unwrap();
+        assert_eq!(response.text.len(), asset.bytes.len());
+
+        let cached = app
+            .get(&assets::url(name))
+            .header("if-none-match", &etag)
+            .send()
+            .await;
+        assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+        assert!(cached.text.is_empty());
+        assert_eq!(cached.header("etag"), Some(etag.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn other_versions_and_names_are_not_found() {
+    let app = app().await;
+    let old = app.get("/assets/0000000000000000/app.css").send().await;
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+    let missing = app
+        .get(&format!("/assets/{}/secret.txt", assets::version()))
+        .send()
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let traversal = app
+        .get(&format!("/assets/{}/../Cargo.toml", assets::version()))
+        .send()
+        .await;
+    assert_eq!(traversal.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pages_link_the_current_version() {
+    let app = app().await;
+    let page = app.get("/setup").send().await;
+    assert!(page.text.contains(&assets::url("app.css")));
+    assert!(page.text.contains(&assets::url("htmx.min.js")));
+}

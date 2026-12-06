@@ -1,0 +1,647 @@
+//! A monitor's page, its create and edit forms, and pause, resume, delete,
+//! ping-token and channel actions.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use askama::Template;
+use axum::Form;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::json;
+use uptimeworker_api::actions::{self, PingSecret};
+use uptimeworker_core::{Check, MonitorId, Timestamp};
+use uptimeworker_storage::{ChannelId, MonitorRecord, Page, TimeRange};
+
+use super::incidents::{IncidentRow, incident_rows};
+use super::{Confirm, StatusView, html, html_with, states, status_of};
+use crate::auth::{SignedIn, see_other};
+use crate::error::{WebError, sentence};
+use crate::format;
+use crate::forms::FieldErrors;
+use crate::forms::channel::kind_label as channel_kind_label;
+use crate::forms::monitor::{MonitorForm, kind_label, target};
+use crate::layout::Layout;
+use crate::state::WebState;
+
+/// Recent checks shown on a monitor's page.
+const RECENT_CHECKS: u32 = 20;
+/// Incidents shown on a monitor's page.
+const RECENT_INCIDENTS: u32 = 10;
+
+/// A chart range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChartRange {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub span: Duration,
+    /// Bucket width; whole hours from 7 days up, so storage reads rollups.
+    pub width: Duration,
+}
+
+const HOUR: u64 = 3_600;
+const RANGES: [ChartRange; 4] = [
+    ChartRange {
+        key: "24h",
+        label: "24 hours",
+        span: Duration::from_secs(24 * HOUR),
+        width: Duration::from_secs(300),
+    },
+    ChartRange {
+        key: "7d",
+        label: "7 days",
+        span: Duration::from_secs(7 * 24 * HOUR),
+        width: Duration::from_secs(HOUR),
+    },
+    ChartRange {
+        key: "30d",
+        label: "30 days",
+        span: Duration::from_secs(30 * 24 * HOUR),
+        width: Duration::from_secs(4 * HOUR),
+    },
+    ChartRange {
+        key: "90d",
+        label: "90 days",
+        span: Duration::from_secs(90 * 24 * HOUR),
+        width: Duration::from_secs(12 * HOUR),
+    },
+];
+
+impl ChartRange {
+    fn find(key: Option<&str>) -> Self {
+        RANGES
+            .into_iter()
+            .find(|range| Some(range.key) == key)
+            .unwrap_or(RANGES[0])
+    }
+
+    /// The range ending now.
+    fn ending(self, now: Timestamp) -> TimeRange {
+        let to = now.saturating_add(Duration::from_millis(1));
+        let span = i64::try_from(self.span.as_millis()).unwrap_or(i64::MAX);
+        TimeRange::new(
+            Timestamp::from_unix_millis(to.as_unix_millis().saturating_sub(span)),
+            to,
+        )
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RangeQuery {
+    range: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TypeQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+/// A link to a chart range.
+pub(crate) struct RangeLink {
+    pub href: String,
+    pub label: &'static str,
+    pub current: bool,
+}
+
+/// A labelled figure.
+pub(crate) struct Figure {
+    pub label: &'static str,
+    pub value: String,
+}
+
+/// One check result.
+pub(crate) struct CheckRow {
+    pub at: String,
+    pub up: bool,
+    pub outcome: String,
+    pub elapsed: String,
+    pub tls_days: Option<u32>,
+}
+
+/// A heartbeat monitor's ping URL: the full URL right after it was issued,
+/// otherwise with the token hidden, since only its hash is stored.
+pub(crate) struct PingView {
+    pub url: String,
+    pub fresh: bool,
+    pub has_token: bool,
+    pub last_ping: String,
+}
+
+/// A channel that may alert for the monitor.
+pub(crate) struct ChannelLink {
+    pub id: u64,
+    pub name: String,
+    pub kind: &'static str,
+    pub linked: bool,
+    pub enabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "monitor.html")]
+struct MonitorPage {
+    layout: Layout,
+    id: u64,
+    name: String,
+    kind: &'static str,
+    target: String,
+    status: StatusView,
+    since: Option<String>,
+    paused: bool,
+    ranges: Vec<RangeLink>,
+    range_label: &'static str,
+    series_url: String,
+    uptimes: Vec<Figure>,
+    settings: Vec<Figure>,
+    checks: Vec<CheckRow>,
+    incidents: Vec<IncidentRow>,
+    tls_days: Option<u32>,
+    ping: Option<PingView>,
+    channels: Vec<ChannelLink>,
+}
+
+#[derive(Template)]
+#[template(path = "monitor_form.html")]
+struct FormPage {
+    layout: Layout,
+    form: MonitorForm,
+    errors: FieldErrors,
+    action: String,
+    cancel: String,
+    editing: bool,
+}
+
+/// The type-specific fields alone, swapped in when the type changes.
+#[derive(Template)]
+#[template(path = "monitor_fields.html")]
+struct CheckFields {
+    form: MonitorForm,
+    errors: FieldErrors,
+}
+
+/// A path id; anything else is 404, like a missing monitor.
+pub(crate) fn path_id(raw: &str) -> Result<u64, WebError> {
+    raw.parse().map_err(|_| WebError::not_found())
+}
+
+/// `GET /monitors/{id}`.
+pub(crate) async fn show(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+    Query(query): Query<RangeQuery>,
+) -> Result<Response, WebError> {
+    let id = MonitorId(path_id(&id)?);
+    let record = state.api().storage().monitor(user.account(), id).await?;
+    let page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
+    html(&page)
+}
+
+async fn monitor_page(
+    state: &WebState,
+    user: &SignedIn,
+    record: &MonitorRecord,
+    range: Option<&str>,
+    fresh_ping: Option<&PingSecret>,
+) -> Result<MonitorPage, WebError> {
+    let api = state.api();
+    let storage = api.storage();
+    let account = user.account();
+    let monitor = &record.monitor;
+    let id = monitor.id;
+    let now = api.now();
+    let range = ChartRange::find(range);
+    let states = states(storage.as_ref(), account).await?;
+    let monitor_state = states.get(&id);
+
+    let mut uptimes = Vec::with_capacity(RANGES.len());
+    for figure in RANGES {
+        let uptime = storage.uptime(account, id, figure.ending(now)).await?;
+        uptimes.push(Figure {
+            label: figure.label,
+            value: format::uptime(uptime),
+        });
+    }
+
+    let recent = storage
+        .results(
+            account,
+            id,
+            RANGES[3].ending(now),
+            Page::first(RECENT_CHECKS),
+        )
+        .await?;
+    let tls_days = match monitor.check {
+        Check::Tls(_) => recent.iter().find_map(|result| result.tls_days_remaining),
+        _ => None,
+    };
+    let checks = recent
+        .into_iter()
+        .map(|result| CheckRow {
+            at: format::time(result.started_at),
+            up: result.outcome.is_up(),
+            outcome: match (&result.outcome, result.outcome.failure()) {
+                (_, Some(failure)) => sentence(&failure.to_string()),
+                (uptimeworker_core::Outcome::Up { status: Some(code) }, None) => {
+                    format!("Up (HTTP {code})")
+                }
+                _ => "Up".to_owned(),
+            },
+            elapsed: format::millis(result.elapsed),
+            tls_days: result.tls_days_remaining,
+        })
+        .collect();
+
+    let incidents = storage
+        .monitor_incidents(account, id, Page::first(RECENT_INCIDENTS))
+        .await?;
+    let names = std::iter::once((id, monitor.name.clone())).collect();
+    let incidents = incident_rows(incidents, &names, now);
+
+    let ping = match monitor.check {
+        Check::Heartbeat(_) => Some(PingView {
+            url: match fresh_ping {
+                Some(secret) => secret.ping_url().to_owned(),
+                None => format!(
+                    "{}/ping/••••••••",
+                    api.config().base_url.as_str().trim_end_matches('/')
+                ),
+            },
+            fresh: fresh_ping.is_some(),
+            has_token: record.has_ping_token || fresh_ping.is_some(),
+            last_ping: record
+                .last_ping_at
+                .map_or_else(|| "never".to_owned(), format::time),
+        }),
+        _ => None,
+    };
+
+    let linked: BTreeSet<ChannelId> = storage
+        .monitor_channels(account, id)
+        .await?
+        .into_iter()
+        .map(|channel| channel.id)
+        .collect();
+    let channels = storage
+        .channels(account)
+        .await?
+        .into_iter()
+        .map(|channel| ChannelLink {
+            id: channel.id.get(),
+            linked: linked.contains(&channel.id),
+            kind: channel_kind_label(&channel.kind),
+            name: channel.name,
+            enabled: channel.enabled,
+        })
+        .collect();
+
+    let mut settings = vec![Figure {
+        label: if monitor.check.is_active() {
+            "Checked every"
+        } else {
+            "Expected every"
+        },
+        value: format::duration(monitor.interval.duration()),
+    }];
+    if monitor.check.is_active() {
+        settings.push(Figure {
+            label: "Timeout",
+            value: format::duration(monitor.timeout),
+        });
+    }
+    settings.push(Figure {
+        label: "Down after",
+        value: match monitor.failure_threshold.get() {
+            1 => "1 failed check".to_owned(),
+            n => format!("{n} failed checks in a row"),
+        },
+    });
+
+    Ok(MonitorPage {
+        layout: Layout::signed_in(monitor.name.clone(), "monitors", user),
+        id: id.get(),
+        name: monitor.name.clone(),
+        kind: kind_label(&monitor.check),
+        target: target(&monitor.check),
+        status: StatusView::of(status_of(record, monitor_state)),
+        since: monitor_state
+            .and_then(|state| state.since)
+            .filter(|_| !monitor.paused)
+            .map(format::time),
+        paused: monitor.paused,
+        ranges: RANGES
+            .into_iter()
+            .map(|link| RangeLink {
+                href: format!("/monitors/{}?range={}", id.get(), link.key),
+                label: link.label,
+                current: link == range,
+            })
+            .collect(),
+        range_label: range.label,
+        series_url: format!("/monitors/{}/series.json?range={}", id.get(), range.key),
+        uptimes,
+        settings,
+        checks,
+        incidents,
+        tls_days,
+        ping,
+        channels,
+    })
+}
+
+/// `GET /monitors/{id}/series.json?range=`: response times for the chart,
+/// as parallel arrays of Unix seconds and milliseconds (`null` for buckets
+/// without an up check).
+pub(crate) async fn series(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+    Query(query): Query<RangeQuery>,
+) -> Result<Response, WebError> {
+    let id = MonitorId(path_id(&id)?);
+    let api = state.api();
+    let range = ChartRange::find(query.range.as_deref());
+    let buckets = api
+        .storage()
+        .series(user.account(), id, range.ending(api.now()), range.width)
+        .await?;
+    let millis = |d: Option<Duration>| d.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let t: Vec<i64> = buckets
+        .iter()
+        .map(|b| b.start.as_unix_millis().div_euclid(1000))
+        .collect();
+    let avg: Vec<Option<u64>> = buckets.iter().map(|b| millis(b.latency_avg)).collect();
+    let max: Vec<Option<u64>> = buckets.iter().map(|b| millis(b.latency_max)).collect();
+    Ok(axum::Json(json!({ "t": t, "avg": avg, "max": max })).into_response())
+}
+
+/// `GET /monitors/new?type=`.
+pub(crate) async fn new_form(
+    user: SignedIn,
+    Query(query): Query<TypeQuery>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    html(&FormPage {
+        layout: Layout::signed_in("New monitor", "monitors", &user),
+        form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
+        errors: FieldErrors::default(),
+        action: "/monitors".to_owned(),
+        cancel: "/".to_owned(),
+        editing: false,
+    })
+}
+
+/// `GET /monitors/check-fields?type=`: the fields for a check type.
+pub(crate) async fn check_fields(
+    user: SignedIn,
+    Query(query): Query<TypeQuery>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    html(&CheckFields {
+        form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
+        errors: FieldErrors::default(),
+    })
+}
+
+/// `POST /monitors`.
+pub(crate) async fn create(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Form(form): Form<MonitorForm>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let invalid = |form: MonitorForm, errors: FieldErrors| {
+        html_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &FormPage {
+                layout: Layout::signed_in("New monitor", "monitors", &user),
+                form,
+                errors,
+                action: "/monitors".to_owned(),
+                cancel: "/".to_owned(),
+                editing: false,
+            },
+        )
+    };
+    let monitor = match form.to_monitor(MonitorId(0), false, None) {
+        Ok(monitor) => monitor,
+        Err(errors) => return invalid(form, errors),
+    };
+    let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
+        Ok(created) => created,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid(form, FieldErrors::form(sentence(error.message())));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let location = format!("/monitors/{}", record.monitor.id.get());
+    match ping {
+        // Shown once, so render it now rather than redirecting.
+        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
+        None => Ok(see_other(&headers, &location)),
+    }
+}
+
+/// The monitor's page showing a newly issued ping URL, at the monitor's
+/// own address.
+async fn with_fresh_ping(
+    state: &WebState,
+    user: &SignedIn,
+    record: &MonitorRecord,
+    secret: &PingSecret,
+    location: &str,
+) -> Result<Response, WebError> {
+    let page = monitor_page(state, user, record, None, Some(secret)).await?;
+    let mut response = html(&page)?;
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert("hx-push-url", value);
+    }
+    Ok(response)
+}
+
+/// `GET /monitors/{id}/edit`.
+pub(crate) async fn edit_form(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let id = path_id(&id)?;
+    let record = state
+        .api()
+        .storage()
+        .monitor(user.account(), MonitorId(id))
+        .await?;
+    html(&FormPage {
+        layout: Layout::signed_in(format!("Edit {}", record.monitor.name), "monitors", &user),
+        form: MonitorForm::from_monitor(&record.monitor),
+        errors: FieldErrors::default(),
+        action: format!("/monitors/{id}"),
+        cancel: format!("/monitors/{id}"),
+        editing: true,
+    })
+}
+
+/// `POST /monitors/{id}`: saves the edit form.
+pub(crate) async fn update(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<MonitorForm>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let id = path_id(&id)?;
+    let existing = state
+        .api()
+        .storage()
+        .monitor(user.account(), MonitorId(id))
+        .await?;
+    let invalid = |form: MonitorForm, errors: FieldErrors| {
+        html_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &FormPage {
+                layout: Layout::signed_in(
+                    format!("Edit {}", existing.monitor.name),
+                    "monitors",
+                    &user,
+                ),
+                form,
+                errors,
+                action: format!("/monitors/{id}"),
+                cancel: format!("/monitors/{id}"),
+                editing: true,
+            },
+        )
+    };
+    let monitor = match form.to_monitor(
+        MonitorId(id),
+        existing.monitor.paused,
+        Some(&existing.monitor),
+    ) {
+        Ok(monitor) => monitor,
+        Err(errors) => return invalid(form, errors),
+    };
+    let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
+        Ok(updated) => updated,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid(form, FieldErrors::form(sentence(error.message())));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let location = format!("/monitors/{id}");
+    match ping {
+        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
+        None => Ok(see_other(&headers, &location)),
+    }
+}
+
+/// `POST /monitors/{id}/pause`.
+pub(crate) async fn pause(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    set_paused(&state, &user, &headers, &id, true).await
+}
+
+/// `POST /monitors/{id}/resume`.
+pub(crate) async fn resume(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    set_paused(&state, &user, &headers, &id, false).await
+}
+
+async fn set_paused(
+    state: &WebState,
+    user: &SignedIn,
+    headers: &HeaderMap,
+    id: &str,
+    paused: bool,
+) -> Result<Response, WebError> {
+    let id = path_id(id)?;
+    actions::set_paused(state.api(), user, MonitorId(id), paused).await?;
+    Ok(see_other(headers, &format!("/monitors/{id}")))
+}
+
+/// `GET /monitors/{id}/delete`: asks first.
+pub(crate) async fn confirm_delete(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let id = path_id(&id)?;
+    let record = state
+        .api()
+        .storage()
+        .monitor(user.account(), MonitorId(id))
+        .await?;
+    html(&Confirm {
+        layout: Layout::signed_in(
+            format!("Delete {}?", record.monitor.name),
+            "monitors",
+            &user,
+        ),
+        message: format!(
+            "This deletes “{}” with all its check results and incidents. It cannot be undone.",
+            record.monitor.name
+        ),
+        action: format!("/monitors/{id}/delete"),
+        button: "Delete monitor",
+        cancel: format!("/monitors/{id}"),
+    })
+}
+
+/// `POST /monitors/{id}/delete`.
+pub(crate) async fn delete(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    let id = path_id(&id)?;
+    actions::delete_monitor(state.api(), &user, MonitorId(id)).await?;
+    Ok(see_other(&headers, "/"))
+}
+
+/// `POST /monitors/{id}/ping-token`: issues a new ping URL and shows it
+/// once; the old one stops working.
+pub(crate) async fn new_ping_token(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    let id = MonitorId(path_id(&id)?);
+    let secret = actions::new_monitor_ping_token(state.api(), &user, id).await?;
+    let record = state.api().storage().monitor(user.account(), id).await?;
+    let location = format!("/monitors/{}", id.get());
+    with_fresh_ping(&state, &user, &record, &secret, &location).await
+}
+
+/// `POST /monitors/{id}/channels`: the channels that alert for the
+/// monitor, from ticked `channel` boxes.
+pub(crate) async fn set_channels(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Result<Response, WebError> {
+    let id = path_id(&id)?;
+    let mut ids = BTreeSet::new();
+    for (name, value) in fields {
+        if name == "channel" {
+            ids.insert(ChannelId(value.parse().map_err(|_| WebError::not_found())?));
+        }
+    }
+    actions::set_monitor_channels(state.api(), &user, MonitorId(id), ids).await?;
+    Ok(see_other(&headers, &format!("/monitors/{id}#alerts")))
+}

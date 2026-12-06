@@ -1,0 +1,3 @@
+# Vendored files are byte-for-byte upstream copies whose SHA-256 is
+# checked by a test, so Git must never convert their line endings.
+* -text

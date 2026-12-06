@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
-    MAX_PAGE_MONITORS, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, is_valid_slug,
+    MAX_PAGE_MONITORS, Role, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor,
+    is_valid_slug,
 };
 
 use super::List;
@@ -17,29 +18,32 @@ use crate::error::ApiError;
 use crate::extract::{Json, Path};
 use crate::state::ApiState;
 
-#[derive(Debug, Serialize, Deserialize)]
+/// A monitor listed on a status page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PageMonitor {
-    monitor: MonitorId,
+pub struct PageMonitor {
+    pub monitor: MonitorId,
     /// Shown instead of the monitor's own name.
     #[serde(default)]
-    display_name: Option<String>,
+    pub display_name: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// A status page's settings and monitors, for create and update.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PageInput {
-    slug: String,
-    title: String,
+pub struct PageInput {
+    pub slug: String,
+    pub title: String,
     #[serde(default)]
-    description: String,
+    pub description: String,
     #[serde(default)]
-    published: bool,
+    pub published: bool,
+    /// A blank hostname is none.
     #[serde(default)]
-    custom_hostname: Option<String>,
+    pub custom_hostname: Option<String>,
     /// In display order.
     #[serde(default)]
-    monitors: Vec<PageMonitor>,
+    pub monitors: Vec<PageMonitor>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +91,15 @@ async fn checked(
     if !is_valid_slug(&input.slug) {
         return Err(ApiError::invalid(
             "the slug must be 1-63 lowercase letters, digits or inner hyphens",
+        ));
+    }
+    // Requests for the service's own hostname go to the dashboard, so a
+    // page there could never be shown.
+    if let Some(host) = input.custom_hostname.as_deref()
+        && is_own_hostname(&state.config().base_url, host)
+    {
+        return Err(ApiError::invalid(
+            "the custom hostname is this service's own hostname",
         ));
     }
     if input.monitors.len() > MAX_PAGE_MONITORS {
@@ -178,8 +191,21 @@ pub(super) async fn create(
     current: RequireRole<Admin>,
     Json(input): Json<PageInput>,
 ) -> Result<Response, ApiError> {
+    let page = create_status_page(&state, &current, input).await?;
+    let view = view(&state, &current, page).await?;
+    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+}
+
+/// Creates a status page and its monitor list for an owner or admin. Every
+/// monitor must be the caller's and appear once.
+pub async fn create_status_page(
+    state: &ApiState,
+    current: &CurrentUser,
+    input: PageInput,
+) -> Result<StatusPage, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let (input, monitors) = checked(&state, &current, input).await?;
+    let (input, monitors) = checked(state, current, input).await?;
     let page = state
         .storage()
         .create_status_page(account, &input, state.now())
@@ -193,8 +219,7 @@ pub(super) async fn create(
         state.storage().delete_status_page(account, page.id).await?;
         return Err(error.into());
     }
-    let view = view(&state, &current, page).await?;
-    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+    Ok(page)
 }
 
 /// `PUT /status-pages/{id}`: replaces the page and its monitors.
@@ -204,11 +229,22 @@ pub(super) async fn update(
     Path(id): Path<u64>,
     Json(input): Json<PageInput>,
 ) -> Result<Response, ApiError> {
+    let page = update_status_page(&state, &current, StatusPageId(id), input).await?;
+    Ok(axum::Json(view(&state, &current, page).await?).into_response())
+}
+
+/// Replaces a status page and its monitor list for an owner or admin.
+pub async fn update_status_page(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: StatusPageId,
+    input: PageInput,
+) -> Result<StatusPage, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let id = StatusPageId(id);
     // 404 before 422 for another account's page.
     state.storage().status_page(account, id).await?;
-    let (input, monitors) = checked(&state, &current, input).await?;
+    let (input, monitors) = checked(state, current, input).await?;
     let page = state
         .storage()
         .update_status_page(account, id, &input, state.now())
@@ -217,7 +253,7 @@ pub(super) async fn update(
         .storage()
         .set_status_page_monitors(account, id, &monitors)
         .await?;
-    Ok(axum::Json(view(&state, &current, page).await?).into_response())
+    Ok(page)
 }
 
 /// `DELETE /status-pages/{id}`.
@@ -231,4 +267,30 @@ pub(super) async fn delete(
         .delete_status_page(current.account(), StatusPageId(id))
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Whether `host` names the service itself, ignoring case, outer spaces and
+/// trailing dots on either side.
+fn is_own_hostname(base_url: &url::Url, host: &str) -> bool {
+    base_url.host_str().is_some_and(|own| {
+        host.trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(own.trim_end_matches('.'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_hostname_ignores_case_and_trailing_dots() {
+        for base in ["https://uptime.example/", "https://uptime.example./"] {
+            let base = url::Url::parse(base).unwrap();
+            for host in ["uptime.example", "Uptime.Example.", " uptime.example "] {
+                assert!(is_own_hostname(&base, host), "{base} {host:?}");
+            }
+            assert!(!is_own_hostname(&base, "status.uptime.example"), "{base}");
+        }
+    }
 }

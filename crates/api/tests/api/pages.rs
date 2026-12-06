@@ -89,6 +89,12 @@ async fn slugs_and_monitors_are_validated() {
     create(json!({ "slug": "ok", "title": "T", "monitors": [{ "monitor": 999 }] }))
         .await
         .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    // The service's own hostname serves the dashboard, never a status page.
+    for host in ["uptime.example", "Uptime.Example.", " uptime.example "] {
+        create(json!({ "slug": "ok", "title": "T", "custom_hostname": host }))
+            .await
+            .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    }
     create(json!({ "slug": "ok", "title": "T" }))
         .await
         .expect(StatusCode::CREATED, "");

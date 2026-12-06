@@ -1,0 +1,31 @@
+{% import "macros.html" as m %}
+{% let keep = keeps() %}
+{% if form.kind == "email" %}
+{% call m::textarea("recipients", "Recipients", form.recipients, "Email addresses, one per line or separated by commas. Up to 20.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "slack" || form.kind == "discord" || form.kind == "teams" %}
+{% call m::secret("url", "Webhook URL", keep, "The incoming webhook URL from the service's settings.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "telegram" %}
+{% call m::secret("bot_token", "Bot token", keep, "From @BotFather, such as 123456:ABC-DEF.", errors) %}{% endcall %}
+{% call m::input("chat_id", "Chat id", form.chat_id, "text", "A numeric chat id or @channelname.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "pushover" %}
+{% call m::secret("user_key", "User key", keep, "", errors) %}{% endcall %}
+{% call m::secret("app_token", "Application token", keep, "", errors) %}{% endcall %}
+{% call m::input("priority", "Priority", form.priority, "number", "Optional, -2 to 2. Blank uses the default.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "ntfy" %}
+{% call m::input("server_url", "Server", form.server_url, "url", "https://ntfy.sh or your own server.", errors) %}{% endcall %}
+{% call m::secret("topic", "Topic", keep, "Letters, digits, - and _. Anyone who knows a topic on a public server can read it.", errors) %}{% endcall %}
+{% call m::secret("access_token", "Access token", false, "Optional, for protected topics.", errors) %}{% endcall %}
+{% if let Some(stored) = stored %}{% if keep && stored.has_access_token %}{% call m::checkbox("clear_access_token", "Remove the stored access token", false, "An access token is stored. Leave the field blank to keep it.") %}{% endcall %}{% endif %}{% endif %}
+{% call m::input("priority", "Priority", form.priority, "number", "Optional, 1 to 5. Blank uses the server's default.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "webhook" %}
+{% call m::secret("url", "URL", keep, "Receives a signed JSON POST for each event.", errors) %}{% endcall %}
+{% call m::textarea("headers", "Extra headers", "", "Optional, one per line as Name: value. Hidden once saved.", errors) %}{% endcall %}
+{% if let Some(stored) = stored %}{% if keep && stored.header_count > 0 %}{% call m::checkbox("clear_headers", "Remove the stored headers", false, "Headers are stored and hidden. Leave the field blank to keep them.") %}{% endcall %}{% endif %}{% endif %}
+{% call m::secret("signing_secret", "Signing secret", false, "Optional. Signs each request so you can verify it.", errors) %}{% endcall %}
+{% if let Some(stored) = stored %}{% if keep && stored.has_signing_secret %}{% call m::checkbox("clear_signing_secret", "Remove the stored signing secret", false, "A signing secret is stored. Leave the field blank to keep it.") %}{% endcall %}{% endif %}{% endif %}
+{% endif %}

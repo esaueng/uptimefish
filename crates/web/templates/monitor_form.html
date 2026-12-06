@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ cancel }}">{% if editing %}Back to monitor{% else %}Monitors{% endif %}</a></nav>
+<h1>{{ layout.title }}</h1>
+{% call m::form_error(errors) %}{% endcall %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
+  {% call m::input("name", "Name", form.name, "text", "Shown on the dashboard and in alerts.", errors) %}{% endcall %}
+  <div class="field">
+    <label for="f-type">Check type</label>
+    <select id="f-type" name="type" hx-get="/monitors/check-fields" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
+      {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+    </select>
+  </div>
+  <div id="check-fields" aria-live="polite">
+    {% include "monitor_fields.html" %}
+  </div>
+  <div class="actions">
+    <button type="submit" class="button primary">{% if editing %}Save changes{% else %}Create monitor{% endif %}</button>
+    <a class="button subtle" href="{{ cancel }}">Cancel</a>
+  </div>
+</form>
+{% endblock %}

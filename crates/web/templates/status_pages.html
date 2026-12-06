@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Status pages</h1>
+    <p class="summary">Public pages showing the current status and 90-day uptime of the monitors you choose. Visitors see only display names, never targets or settings.</p>
+  </div>
+  {% if layout.can_edit() %}<a class="button primary" href="/status-pages/new">New status page</a>{% endif %}
+</div>
+{% if pages.is_empty() %}
+<section class="empty-state card"><h2>No status pages yet</h2><p>Share your uptime with customers on a page of your own.</p></section>
+{% else %}
+<ul class="card-list">
+  {% for page in pages %}
+  <li class="card row-card">
+    <div class="row-main">
+      <span class="row-title">{{ page.title }}</span>
+      <span class="meta">
+        {% if page.published %}<span class="badge badge-up">Published</span>{% else %}<span class="badge">Draft</span>{% endif %}
+        <a href="/status/{{ page.slug }}">/status/{{ page.slug }}</a>{% if let Some(host) = page.custom_hostname %} · {{ host }}{% endif %} · {{ page.monitors }} monitors
+      </span>
+    </div>
+    {% if layout.can_edit() %}
+    <div class="actions">
+      <a class="button small" href="/status-pages/{{ page.id }}/edit">Edit</a>
+      <a class="button small danger-outline" href="/status-pages/{{ page.id }}/delete">Delete</a>
+    </div>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

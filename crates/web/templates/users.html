@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>Users</h1>
+  <a class="button primary" href="/users/new">Add user</a>
+</div>
+<div class="table-wrap card">
+<table>
+  <thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Added</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+  <tbody>
+  {% for user in users %}
+  <tr>
+    <td data-label="Email">{{ user.email }}{% if user.is_me %} <span class="badge">You</span>{% endif %}</td>
+    <td data-label="Role">{{ user.role }}</td>
+    <td data-label="Added">{{ user.created }}</td>
+    <td class="actions">
+      <a class="button small" href="/users/{{ user.id }}/edit">Edit</a>
+      {% if !user.is_me %}<a class="button small danger-outline" href="/users/{{ user.id }}/delete">Remove</a>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

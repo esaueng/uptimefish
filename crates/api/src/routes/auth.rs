@@ -1,5 +1,7 @@
 //! First-run setup, open signup, login and logout.
 
+use std::net::IpAddr;
+
 use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -43,26 +45,39 @@ pub(super) async fn setup(
     parts: Parts,
     Json(body): Json<Credentials>,
 ) -> Result<Response, ApiError> {
-    limit_by_ip(&state, &parts)?;
-    validate_password(&body.password)?;
+    let ip = client_ip(state.config(), &parts.headers, &parts.extensions);
+    let user = setup_owner(&state, ip, &body.email, body.password).await?;
+    logged_in(&state, &user, &parts.headers, StatusCode::CREATED).await
+}
+
+/// First-run setup: creates the owner of the default account, only while
+/// no user exists (409 `setup_done` otherwise). Counts against the login
+/// rate limit for `ip`. The caller logs the user in.
+pub async fn setup_owner(
+    state: &ApiState,
+    ip: IpAddr,
+    email: &str,
+    password: String,
+) -> Result<User, ApiError> {
+    limit_ip(state, ip)?;
+    validate_password(&password)?;
     // Cheap early answer; the insert below is what is race-safe.
     if state.storage().count_users().await? > 0 {
         return Err(setup_done());
     }
-    let password_hash = hash_password(body.password).await?;
+    let password_hash = hash_password(password).await?;
     let now = state.now();
     let account = state.storage().ensure_default_account(now).await?;
     let user = NewUser {
-        email: body.email.trim().to_owned(),
+        email: email.trim().to_owned(),
         password_hash,
         role: Role::Owner,
     };
-    let user = state
+    state
         .storage()
         .create_first_user(account.id, &user, now)
         .await?
-        .ok_or_else(setup_done)?;
-    logged_in(&state, &user, &parts.headers, StatusCode::CREATED).await
+        .ok_or_else(setup_done)
 }
 
 fn setup_done() -> ApiError {
@@ -143,7 +158,13 @@ async fn logged_in(
 /// Setup and signup share the login limit per IP address, which bounds how
 /// fast anyone can make the server hash passwords.
 fn limit_by_ip(state: &ApiState, parts: &Parts) -> Result<(), ApiError> {
-    let ip = client_ip(state.config(), &parts.headers, &parts.extensions);
+    limit_ip(
+        state,
+        client_ip(state.config(), &parts.headers, &parts.extensions),
+    )
+}
+
+fn limit_ip(state: &ApiState, ip: IpAddr) -> Result<(), ApiError> {
     state
         .limiters()
         .login_ip

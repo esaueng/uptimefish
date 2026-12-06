@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<h1>Your account</h1>
+<section class="card">
+  <dl class="pairs">
+    <dt>Email</dt><dd>{{ email }}</dd>
+    <dt>Role</dt><dd>{{ role }}</dd>
+    <dt>Account</dt><dd>{{ account }}</dd>
+  </dl>
+</section>
+<section class="card narrow-card" aria-labelledby="password-heading">
+  <h2 id="password-heading">Change password</h2>
+  {% if changed %}<div class="notice success" role="status">Your password was changed. Other sessions were logged out.</div>{% endif %}
+  {% call m::form_error(errors) %}{% endcall %}
+  <form method="post" action="/account/password" hx-boost="true" hx-push-url="false" novalidate>
+    {% call m::input("current_password", "Current password", "", "password", "", errors) %}{% endcall %}
+    {% call m::input("new_password", "New password", "", "password", "At least 8 characters.", errors) %}{% endcall %}
+    {% call m::input("confirm_password", "New password again", "", "password", "", errors) %}{% endcall %}
+    <button type="submit" class="button primary">Change password</button>
+  </form>
+</section>
+{% endblock %}

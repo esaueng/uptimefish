@@ -24,7 +24,9 @@
 //!   limited to reading.
 //!
 //! The [`auth`] module exports the extractors and session helpers the web
-//! dashboard reuses, so both share one cookie and one set of rules.
+//! dashboard reuses, so both share one cookie and one set of rules, and
+//! [`actions`] exports the operations behind the write endpoints, so the
+//! dashboard's forms apply the same validation and permissions.
 //!
 //! # CSRF
 //!
@@ -54,6 +56,7 @@
 //!
 //! See `API.md` in this crate for every endpoint.
 
+pub mod actions;
 pub mod auth;
 mod clock;
 mod config;

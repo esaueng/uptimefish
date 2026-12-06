@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/incidents">Incidents</a></nav>
+<div class="page-head">
+  <div>
+    <h1>{{ incident.cause }}</h1>
+    <p class="subtitle">
+      {% if incident.open %}<span class="badge badge-down"><span aria-hidden="true">▼</span> Ongoing</span>{% else %}<span class="badge badge-up"><span aria-hidden="true">▲</span> Resolved</span>{% endif %}
+      <a href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a>
+    </p>
+  </div>
+</div>
+<section class="card">
+  <dl class="pairs">
+    <dt>Started</dt><dd>{{ incident.started }}</dd>
+    <dt>Resolved</dt><dd>{% if let Some(resolved) = incident.resolved %}{{ resolved }}{% else %}Not yet{% endif %}</dd>
+    <dt>Duration</dt><dd>{{ incident.duration }}{% if incident.open %} so far{% endif %}</dd>
+  </dl>
+</section>
+<section class="card" id="notes" aria-labelledby="notes-heading">
+  <h2 id="notes-heading">Notes</h2>
+  {% if notes.is_empty() %}<p class="meta">No notes yet.</p>{% endif %}
+  <ol class="notes">
+    {% for note in notes %}
+    <li class="note"><p class="meta">{{ note.at }}</p><p class="note-body">{{ note.body }}</p></li>
+    {% endfor %}
+  </ol>
+  {% if layout.can_edit() %}
+  {% call m::form_error(errors) %}{% endcall %}
+  <form method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false">
+    <div class="field">
+      <label for="f-body">Add a note</label>
+      <p class="hint" id="h-body">Notes appear on status pages that list this monitor.</p>
+      <textarea id="f-body" name="body" rows="3" aria-describedby="h-body">
+{{ body }}</textarea>
+    </div>
+    <button type="submit" class="button primary small">Add note</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

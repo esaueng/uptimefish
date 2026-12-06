@@ -10,3 +10,23 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+uptimeworker-api.workspace = true
+uptimeworker-core.workspace = true
+uptimeworker-notify.workspace = true
+uptimeworker-storage.workspace = true
+askama.workspace = true
+# `form` reads urlencoded form posts.
+axum = { workspace = true, features = ["form"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }

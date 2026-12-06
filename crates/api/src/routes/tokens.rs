@@ -8,11 +8,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{ApiToken, ApiTokenId, NewApiToken, TokenHash, UserId};
+use uptimeworker_storage::{ApiToken, ApiTokenId, NewApiToken, Role, TokenHash, UserId};
 
 use super::List;
 use crate::auth::token::new_api_token;
-use crate::auth::{Admin, RequireRole};
+use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
 use crate::extract::{Json, Path};
 use crate::state::ApiState;
@@ -75,8 +75,32 @@ pub(super) async fn create(
     current: RequireRole<Admin>,
     Json(body): Json<NewToken>,
 ) -> Result<Response, ApiError> {
+    let (created, secret) = create_api_token(
+        &state,
+        &current,
+        &body.name,
+        body.read_only,
+        body.expires_in_days,
+    )
+    .await?;
+    let mut view = TokenView::from(created);
+    view.token = Some(secret);
+    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+}
+
+/// Creates an API token acting as the caller, an owner or admin, and
+/// returns it with its secret, the only time the secret is available.
+/// `expires_in_days` is 1 to 3650, or `None` for a token that never expires.
+pub async fn create_api_token(
+    state: &ApiState,
+    current: &CurrentUser,
+    name: &str,
+    read_only: bool,
+    expires_in_days: Option<u32>,
+) -> Result<(ApiToken, String), ApiError> {
+    current.require(Role::Admin)?;
     let now = state.now();
-    let expires_at = match body.expires_in_days {
+    let expires_at = match expires_in_days {
         None => None,
         Some(days @ 1..=MAX_EXPIRY_DAYS) => {
             Some(now.saturating_add(Duration::from_secs(u64::from(days) * 86_400)))
@@ -90,18 +114,16 @@ pub(super) async fn create(
     let secret = new_api_token()?;
     let token = NewApiToken {
         user: current.user.id,
-        name: body.name.trim().to_owned(),
+        name: name.trim().to_owned(),
         token_hash: TokenHash::of(&secret),
-        read_only: body.read_only,
+        read_only,
         expires_at,
     };
     let created = state
         .storage()
         .create_api_token(current.account(), &token, now)
         .await?;
-    let mut view = TokenView::from(created);
-    view.token = Some(secret);
-    Ok((StatusCode::CREATED, axum::Json(view)).into_response())
+    Ok((created, secret))
 }
 
 /// `DELETE /tokens/{id}`.

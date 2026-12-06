@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+{#- htmx settings: no eval or inline styles (the CSP forbids both), no
+    page snapshots in localStorage, and show 4xx pages such as a form with
+    errors instead of ignoring them. -#}
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"(400|403|404|409|422|429)","swap":true},{"code":"...","swap":false,"error":true}]}'>
+<title>{{ layout.title }} · UptimeWorker</title>
+<link rel="stylesheet" href="{{ layout.asset("app.css") }}">
+{#- Chart assets load on every page: htmx swaps only the body, so a monitor
+    page shown after a form post (a new heartbeat's ping URL) needs them
+    already loaded. They are cached for a year. -#}
+<link rel="stylesheet" href="{{ layout.asset("uplot.min.css") }}">
+<script src="{{ layout.asset("htmx.min.js") }}" defer></script>
+<script src="{{ layout.asset("uplot.min.js") }}" defer></script>
+<script src="{{ layout.asset("app.js") }}" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>UptimeWorker</a>
+    {% if let Some(user) = layout.user %}
+    <nav class="nav" aria-label="Main">
+      <a href="/" aria-current="{{ layout.current("monitors") }}">Monitors</a>
+      <a href="/incidents" aria-current="{{ layout.current("incidents") }}">Incidents</a>
+      <a href="/channels" aria-current="{{ layout.current("channels") }}">Channels</a>
+      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">Status pages</a>
+      {% if user.can_edit %}
+      <a href="/tokens" aria-current="{{ layout.current("tokens") }}">API tokens</a>
+      <a href="/users" aria-current="{{ layout.current("users") }}">Users</a>
+      {% endif %}
+    </nav>
+    <div class="account-menu">
+      <a href="/account" aria-current="{{ layout.current("account") }}" class="whoami"><span class="email">{{ user.email }}</span> <span class="role">{{ user.role }}</span></a>
+      <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
+        <button type="submit" class="button subtle small">Log out</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</header>
+<noscript><p class="notice warn wrap">The dashboard needs JavaScript for forms and live updates. Status pages work without it.</p></noscript>
+<main id="main" class="wrap" tabindex="-1">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

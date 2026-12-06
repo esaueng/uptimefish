@@ -5,7 +5,7 @@
 //! demote the account's last owner, so an account always has one.
 
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::Timestamp;
@@ -95,14 +95,32 @@ pub(super) async fn change_password(
     current: CurrentUser,
     Json(body): Json<PasswordChange>,
 ) -> Result<Response, ApiError> {
-    validate_password(&body.new_password)?;
+    match change_own_password(&state, &current, body.current_password, body.new_password).await? {
+        Some(cookie) => {
+            Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+        }
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+/// Changes the caller's own password, which any role may do, after
+/// checking the current one. Ends every session of the user; for a
+/// cookie-authenticated caller, returns the `Set-Cookie` value of the new
+/// session that replaces theirs.
+pub async fn change_own_password(
+    state: &ApiState,
+    current: &CurrentUser,
+    current_password: String,
+    new_password: String,
+) -> Result<Option<HeaderValue>, ApiError> {
+    validate_password(&new_password)?;
     let key = current.user.email.to_lowercase();
     let limiter = &state.limiters().login_account;
     limiter
         .take(&key, state.now())
         .map_err(ApiError::rate_limited)?;
     let hash = Some(current.user.password_hash.clone());
-    if !verify_password(body.current_password, hash).await? {
+    if !verify_password(current_password, hash).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "invalid_credentials",
@@ -111,7 +129,7 @@ pub(super) async fn change_password(
     }
     limiter.refund(&key);
     let update = UserUpdate {
-        password_hash: Some(hash_password(body.new_password).await?),
+        password_hash: Some(hash_password(new_password).await?),
         ..UserUpdate::default()
     };
     let now = state.now();
@@ -125,10 +143,10 @@ pub(super) async fn change_password(
         .await?;
     if current.is_session() {
         // The old session is already gone, so nothing is rotated out here.
-        let cookie = start_session(&state, &user, &axum::http::HeaderMap::new()).await?;
-        return Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response());
+        let cookie = start_session(state, &user, &axum::http::HeaderMap::new()).await?;
+        return Ok(Some(cookie));
     }
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(None)
 }
 
 /// `GET /users`.
@@ -164,29 +182,57 @@ pub(super) async fn create(
     current: RequireRole<Admin>,
     Json(body): Json<NewUserRequest>,
 ) -> Result<Response, ApiError> {
-    let role = Role::from(body.role);
+    let user = create_user(
+        &state,
+        &current,
+        &body.email,
+        body.password,
+        body.role.into(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, axum::Json(UserView::from(&user))).into_response())
+}
+
+/// Adds a user to the caller's account. Owners and admins may add users;
+/// only owners may add owners.
+pub async fn create_user(
+    state: &ApiState,
+    current: &CurrentUser,
+    email: &str,
+    password: String,
+    role: Role,
+) -> Result<User, ApiError> {
+    current.require(Role::Admin)?;
     if role == Role::Owner {
         current.require(Role::Owner)?;
     }
-    validate_password(&body.password)?;
+    validate_password(&password)?;
     let user = NewUser {
-        email: body.email.trim().to_owned(),
-        password_hash: hash_password(body.password).await?,
+        email: email.trim().to_owned(),
+        password_hash: hash_password(password).await?,
         role,
     };
-    let user = state
+    Ok(state
         .storage()
         .create_user(current.account(), &user, state.now())
-        .await?;
-    Ok((StatusCode::CREATED, axum::Json(UserView::from(&user))).into_response())
+        .await?)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct UserChange {
+pub(super) struct UserChangeRequest {
     email: Option<String>,
     role: Option<RoleName>,
     password: Option<String>,
+}
+
+/// Changes to another user; `None` keeps a field.
+#[derive(Debug, Default)]
+pub struct UserChange {
+    pub email: Option<String>,
+    pub role: Option<Role>,
+    /// A new password, which logs the user out everywhere.
+    pub password: Option<String>,
 }
 
 /// `PATCH /users/{id}`. Setting another user's password logs them out.
@@ -196,15 +242,34 @@ pub(super) async fn update(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
-    Json(body): Json<UserChange>,
+    Json(body): Json<UserChangeRequest>,
 ) -> Result<Response, ApiError> {
+    let change = UserChange {
+        email: body.email,
+        role: body.role.map(Role::from),
+        password: body.password,
+    };
+    let user = update_user(&state, &current, UserId(id), change).await?;
+    Ok(axum::Json(UserView::from(&user)).into_response())
+}
+
+/// Changes a user of the caller's account. Owners and admins may change
+/// users; only owners may change an owner or make someone one, and the
+/// account always keeps an owner. Nobody sets their own password here.
+pub async fn update_user(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: UserId,
+    change: UserChange,
+) -> Result<User, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    if body.password.is_some() && UserId(id) == current.user.id {
+    if change.password.is_some() && id == current.user.id {
         return Err(ApiError::invalid(
             "change your own password with POST /api/v1/me/password",
         ));
     }
-    let password_hash = match body.password {
+    let password_hash = match change.password {
         Some(password) => {
             validate_password(&password)?;
             Some(hash_password(password).await?)
@@ -212,14 +277,14 @@ pub(super) async fn update(
         None => None,
     };
     let _guard = state.lock_user_changes().await;
-    let target = state.storage().user(account, UserId(id)).await?;
-    let role = body.role.map(Role::from);
+    let target = state.storage().user(account, id).await?;
+    let role = change.role;
     if target.role == Role::Owner || role == Some(Role::Owner) {
         current.require(Role::Owner)?;
     }
     let reset_password = password_hash.is_some();
     let update = UserUpdate {
-        email: body.email.map(|email| email.trim().to_owned()),
+        email: change.email.map(|email| email.trim().to_owned()),
         password_hash,
         role,
     };
@@ -234,7 +299,7 @@ pub(super) async fn update(
             .delete_user_sessions(account, user.id)
             .await?;
     }
-    Ok(axum::Json(UserView::from(&user)).into_response())
+    Ok(user)
 }
 
 /// `DELETE /users/{id}`. Also deletes the user's sessions and API tokens.
@@ -243,8 +308,20 @@ pub(super) async fn delete(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    delete_user(&state, &current, UserId(id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Deletes another user of the caller's account, with their sessions and
+/// API tokens, keeping at least one owner. Only owners may delete owners.
+pub async fn delete_user(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: UserId,
+) -> Result<(), ApiError> {
+    current.require(Role::Admin)?;
     let _guard = state.lock_user_changes().await;
-    let target = state.storage().user(current.account(), UserId(id)).await?;
+    let target = state.storage().user(current.account(), id).await?;
     if target.id == current.user.id {
         return Err(ApiError::invalid("you cannot delete yourself"));
     }
@@ -255,5 +332,5 @@ pub(super) async fn delete(
         .storage()
         .delete_user_keeping_owner(current.account(), target.id)
         .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(())
 }
