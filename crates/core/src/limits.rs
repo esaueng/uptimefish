@@ -1,0 +1,118 @@
+//! Usage limits.
+//!
+//! A self-hosted install runs [`Limits::UNLIMITED`]. A hosting platform maps
+//! each of its plans to a `Limits` value; the plan catalogue itself lives with
+//! the platform, not here.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::monitor::Monitor;
+use crate::schedule::Interval;
+
+/// What an account may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// Most monitors, or `None` for no limit.
+    pub max_monitors: Option<u32>,
+    /// Shortest interval allowed.
+    pub min_interval: Interval,
+    /// Most alert emails per calendar month, or `None` for no limit. Push and
+    /// webhook alerts are not counted.
+    pub monthly_alert_emails: Option<u32>,
+}
+
+/// A change that would exceed the limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum LimitError {
+    #[error("the monitor limit of {max} is reached")]
+    TooManyMonitors { max: u32 },
+    #[error("the interval must be at least {min}")]
+    IntervalTooShort { min: Interval },
+}
+
+impl Limits {
+    /// No caps beyond the global interval floor.
+    pub const UNLIMITED: Self = Self {
+        max_monitors: None,
+        min_interval: Interval::MIN,
+        monthly_alert_emails: None,
+    };
+
+    /// Whether `monitor` may be added to an account that has `existing` other monitors.
+    pub fn allow_new(&self, monitor: &Monitor, existing: u32) -> Result<(), LimitError> {
+        if let Some(max) = self.max_monitors
+            && existing >= max
+        {
+            return Err(LimitError::TooManyMonitors { max });
+        }
+        self.allow_settings(monitor)
+    }
+
+    /// Whether an existing monitor may take these settings.
+    pub fn allow_settings(&self, monitor: &Monitor) -> Result<(), LimitError> {
+        if monitor.interval < self.min_interval {
+            return Err(LimitError::IntervalTooShort {
+                min: self.min_interval,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether another alert email may go out this month after `sent` so far.
+    pub fn allow_alert_email(&self, sent: u32) -> bool {
+        self.monthly_alert_emails.is_none_or(|max| sent < max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::*;
+    use crate::id::MonitorId;
+    use crate::monitor::{Check, HttpCheck};
+
+    fn monitor(interval_secs: u32) -> Monitor {
+        Monitor {
+            id: MonitorId(1),
+            name: "m".into(),
+            check: Check::Http(HttpCheck::get(Url::parse("https://example.com").unwrap())),
+            interval: Interval::from_secs(interval_secs).unwrap(),
+            timeout: Duration::from_secs(10),
+            failure_threshold: NonZeroU32::MIN,
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn limited_account() {
+        let limits = Limits {
+            max_monitors: Some(50),
+            min_interval: Interval::from_secs(180).unwrap(),
+            monthly_alert_emails: Some(100),
+        };
+        assert_eq!(limits.allow_new(&monitor(180), 49), Ok(()));
+        assert_eq!(
+            limits.allow_new(&monitor(180), 50),
+            Err(LimitError::TooManyMonitors { max: 50 })
+        );
+        assert_eq!(
+            limits.allow_settings(&monitor(60)),
+            Err(LimitError::IntervalTooShort {
+                min: Interval::from_secs(180).unwrap()
+            })
+        );
+        assert!(limits.allow_alert_email(99));
+        assert!(!limits.allow_alert_email(100));
+    }
+
+    #[test]
+    fn unlimited_account() {
+        assert_eq!(Limits::UNLIMITED.allow_new(&monitor(20), u32::MAX), Ok(()));
+        assert!(Limits::UNLIMITED.allow_alert_email(u32::MAX));
+    }
+}
