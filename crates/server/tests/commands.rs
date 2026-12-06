@@ -171,6 +171,56 @@ fn check_config_validates_and_hides_secrets() {
     assert!(stderr(&output).contains("listn"));
 }
 
+/// The example config in `deploy/` loads as is, and with its optional
+/// `[smtp]` section uncommented, and lists every key the loader knows.
+#[test]
+fn the_deploy_example_config_is_valid() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/config.example.toml");
+    let example = std::fs::read_to_string(&path).unwrap();
+    let load = |text: &str| {
+        uptimeworker_server::Config::from_sources(
+            Some((&path, text)),
+            Vec::new(),
+            |_| unreachable!(),
+            || uptimeworker_server::config::DatabaseUrl::SqliteMemory,
+        )
+    };
+    let config = load(&example).unwrap();
+    uptimeworker_server::commands::check_config(&config).unwrap();
+
+    // Uncomment every key, including the optional ones.
+    let mut in_smtp = false;
+    let full: String = example
+        .lines()
+        .map(|line| {
+            if line == "# [smtp]" {
+                in_smtp = true;
+                return "[smtp]".to_owned();
+            }
+            if line.starts_with('[') {
+                in_smtp = false;
+            }
+            let key = line.strip_prefix("# ").filter(|rest| {
+                rest.split_once(" = ")
+                    .is_some_and(|(key, _)| !key.contains(' ') && !key.starts_with('#'))
+            });
+            match key {
+                Some(rest) if in_smtp || !line.starts_with("# [") => rest.to_owned(),
+                _ => line.to_owned(),
+            }
+        })
+        .map(|line| {
+            line + "
+"
+        })
+        .collect();
+    let config = load(&full).unwrap();
+    uptimeworker_server::commands::check_config(&config).unwrap();
+    assert!(config.smtp.is_some());
+    assert!(config.server.trusted_proxy_header.is_some());
+    assert!(config.checks.dns_upstream.is_some());
+}
+
 #[test]
 fn version_prints_the_version() {
     let dir = tempfile::tempdir().unwrap();
