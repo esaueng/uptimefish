@@ -1,0 +1,282 @@
+//! Starting the service and stopping it gracefully.
+
+use std::future::IntoFuture;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uptimeworker_api::{ApiState, Clock as ApiClock, SystemClock};
+use uptimeworker_checker::Checker;
+use uptimeworker_engine::{
+    Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock,
+};
+use uptimeworker_notify::Dispatcher;
+use uptimeworker_storage::StorageError;
+
+use crate::app::{self, Health};
+use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
+use crate::database::Database;
+use crate::events::EngineEvents;
+
+/// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
+/// the engine and open connections.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(2);
+
+/// Replacements for the clocks, for tests that move time forward. The
+/// defaults are the system clock for the API and a [`MonotonicClock`] for
+/// the engine.
+#[derive(Default)]
+pub struct Hooks {
+    pub api_clock: Option<Arc<dyn ApiClock>>,
+    pub engine_clock: Option<Arc<dyn EngineClock>>,
+}
+
+/// The service could not start.
+#[derive(Debug, Error)]
+pub enum StartError {
+    #[error("could not open the database")]
+    Database(#[source] StorageError),
+    #[error("could not prepare the database")]
+    Setup(#[source] StorageError),
+    #[error("could not build the checker")]
+    Checker(#[from] uptimeworker_checker::BuildError),
+    #[error("could not build the notification dispatcher")]
+    Dispatcher(#[from] uptimeworker_notify::BuildError),
+    #[error("invalid engine settings")]
+    Engine(#[from] uptimeworker_engine::ConfigError),
+    #[error("could not listen on {addr}")]
+    Listen {
+        addr: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// The service stopped because something failed.
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("the HTTP server failed")]
+    Http(#[source] io::Error),
+    #[error("the engine failed")]
+    Engine(#[source] EngineError),
+    #[error("the engine stopped unexpectedly")]
+    EngineStopped,
+    #[error("a server task panicked")]
+    Panicked(#[source] tokio::task::JoinError),
+}
+
+/// A started service.
+#[derive(Debug)]
+pub struct Running {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+    engine: EngineHandle,
+    task: JoinHandle<Result<(), ServeError>>,
+}
+
+impl Running {
+    /// The address the server listens on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Cancelling this token starts a graceful shutdown.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// The engine's handle, for its stats.
+    pub fn engine(&self) -> &EngineHandle {
+        &self.engine
+    }
+
+    /// Waits until the service has stopped, after a shutdown or a failure,
+    /// and the database is closed.
+    pub async fn wait(self) -> Result<(), ServeError> {
+        self.task.await.map_err(ServeError::Panicked)?
+    }
+
+    /// Starts a graceful shutdown and waits for it.
+    pub async fn shutdown(self) -> Result<(), ServeError> {
+        self.shutdown.cancel();
+        self.wait().await
+    }
+}
+
+/// Opens storage, builds the engine and API, and starts serving.
+///
+/// Returns once the server listens; checks and requests run in the
+/// background until [`Running::shutdown`] or a failure.
+pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError> {
+    let api_clock = hooks.api_clock.unwrap_or_else(|| Arc::new(SystemClock));
+    let engine_clock = hooks
+        .engine_clock
+        .unwrap_or_else(|| Arc::new(MonotonicClock::new()));
+
+    let database = Database::open(&config.database)
+        .await
+        .map_err(StartError::Database)?;
+    tracing::info!(database = %config.database, "database open and migrated");
+    let storage = database.storage();
+    let account = storage
+        .ensure_default_account(api_clock.now())
+        .await
+        .map_err(StartError::Setup)?;
+    tracing::debug!(account = account.id.get(), "default account ready");
+    if storage.count_users().await.map_err(StartError::Setup)? == 0 {
+        tracing::info!(
+            "no users yet: open {} to create the owner account, or run `uptimeworker create-user --role owner`",
+            config.server.base_url
+        );
+    }
+
+    let checker = Checker::new(config.checker_config())?;
+    let dispatcher = Arc::new(Dispatcher::new(
+        config.checks.network,
+        NOTIFICATION_TIMEOUT,
+        config.smtp.as_ref(),
+    )?);
+    let engine = Engine::new(
+        config.engine_config(),
+        storage.clone(),
+        checker,
+        dispatcher.clone(),
+        engine_clock,
+    )?;
+    let handle = engine.handle();
+
+    let api = ApiState::new(storage.clone(), dispatcher, config.api_config())
+        .with_clock(api_clock)
+        .with_events(Arc::new(EngineEvents(handle.clone())));
+    let shutdown = CancellationToken::new();
+    let engine_running = Arc::new(AtomicBool::new(true));
+    let app = app::router(
+        api,
+        Health {
+            storage,
+            engine: handle.clone(),
+            engine_running: engine_running.clone(),
+            shutdown: shutdown.clone(),
+        },
+    );
+
+    let listen = config.server.listen;
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|source| StartError::Listen {
+            addr: listen,
+            source,
+        })?;
+    let addr = listener.local_addr().map_err(|source| StartError::Listen {
+        addr: listen,
+        source,
+    })?;
+    tracing::info!(
+        %addr,
+        base_url = %config.server.base_url,
+        location = %config.checks.location_name,
+        "listening"
+    );
+
+    let http = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+    let engine_task = {
+        let shutdown = shutdown.clone();
+        async move {
+            let result = engine.run(shutdown).await;
+            engine_running.store(false, Ordering::Relaxed);
+            result
+        }
+    };
+    let task = tokio::spawn(supervise(
+        tokio::spawn(http),
+        tokio::spawn(engine_task),
+        shutdown.clone(),
+        database,
+    ));
+    Ok(Running {
+        addr,
+        shutdown,
+        engine: handle,
+        task,
+    })
+}
+
+/// Runs until shutdown or a failure, then stops everything: the listener
+/// closes, requests and checks in flight get [`SHUTDOWN_GRACE`] to finish,
+/// and the database is closed.
+async fn supervise(
+    mut http: JoinHandle<io::Result<()>>,
+    mut engine: JoinHandle<Result<(), EngineError>>,
+    shutdown: CancellationToken,
+    database: Database,
+) -> Result<(), ServeError> {
+    let mut http_done = None;
+    let mut engine_done = None;
+    tokio::select! {
+        () = shutdown.cancelled() => tracing::info!("shutting down"),
+        joined = &mut http => http_done = Some(joined),
+        joined = &mut engine => engine_done = Some(joined),
+    }
+    let engine_ended_first = engine_done.is_some();
+    shutdown.cancel();
+
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE + SHUTDOWN_MARGIN;
+    let (http_done, engine_done) = tokio::join!(
+        finish(http, http_done, deadline, "HTTP connections"),
+        finish(engine, engine_done, deadline, "engine"),
+    );
+    database.close().await;
+
+    let http_result = match http_done {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(error))) => Err(ServeError::Http(error)),
+        Some(Err(error)) => Err(ServeError::Panicked(error)),
+    };
+    let engine_result = match engine_done {
+        // The engine returns early only on a failure; a clean return before
+        // shutdown is still a stop nobody asked for.
+        Some(Ok(Ok(()))) if engine_ended_first => Err(ServeError::EngineStopped),
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(error))) => Err(ServeError::Engine(error)),
+        Some(Err(error)) => Err(ServeError::Panicked(error)),
+    };
+    let result = engine_result.and(http_result);
+    match &result {
+        Ok(()) => tracing::info!("stopped"),
+        Err(error) => tracing::error!(error = %crate::report(error), "stopped after a failure"),
+    }
+    result
+}
+
+/// The task's result: `done` if it already finished, else what it returns
+/// by `deadline`. A task still running then is aborted and reported as
+/// `None`.
+async fn finish<T>(
+    mut task: JoinHandle<T>,
+    done: Option<Result<T, tokio::task::JoinError>>,
+    deadline: tokio::time::Instant,
+    what: &str,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    if done.is_some() {
+        return done;
+    }
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(joined) => Some(joined),
+        Err(_) => {
+            tracing::warn!("{what} did not stop in time; closing them");
+            task.abort();
+            None
+        }
+    }
+}

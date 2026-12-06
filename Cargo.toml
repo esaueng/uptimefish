@@ -18,6 +18,7 @@ uptimeworker-checker = { path = "crates/checker" }
 uptimeworker-notify = { path = "crates/notify" }
 uptimeworker-storage = { path = "crates/storage" }
 uptimeworker-api = { path = "crates/api" }
+uptimeworker-engine = { path = "crates/engine" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"
@@ -48,6 +49,12 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "0.5.3", default-features = false }
 tracing = "0.1.44"
 askama = "0.16.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+rpassword = "7.5.5"
+serde_path_to_error = "0.1.20"
+toml = "1.2.3"
+tower-http = { version = "0.6.11", features = ["catch-panic", "compression-gzip", "request-id", "trace", "util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "json", "std"] }
 
 # Password hashing is far too slow unoptimised, which would make every test
 # that logs in take seconds.

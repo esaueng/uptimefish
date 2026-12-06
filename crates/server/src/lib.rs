@@ -1,0 +1,74 @@
+//! The single UptimeWorker binary for self-hosting.
+//!
+//! One process serves the API (and, once merged, the web dashboard) and runs
+//! the check engine over one database: SQLite for self-hosting, or Postgres.
+//! The binary, `uptimeworker`, is in `main.rs`; this library holds
+//! everything it does, so integration tests can start the real server.
+//!
+//! # Startup
+//!
+//! [`server::start`]:
+//!
+//! 1. opens the database from the validated [`Config`], which runs any
+//!    pending migrations, and makes sure the default account exists;
+//! 2. logs how to create the first user if there is none;
+//! 3. builds the checker, the notification dispatcher and the engine, and
+//!    connects the API's change notifications to the engine
+//!    ([`events::EngineEvents`]), so edits and heartbeat pings take effect at
+//!    once;
+//! 4. builds the HTTP application ([`app::router`]): the API, `/readyz`,
+//!    request ids, request spans, panic recovery and asset compression;
+//! 5. listens, and runs the server and engine until shutdown.
+//!
+//! # Shutdown
+//!
+//! Cancelling [`server::Running::shutdown_token`] (the binary does on
+//! SIGTERM or Ctrl-C) stops accepting connections and cancels the engine.
+//! Requests, checks and notifications in flight get
+//! [`config::SHUTDOWN_GRACE`] to finish; then the database is closed. If the
+//! engine or the HTTP server fails on its own, the other is stopped the same
+//! way and the failure is returned.
+//!
+//! # Health
+//!
+//! `GET /healthz` (from the API) answers while the process serves requests.
+//! `GET /readyz` checks that storage answers and the engine runs, reports
+//! the engine's counters, and answers 503 otherwise or while shutting down.
+
+pub mod app;
+pub mod commands;
+pub mod config;
+pub mod database;
+pub mod events;
+pub mod logging;
+mod secret;
+pub mod server;
+
+pub use config::Config;
+pub use secret::Secret;
+
+/// This build's version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// An error and its sources, joined with `: `, for one log or terminal line.
+pub fn report(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        line.push_str(": ");
+        line.push_str(&error.to_string());
+        source = error.source();
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_join_sources() {
+        let error = server::StartError::Database(uptimeworker_storage::StorageError::NotFound);
+        assert!(report(&error).starts_with("could not open the database: "));
+    }
+}
