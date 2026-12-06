@@ -5,8 +5,16 @@
 //! P-384 signatures alone took about 40% of the CPU. Its result depends only
 //! on the certificates presented, the host name, the trusted roots and the
 //! time. So a success is cached under a SHA-256 of the name and the exact
-//! certificate bytes, and reused only while the time still falls inside every
-//! presented certificate's validity window, for at most [`MAX_AGE`].
+//! certificate bytes (and any stapled OCSP response), and reused only while
+//! the time still falls inside every presented certificate's validity window,
+//! for at most [`MAX_AGE`] of monotonic time.
+//!
+//! That holds only where the wrapped verifier's answer depends on nothing
+//! else. The platform verifier qualifies on Linux and the other Unix targets,
+//! where it checks against roots loaded once when it is built and ignores
+//! OCSP. On Apple platforms, Windows and Android it asks the operating
+//! system, whose trust settings can change at any time, so it is used
+//! uncached there: see [`ENABLED`].
 //!
 //! The server's handshake signature, which proves it holds the certificate's
 //! private key, is still verified on every connection. A changed certificate
@@ -15,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -26,14 +34,30 @@ use x509_parser::parse_x509_certificate;
 /// Longest a verified chain is reused before it is checked in full again.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(3600);
 
+/// Whether checks cache verified chains on this platform. Only where the
+/// platform verifier is a fixed set of roots: see the module docs.
+pub(crate) const ENABLED: bool = cfg!(all(
+    unix,
+    not(target_os = "android"),
+    not(target_vendor = "apple")
+));
+
 /// Most chains remembered; about 100 bytes each.
 const MAX_ENTRIES: usize = 100_000;
 
-/// When a cached success may be reused: seconds since the Unix epoch.
+/// When a cached success may be reused: wall-clock seconds since the Unix
+/// epoch, and a monotonic deadline that a wall clock set back cannot extend.
 #[derive(Debug, Clone, Copy)]
 struct Window {
     from: u64,
     until: u64,
+    deadline: Instant,
+}
+
+impl Window {
+    fn covers(&self, now: u64, mono: Instant) -> bool {
+        self.from <= now && now < self.until && mono < self.deadline
+    }
 }
 
 /// Wraps a verifier and caches its successful chain checks.
@@ -57,10 +81,10 @@ impl CachingVerifier {
         }
     }
 
-    fn remember(&self, key: [u8; 32], window: Window, now: u64) {
+    fn remember(&self, key: [u8; 32], window: Window, now: u64, mono: Instant) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= self.max_entries && !cache.contains_key(&key) {
-            cache.retain(|_, w| w.until > now);
+            cache.retain(|_, w| w.until > now && w.deadline > mono);
             if cache.len() >= self.max_entries {
                 // Rare: as many live chains as the limit. Start over rather
                 // than track recency on every check.
@@ -70,11 +94,37 @@ impl CachingVerifier {
         cache.insert(key, window);
     }
 
-    fn cached(&self, key: &[u8; 32], now: u64) -> bool {
+    fn cached(&self, key: &[u8; 32], now: u64, mono: Instant) -> bool {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .get(key)
-            .is_some_and(|w| w.from <= now && now < w.until)
+        cache.get(key).is_some_and(|w| w.covers(now, mono))
+    }
+
+    /// [`ServerCertVerifier::verify_server_cert`], at a given monotonic time.
+    fn verify_at(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+        mono: Instant,
+    ) -> Result<ServerCertVerified, Error> {
+        let secs = now.as_secs();
+        let key = key(server_name, end_entity, intermediates, ocsp_response);
+        if self.cached(&key, secs, mono) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        if let Some(window) = window(end_entity, intermediates, secs, mono) {
+            self.remember(key, window, secs, mono);
+        }
+        Ok(verified)
     }
 
     #[cfg(test)]
@@ -83,19 +133,25 @@ impl CachingVerifier {
     }
 }
 
-/// The cache key: the host name and every presented certificate, each
-/// length-prefixed so no two different inputs share an encoding.
+/// The cache key: the host name, the OCSP response and every presented
+/// certificate, each length-prefixed so no two different inputs share an
+/// encoding.
 fn key(
     server_name: &ServerName<'_>,
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
+    ocsp_response: &[u8],
 ) -> [u8; 32] {
     let name = server_name.to_str();
     let mut input = Vec::with_capacity(
-        name.len() + end_entity.len() + intermediates.iter().map(|c| c.len()).sum::<usize>() + 64,
+        name.len()
+            + ocsp_response.len()
+            + end_entity.len()
+            + intermediates.iter().map(|c| c.len()).sum::<usize>()
+            + 64,
     );
-    for part in std::iter::once(name.as_bytes())
-        .chain(std::iter::once(end_entity.as_ref()))
+    for part in [name.as_bytes(), ocsp_response, end_entity.as_ref()]
+        .into_iter()
         .chain(intermediates.iter().map(|c| c.as_ref()))
     {
         input.extend_from_slice(&(part.len() as u64).to_be_bytes());
@@ -105,16 +161,18 @@ fn key(
 }
 
 /// The span in which every presented certificate is valid, capped at
-/// [`MAX_AGE`] from `now`. `None` when a certificate does not parse, which
-/// leaves that chain uncached.
+/// [`MAX_AGE`] from now on both clocks. `None` when a certificate does not
+/// parse, which leaves that chain uncached.
 fn window(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
     now: u64,
+    mono: Instant,
 ) -> Option<Window> {
     let mut window = Window {
         from: 0,
         until: now.saturating_add(MAX_AGE.as_secs()),
+        deadline: mono + MAX_AGE,
     };
     for der in std::iter::once(end_entity).chain(intermediates) {
         let (_, cert) = parse_x509_certificate(der.as_ref()).ok()?;
@@ -137,22 +195,14 @@ impl ServerCertVerifier for CachingVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let secs = now.as_secs();
-        let key = key(server_name, end_entity, intermediates);
-        if self.cached(&key, secs) {
-            return Ok(ServerCertVerified::assertion());
-        }
-        let verified = self.inner.verify_server_cert(
+        self.verify_at(
             end_entity,
             intermediates,
             server_name,
             ocsp_response,
             now,
-        )?;
-        if let Some(window) = window(end_entity, intermediates, secs) {
-            self.remember(key, window, secs);
-        }
-        Ok(verified)
+            Instant::now(),
+        )
     }
 
     fn verify_tls12_signature(
@@ -377,6 +427,46 @@ mod tests {
         let c = cert(now - TimeDuration::days(1), now + TimeDuration::days(30));
         check(&v, &c, "site.test", later).unwrap();
         assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn another_ocsp_response_is_verified_again() {
+        let now = OffsetDateTime::now_utc();
+        let leaf = cert(now - TimeDuration::days(1), now + TimeDuration::days(30));
+        let inner = Counting::new(true);
+        let v = CachingVerifier::new(inner.clone());
+        let staple = |ocsp: &[u8]| {
+            v.verify_server_cert(&leaf, &[], &name("site.test"), ocsp, at(now))
+                .unwrap();
+        };
+        staple(b"good");
+        staple(b"good");
+        assert_eq!(inner.calls(), 1);
+        staple(b"revoked");
+        staple(&[]);
+        assert_eq!(inner.calls(), 3);
+    }
+
+    #[test]
+    fn a_wall_clock_set_back_does_not_extend_the_maximum_age() {
+        let now = OffsetDateTime::now_utc();
+        let leaf = cert(now - TimeDuration::days(1), now + TimeDuration::days(365));
+        let inner = Counting::new(true);
+        let v = CachingVerifier::new(inner.clone());
+        let start = Instant::now();
+        let verify = |wall: OffsetDateTime, mono: Instant| {
+            v.verify_at(&leaf, &[], &name("site.test"), &[], at(wall), mono)
+                .unwrap();
+        };
+        verify(now, start);
+        // An hour has passed, but the wall clock was set back 30 minutes.
+        verify(
+            now + TimeDuration::minutes(30),
+            start + MAX_AGE - Duration::from_secs(1),
+        );
+        assert_eq!(inner.calls(), 1);
+        verify(now + TimeDuration::minutes(30), start + MAX_AGE);
+        assert_eq!(inner.calls(), 2);
     }
 
     #[test]

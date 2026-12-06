@@ -5,6 +5,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use reqwest::{Client, Method, Response, StatusCode, redirect};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls_platform_verifier::Verifier;
 use serde_json::Value;
@@ -13,7 +15,7 @@ use url::{Host, Url};
 
 use crate::classify::classify;
 use crate::resolve::PolicyResolver;
-use crate::verify_cache::CachingVerifier;
+use crate::verify_cache::{self, CachingVerifier};
 use crate::{Checker, Config};
 
 /// Largest body read for keyword and JSON checks.
@@ -39,8 +41,8 @@ pub(crate) fn client(config: &Config) -> Result<Client, Box<dyn Error + Send + S
 }
 
 /// The TLS setup reqwest would build by default (the platform verifier, with
-/// any extra roots), except that verified chains are cached: see
-/// [`CachingVerifier`].
+/// any extra roots), except that verified chains are cached where that is
+/// safe: see [`CachingVerifier`].
 fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + Send + Sync>> {
     let extra_roots = config
         .extra_root_certs
@@ -52,19 +54,50 @@ fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + S
             Ok(der)
         })
         .collect::<Result<Vec<_>, rustls::Error>>()?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let platform = if extra_roots.is_empty() {
-        Verifier::new(provider.clone())?
+    // A provider the process installed wins, as it does for reqwest.
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let platform: Arc<dyn ServerCertVerifier> =
+        Arc::new(platform_verifier(extra_roots, &provider)?);
+    let verifier: Arc<dyn ServerCertVerifier> = if verify_cache::ENABLED {
+        Arc::new(CachingVerifier::new(platform))
     } else {
-        Verifier::new_with_extra_roots(extra_roots, provider.clone())?
+        platform
     };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(CachingVerifier::new(Arc::new(platform))))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tls)
+}
+
+#[cfg(not(target_os = "android"))]
+fn platform_verifier(
+    extra_roots: Vec<CertificateDer<'static>>,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Verifier, rustls::Error> {
+    if extra_roots.is_empty() {
+        Verifier::new(provider.clone())
+    } else {
+        Verifier::new_with_extra_roots(extra_roots, provider.clone())
+    }
+}
+
+/// Android's verifier trusts only the system's roots.
+#[cfg(target_os = "android")]
+fn platform_verifier(
+    extra_roots: Vec<CertificateDer<'static>>,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Verifier, rustls::Error> {
+    if !extra_roots.is_empty() {
+        return Err(rustls::Error::General(
+            "extra root certificates are not supported on Android".into(),
+        ));
+    }
+    Verifier::new(provider.clone())
 }
 
 impl Checker {
