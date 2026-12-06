@@ -1,6 +1,7 @@
 //! Forms change data, report errors inline and never echo secrets.
 
 use axum::http::StatusCode;
+use uptimeworker_core::{Check, DnsCheck, DnsRecordType};
 use uptimeworker_storage::{ChannelId, Role};
 
 use crate::harness::{OWNER, PASSWORD, app};
@@ -325,4 +326,54 @@ async fn incident_notes_are_added() {
     page.ok();
     assert!(page.text.contains("Rolled back the deploy."));
     assert!(page.text.contains(OWNER));
+}
+
+/// The edit form, read back as a browser would, saves an unchanged check
+/// unchanged, even a TXT value that starts with a line break.
+#[tokio::test]
+async fn unchanged_edit_form_keeps_the_check() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let check = Check::Dns(DnsCheck {
+        name: "example.com".into(),
+        record_type: DnsRecordType::Txt,
+        expected_values: vec!["\nready".into(), " spaced ".into()],
+    });
+    let id = app.monitor(account, "TXT", check.clone()).await;
+    let edit = app
+        .get(&format!("/monitors/{id}/edit"))
+        .cookie(&owner)
+        .send()
+        .await;
+    edit.ok();
+    // A textarea's content, as an HTML parser reads it: the first newline
+    // after the start tag is dropped. The values hold no escaped characters.
+    let start = edit.text.find("name=\"expected_values\"").unwrap();
+    let open = edit.text[start..].find('>').unwrap() + start + 1;
+    let close = edit.text[open..].find("</textarea>").unwrap() + open;
+    let shown = &edit.text[open..close];
+    let shown = shown.strip_prefix('\n').unwrap_or(shown);
+    assert!(!shown.contains('&'), "{shown}");
+    // Browsers post line breaks as CRLF.
+    let posted = shown.replace('\n', "\r\n");
+    let saved = app
+        .post(&format!("/monitors/{id}"))
+        .cookie(&owner)
+        .form(&[
+            ("name", "Renamed"),
+            ("type", "dns"),
+            ("interval", "60"),
+            ("timeout", "10"),
+            ("failure_threshold", "1"),
+            ("dns_name", "example.com"),
+            ("record_type", "TXT"),
+            ("expected_values", &posted),
+        ])
+        .send()
+        .await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    let record = app.store.monitor(account, id).await.unwrap();
+    assert_eq!(record.monitor.name, "Renamed");
+    assert_eq!(record.monitor.check, check);
 }
