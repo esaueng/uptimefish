@@ -55,8 +55,8 @@ pub(crate) const POSITIVE_TTL_CAP: Duration = Duration::from_secs(300);
 
 /// Longest this cache reuses one NXDOMAIN or NODATA answer, whatever the
 /// SOA says: the same five minutes as [`POSITIVE_TTL_CAP`]. Errors such as
-/// SERVFAIL, REFUSED or a timeout are never cached, and an answer without an
-/// SOA is not reused at all.
+/// SERVFAIL, REFUSED or a timeout are never cached, and a negative answer
+/// without an SOA is not reused at all.
 ///
 /// This bounds only the checker's own cache. How soon a check sees a name
 /// come back, such as a renewed domain or a restored record, also depends
@@ -64,7 +64,8 @@ pub(crate) const POSITIVE_TTL_CAP: Duration = Duration::from_secs(300);
 /// the SOA's negative TTL (RFC 2308), often longer than this cap. And with
 /// the hickory limitation described under [`POSITIVE_TTL_CAP`], an upstream
 /// that answers an alias with only its CNAME, while the target's negative
-/// answer is cached, can make the alias fail for up to twice this cap.
+/// answer is cached, can make the alias fail for up to twice this cap, and
+/// a further cap for each further alias in a chain of them.
 ///
 /// A shorter cap would mostly add load, not freshness. Most sites have no
 /// IPv6 address, so every lookup's AAAA half is a NODATA answer: on a CAX11
