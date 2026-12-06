@@ -16,14 +16,19 @@ unsafe_code = "forbid"
 uptimeworker-core = { path = "crates/core" }
 uptimeworker-checker = { path = "crates/checker" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"
 lettre = { version = "0.11.25", default-features = false, features = ["aws-lc-rs", "builder", "rustls-platform-verifier", "smtp-transport", "tokio1-rustls"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17.14"
-rustls = { version = "0.23.48", default-features = false }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
 tokio = "1.54.1"
 tokio-rustls = { version = "0.26.6", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 url = { version = "2.5.9", features = ["serde"] }
+webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
+time = "0.3"

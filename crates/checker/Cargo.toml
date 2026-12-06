@@ -1,6 +1,6 @@
 [package]
 name = "uptimeworker-checker"
-description = "Runs HTTP, keyword and JSON checks from hosted nodes and agents."
+description = "Runs active uptime checks from hosted nodes and agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,17 +14,19 @@ workspace = true
 [dependencies]
 uptimeworker-core.workspace = true
 reqwest.workspace = true
-# Only for recognising their error types in a failed request; versions
-# match the ones reqwest uses.
+# Only for recognising its error type in a failed request.
 hyper = { version = "1.13", default-features = false }
+hickory-resolver.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
+tokio-rustls.workspace = true
 url.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-rustls = { workspace = true, features = ["aws_lc_rs"] }
+time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
-tokio-rustls.workspace = true
