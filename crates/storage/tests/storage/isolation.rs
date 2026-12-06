@@ -71,6 +71,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
             started_at: ts(BASE),
             elapsed: Duration::from_millis(100),
             outcome: Outcome::Up { status: Some(200) },
+            tls_days_remaining: None,
         }])
         .await
         .unwrap();

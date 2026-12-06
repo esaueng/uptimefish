@@ -81,7 +81,9 @@ CREATE TABLE check_results (
     -- The final HTTP status of an up result, when there is one.
     status_code INTEGER,
     -- core::Failure as JSON for a down result.
-    failure TEXT
+    failure TEXT,
+    -- Whole days left on a verified TLS leaf certificate, when checked.
+    tls_days_remaining INTEGER
 );
 CREATE INDEX check_results_monitor_time ON check_results (monitor_id, started_at);
 CREATE INDEX check_results_time ON check_results (started_at);

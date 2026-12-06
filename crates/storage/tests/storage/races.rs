@@ -191,6 +191,7 @@ async fn results_survive_a_concurrent_monitor_delete(store: Arc<dyn Storage>) {
         started_at: ts(at),
         elapsed: Duration::from_millis(5),
         outcome: Outcome::Up { status: None },
+        tls_days_remaining: None,
     };
     for round in 0..ROUNDS {
         let doomed = store
