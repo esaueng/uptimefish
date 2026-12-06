@@ -98,7 +98,12 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 let secs = u32::try_from(number()?).map_err(|_| "--interval too large")?;
                 run.interval = Interval::from_secs(secs).map_err(|e| e.to_string())?;
             }
-            "--duration" => run.duration = Duration::from_secs(number()?),
+            "--duration" => {
+                run.duration = Duration::from_secs(number()?);
+                if run.duration.is_zero() {
+                    return Err("--duration must be at least 1".into());
+                }
+            }
             "--concurrency" => {
                 run.concurrency = usize::try_from(number()?)
                     .ok()
@@ -258,17 +263,22 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     });
 
     let cpu_before = proc::cpu_seconds();
-    let start_instant = Instant::now();
-    let start = now();
-    let end = start.saturating_add(args.duration);
-    let at = |ts: Timestamp| start_instant + ts.duration_since(start).unwrap_or_default();
+    let clock = Clock {
+        origin: Instant::now(),
+        start: now(),
+    };
+    let end = clock.start.saturating_add(args.duration);
     let step = i64::from(args.interval.as_secs()) * 1000;
 
     let mut queue: BinaryHeap<Reverse<(Timestamp, usize)>> = monitors
         .iter()
         .enumerate()
-        .map(|(i, m)| Reverse((first_due(m.id, args.interval, start), i)))
+        .map(|(i, m)| Reverse((first_due(m.id, args.interval, clock.start), i)))
         .collect();
+    let scheduled: u64 = queue
+        .iter()
+        .map(|Reverse((due, _))| slots_before(*due, end, step))
+        .sum();
     let permits = Arc::new(Semaphore::new(args.concurrency));
     let mut started = 0u64;
     let mut skipped_slots = 0u64;
@@ -276,29 +286,47 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         if due >= end {
             break;
         }
-        tokio::time::sleep_until(at(due)).await;
+        tokio::time::sleep_until(clock.at(due)).await;
         let permit = permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|e| e.to_string())?;
-        let started_at = now();
-        let lag = started_at.duration_since(due).unwrap_or_default();
+        if clock.now() >= end {
+            // Too late to start inside the window: this slot and every queued
+            // one before the end were missed.
+            skipped_slots += slots_before(due, end, step)
+                + queue
+                    .drain()
+                    .map(|Reverse((due, _))| slots_before(due, end, step))
+                    .sum::<u64>();
+            break;
+        }
         started += 1;
         let (checker, all, tx) = (checker.clone(), monitors.clone(), tx.clone());
         tokio::spawn(async move {
+            // Measured when the task first runs, so time spent waiting for a
+            // worker thread counts as lag.
+            let lag = Instant::now().saturating_duration_since(clock.at(due));
+            let started_at = clock.now();
             let result = checker.check(&all[i], started_at).await;
             drop(permit);
             let _ = tx.send(Sample { lag, result });
         });
-        let next = next_due(monitors[i].id, args.interval, due, now());
-        let gap = next.as_unix_millis() - due.as_unix_millis();
-        skipped_slots += u64::try_from(gap / step - 1).unwrap_or(0);
+        let next = next_due(monitors[i].id, args.interval, due, clock.now());
+        skipped_slots += slots_before(
+            due.saturating_add(args.interval.duration()),
+            next.min(end),
+            step,
+        );
         queue.push(Reverse((next, i)));
     }
+    // Rates are per second of the window, so idle time at its end counts.
+    tokio::time::sleep_until(clock.origin + args.duration).await;
     drop(tx);
     let mut totals = collector.await.map_err(|e| e.to_string())?;
-    let wall = start_instant.elapsed().as_secs_f64();
+    let wall = clock.origin.elapsed().as_secs_f64();
+    let window = args.duration.as_secs_f64();
     let cpu = cpu_before.zip(proc::cpu_seconds()).map(|(a, b)| b - a);
     let completed = totals.up + totals.failures.values().sum::<u64>();
     let round = |x: f64| (x * 100.0).round() / 100.0;
@@ -313,22 +341,53 @@ async fn run(args: RunArgs) -> Result<Value, String> {
             "check": format!("{:?}", args.kind).to_lowercase(),
             "target": target_label,
         },
+        // The window plus the time for checks in flight at its end to finish.
         "wall_s": round(wall),
         "checks": {
+            "scheduled": scheduled,
             "started": started,
+            "skipped_slots": skipped_slots,
             "completed": completed,
             "up": totals.up,
             "failures": totals.failures,
-            "skipped_slots": skipped_slots,
         },
-        "throughput_per_s": round(completed as f64 / wall),
-        "scheduled_per_s": round(args.monitors as f64 / f64::from(args.interval.as_secs())),
+        "scheduled_per_s": round(scheduled as f64 / window),
+        "started_per_s": round(started as f64 / window),
         "start_lag": totals.lag.summary(),
         "check_latency": totals.latency.summary(),
         "cpu_s": cpu.map(round),
         "cpu_percent_of_one_core": cpu.map(|c| round(c / wall * 100.0)),
         "peak_rss_mib": proc::peak_rss_mib().map(round),
     }))
+}
+
+/// Scheduling time, read from the monotonic clock and expressed as a
+/// [`Timestamp`] from the wall-clock time the run began, so wall-clock steps
+/// during a run move neither the schedule nor the measured lag.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    origin: Instant,
+    start: Timestamp,
+}
+
+impl Clock {
+    fn now(self) -> Timestamp {
+        self.start.saturating_add(self.origin.elapsed())
+    }
+
+    fn at(self, ts: Timestamp) -> Instant {
+        self.origin + ts.duration_since(self.start).unwrap_or_default()
+    }
+}
+
+/// How many slots `from`, `from + step`, ... fall before `to`.
+fn slots_before(from: Timestamp, to: Timestamp, step: i64) -> u64 {
+    let span = to.as_unix_millis() - from.as_unix_millis();
+    if span <= 0 {
+        0
+    } else {
+        u64::try_from((span - 1) / step + 1).unwrap_or(0)
+    }
 }
 
 async fn serve_mock(args: &[String]) -> Result<(), String> {
@@ -397,6 +456,7 @@ mod tests {
         assert_eq!(run.target.unwrap().as_str(), "http://10.0.0.5:8080/");
         assert!(parse_run(&strings(&["--interval", "5"])).is_err());
         assert!(parse_run(&strings(&["--concurrency", "0"])).is_err());
+        assert!(parse_run(&strings(&["--duration", "0"])).is_err());
         assert!(parse_run(&strings(&["--monitors"])).is_err());
         assert!(parse_run(&strings(&["--bogus", "1"])).is_err());
     }
@@ -418,9 +478,95 @@ mod tests {
             .unwrap();
             let checks = &report["checks"];
             assert!(checks["started"].as_u64().unwrap() > 5, "{report:#}");
+            assert_eq!(checks["scheduled"], checks["started"], "{report:#}");
             assert_eq!(checks["started"], checks["completed"], "{report:#}");
             assert_eq!(checks["started"], checks["up"], "{report:#}");
             assert_eq!(checks["skipped_slots"], 0, "{report:#}");
         }
+    }
+
+    /// A target that answers after `delay`.
+    async fn slow_target(delay: Duration) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saturation_shows_as_skipped_slots_not_late_checks() {
+        // About 20 slots fall due in the 1 s window, but one check at a time
+        // taking 350 ms fits only about 3 of them.
+        let report = run(RunArgs {
+            monitors: 400,
+            interval: Interval::from_secs(20).unwrap(),
+            duration: Duration::from_secs(1),
+            concurrency: 1,
+            timeout: Duration::from_secs(5),
+            kind: Kind::Http,
+            target: Some(slow_target(Duration::from_millis(350)).await),
+        })
+        .await
+        .unwrap();
+        let checks = &report["checks"];
+        let n = |key: &str| checks[key].as_u64().unwrap();
+        assert_eq!(
+            n("scheduled"),
+            n("started") + n("skipped_slots"),
+            "{report:#}"
+        );
+        assert!(n("started") <= 4, "{report:#}");
+        assert!(n("skipped_slots") > 0, "{report:#}");
+        // Nothing starts after the window, so the run ends within one check
+        // of it.
+        assert!(report["wall_s"].as_f64().unwrap() < 1.5, "{report:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rates_are_per_second_of_the_window() {
+        let report = run(RunArgs {
+            monitors: 1,
+            interval: Interval::from_secs(20).unwrap(),
+            duration: Duration::from_secs(2),
+            concurrency: 1,
+            timeout: Duration::from_secs(5),
+            kind: Kind::Http,
+            target: None,
+        })
+        .await
+        .unwrap();
+        let scheduled = report["checks"]["scheduled"].as_u64().unwrap();
+        assert!(scheduled <= 1, "{report:#}");
+        assert_eq!(
+            report["started_per_s"].as_f64().unwrap(),
+            scheduled as f64 / 2.0,
+            "{report:#}"
+        );
+        assert!(report["wall_s"].as_f64().unwrap() >= 2.0, "{report:#}");
+    }
+
+    #[test]
+    fn counts_slots_in_a_window() {
+        let ts = Timestamp::from_unix_millis;
+        assert_eq!(slots_before(ts(0), ts(0), 10), 0);
+        assert_eq!(slots_before(ts(0), ts(1), 10), 1);
+        assert_eq!(slots_before(ts(0), ts(10), 10), 1);
+        assert_eq!(slots_before(ts(0), ts(11), 10), 2);
+        assert_eq!(slots_before(ts(5), ts(0), 10), 0);
     }
 }
