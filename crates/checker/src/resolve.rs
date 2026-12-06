@@ -53,19 +53,26 @@ const CACHE_ENTRIES: u64 = 100_000;
 /// an unusual upstream, and even then a stale alias lasts at most this cap.
 pub(crate) const POSITIVE_TTL_CAP: Duration = Duration::from_secs(300);
 
-/// Longest an NXDOMAIN or NODATA answer is reused, whatever the SOA says: the
-/// same five minutes as [`POSITIVE_TTL_CAP`], so a name that comes back, such
-/// as a renewed domain or a restored record, is seen within five minutes, as
-/// a moved one is. Errors such as SERVFAIL or a timeout are never cached.
+/// Longest this cache reuses one NXDOMAIN or NODATA answer, whatever the
+/// SOA says: the same five minutes as [`POSITIVE_TTL_CAP`]. Errors such as
+/// SERVFAIL, REFUSED or a timeout are never cached, and an answer without an
+/// SOA is not reused at all.
+///
+/// This bounds only the checker's own cache. How soon a check sees a name
+/// come back, such as a renewed domain or a restored record, also depends
+/// on the node's recursive resolver, which may keep the negative answer for
+/// the SOA's negative TTL (RFC 2308), often longer than this cap. And with
+/// the hickory limitation described under [`POSITIVE_TTL_CAP`], an upstream
+/// that answers an alias with only its CNAME, while the target's negative
+/// answer is cached, can make the alias fail for up to twice this cap.
 ///
 /// A shorter cap would mostly add load, not freshness. Most sites have no
 /// IPv6 address, so every lookup's AAAA half is a NODATA answer: on a CAX11
 /// checking 20,000 names every 20 s, a 30 s cap meant about 670 queries a
 /// second to the node's resolver, with checks timing out behind them
-/// (uptimeworker-cloud run 47716067074). And the node's recursive resolver
-/// usually caches the same negative answer for the SOA's negative TTL
-/// anyway, which is often longer than this cap. hickory 0.26 applies one cap
-/// to every record type, so AAAA cannot have a longer one than A.
+/// (uptimeworker-cloud run 47716067074). hickory 0.26's resolver builder
+/// applies one cap to every record type, so AAAA cannot have a longer one
+/// than A without a second resolver.
 pub(crate) const NEGATIVE_TTL_CAP: Duration = Duration::from_secs(300);
 
 /// Resolves check targets and applies the policy to every answer. Cheap to
