@@ -7,7 +7,7 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uptimeworker_core::{MonitorId, Timestamp};
 
-use super::{Conn, Pool, count, id_from, ms, one, sql_id, time};
+use super::{Conn, LOCK_MONITOR, Pool, count, id_from, lock_row, ms, one, sql_id, time};
 use crate::account::check_name;
 use crate::calendar::month_bounds;
 use crate::channel::check_code;
@@ -136,13 +136,15 @@ pub(super) async fn delete(pool: &Pool, account: AccountId, id: ChannelId) -> Re
 }
 
 /// Replaces the monitor's channels. The caller has checked the monitor is in
-/// the account and runs this in a transaction.
+/// the account and runs this in a transaction. Locks the monitor so two
+/// concurrent replacements cannot both delete nothing and then both insert.
 pub(super) async fn set_for_monitor(
     conn: &mut Conn,
     account: AccountId,
     monitor: MonitorId,
     ids: &[ChannelId],
 ) -> Result<()> {
+    lock_row(&mut *conn, LOCK_MONITOR, sql_id(monitor.get())).await?;
     let ids: BTreeSet<ChannelId> = ids.iter().copied().collect();
     for &id in &ids {
         sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")

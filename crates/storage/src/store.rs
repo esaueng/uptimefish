@@ -215,8 +215,8 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<Uptime>;
 
     /// Buckets of `width` aligned to multiples of `width` since the epoch,
-    /// oldest first, leaving out empty buckets. With a whole number of hours,
-    /// reads rollups and widens the range's start down to the hour.
+    /// oldest first, leaving out empty buckets. Only checks inside `range`
+    /// count, so the first and last buckets may cover part of their width.
     async fn series(
         &self,
         account: AccountId,

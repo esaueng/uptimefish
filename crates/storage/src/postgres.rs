@@ -10,6 +10,15 @@ use crate::error::Result;
 
 type Db = sqlx::Postgres;
 const BEGIN_WRITE: &str = "BEGIN";
+// Read committed lets concurrent transactions miss each other's uncommitted
+// rows, so changes that read before writing lock the parent row first.
+// Serializes incident and link changes for one monitor without blocking
+// result inserts, which take the shared lock.
+const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR NO KEY UPDATE";
+// Keeps the monitor from being deleted until the transaction ends, and finds
+// nothing once a concurrent delete commits.
+const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR KEY SHARE";
+const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1 FOR NO KEY UPDATE";
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

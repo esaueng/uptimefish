@@ -10,5 +10,6 @@ mod isolation;
 mod migrations;
 mod monitors;
 mod pages;
+mod races;
 mod results;
 mod settings;

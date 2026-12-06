@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use sqlx::{Executor, FromRow};
 use uptimeworker_core::{MonitorId, Timestamp};
 
-use super::{Conn, Db, Pool, id_from, ms, one, sql_id, time};
+use super::{Conn, Db, LOCK_PAGE, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, StatusPageId};
 use crate::status_page::{
@@ -184,13 +184,15 @@ pub(super) fn check_monitors(monitors: &[StatusPageMonitor]) -> Result<()> {
 }
 
 /// Replaces the page's monitors. The caller has checked the page is in the
-/// account and runs this in a transaction.
+/// account and runs this in a transaction. Locks the page so two concurrent
+/// replacements cannot both delete nothing and then both insert.
 pub(super) async fn set_monitors(
     conn: &mut Conn,
     account: AccountId,
     page: StatusPageId,
     monitors: &[StatusPageMonitor],
 ) -> Result<()> {
+    lock_row(&mut *conn, LOCK_PAGE, sql_id(page.get())).await?;
     for entry in monitors {
         super::ensure_monitor(&mut *conn, account, entry.monitor).await?;
     }
