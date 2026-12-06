@@ -44,6 +44,12 @@ const CACHE_ENTRIES: u64 = 100_000;
 /// after a site moves, reporting the old server's health. Five minutes is a
 /// common published TTL, so many answers keep their own; the rest are asked
 /// again every five minutes, one query per name and record type.
+///
+/// The cap also bounds a hickory 0.26 limitation: when an upstream answers
+/// an alias with only its CNAME and the target's records are already
+/// cached, the alias is cached for the target's remaining TTL rather than
+/// the CNAME's. Recursive resolvers return the whole chain, so this needs
+/// an unusual upstream, and even then a stale alias lasts at most this cap.
 pub(crate) const POSITIVE_TTL_CAP: Duration = Duration::from_secs(300);
 
 /// Longest an NXDOMAIN or NODATA answer is reused, whatever the SOA says. A
@@ -66,17 +72,40 @@ struct Cached {
     resolver: TokioResolver,
     /// The hosts file, read when the resolver is built.
     hosts: Hosts,
+    /// The address precedence table, from `/etc/gai.conf` when it has one.
+    precedence: Precedence,
 }
 
+/// Whether the system DNS configuration is resolv.conf, which getaddrinfo
+/// also follows for names the hosts file does not list. Elsewhere, such as
+/// macOS with a VPN's split DNS, the system resolver follows rules hickory
+/// does not read, so targets resolve with getaddrinfo, as before.
+const READS_RESOLV_CONF: bool = cfg!(all(
+    unix,
+    not(any(target_os = "android", target_vendor = "apple"))
+));
+
 impl Targets {
-    /// Caches lookups when the system DNS configuration can be read, and
-    /// otherwise resolves with getaddrinfo.
+    /// Caches lookups when the system DNS configuration is resolv.conf and
+    /// can be read, and otherwise resolves with getaddrinfo.
     pub(crate) fn new(network: Network) -> Self {
-        let cached = system_conf::read_system_conf()
-            .ok()
+        let cached = READS_RESOLV_CONF
+            .then(system_conf::read_system_conf)
+            .and_then(Result::ok)
             .and_then(|(config, options)| {
                 let hosts = Hosts::from_system().unwrap_or_default();
-                Cached::new(config, options, hosts, POSITIVE_TTL_CAP, NEGATIVE_TTL_CAP)
+                let precedence = std::fs::read_to_string("/etc/gai.conf").map_or_else(
+                    |_| Precedence::default(),
+                    |conf| Precedence::from_gai_conf(&conf),
+                );
+                Cached::new(
+                    config,
+                    options,
+                    hosts,
+                    precedence,
+                    POSITIVE_TTL_CAP,
+                    NEGATIVE_TTL_CAP,
+                )
             });
         Self {
             network,
@@ -115,8 +144,8 @@ impl Targets {
         if addrs.is_empty() {
             return Err(ResolveError::Blocked);
         }
-        if !sorted {
-            prefer_routable(&mut addrs, has_route);
+        if let (false, Some(cached)) = (sorted, &self.cached) {
+            order_families(&mut addrs, &cached.precedence, has_route);
         }
         Ok(addrs)
     }
@@ -155,6 +184,7 @@ impl Cached {
         config: ResolverConfig,
         mut options: ResolverOpts,
         hosts: Hosts,
+        precedence: Precedence,
         positive_ttl_cap: Duration,
         negative_ttl_cap: Duration,
     ) -> Option<Self> {
@@ -162,7 +192,7 @@ impl Cached {
         options.positive_max_ttl = Some(positive_ttl_cap);
         options.negative_max_ttl = Some(negative_ttl_cap);
         // Both families in parallel, as getaddrinfo asks for them, AAAA
-        // first: see `prefer_routable` for the order.
+        // first: see `order_families` for the order.
         options.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
         // The hosts file is consulted in `lookup` instead, as glibc's `files`
         // source is: a name it lists is answered from it alone.
@@ -171,7 +201,11 @@ impl Cached {
             .with_options(options)
             .build()
             .ok()?;
-        Some(Self { resolver, hosts })
+        Some(Self {
+            resolver,
+            hosts,
+            precedence,
+        })
     }
 
     async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
@@ -225,24 +259,96 @@ fn numeric_tail(host: &str) -> bool {
         .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Orders dual-stack answers as getaddrinfo's RFC 6724 sorting does in the
-/// common cases. The resolver lists AAAA answers first, as RFC 6724 does on
-/// a node with IPv6 (rule 6, precedence); reqwest's happy eyeballs tries the
-/// first address's family first and the other family 300 ms later. On a
-/// node with no IPv6 route the IPv4 answers go first (rule 1, avoid unusable
-/// destinations), so neither happy eyeballs nor the in-order connects of TCP
-/// and TLS checks start on an address the node cannot reach. Each family
-/// keeps the upstream's order: the rarer rules (scope, longest matching
-/// prefix, `/etc/gai.conf`) are not applied, which only changes which of a
-/// family's addresses is tried first.
-fn prefer_routable(addrs: &mut [SocketAddr], has_route: impl FnOnce(IpAddr) -> bool) {
-    let Some(v6) = addrs.iter().find(|addr| addr.is_ipv6()) else {
+/// Orders dual-stack answers as getaddrinfo's RFC 6724 sorting does when
+/// it chooses between the two families. The resolver lists AAAA answers
+/// first. IPv4 goes first instead when the node has no route to the IPv6
+/// answer (rule 1, avoid unusable destinations), or when the precedence
+/// table ranks the IPv4 answer higher and the node can reach it (rule 6,
+/// as with `precedence ::ffff:0:0/96 100` in `/etc/gai.conf`). reqwest's
+/// happy eyeballs tries the first address's family first and the other
+/// family 300 ms later; TCP and TLS checks try addresses in order. Each
+/// family keeps the upstream's order: rules that only rank addresses within
+/// a family, such as the longest matching prefix, are not applied.
+fn order_families(
+    addrs: &mut [SocketAddr],
+    precedence: &Precedence,
+    mut has_route: impl FnMut(IpAddr) -> bool,
+) {
+    let (Some(v6), Some(v4)) = (
+        addrs.iter().find(|addr| addr.is_ipv6()).map(SocketAddr::ip),
+        addrs.iter().find(|addr| addr.is_ipv4()).map(SocketAddr::ip),
+    ) else {
         return;
     };
-    if addrs.iter().any(SocketAddr::is_ipv4) && !has_route(v6.ip()) {
+    let v4_first = !has_route(v6) || (precedence.of(v4) > precedence.of(v6) && has_route(v4));
+    if v4_first {
         // A stable sort: IPv4 first, each family in its own order.
         addrs.sort_by_key(SocketAddr::is_ipv6);
     }
+}
+
+/// An RFC 6724 precedence table, as (network, prefix length, precedence),
+/// most specific first. IPv4 addresses are looked up as IPv4-mapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Precedence(Vec<(u128, u32, u32)>);
+
+impl Default for Precedence {
+    /// glibc's table when `/etc/gai.conf` lists no precedence.
+    fn default() -> Self {
+        Self(vec![
+            (1, 128, 50),
+            (0x2002 << 112, 16, 30),
+            (0, 96, 20),
+            (0xffff << 32, 96, 10),
+            (0, 0, 40),
+        ])
+    }
+}
+
+impl Precedence {
+    /// The table `/etc/gai.conf` sets, as glibc reads it: any `precedence`
+    /// line replaces the whole default table, and `::/0` is added with
+    /// precedence 40 if the file does not list it.
+    fn from_gai_conf(conf: &str) -> Self {
+        let mut table: Vec<_> = conf
+            .lines()
+            .filter_map(|line| {
+                let line = line.split('#').next().unwrap_or_default();
+                let mut words = line.split_ascii_whitespace();
+                if words.next() != Some("precedence") {
+                    return None;
+                }
+                let (prefix, value) = (words.next()?, words.next()?.parse().ok()?);
+                let (addr, len) = prefix.split_once('/').unwrap_or((prefix, "128"));
+                let addr = u128::from(addr.parse::<Ipv6Addr>().ok()?);
+                let len: u32 = len.parse().ok().filter(|len| *len <= 128)?;
+                Some((addr & mask(len), len, value))
+            })
+            .collect();
+        if table.is_empty() {
+            return Self::default();
+        }
+        if !table.iter().any(|&(_, len, _)| len == 0) {
+            table.push((0, 0, 40));
+        }
+        table.sort_by_key(|&(_, len, _)| std::cmp::Reverse(len));
+        Self(table)
+    }
+
+    fn of(&self, ip: IpAddr) -> u32 {
+        let bits = u128::from(match ip {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            IpAddr::V6(v6) => v6,
+        });
+        self.0
+            .iter()
+            .find(|&&(network, len, _)| bits & mask(len) == network)
+            .map_or(40, |&(_, _, value)| value)
+    }
+}
+
+fn mask(len: u32) -> u128 {
+    u128::MAX.checked_shl(128 - len).unwrap_or(0)
 }
 
 /// Whether the node has a route to `ip`, found as getaddrinfo finds it: by
@@ -358,7 +464,8 @@ mod tests {
     /// A UDP name server that counts questions. Every answer has a TTL of a
     /// day: `dual.test` has an A and an AAAA record, `v4.test` and
     /// `private.test` have only an A record (NODATA for AAAA, with an SOA),
-    /// and any other name is NXDOMAIN, with an SOA.
+    /// `mixed.test` has a public and a private A record and no AAAA, and
+    /// any other name is NXDOMAIN, with an SOA.
     async fn upstream() -> (SocketAddr, Questions, JoinHandle<()>) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -381,21 +488,26 @@ mod tests {
                 response.metadata.recursion_available = true;
                 response.add_query(query.clone());
                 let record = |data| Record::from_rdata(query.name().clone(), DAY, data);
-                let address = match (name.as_str(), query.query_type()) {
-                    ("dual.test.", RecordType::A) => Some(RData::A(A::new(192, 0, 2, 1))),
+                let addresses = match (name.as_str(), query.query_type()) {
+                    ("dual.test.", RecordType::A) => vec![RData::A(A::new(192, 0, 2, 1))],
                     ("dual.test.", RecordType::AAAA) => {
-                        Some(RData::AAAA(AAAA("2001:db8::1".parse().unwrap())))
+                        vec![RData::AAAA(AAAA("2001:db8::1".parse().unwrap()))]
                     }
-                    ("v4.test.", RecordType::A) => Some(RData::A(A::new(192, 0, 2, 2))),
-                    ("private.test.", RecordType::A) => Some(RData::A(A::new(10, 0, 0, 1))),
-                    _ => None,
+                    ("v4.test.", RecordType::A) => vec![RData::A(A::new(192, 0, 2, 2))],
+                    ("private.test.", RecordType::A) => vec![RData::A(A::new(10, 0, 0, 1))],
+                    ("mixed.test.", RecordType::A) => {
+                        vec![RData::A(A::new(10, 0, 0, 2)), RData::A(A::new(1, 1, 1, 1))]
+                    }
+                    _ => vec![],
                 };
-                match address {
-                    Some(data) => {
-                        response.add_answer(record(data));
+                match addresses.is_empty() {
+                    false => {
+                        for data in addresses {
+                            response.add_answer(record(data));
+                        }
                     }
-                    None => {
-                        if !matches!(name.as_str(), "v4.test." | "private.test.") {
+                    true => {
+                        if !matches!(name.as_str(), "v4.test." | "private.test." | "mixed.test.") {
                             response.metadata.response_code = ResponseCode::NXDomain;
                         }
                         let zone = Name::from_ascii("test.").unwrap();
@@ -428,6 +540,7 @@ mod tests {
             config,
             ResolverOpts::default(),
             hosts,
+            Precedence::default(),
             positive_ttl_cap,
             negative_ttl_cap,
         )
@@ -529,9 +642,15 @@ mod tests {
             );
         }
         assert_eq!(questions.count("private.test.", RecordType::A), 1);
-        // Only allowed addresses of a mixed answer are returned.
+        // A mixed answer keeps its allowed addresses, also from cache.
+        for _ in 0..2 {
+            let addrs = public.addrs("mixed.test", 80).await.unwrap();
+            assert_eq!(ips(&addrs), ["1.1.1.1".parse::<IpAddr>().unwrap()]);
+        }
+        assert_eq!(questions.count("mixed.test.", RecordType::A), 1);
+        // Both of these answers are documentation addresses.
         let addrs = public.addrs("dual.test", 80).await;
-        assert_eq!(addrs, Err(ResolveError::Blocked), "documentation ranges");
+        assert_eq!(addrs, Err(ResolveError::Blocked));
         server.abort();
     }
 
@@ -602,9 +721,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ipv4_goes_first_only_without_an_ipv6_route() {
-        let answer: Vec<SocketAddr> = [
+    fn dual_stack() -> Vec<SocketAddr> {
+        [
             "[2001:db8::1]:80",
             "[2001:db8::2]:80",
             "192.0.2.1:80",
@@ -612,21 +730,54 @@ mod tests {
         ]
         .into_iter()
         .map(|addr| addr.parse().unwrap())
-        .collect();
-        let mut routed = answer.clone();
-        prefer_routable(&mut routed, |ip| {
-            assert_eq!(ip, answer[0].ip());
-            true
-        });
-        assert_eq!(routed, answer);
-        let mut unrouted = answer.clone();
-        prefer_routable(&mut unrouted, |_| false);
-        assert_eq!(unrouted, [answer[2], answer[3], answer[0], answer[1]]);
+        .collect()
+    }
+
+    fn ordered(precedence: &Precedence, has_route: impl FnMut(IpAddr) -> bool) -> Vec<SocketAddr> {
+        let mut addrs = dual_stack();
+        order_families(&mut addrs, precedence, has_route);
+        addrs
+    }
+
+    #[test]
+    fn ipv6_goes_first_unless_unroutable_or_ranked_lower() {
+        let answer = dual_stack();
+        let v4_first = [answer[2], answer[3], answer[0], answer[1]];
+        let default = Precedence::default();
+        assert_eq!(ordered(&default, |_| true), answer);
+        // No IPv6 route (rule 1).
+        assert_eq!(ordered(&default, |ip| ip.is_ipv4()), v4_first);
+        // gai.conf ranks IPv4 higher (rule 6), unless IPv4 has no route.
+        let prefer_v4 = Precedence::from_gai_conf("precedence ::ffff:0:0/96  100\n");
+        assert_eq!(ordered(&prefer_v4, |_| true), v4_first);
+        assert_eq!(ordered(&prefer_v4, |ip| ip.is_ipv6()), answer);
         // A single family is never probed.
         for single in [&answer[..2], &answer[2..]] {
             let mut single = single.to_vec();
-            prefer_routable(&mut single, |_| panic!("probed"));
+            order_families(&mut single, &default, |_| panic!("probed"));
         }
+    }
+
+    #[test]
+    fn gai_conf_precedence_is_read_as_glibc_reads_it() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let default = Precedence::default();
+        assert_eq!((default.of(v6), default.of(v4)), (40, 10));
+        assert_eq!(default.of("::1".parse().unwrap()), 50);
+        assert_eq!(default.of("2002::1".parse().unwrap()), 30);
+        // Debian's shipped file is all comments: the default table.
+        let commented =
+            "# precedence  ::1/128       50\n#precedence ::ffff:0:0/96 100\nlabel ::1/128 0\n";
+        assert_eq!(Precedence::from_gai_conf(commented), default);
+        // Any precedence line replaces the table; ::/0 defaults to 40.
+        let prefer_v4 = Precedence::from_gai_conf(
+            "#\n    precedence ::ffff:0:0/96  100 # prefer IPv4\nprecedence bogus 7\n",
+        );
+        assert_eq!((prefer_v4.of(v6), prefer_v4.of(v4)), (40, 100));
+        assert_eq!(prefer_v4.of("::1".parse().unwrap()), 40);
+        let listed = Precedence::from_gai_conf("precedence ::/0 5\nprecedence ::ffff:0:0/96 3");
+        assert_eq!((listed.of(v6), listed.of(v4)), (5, 3));
     }
 
     #[test]
