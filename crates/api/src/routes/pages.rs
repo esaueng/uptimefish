@@ -93,6 +93,19 @@ async fn checked(
             "the slug must be 1-63 lowercase letters, digits or inner hyphens",
         ));
     }
+    // Requests for the service's own hostname go to the dashboard, so a
+    // page there could never be shown.
+    if let Some(host) = input.custom_hostname.as_deref().map(str::trim)
+        && let Some(own) = state.config().base_url.host_str()
+        && host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case(own)
+    {
+        return Err(ApiError::invalid(
+            "the custom hostname is this service's own hostname",
+        ));
+    }
     if input.monitors.len() > MAX_PAGE_MONITORS {
         return Err(ApiError::invalid(
             "a status page shows at most 500 monitors",
