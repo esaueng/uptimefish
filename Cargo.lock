@@ -1264,6 +1264,17 @@ name = "uptimeworker-api"
 version = "0.0.0"
 
 [[package]]
+name = "uptimeworker-bench"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "uptimeworker-checker",
+ "uptimeworker-core",
+ "url",
+]
+
+[[package]]
 name = "uptimeworker-checker"
 version = "0.0.0"
 dependencies = [
