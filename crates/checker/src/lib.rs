@@ -25,6 +25,7 @@ mod http;
 mod network;
 mod resolve;
 mod tls;
+mod verify_cache;
 
 pub use classify::classify as classify_request_error;
 pub use http::{DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
@@ -93,7 +94,7 @@ enum Measurement {
 
 impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
-        let client = http::client(&config).map_err(|err| BuildError(Box::new(err)))?;
+        let client = http::client(&config).map_err(BuildError)?;
         let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
         let dns = match dns::resolver(config.dns_upstream) {
             Ok(resolver) => Some(resolver),

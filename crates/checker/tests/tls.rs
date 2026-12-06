@@ -104,3 +104,30 @@ fn an_invalid_extra_root_certificate_is_a_build_error() {
     config.extra_root_certs = vec![b"not a certificate".to_vec()];
     assert!(Checker::new(config).is_err());
 }
+
+#[tokio::test]
+async fn a_cached_chain_does_not_vouch_for_another_certificate() {
+    let (trusted_addr, cert) = serve_tls().await;
+    // Same host name (127.0.0.1), but a certificate nobody trusts.
+    let (untrusted_addr, _) = serve_tls().await;
+    let now = Timestamp::from_unix_millis(0);
+
+    let mut config = Config::new(LocationId(1), Network::Any);
+    config.extra_root_certs = vec![cert];
+    let checker = Checker::new(config).unwrap();
+    for _ in 0..3 {
+        let result = checker.check(&monitor(trusted_addr), now).await;
+        assert_eq!(result.outcome, Outcome::Up { status: Some(200) });
+        let result = checker.check(&monitor(untrusted_addr), now).await;
+        assert!(
+            matches!(
+                result.outcome,
+                Outcome::Down {
+                    failure: Failure::Tls
+                }
+            ),
+            "{:?}",
+            result.outcome
+        );
+    }
+}

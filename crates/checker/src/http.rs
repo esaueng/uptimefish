@@ -1,13 +1,19 @@
 //! HTTP, keyword and JSON checks.
 
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Certificate, Client, Method, Response, StatusCode, redirect};
+use std::error::Error;
+use std::sync::Arc;
+
+use reqwest::{Client, Method, Response, StatusCode, redirect};
+use rustls::pki_types::CertificateDer;
+use rustls_platform_verifier::Verifier;
 use serde_json::Value;
 use uptimeworker_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, KeywordMatch};
 use url::{Host, Url};
 
 use crate::classify::classify;
 use crate::resolve::PolicyResolver;
+use crate::verify_cache::CachingVerifier;
 use crate::{Checker, Config};
 
 /// Largest body read for keyword and JSON checks.
@@ -15,13 +21,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 /// Most redirects followed before a check fails.
 pub const MAX_REDIRECTS: usize = 10;
 
-pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
-    let extra_roots = config
-        .extra_root_certs
-        .iter()
-        .map(|der| Certificate::from_der(der))
-        .collect::<Result<Vec<_>, _>>()?;
-    Client::builder()
+pub(crate) fn client(config: &Config) -> Result<Client, Box<dyn Error + Send + Sync>> {
+    Ok(Client::builder()
         .user_agent(config.user_agent.as_str())
         // Redirects are followed by hand, to check every hop.
         .redirect(redirect::Policy::none())
@@ -33,8 +34,37 @@ pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
         .referer(false)
-        .tls_certs_merge(extra_roots)
-        .build()
+        .tls_backend_preconfigured(tls_config(config)?)
+        .build()?)
+}
+
+/// The TLS setup reqwest would build by default (the platform verifier, with
+/// any extra roots), except that verified chains are cached: see
+/// [`CachingVerifier`].
+fn tls_config(config: &Config) -> Result<rustls::ClientConfig, Box<dyn Error + Send + Sync>> {
+    let extra_roots = config
+        .extra_root_certs
+        .iter()
+        .map(|der| {
+            let der = CertificateDer::from(der.clone());
+            // Rejects a certificate that does not parse, as reqwest did.
+            rustls::RootCertStore::empty().add(der.clone())?;
+            Ok(der)
+        })
+        .collect::<Result<Vec<_>, rustls::Error>>()?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let platform = if extra_roots.is_empty() {
+        Verifier::new(provider.clone())?
+    } else {
+        Verifier::new_with_extra_roots(extra_roots, provider.clone())?
+    };
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(CachingVerifier::new(Arc::new(platform))))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls)
 }
 
 impl Checker {
