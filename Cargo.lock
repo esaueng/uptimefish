@@ -3035,6 +3035,7 @@ dependencies = [
  "axum",
  "getrandom 0.4.3",
  "http-body-util",
+ "lettre",
  "serde",
  "serde_json",
  "thiserror",

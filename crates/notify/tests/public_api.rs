@@ -272,3 +272,64 @@ fn smtp_configuration_is_redacted_and_supports_each_tls_mode() {
         )))
     ));
 }
+
+#[tokio::test]
+async fn subscriber_notices_carry_one_click_unsubscribe_headers() {
+    let mail = Arc::new(MailboxStub::default());
+    let dispatcher = Dispatcher::with_mail_transport(
+        Network::Public,
+        Duration::from_secs(5),
+        "status@example.com",
+        mail.clone(),
+    )
+    .unwrap();
+    assert!(dispatcher.email_configured());
+    let unsubscribe =
+        url::Url::parse("https://up.example.com/subscriptions/unsubscribe/u.1.0.ab").unwrap();
+    let one_click =
+        url::Url::parse("https://up.example.com/api/v1/public/subscriptions/unsubscribe/u.1.0.ab")
+            .unwrap();
+    let email = uptimeworker_notify::notice_email(
+        "reader@example.com",
+        "Acme",
+        &uptimeworker_notify::Notice::Down {
+            service: "API".into(),
+        },
+        None,
+        &unsubscribe,
+        &one_click,
+    );
+    dispatcher.send_email(&email).await.unwrap();
+    let confirmation = uptimeworker_notify::confirmation_email(
+        "reader@example.com",
+        "Acme",
+        &url::Url::parse("https://up.example.com/subscriptions/confirm/c.1.9.ab").unwrap(),
+    );
+    dispatcher.send_email(&confirmation).await.unwrap();
+
+    let (wire, confirmation_wire) = {
+        let received = mail.0.lock().unwrap();
+        (
+            String::from_utf8(received[0].formatted()).unwrap(),
+            String::from_utf8(received[1].formatted()).unwrap(),
+        )
+    };
+    assert!(
+        wire.contains(&format!("List-Unsubscribe: <{one_click}>\r\n")),
+        "{wire}"
+    );
+    assert!(wire.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"));
+    assert!(wire.contains("Subject: [Acme] API is down\r\n"));
+    let parts = wire.replace("=\r\n", "").replace("=3D", "=");
+    assert!(parts.contains(unsubscribe.as_str()));
+    // A confirmation is not a list mail: it has no unsubscribe headers.
+    assert!(!confirmation_wire.contains("List-Unsubscribe"));
+
+    // Without SMTP there is nothing to send with.
+    let none = Dispatcher::new(Network::Public, Duration::from_secs(5), None).unwrap();
+    assert!(!none.email_configured());
+    assert_eq!(
+        none.send_email(&email).await,
+        Err(DeliveryError::EmailUnavailable)
+    );
+}

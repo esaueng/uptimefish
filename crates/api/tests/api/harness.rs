@@ -1,6 +1,8 @@
 //! An in-process API on an in-memory SQLite store, and a small request DSL.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uptimeworker_api::{ApiConfig, ApiState, ManualClock, MonitorEvents, router};
 use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{Dispatcher, Network};
+use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimeworker_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
 
@@ -30,6 +32,7 @@ pub enum Recorded {
     Changed(MonitorId),
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
+    MaintenanceChanged,
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +55,48 @@ impl MonitorEvents for Recorder {
 
     fn heartbeat(&self, id: MonitorId, at: Timestamp) {
         self.0.lock().unwrap().push(Recorded::Heartbeat(id, at));
+    }
+
+    fn maintenance_changed(&self) {
+        self.0.lock().unwrap().push(Recorded::MaintenanceChanged);
+    }
+}
+
+/// A mail transport that keeps what it is given, as wire text.
+#[derive(Debug, Default)]
+pub struct Mailbox(Mutex<Vec<String>>);
+
+impl Mailbox {
+    pub fn messages(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Waits up to two seconds for at least `n` messages, as emails are
+    /// sent in the background.
+    pub async fn wait_for(&self, n: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let messages = self.messages();
+            if messages.len() >= n {
+                return messages;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.messages()
+    }
+}
+
+impl MailTransport for Mailbox {
+    fn send(
+        &self,
+        message: lettre::Message,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + '_>> {
+        Box::pin(async move {
+            let wire = String::from_utf8_lossy(&message.formatted())
+                .replace("=\r\n", "")
+                .replace("=3D", "=");
+            self.0.lock().unwrap().push(wire);
+            Ok(())
+        })
     }
 }
 
@@ -76,11 +121,30 @@ pub async fn app() -> App {
 }
 
 pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
+    build(configure, None).await
+}
+
+/// An app whose dispatcher sends email into the returned mailbox.
+pub async fn app_with_mail(configure: impl FnOnce(&mut ApiConfig)) -> (App, Arc<Mailbox>) {
+    let mailbox = Arc::new(Mailbox::default());
+    (build(configure, Some(mailbox.clone())).await, mailbox)
+}
+
+async fn build(configure: impl FnOnce(&mut ApiConfig), mail: Option<Arc<Mailbox>>) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
     configure(&mut config);
-    let dispatcher = Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap();
+    let dispatcher = match mail {
+        Some(mail) => Dispatcher::with_mail_transport(
+            config.network,
+            Duration::from_secs(5),
+            "status@uptime.example",
+            mail,
+        )
+        .unwrap(),
+        None => Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap(),
+    };
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
     let events = Arc::new(Recorder::default());
     let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)

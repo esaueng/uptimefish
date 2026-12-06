@@ -67,12 +67,13 @@ Every error has this shape and an HTTP status to match:
 
 | Status | Codes |
 |--------|-------|
-| 400 | `bad_request`, `invalid_json`, `invalid_query` |
+| 400 | `bad_request`, `invalid_json`, `invalid_query`, `invalid_link` |
 | 401 | `unauthorized`, `invalid_credentials` (login) |
-| 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change) |
+| 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change), `subscriptions_unavailable` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
-| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `setup_done` |
+| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done` |
+| 410 | `link_expired` |
 | 413 | `payload_too_large` (bodies over 64 KiB; pings over 1 KiB) |
 | 415 | `unsupported_media_type` |
 | 422 | `invalid`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat` |
@@ -122,7 +123,7 @@ A token is `{id, name, user, read_only, created_at, last_used_at, expires_at}`.
 
 | Method and path | Role | Result |
 |---|---|---|
-| `GET /monitors` | any | monitors |
+| `GET /monitors` | any | monitors, filtered and sorted by the query below |
 | `POST /monitors` | admin | 201 monitor |
 | `GET /monitors/{id}` | any | monitor |
 | `PUT /monitors/{id}` | admin | monitor |
@@ -130,6 +131,8 @@ A token is `{id, name, user, read_only, created_at, last_used_at, expires_at}`.
 | `POST /monitors/{id}/pause` | admin | monitor |
 | `POST /monitors/{id}/resume` | admin | monitor |
 | `POST /monitors/{id}/ping-token` | admin | `{ping_url, ping_token}`; heartbeat monitors only (422 `not_heartbeat`). The old token stops working |
+| `PUT /monitors/{id}/tags` | admin | `{tags: [ids]}` → `{tags}`: replaces its tags |
+| `POST /monitors/bulk` | admin | `{monitors: [ids], action, ...}` → `{monitors, changed}` |
 
 Request body (create and replace):
 
@@ -142,7 +145,9 @@ Request body (create and replace):
   "interval": 60,
   "timeout": 10000,
   "failure_threshold": 2,
-  "paused": false
+  "paused": false,
+  "group": 3,
+  "tags": [1, 2]
 }
 ```
 
@@ -150,13 +155,94 @@ Request body (create and replace):
 seconds; `timeout` (default 10000) and `failure_threshold` (default 1) are
 optional; `paused` defaults to false on create and to the current value on
 replace. Settings are validated by the core crate (422 `invalid`) and
-checked against the deployment's limits (422 `limit_reached`).
+checked against the deployment's limits (422 `limit_reached`). `group` (an
+id, or `null` for none) and `tags` (ids) are optional: left out, a new
+monitor has none and a replaced one keeps its own. Each must be the
+account's (422 `invalid`).
 
 A monitor is the request's fields plus `id`, `created_at`, `updated_at`,
 `has_ping_token`, `last_ping_at` and `state` (the engine's last saved
 `{status, consecutive_failures, since, outage_since, last_failure_at}`, or
 `null`; `last_failure_at` is when the latest failed check was observed, and
-`null` in states saved before it existed).
+`null` in states saved before it existed), `group` (id or `null`) and
+`tags` (ids, sorted).
+
+`GET /monitors` takes, all optional:
+
+| Query | Meaning |
+|---|---|
+| `status` | `up`, `down`, `pending`, `paused`, or `maintenance` (in a window now) |
+| `group` | a group id, or `none` for ungrouped monitors |
+| `tag` | a tag id |
+| `q` | text the name contains, ignoring case |
+| `sort` | `status` (default: down, pending, up, paused, then name), `name`, `uptime` (24-hour, lowest first, none last) or `last_change` (latest first, never last) |
+| `order` | `asc` (default) or `desc`, which reverses the sort |
+
+Bulk actions name up to 1000 monitors, all of which must be the account's,
+or nothing changes (404): `{"action": "pause"}`, `"resume"`, `"delete"`,
+`{"action": "move_to_group", "group": id | null}`, `{"action": "add_tag",
+"tag": id}` and `{"action": "remove_tag", "tag": id}`. `changed` counts
+the monitors that changed; pausing a paused one does not.
+
+### Groups and tags
+
+| Method and path | Role | Result |
+|---|---|---|
+| `GET /groups` | any | groups in display order |
+| `POST /groups` | admin | `{name}` → 201 group, placed last |
+| `PATCH /groups/{id}` | admin | `{name}` → group |
+| `PUT /groups/order` | admin | `{groups: [ids]}` → groups; the listed ones first, in that order |
+| `DELETE /groups/{id}` | admin | 204; its monitors become ungrouped |
+| `GET /tags` | any | tags by name |
+| `POST /tags` | admin | `{name}` → 201 tag |
+| `PATCH /tags/{id}` | admin | `{name}` → tag |
+| `DELETE /tags/{id}` | admin | 204; removed from every monitor |
+
+A group is `{id, name, position, created_at, updated_at}`; a tag is `{id,
+name, created_at}`. A monitor is in at most one group and has any number of
+tags. Names are trimmed, 1–200 bytes, and unique in the account ignoring
+case (409 `name_taken`); an account has at most 500 of each.
+
+### Dashboard and search
+
+`GET /dashboard` (any role) returns every monitor of the account with its
+figures, in a fixed number of queries whatever the count:
+
+```json
+{
+  "generated_at": 1767225600000,
+  "counts": {"all": 12, "up": 9, "down": 1, "pending": 1, "paused": 1, "maintenance": 2},
+  "groups": [{"id": 3, "name": "Production", "position": 0, ...}],
+  "tags": [{"id": 1, "name": "eu", ...}],
+  "monitors": [{
+    "id": 7, "name": "API", "kind": "http", "group": 3, "tags": [1],
+    "status": "up", "in_maintenance": false, "alerts_enabled": true,
+    "uptime_24h": {"checks": 1440, "up": 1439, "ratio": 0.9993},
+    "uptime_30d": {"checks": 43200, "up": 43190, "ratio": 0.9998},
+    "latency_avg_24h_ms": 182,
+    "last_change_at": 1767100000000,
+    "recent": [{"at": 1767225540000, "status": "up", "latency_ms": 175}]
+  }]
+}
+```
+
+It takes the same query as `GET /monitors`, plus `recent` (0–200, default
+70): checks in each `recent` strip, oldest first, from the monitor's last
+`recent` intervals; a strip check's `status` is `up`, `down` or
+`maintenance`. `counts` cover every monitor, before filtering. Uptime
+counts whole hours: the current hour and the 23 (or 719) before it, from
+the hourly rollups, leaving out checks made during maintenance. Latency is
+the mean of up checks. `status` is the monitor's own; `in_maintenance` says
+whether a window covers it now. `alerts_enabled` is whether at least one
+enabled channel is linked.
+
+`GET /search?q=&limit=` (any role) finds monitors, groups, status pages and
+maintenance windows whose name or title contains `q`, ignoring case
+(`%`, `_` and `\` match themselves), and the latest incidents of matching
+monitors: up to `limit` (1–100, default 10) of each kind, as `{items:
+[{kind, id, title, detail?}]}`. `kind` is `monitor`, `group`,
+`status_page` (`detail` is its slug), `maintenance` or `incident` (`title`
+is the monitor's name, `detail` the start time).
 
 Creating a heartbeat monitor, or changing a monitor into one, adds
 `ping_url` and `ping_token` to that one response. Only the token's hash is
@@ -185,6 +271,31 @@ hours. Without `width`, a series uses whole minutes for about 200 buckets.
 | `POST /incidents/{id}/notes` | admin | `{body}` → 201 `{id, incident, at, body}` |
 
 An incident is `{id, monitor, started_at, resolved_at, cause, open, duration}`.
+
+## Maintenance windows
+
+| Method and path | Role | Result |
+|---|---|---|
+| `GET /maintenance` | any | `?state=current` (default: active and upcoming, soonest first), `past` (latest end first) or `all` (newest start first); paged |
+| `POST /maintenance` | admin | 201 window |
+| `GET /maintenance/{id}` | any | window |
+| `PUT /maintenance/{id}` | admin | window |
+| `POST /maintenance/{id}/end` | admin | window, ended now; 422 unless active |
+| `DELETE /maintenance/{id}` | admin | 204 |
+
+Body: `{title, description?, starts_at, ends_at, monitors?: [ids]}`, times
+in Unix milliseconds, `ends_at` after `starts_at`; every monitor must be the
+account's (422 `invalid`). A window is the body's fields plus `id`,
+`state` (`upcoming`, `active` or `past`), `created_at` and `updated_at`.
+Windows are one-off; recurring windows are not supported yet.
+
+While a window covers a monitor, its checks still run and are stored,
+flagged as maintenance, but they never change its state, open or resolve
+an incident, or alert anyone. They are left out of every uptime figure
+and shown as `maintenance` in recent strips and status-page bars. After the
+window, checks count again: a monitor still failing goes down and alerts
+then. When a window starts, the subscribers of status pages listing one of
+its monitors are emailed once. Changes reach the engine at once.
 
 ## Notification channels
 
@@ -238,12 +349,97 @@ A test notification is logged in the delivery log and answers:
 | `PUT /status-pages/{id}` | admin | page |
 | `DELETE /status-pages/{id}` | admin | 204 |
 
+| `GET /status-pages/{id}/subscribers` | admin | paged subscribers, newest first |
+| `DELETE /status-pages/{id}/subscribers/{subscriber}` | admin | 204 |
+
 Body: `{slug, title, description?, published?, custom_hostname?, monitors?:
-[{monitor, display_name?}]}`. Slugs are 1–63 lowercase letters, digits or
+[{monitor, display_name?}], sections?: [{name, monitors}], bar_window?,
+subscriptions_enabled?}`. Slugs are 1–63 lowercase letters, digits or
 inner hyphens, unique across all accounts (409 `slug_taken`). Monitors are
-shown in the given order, each once, and must be the account's.
+shown in the given order, each once across the page, and must be the
+account's.
+
+A page lists its monitors in named, ordered sections (at most 50; a blank
+name shows no heading). Give either `sections` or a flat `monitors` list,
+not both: a flat list fills a single section, keeping the current first
+section's name. Pages made before sections have one unnamed section.
+`bar_window` is `24h` (24 hourly bars, the default for new pages) or `90d`
+(90 daily bars). `subscriptions_enabled` (default false) lets visitors
+subscribe by email. On update, `bar_window` and `subscriptions_enabled`
+keep their values when left out.
+
+A page is the body's fields plus `id`, `created_at`, `updated_at`,
+`sections: [{id, name, monitors}]`, `monitors` (every section's, flattened,
+for older clients) and `subscriptions_available`: subscriptions are on
+*and* the server has SMTP settings, so the UI can offer them.
+
+A subscriber is `{id, email, confirmed, created_at, confirmed_at}`; only
+confirmed subscribers get email.
 
 ## Public routes
+
+### Status pages and subscriptions: `/api/v1/public/...`
+
+No authentication and no CSRF header; these never use a session.
+
+| Method and path | Result |
+|---|---|
+| `GET /public/status-pages/{slug}` | the published page, below; 404 if unpublished or missing. `Cache-Control: public, max-age=30` |
+| `POST /public/status-pages/{slug}/subscribe` | `{email}` → 202 `{"status": "pending"}` |
+| `POST /public/subscriptions/confirm` | `{token}` → `{"status": "confirmed", "page": {slug, title}}` |
+| `POST /public/subscriptions/unsubscribe` | `{token}` → `{"status": "unsubscribed", "page"?: {slug, title}}` |
+| `POST /public/subscriptions/unsubscribe/{token}` | the same; RFC 8058 one-click target of `List-Unsubscribe`, body ignored |
+
+A public page shows only what the page lists, under display names:
+
+```json
+{
+  "slug": "acme", "title": "Acme", "description": "", "bar_window": "24h",
+  "status": "operational", "subscriptions_available": true,
+  "generated_at": 1767225600000,
+  "sections": [{"name": "APIs", "monitors": [{
+    "name": "Public API", "status": "up",
+    "uptime": {"checks": 1440, "up": 1440, "ratio": 1.0},
+    "time_up_ms": 86400000, "observed_ms": 86400000,
+    "bars": [{"start": 1767139200000, "status": "up",
+              "uptime": {"checks": 60, "up": 60, "ratio": 1.0},
+              "maintenance_checks": 0}]
+  }]}],
+  "maintenance": [{"title": "DB upgrade", "description": "", "starts_at": 1767229200000,
+                   "ends_at": 1767232800000, "state": "upcoming", "monitors": ["Public API"]}]
+}
+```
+
+`status` is `operational`, `partial_outage`, `major_outage`, `maintenance`
+or `unknown`; a monitor's is `up`, `down`, `pending`, `paused` or
+`maintenance`. `bars` hold 24 hours or 90 UTC days, oldest first, each
+`up`, `partial`, `down`, `maintenance` (only maintenance checks) or
+`no_data`. `uptime` sums the bars. `time_up_ms` estimates time up as each
+bar's up share of its length (up to now for the current bar) over the bars
+with checks, whose total length is `observed_ms`. `maintenance` lists
+active and upcoming windows covering the page's monitors.
+
+Subscribing is double opt-in. The subscribe request answers 202 the same
+way for a new, pending or already confirmed address, so it reveals nothing;
+a new or pending address is emailed a confirmation link
+(`{base_url}/subscriptions/confirm/{token}`, served by the web dashboard,
+which posts the token to the confirm endpoint) at most once per 10
+minutes. The link expires after 48 hours by default (410 `link_expired`).
+Confirmation emails count toward the monthly alert-email limit. Requests
+are limited to 10 per IP address and 100 per page per hour (429). 403
+`subscriptions_unavailable` when the page has subscriptions off or the
+server has no SMTP settings; 404 for an unpublished page. Unconfirmed
+addresses are deleted after 7 days.
+
+Confirmed subscribers are emailed when a listed monitor goes down or
+recovers, and when a maintenance window covering one starts, counted
+toward the monthly alert-email limit. Every such email carries an
+unsubscribe link to `{base_url}/subscriptions/unsubscribe/{token}`, a web
+page that asks before posting the token, and the headers
+`List-Unsubscribe: <{base_url}/api/v1/public/subscriptions/unsubscribe/{token}>`
+and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. Unsubscribe links
+never expire; unsubscribing twice succeeds. Malformed, forged or dead
+tokens are 400 `invalid_link`.
 
 ### `GET|POST|HEAD /ping/{token}`
 
