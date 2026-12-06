@@ -19,6 +19,10 @@ const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR NO KEY UPDA
 // nothing once a concurrent delete commits.
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR KEY SHARE";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1 FOR NO KEY UPDATE";
+// Blocks other writes to users until the transaction ends, and conflicts
+// with itself, so two first-run setups cannot both see an empty table and
+// two owner-keeping changes cannot both count an owner the other removes.
+const LOCK_USERS: &str = "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE";
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

@@ -48,6 +48,8 @@ pub enum ConflictKind {
     OpenIncident,
     /// The token hash is already in use.
     Token,
+    /// The change would leave an account that has an owner with none.
+    LastOwner,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -60,6 +62,7 @@ impl fmt::Display for ConflictKind {
             ConflictKind::Hostname => "a status page with this hostname already exists",
             ConflictKind::OpenIncident => "the monitor already has an open incident",
             ConflictKind::Token => "the token is already in use",
+            ConflictKind::LastOwner => "the account must keep at least one owner",
             ConflictKind::Other => "the change conflicts with existing data",
         })
     }

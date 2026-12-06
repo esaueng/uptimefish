@@ -15,6 +15,8 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 uptimeworker-core = { path = "crates/core" }
 uptimeworker-checker = { path = "crates/checker" }
+uptimeworker-notify = { path = "crates/notify" }
+uptimeworker-storage = { path = "crates/storage" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"
@@ -36,3 +38,16 @@ async-trait = "0.1.92"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "sqlite-bundled", "tls-rustls-aws-lc-rs"] }
 tempfile = "3.27.0"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "matched-path", "query", "tokio", "tracing"] }
+getrandom = "0.4.3"
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", default-features = false }
+tracing = "0.1.44"
+
+# Password hashing is far too slow unoptimised, which would make every test
+# that logs in take seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
-use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, SHARE_MONITOR};
-use crate::error::{Result, StorageError};
+use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_USERS, SHARE_MONITOR};
+use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
     AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
 };
@@ -153,6 +153,22 @@ impl Storage for Store {
         accounts::create_user(&self.pool, account, user, now).await
     }
 
+    async fn create_first_user(
+        &self,
+        account: AccountId,
+        user: &NewUser,
+        now: Timestamp,
+    ) -> Result<Option<User>> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_USERS).execute(&mut *tx).await?;
+        if accounts::count_users(&mut *tx).await? > 0 {
+            return Ok(None);
+        }
+        let user = accounts::create_user(&mut *tx, account, user, now).await?;
+        tx.commit().await?;
+        Ok(Some(user))
+    }
+
     async fn user(&self, account: AccountId, id: UserId) -> Result<User> {
         accounts::user(&self.pool, account, id).await
     }
@@ -177,6 +193,32 @@ impl Storage for Store {
 
     async fn delete_user(&self, account: AccountId, id: UserId) -> Result<()> {
         accounts::delete_user(&self.pool, account, id).await
+    }
+
+    async fn update_user_keeping_owner(
+        &self,
+        account: AccountId,
+        id: UserId,
+        update: &UserUpdate,
+        now: Timestamp,
+    ) -> Result<User> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_USERS).execute(&mut *tx).await?;
+        let before = accounts::count_owners(&mut *tx, account).await?;
+        let user = accounts::update_user(&mut *tx, account, id, update, now).await?;
+        keep_an_owner(&mut tx, account, before).await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn delete_user_keeping_owner(&self, account: AccountId, id: UserId) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_USERS).execute(&mut *tx).await?;
+        let before = accounts::count_owners(&mut *tx, account).await?;
+        accounts::delete_user(&mut *tx, account, id).await?;
+        keep_an_owner(&mut tx, account, before).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn create_session(
@@ -615,4 +657,17 @@ impl Storage for Store {
     async fn delete_setting(&self, account: AccountId, key: &str) -> Result<bool> {
         settings::delete(&self.pool, account, key).await
     }
+}
+
+/// Fails, so the caller's transaction rolls back, if the account had
+/// owners before the change and has none now.
+async fn keep_an_owner(
+    tx: &mut sqlx::Transaction<'static, Db>,
+    account: AccountId,
+    before: u64,
+) -> Result<()> {
+    if before > 0 && accounts::count_owners(&mut **tx, account).await? == 0 {
+        return Err(StorageError::Conflict(ConflictKind::LastOwner));
+    }
+    Ok(())
 }
