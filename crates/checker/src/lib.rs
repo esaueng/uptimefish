@@ -40,8 +40,8 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub user_agent: String,
     /// An operator-configured recursive DNS server for DNS checks, using UDP
-    /// with TCP fallback. IPv6 addresses use no zone index. `None` reads the
-    /// system DNS configuration at startup.
+    /// with TCP fallback. The port must be nonzero and IPv6 addresses use no
+    /// zone index. `None` reads the system DNS configuration at startup.
     pub dns_upstream: Option<SocketAddr>,
 }
 
@@ -57,9 +57,9 @@ impl Config {
     }
 }
 
-/// The HTTP or TLS client could not be built.
+/// An active check client or an explicitly configured DNS resolver could not be built.
 #[derive(Debug, thiserror::Error)]
-#[error("could not build the checker")]
+#[error("could not build the checker: {0}")]
 pub struct BuildError(#[source] Box<dyn Error + Send + Sync>);
 
 /// Runs checks. Cheap to clone; clones share clients and the DNS server pool.
@@ -89,13 +89,23 @@ impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
         let client = http::client(&config).map_err(|err| BuildError(Box::new(err)))?;
         let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
-        let dns = dns::resolver(config.dns_upstream);
+        let dns = match dns::resolver(config.dns_upstream) {
+            Ok(resolver) => Some(resolver),
+            Err(error) if config.dns_upstream.is_some() => return Err(BuildError(Box::new(error))),
+            Err(_) => None,
+        };
         Ok(Self {
             client,
             tls,
             dns,
             config,
         })
+    }
+
+    /// Whether DNS checks have a configured resolver. A node without a usable
+    /// system DNS configuration can run other probes and skip scheduling DNS.
+    pub fn has_dns_resolver(&self) -> bool {
+        self.dns.is_some()
     }
 
     /// Runs one active check of `monitor` within its timeout. The caller

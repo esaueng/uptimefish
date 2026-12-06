@@ -26,6 +26,19 @@ fn monitor(check: Check) -> Monitor {
     }
 }
 
+#[test]
+fn invalid_operator_dns_upstreams_fail_checker_construction() {
+    for (upstream, reason) in [
+        ("127.0.0.1:0", "port must be nonzero"),
+        ("[fe80::1%1]:53", "cannot use an IPv6 zone index"),
+    ] {
+        let mut config = Config::new(LocationId(1), Network::Public);
+        config.dns_upstream = Some(upstream.parse().unwrap());
+        let error = Checker::new(config).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn tcp_reports_success_and_refused_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -116,6 +129,7 @@ async fn dns_queries_the_configured_resolver_and_matches_answer_values() {
     let mut config = Config::new(LocationId(1), Network::Public);
     config.dns_upstream = Some(socket.local_addr().unwrap());
     let checker = Checker::new(config).unwrap();
+    assert!(checker.has_dns_resolver());
     let server = tokio::spawn(async move {
         let mut buf = [0; 4096];
         loop {
@@ -130,6 +144,10 @@ async fn dns_queries_the_configured_resolver_and_matches_answer_values() {
             let record = |data| Record::from_rdata(name.clone(), 120, data);
             match name.to_ascii().to_ascii_lowercase().as_str() {
                 "missing.example." => response.metadata.response_code = ResponseCode::NXDomain,
+                "dangling.example." => {
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                    response.add_answer(record(RData::CNAME(CNAME(target))));
+                }
                 "error.example." => response.metadata.response_code = ResponseCode::ServFail,
                 "additional.example." => {
                     response.add_additional(record(RData::A(A("192.0.2.2".parse().unwrap()))));
@@ -197,6 +215,18 @@ async fn dns_queries_the_configured_resolver_and_matches_answer_values() {
             None,
         ),
         ("monitor.example", Kind::Cname, vec!["TARGET.example"], None),
+        (
+            "dangling.example",
+            Kind::Cname,
+            vec!["target.example"],
+            None,
+        ),
+        (
+            "dangling.example",
+            Kind::A,
+            vec![],
+            Some(Failure::DnsMismatch),
+        ),
         (
             "monitor.example",
             Kind::Cname,

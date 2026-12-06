@@ -4,9 +4,9 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use hickory_resolver::config::{NameServerConfig, ResolverOpts};
-use hickory_resolver::net::RetryDnsHandle;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
+use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_resolver::{NameServerPool, PoolContext, TlsConfig, system_conf};
@@ -14,12 +14,29 @@ use uptimeworker_core::{DnsCheck, DnsRecordType, Failure};
 
 pub(crate) type Resolver = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
 
-pub(crate) fn resolver(upstream: Option<SocketAddr>) -> Option<Resolver> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResolverError {
+    #[error("could not read the system DNS configuration")]
+    SystemConfig,
+    #[error("the system DNS configuration lists no name servers")]
+    NoNameServers,
+    #[error("the configured DNS upstream port must be nonzero")]
+    InvalidPort,
+    #[error("the configured DNS upstream cannot use an IPv6 zone index")]
+    ScopedAddress,
+    #[error("could not initialize TLS for the DNS resolver")]
+    Tls(#[source] NetError),
+}
+
+pub(crate) fn resolver(upstream: Option<SocketAddr>) -> Result<Resolver, ResolverError> {
     let (servers, options) = match upstream {
         Some(addr) => {
+            if addr.port() == 0 {
+                return Err(ResolverError::InvalidPort);
+            }
             // Hickory's nameserver addresses cannot carry an IPv6 zone index.
             if matches!(addr, SocketAddr::V6(addr) if addr.scope_id() != 0) {
-                return None;
+                return Err(ResolverError::ScopedAddress);
             }
             let mut server = NameServerConfig::udp_and_tcp(addr.ip());
             for connection in &mut server.connections {
@@ -28,15 +45,20 @@ pub(crate) fn resolver(upstream: Option<SocketAddr>) -> Option<Resolver> {
             (vec![server], ResolverOpts::default())
         }
         None => {
-            let (config, options) = system_conf::read_system_conf().ok()?;
-            (config.into_parts().2, options)
+            let (config, options) =
+                system_conf::read_system_conf().map_err(|_| ResolverError::SystemConfig)?;
+            let (_, _, servers) = config.into_parts();
+            if servers.is_empty() {
+                return Err(ResolverError::NoNameServers);
+            }
+            (servers, options)
         }
     };
     let attempts = options.attempts;
-    let context = PoolContext::new(options, TlsConfig::new().ok()?);
+    let context = PoolContext::new(options, TlsConfig::new().map_err(ResolverError::Tls)?);
     let pool =
         NameServerPool::from_config(servers, Arc::new(context), TokioRuntimeProvider::default());
-    Some(RetryDnsHandle::new(pool, attempts))
+    Ok(RetryDnsHandle::new(pool, attempts))
 }
 
 pub(crate) async fn check(resolver: Option<&Resolver>, check: &DnsCheck) -> Result<(), Failure> {
