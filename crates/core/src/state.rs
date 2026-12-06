@@ -51,6 +51,11 @@ pub struct MonitorState {
     /// `Recovered`. Survives pausing, so the incident can still be closed.
     #[serde(default)]
     pub outage_since: Option<Timestamp>,
+    /// When the latest failed check was observed. Lets a result reported
+    /// late, such as a heartbeat ping, tell whether it came after the
+    /// failures counted. `None` in states saved before it existed.
+    #[serde(default)]
+    pub last_failure_at: Option<Timestamp>,
 }
 
 impl Default for MonitorState {
@@ -66,6 +71,7 @@ impl MonitorState {
             consecutive_failures: 0,
             since: None,
             outage_since: None,
+            last_failure_at: None,
         }
     }
 
@@ -101,6 +107,7 @@ impl MonitorState {
             }
             Some(cause) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.last_failure_at = Some(at);
                 if self.status == Status::Down || self.consecutive_failures < threshold.get() {
                     return None;
                 }
@@ -253,6 +260,7 @@ mod tests {
             consecutive_failures: u32::MAX,
             since: Some(ts(0)),
             outage_since: Some(ts(0)),
+            last_failure_at: Some(ts(0)),
         };
         assert_eq!(s.observe(&DOWN, ts(1), n(1)), None);
         assert_eq!(s.consecutive_failures, u32::MAX);
@@ -293,10 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn failures_record_when_they_were_observed() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(3));
+        s.observe(&DOWN, ts(2), n(3));
+        assert_eq!(s.last_failure_at, Some(ts(2)));
+        // Passing keeps it; paused results are ignored.
+        s.observe(&UP, ts(3), n(3));
+        assert_eq!(s.last_failure_at, Some(ts(2)));
+        s.pause(ts(4));
+        s.observe(&DOWN, ts(5), n(3));
+        assert_eq!(s.last_failure_at, Some(ts(2)));
+    }
+
+    #[test]
     fn state_without_outage_field_still_loads() {
         let s: MonitorState =
             serde_json::from_str(r#"{"status":"up","consecutive_failures":0,"since":5}"#).unwrap();
         assert_eq!(s.outage_since, None);
+        assert_eq!(s.last_failure_at, None);
 
         let mut s: MonitorState =
             serde_json::from_str(r#"{"status":"down","consecutive_failures":4,"since":5}"#)

@@ -49,9 +49,8 @@
 //! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
 //! at once, so recovery needs no wait. A ping stored but never reported, for
 //! example because the process stopped in between, is applied when the
-//! monitor is loaded, if it is newer than the monitor's last stored result
-//! and the start of any open outage, since every missed deadline is stored
-//! as a result. If recording a
+//! monitor is loaded, if it is newer than the state's last failure and the
+//! start of any open outage. If recording a
 //! ping fails, the task reloads the monitor and applies the stored ping
 //! again. While a failed reload waits to be retried, the task runs nothing
 //! else, so a pause it has not read yet cannot be ignored.

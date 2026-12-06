@@ -179,19 +179,6 @@ impl Store for FakeStore {
         })
     }
 
-    async fn has_result_since(
-        &self,
-        _account: AccountId,
-        id: MonitorId,
-        since: Timestamp,
-    ) -> Result<bool> {
-        Ok(self.with(|s| {
-            s.results
-                .iter()
-                .any(|r| r.monitor == id && r.started_at >= since)
-        }))
-    }
-
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         self.with(|s| Self::save(s, id, state));
         Ok(())
@@ -1410,6 +1397,7 @@ async fn a_ping_before_a_legacy_outage_is_not_replayed() {
     h.store.with(|s| {
         let mut state = open_heartbeat_outage(s, ts(T0 - 120_000));
         state.outage_since = None;
+        state.last_failure_at = None;
         s.states.insert(MonitorId(1), state);
         s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 180_000));
     });
@@ -1421,7 +1409,7 @@ async fn a_ping_before_a_legacy_outage_is_not_replayed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_miss_counts_only_once_stored() {
+async fn a_miss_whose_result_was_not_stored_still_outlasts_an_older_ping() {
     let h = Harness::new();
     h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
     h.store.with(|s| {
@@ -1429,14 +1417,14 @@ async fn a_miss_counts_only_once_stored() {
     });
     let engine = h.start();
     settle().await;
-    // Storing the first miss fails, so it is not counted yet.
+    // Storing the first miss fails, but it is counted.
     h.store.with(|s| s.fail_append = 1);
     tokio::time::sleep(61 * SEC).await;
-    assert_eq!(h.store.state(1).consecutive_failures, 0);
     assert!(h.store.results(1).is_empty());
-    // Retried with the reload 30 s later, then counted.
-    tokio::time::sleep(30 * SEC).await;
-    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    // A reload does not let the older ping clear it.
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
     assert_eq!(h.store.state(1).consecutive_failures, 1);
     // The next miss is the second of two.
     tokio::time::sleep(60 * SEC).await;
@@ -1445,11 +1433,10 @@ async fn a_miss_counts_only_once_stored() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_ping_older_than_result_retention_is_not_replayed() {
-    let mut h = Harness::new();
-    h.config.retention.results = Duration::from_secs(3600);
+async fn misses_whose_results_were_pruned_outlast_an_older_ping() {
+    let h = Harness::new();
     h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
-    // Two misses already pruned, and a ping older than the retention.
+    // Two misses whose results are pruned, after a ping.
     h.store.with(|s| {
         let mut state = MonitorState::new();
         state.observe(&up(), ts(T0 - 9_000_000), NonZeroU32::MIN);
@@ -1464,6 +1451,26 @@ async fn a_ping_older_than_result_retention_is_not_replayed() {
     // The misses stand, and the overdue deadline is the third.
     assert_eq!(h.store.state(1).consecutive_failures, 3);
     assert_eq!(h.store.incidents().len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_state_with_misses_does_not_replay_a_ping() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
+    // Saved before failures recorded their time: it cannot tell whether
+    // the ping came before or after the misses, so it keeps them.
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 300_000), NonZeroU32::MIN);
+        state.observe(&down(), ts(T0 - 60_000), NonZeroU32::new(3).unwrap());
+        state.last_failure_at = None;
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 10_000));
+    });
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
     engine.stop().await;
 }
 

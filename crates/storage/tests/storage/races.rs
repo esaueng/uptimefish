@@ -30,6 +30,7 @@ fn state(status: Status, at: i64) -> MonitorState {
         consecutive_failures: 0,
         since: Some(ts(at)),
         outage_since: (status == Status::Down).then(|| ts(at)),
+        last_failure_at: None,
     }
 }
 
