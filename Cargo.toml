@@ -32,3 +32,7 @@ webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
 time = "0.3"
+async-trait = "0.1.92"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "sqlite-bundled", "tls-rustls-aws-lc-rs"] }
+tempfile = "3.27.0"

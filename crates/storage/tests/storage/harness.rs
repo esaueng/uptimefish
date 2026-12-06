@@ -1,0 +1,229 @@
+//! Runs each behaviour test against every backend.
+//!
+//! SQLite always runs, on a fresh file in a temporary directory. Postgres
+//! runs when `UPTIMEWORKER_TEST_POSTGRES_URL` is set, in a fresh schema per
+//! test that is dropped afterwards; otherwise those tests pass without
+//! doing anything, except in CI, where they fail.
+
+use std::num::NonZeroU32;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlx::AssertSqlSafe;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tempfile::TempDir;
+use uptimeworker_core::{
+    Check, HttpCheck, Interval, JsonExpect, JsonMatch, KeywordMatch, Monitor, MonitorId, Timestamp,
+};
+use uptimeworker_storage::{
+    Account, NewUser, PasswordHash, PostgresStore, Role, SqliteStore, Storage, User,
+};
+use url::Url;
+
+pub const POSTGRES_URL: &str = "UPTIMEWORKER_TEST_POSTGRES_URL";
+
+/// A store on a fresh database, and what is needed to reopen or remove it.
+pub struct Backend {
+    pub store: Arc<dyn Storage>,
+    kind: Kind,
+}
+
+enum Kind {
+    Sqlite(TempDir),
+    Postgres { url: String, schema: String },
+}
+
+impl Backend {
+    pub async fn sqlite() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("uptimeworker.db"))
+            .await
+            .unwrap();
+        Self {
+            store: Arc::new(store),
+            kind: Kind::Sqlite(dir),
+        }
+    }
+
+    pub async fn postgres() -> Option<Self> {
+        let Ok(url) = std::env::var(POSTGRES_URL) else {
+            // CI must not skip Postgres silently.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{POSTGRES_URL} must be set in CI"
+            );
+            return None;
+        };
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let schema = format!(
+            "uwtest_{}_{}_{nanos}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+        let store = postgres_store(&url, &schema).await;
+        Some(Self {
+            store: Arc::new(store),
+            kind: Kind::Postgres { url, schema },
+        })
+    }
+
+    /// Opens the same database again, running migrations again.
+    pub async fn reopen(&self) -> Arc<dyn Storage> {
+        match &self.kind {
+            Kind::Sqlite(dir) => Arc::new(
+                SqliteStore::open(dir.path().join("uptimeworker.db"))
+                    .await
+                    .unwrap(),
+            ),
+            Kind::Postgres { url, schema } => Arc::new(postgres_store(url, schema).await),
+        }
+    }
+
+    pub async fn finish(self) {
+        drop(self.store);
+        if let Kind::Postgres { url, schema } = self.kind {
+            let admin = sqlx::PgPool::connect(&url).await.unwrap();
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&admin)
+                .await
+                .unwrap();
+            admin.close().await;
+        }
+    }
+}
+
+async fn postgres_store(url: &str, schema: &str) -> PostgresStore {
+    let options = PgConnectOptions::from_str(url)
+        .unwrap()
+        .options([("search_path", schema)]);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+    PostgresStore::from_pool(pool).await.unwrap()
+}
+
+/// Defines `sqlite` and `postgres` test modules that each run the listed
+/// `async fn(Arc<dyn Storage>)` behaviours from the enclosing module.
+macro_rules! suite {
+    ($($name:ident),* $(,)?) => {
+        mod sqlite {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    let backend = $crate::harness::Backend::sqlite().await;
+                    super::$name(backend.store.clone()).await;
+                    backend.finish().await;
+                }
+            )*
+        }
+
+        mod postgres {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    let Some(backend) = $crate::harness::Backend::postgres().await else {
+                        eprintln!("{} is not set; skipping", $crate::harness::POSTGRES_URL);
+                        return;
+                    };
+                    super::$name(backend.store.clone()).await;
+                    backend.finish().await;
+                }
+            )*
+        }
+    };
+}
+pub(crate) use suite;
+
+/// 2026-01-01T00:00:00Z, a day and hour boundary.
+pub const BASE: i64 = 1_767_225_600_000;
+pub const MINUTE: i64 = 60_000;
+pub const HOUR: i64 = 60 * MINUTE;
+pub const DAY: i64 = 24 * HOUR;
+
+pub fn ts(ms: i64) -> Timestamp {
+    Timestamp::from_unix_millis(ms)
+}
+
+pub fn now() -> Timestamp {
+    ts(BASE)
+}
+
+pub fn http(url: &str) -> HttpCheck {
+    HttpCheck::get(Url::parse(url).unwrap())
+}
+
+pub fn monitor(name: &str) -> Monitor {
+    Monitor {
+        id: MonitorId(0),
+        name: name.into(),
+        check: Check::Http(http("https://example.com/health")),
+        interval: Interval::from_secs(60).unwrap(),
+        timeout: Duration::from_secs(10),
+        failure_threshold: NonZeroU32::new(2).unwrap(),
+        paused: false,
+    }
+}
+
+pub fn keyword_monitor() -> Monitor {
+    Monitor {
+        check: Check::Keyword {
+            http: http("https://example.com/"),
+            keyword: KeywordMatch {
+                text: "Welcome".into(),
+                case_sensitive: false,
+                present: true,
+            },
+        },
+        ..monitor("keyword")
+    }
+}
+
+pub fn json_monitor() -> Monitor {
+    Monitor {
+        check: Check::Json {
+            http: http("https://example.com/status.json"),
+            json: JsonMatch {
+                pointer: "/status".into(),
+                expect: JsonExpect::Equals(serde_json::json!("ok")),
+            },
+        },
+        ..monitor("json")
+    }
+}
+
+pub fn password() -> PasswordHash {
+    PasswordHash::new("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA").unwrap()
+}
+
+pub fn new_user(email: &str, role: Role) -> NewUser {
+    NewUser {
+        email: email.into(),
+        password_hash: password(),
+        role,
+    }
+}
+
+pub async fn account(store: &dyn Storage, name: &str) -> Account {
+    store.create_account(name, now()).await.unwrap()
+}
+
+pub async fn user(store: &dyn Storage, account: &Account, email: &str) -> User {
+    store
+        .create_user(account.id, &new_user(email, Role::Owner), now())
+        .await
+        .unwrap()
+}

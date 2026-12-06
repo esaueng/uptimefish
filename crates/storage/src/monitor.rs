@@ -1,0 +1,24 @@
+//! Stored monitors.
+//!
+//! A [`Monitor`] is stored as columns plus its [`Check`](uptimeworker_core::Check)
+//! as JSON, so new check types need no schema change. Storage assigns the
+//! [`MonitorId`](uptimeworker_core::MonitorId); the id in a monitor passed to
+//! `create_monitor` is ignored. Limits and settings validation are the API's
+//! job, not this crate's.
+
+use uptimeworker_core::{Monitor, Timestamp};
+
+use crate::id::AccountId;
+
+/// A monitor with what storage knows about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorRecord {
+    pub account: AccountId,
+    pub monitor: Monitor,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// Whether a heartbeat ping token is set. The token itself is never stored.
+    pub has_ping_token: bool,
+    /// When the last heartbeat ping arrived.
+    pub last_ping_at: Option<Timestamp>,
+}

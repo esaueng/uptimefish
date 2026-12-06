@@ -1,0 +1,603 @@
+//! The SQL implementation of [`Storage`], shared by both backends.
+//!
+//! This module is compiled twice, once inside [`crate::sqlite`] and once
+//! inside [`crate::postgres`], each of which defines `Db` (the sqlx database
+//! type) and `BEGIN_WRITE` (the statement that starts a write transaction)
+//! before including it with `#[path]`. Every query is plain SQL both
+//! databases accept, with `$1`-style parameters, so one copy of the code
+//! serves both without generic sqlx bounds or macros, and the shared test
+//! suite runs it against each.
+
+mod accounts;
+mod channels;
+mod incidents;
+mod monitors;
+mod pages;
+mod results;
+mod settings;
+
+use std::fmt;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
+
+use super::{BEGIN_WRITE, Db};
+use crate::error::{Result, StorageError};
+use crate::id::{
+    AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
+};
+use crate::{
+    Account, ApiToken, Bucket, Channel, ChannelInput, DayUptime, Delivery, IncidentNote,
+    IncidentRecord, MonitorRecord, NewApiToken, NewDelivery, NewUser, Page, Session, StatusPage,
+    StatusPageInput, StatusPageMonitor, Storage, TimeRange, TokenHash, Uptime, User, UserUpdate,
+};
+
+type Pool = sqlx::Pool<Db>;
+type Conn = <Db as sqlx::Database>::Connection;
+type DbRow = <Db as sqlx::Database>::Row;
+
+/// A storage backend: a connection pool with the schema migrated. Cheap to
+/// clone; clones share the pool.
+#[derive(Clone)]
+pub struct Store {
+    pool: Pool,
+}
+
+impl Store {
+    pub(super) fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    /// Waits for connections in use to be returned, then closes them all.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Db>> {
+        Ok(self.pool.begin_with(BEGIN_WRITE).await?)
+    }
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("connections", &self.pool.size())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An id as stored. Ids above `i64::MAX` are never assigned, and wrap to a
+/// negative number that matches no row.
+fn sql_id(id: u64) -> i64 {
+    id as i64
+}
+
+/// An id read back. Assigned ids are always positive.
+fn id_from(value: i64) -> u64 {
+    value as u64
+}
+
+fn ms(t: Timestamp) -> i64 {
+    t.as_unix_millis()
+}
+
+fn time(ms: i64) -> Timestamp {
+    Timestamp::from_unix_millis(ms)
+}
+
+/// `NotFound` when a scoped update or delete touched nothing.
+fn one(rows: u64) -> Result<()> {
+    if rows == 0 {
+        Err(StorageError::NotFound)
+    } else {
+        Ok(())
+    }
+}
+
+fn count(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+/// `NotFound` unless the monitor exists in the account.
+async fn ensure_monitor(conn: &mut Conn, account: AccountId, monitor: MonitorId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM monitors WHERE id = $1 AND account_id = $2")
+        .bind(sql_id(monitor.get()))
+        .bind(sql_id(account.get()))
+        .fetch_optional(conn)
+        .await?
+        .map(|_| ())
+        .ok_or(StorageError::NotFound)
+}
+
+#[async_trait]
+impl Storage for Store {
+    async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account> {
+        accounts::create_account(&self.pool, name, now).await
+    }
+
+    async fn account(&self, id: AccountId) -> Result<Account> {
+        accounts::account(&self.pool, id).await
+    }
+
+    async fn ensure_default_account(&self, now: Timestamp) -> Result<Account> {
+        let mut tx = self.begin_write().await?;
+        let account = accounts::ensure_default_account(&mut tx, now).await?;
+        tx.commit().await?;
+        Ok(account)
+    }
+
+    async fn count_users(&self) -> Result<u64> {
+        accounts::count_users(&self.pool).await
+    }
+
+    async fn create_user(
+        &self,
+        account: AccountId,
+        user: &NewUser,
+        now: Timestamp,
+    ) -> Result<User> {
+        accounts::create_user(&self.pool, account, user, now).await
+    }
+
+    async fn user(&self, account: AccountId, id: UserId) -> Result<User> {
+        accounts::user(&self.pool, account, id).await
+    }
+
+    async fn user_by_email(&self, email: &str) -> Result<Option<User>> {
+        accounts::user_by_email(&self.pool, email).await
+    }
+
+    async fn users(&self, account: AccountId) -> Result<Vec<User>> {
+        accounts::users(&self.pool, account).await
+    }
+
+    async fn update_user(
+        &self,
+        account: AccountId,
+        id: UserId,
+        update: &UserUpdate,
+        now: Timestamp,
+    ) -> Result<User> {
+        accounts::update_user(&self.pool, account, id, update, now).await
+    }
+
+    async fn delete_user(&self, account: AccountId, id: UserId) -> Result<()> {
+        accounts::delete_user(&self.pool, account, id).await
+    }
+
+    async fn create_session(
+        &self,
+        user: UserId,
+        token: &TokenHash,
+        now: Timestamp,
+        expires_at: Timestamp,
+    ) -> Result<Session> {
+        accounts::create_session(&self.pool, user, token, now, expires_at).await
+    }
+
+    async fn session(&self, token: &TokenHash, now: Timestamp) -> Result<Option<(Session, User)>> {
+        accounts::session(&self.pool, token, now).await
+    }
+
+    async fn touch_session(
+        &self,
+        id: SessionId,
+        now: Timestamp,
+        expires_at: Timestamp,
+    ) -> Result<()> {
+        accounts::touch_session(&self.pool, id, now, expires_at).await
+    }
+
+    async fn delete_session(&self, token: &TokenHash) -> Result<bool> {
+        accounts::delete_session(&self.pool, token).await
+    }
+
+    async fn delete_user_sessions(&self, account: AccountId, user: UserId) -> Result<u64> {
+        accounts::delete_user_sessions(&self.pool, account, user).await
+    }
+
+    async fn prune_sessions(&self, now: Timestamp) -> Result<u64> {
+        accounts::prune_sessions(&self.pool, now).await
+    }
+
+    async fn create_api_token(
+        &self,
+        account: AccountId,
+        token: &NewApiToken,
+        now: Timestamp,
+    ) -> Result<ApiToken> {
+        accounts::create_api_token(&self.pool, account, token, now).await
+    }
+
+    async fn api_tokens(&self, account: AccountId) -> Result<Vec<ApiToken>> {
+        accounts::api_tokens(&self.pool, account).await
+    }
+
+    async fn api_token_by_hash(
+        &self,
+        token: &TokenHash,
+        now: Timestamp,
+    ) -> Result<Option<(ApiToken, User)>> {
+        accounts::api_token_by_hash(&self.pool, token, now).await
+    }
+
+    async fn touch_api_token(&self, id: ApiTokenId, now: Timestamp) -> Result<()> {
+        accounts::touch_api_token(&self.pool, id, now).await
+    }
+
+    async fn delete_api_token(&self, account: AccountId, id: ApiTokenId) -> Result<()> {
+        accounts::delete_api_token(&self.pool, account, id).await
+    }
+
+    async fn create_monitor(
+        &self,
+        account: AccountId,
+        monitor: &Monitor,
+        ping_token: Option<&TokenHash>,
+        now: Timestamp,
+    ) -> Result<MonitorRecord> {
+        monitors::create(&self.pool, account, monitor, ping_token, now).await
+    }
+
+    async fn monitor(&self, account: AccountId, id: MonitorId) -> Result<MonitorRecord> {
+        monitors::get(&self.pool, account, id).await
+    }
+
+    async fn monitors(&self, account: AccountId) -> Result<Vec<MonitorRecord>> {
+        monitors::list(&self.pool, account).await
+    }
+
+    async fn count_monitors(&self, account: AccountId) -> Result<u32> {
+        monitors::count(&self.pool, account).await
+    }
+
+    async fn update_monitor(
+        &self,
+        account: AccountId,
+        monitor: &Monitor,
+        now: Timestamp,
+    ) -> Result<MonitorRecord> {
+        monitors::update(&self.pool, account, monitor, now).await
+    }
+
+    async fn delete_monitor(&self, account: AccountId, id: MonitorId) -> Result<()> {
+        monitors::delete(&self.pool, account, id).await
+    }
+
+    async fn set_ping_token(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        token: Option<&TokenHash>,
+        now: Timestamp,
+    ) -> Result<()> {
+        monitors::set_ping_token(&self.pool, account, id, token, now).await
+    }
+
+    async fn monitor_by_ping_token(&self, token: &TokenHash) -> Result<Option<MonitorRecord>> {
+        monitors::by_ping_token(&self.pool, token).await
+    }
+
+    async fn record_ping(&self, id: MonitorId, at: Timestamp) -> Result<()> {
+        monitors::record_ping(&self.pool, id, at).await
+    }
+
+    async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
+        monitors::active(&self.pool).await
+    }
+
+    async fn append_results(&self, batch: &[CheckResult]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        for result in batch {
+            results::append(&mut tx, result).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn results(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        range: TimeRange,
+        page: Page,
+    ) -> Result<Vec<CheckResult>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        results::list(&mut conn, monitor, range.check()?, page).await
+    }
+
+    async fn uptime(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        range: TimeRange,
+    ) -> Result<Uptime> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        results::uptime(&mut conn, monitor, range.check()?).await
+    }
+
+    async fn series(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        range: TimeRange,
+        width: Duration,
+    ) -> Result<Vec<Bucket>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        results::series(&mut conn, monitor, range.check()?, width).await
+    }
+
+    async fn daily_uptime(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        days: u32,
+        now: Timestamp,
+    ) -> Result<Vec<DayUptime>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        results::daily(&mut conn, monitor, days, now).await
+    }
+
+    async fn prune_results(&self, before: Timestamp) -> Result<u64> {
+        results::prune_results(&self.pool, before).await
+    }
+
+    async fn prune_rollups(&self, before: Timestamp) -> Result<u64> {
+        results::prune_rollups(&self.pool, before).await
+    }
+
+    async fn save_state(&self, monitor: MonitorId, state: &MonitorState) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        incidents::save_state(&mut conn, monitor, state).await
+    }
+
+    async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
+        incidents::states(&self.pool, None).await
+    }
+
+    async fn account_states(&self, account: AccountId) -> Result<Vec<(MonitorId, MonitorState)>> {
+        incidents::states(&self.pool, Some(account)).await
+    }
+
+    async fn open_incident(
+        &self,
+        incident: &Incident,
+        state: &MonitorState,
+    ) -> Result<IncidentRecord> {
+        let mut tx = self.begin_write().await?;
+        let record = incidents::open(&mut tx, incident).await?;
+        incidents::save_state(&mut tx, incident.monitor, state).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn resolve_incident(
+        &self,
+        monitor: MonitorId,
+        at: Timestamp,
+        state: &MonitorState,
+    ) -> Result<Option<IncidentRecord>> {
+        let mut tx = self.begin_write().await?;
+        let record = incidents::resolve(&mut tx, monitor, at).await?;
+        incidents::save_state(&mut tx, monitor, state).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn open_incident_for(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+    ) -> Result<Option<IncidentRecord>> {
+        incidents::open_for(&self.pool, account, monitor).await
+    }
+
+    async fn incident(&self, account: AccountId, id: IncidentId) -> Result<IncidentRecord> {
+        incidents::get(&self.pool, account, id).await
+    }
+
+    async fn incidents(&self, account: AccountId, page: Page) -> Result<Vec<IncidentRecord>> {
+        incidents::list(&self.pool, account, page).await
+    }
+
+    async fn monitor_incidents(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        page: Page,
+    ) -> Result<Vec<IncidentRecord>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        incidents::list_for_monitor(&mut conn, monitor, page).await
+    }
+
+    async fn add_incident_note(
+        &self,
+        account: AccountId,
+        incident: IncidentId,
+        at: Timestamp,
+        body: &str,
+    ) -> Result<IncidentNote> {
+        incidents::add_note(&self.pool, account, incident, at, body).await
+    }
+
+    async fn incident_notes(
+        &self,
+        account: AccountId,
+        incident: IncidentId,
+    ) -> Result<Vec<IncidentNote>> {
+        let mut conn = self.pool.acquire().await?;
+        incidents::get(&mut *conn, account, incident).await?;
+        incidents::notes(&mut conn, incident).await
+    }
+
+    async fn delete_incident_note(&self, account: AccountId, id: NoteId) -> Result<()> {
+        incidents::delete_note(&self.pool, account, id).await
+    }
+
+    async fn create_channel(
+        &self,
+        account: AccountId,
+        channel: &ChannelInput,
+        now: Timestamp,
+    ) -> Result<Channel> {
+        channels::create(&self.pool, account, channel, now).await
+    }
+
+    async fn channel(&self, account: AccountId, id: ChannelId) -> Result<Channel> {
+        channels::get(&self.pool, account, id).await
+    }
+
+    async fn channels(&self, account: AccountId) -> Result<Vec<Channel>> {
+        channels::list(&self.pool, account).await
+    }
+
+    async fn update_channel(
+        &self,
+        account: AccountId,
+        id: ChannelId,
+        channel: &ChannelInput,
+        now: Timestamp,
+    ) -> Result<Channel> {
+        channels::update(&self.pool, account, id, channel, now).await
+    }
+
+    async fn delete_channel(&self, account: AccountId, id: ChannelId) -> Result<()> {
+        channels::delete(&self.pool, account, id).await
+    }
+
+    async fn set_monitor_channels(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        ids: &[ChannelId],
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        ensure_monitor(&mut tx, account, monitor).await?;
+        channels::set_for_monitor(&mut tx, account, monitor, ids).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn monitor_channels(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+    ) -> Result<Vec<Channel>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        channels::for_monitor(&mut conn, account, monitor).await
+    }
+
+    async fn record_delivery(&self, delivery: &NewDelivery) -> Result<Delivery> {
+        let mut tx = self.begin_write().await?;
+        let record = channels::record_delivery(&mut tx, delivery).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn deliveries(&self, account: AccountId, page: Page) -> Result<Vec<Delivery>> {
+        channels::deliveries(&self.pool, account, page).await
+    }
+
+    async fn count_monthly_deliveries(
+        &self,
+        account: AccountId,
+        channel_kind: &str,
+        at: Timestamp,
+    ) -> Result<u32> {
+        channels::count_monthly(&self.pool, account, channel_kind, at).await
+    }
+
+    async fn prune_deliveries(&self, before: Timestamp) -> Result<u64> {
+        channels::prune_deliveries(&self.pool, before).await
+    }
+
+    async fn create_status_page(
+        &self,
+        account: AccountId,
+        page: &StatusPageInput,
+        now: Timestamp,
+    ) -> Result<StatusPage> {
+        pages::create(&self.pool, account, page, now).await
+    }
+
+    async fn status_page(&self, account: AccountId, id: StatusPageId) -> Result<StatusPage> {
+        pages::get(&self.pool, account, id).await
+    }
+
+    async fn status_pages(&self, account: AccountId) -> Result<Vec<StatusPage>> {
+        pages::list(&self.pool, account).await
+    }
+
+    async fn update_status_page(
+        &self,
+        account: AccountId,
+        id: StatusPageId,
+        page: &StatusPageInput,
+        now: Timestamp,
+    ) -> Result<StatusPage> {
+        pages::update(&self.pool, account, id, page, now).await
+    }
+
+    async fn delete_status_page(&self, account: AccountId, id: StatusPageId) -> Result<()> {
+        pages::delete(&self.pool, account, id).await
+    }
+
+    async fn status_page_by_slug(&self, slug: &str) -> Result<Option<StatusPage>> {
+        pages::by_slug(&self.pool, slug).await
+    }
+
+    async fn status_page_by_hostname(&self, hostname: &str) -> Result<Option<StatusPage>> {
+        pages::by_hostname(&self.pool, hostname).await
+    }
+
+    async fn set_status_page_monitors(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        monitors: &[StatusPageMonitor],
+    ) -> Result<()> {
+        pages::check_monitors(monitors)?;
+        let mut tx = self.begin_write().await?;
+        pages::get(&mut *tx, account, page).await?;
+        pages::set_monitors(&mut tx, account, page, monitors).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn status_page_monitors(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+    ) -> Result<Vec<StatusPageMonitor>> {
+        let mut conn = self.pool.acquire().await?;
+        pages::get(&mut *conn, account, page).await?;
+        pages::monitors(&mut conn, page).await
+    }
+
+    async fn setting(&self, account: AccountId, key: &str) -> Result<Option<Value>> {
+        settings::get(&self.pool, account, key).await
+    }
+
+    async fn settings(&self, account: AccountId) -> Result<Vec<(String, Value)>> {
+        settings::list(&self.pool, account).await
+    }
+
+    async fn set_setting(&self, account: AccountId, key: &str, value: &Value) -> Result<()> {
+        settings::set(&self.pool, account, key, value).await
+    }
+
+    async fn delete_setting(&self, account: AccountId, key: &str) -> Result<bool> {
+        settings::delete(&self.pool, account, key).await
+    }
+}
