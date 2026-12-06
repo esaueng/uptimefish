@@ -166,33 +166,14 @@ impl MonitorForm {
         form
     }
 
-    /// Keeps `existing`'s stored values where the form posted them back as
-    /// the edit form showed them, so saving an unchanged form changes
-    /// nothing. The form cannot show every value exactly: timeouts and grace
-    /// periods are whole seconds there, and a JSON value is re-spelled. Falls
-    /// back to the parsed values if the result would not validate.
-    pub(crate) fn keep_unchanged(&self, existing: &Monitor, monitor: &mut Monitor) {
-        let shown = Self::from_monitor(existing);
-        let mut kept = monitor.clone();
-        if self.is_active() && self.timeout.trim() == shown.timeout {
-            kept.timeout = existing.timeout;
-        }
-        if self.same_check_as(&shown) {
-            kept.check = existing.check.clone();
-        }
-        if kept.validate().is_ok() {
-            *monitor = kept;
-        }
-    }
-
     /// Whether this form's check fields equal `shown`'s, as a browser posts
     /// them back (CRLF line breaks, outer spaces on single-line fields).
     fn same_check_as(&self, shown: &Self) -> bool {
-        let text = |value: &str| value.replace("\r\n", "\n");
+        let text = |value: &str| value.replace("\r\n", "\n").replace('\r', "\n");
         let http = || {
             self.url.trim() == shown.url
                 && self.method == shown.method
-                && text(&self.headers).trim() == shown.headers
+                && text(&self.headers).trim() == text(&shown.headers)
                 && self.accepted_status.trim() == shown.accepted_status
                 && self.follows_redirects() == shown.follows_redirects()
         };
@@ -216,7 +197,7 @@ impl MonitorForm {
                 "dns" => {
                     self.dns_name.trim() == shown.dns_name
                         && self.record_type == shown.record_type
-                        && text(&self.expected_values) == shown.expected_values
+                        && text(&self.expected_values) == text(&shown.expected_values)
                 }
                 "tls" => {
                     self.host.trim() == shown.host
@@ -268,7 +249,19 @@ impl MonitorForm {
 
     /// The monitor the form describes, or every field's problem. Runs
     /// [`Monitor::validate`] too, so its errors show on their fields.
-    pub(crate) fn to_monitor(&self, id: MonitorId, paused: bool) -> Result<Monitor, FieldErrors> {
+    ///
+    /// When editing `existing`, fields posted back as the edit form showed
+    /// them keep their stored values, so saving an unchanged form changes
+    /// nothing. The form cannot show every value exactly: timeouts and grace
+    /// periods are whole seconds there, a JSON value is re-spelled, and a
+    /// TXT value containing a line break spans two lines.
+    pub(crate) fn to_monitor(
+        &self,
+        id: MonitorId,
+        paused: bool,
+        existing: Option<&Monitor>,
+    ) -> Result<Monitor, FieldErrors> {
+        let shown = existing.map(|monitor| (monitor, Self::from_monitor(monitor)));
         let mut errors = FieldErrors::default();
         let interval = number::<u32>(&self.interval, "interval", &mut errors).and_then(|secs| {
             match Interval::from_secs(secs) {
@@ -279,10 +272,16 @@ impl MonitorForm {
                 }
             }
         });
-        let timeout = if self.is_active() {
-            number::<u64>(&self.timeout, "timeout", &mut errors).map(Duration::from_secs)
-        } else {
-            Some(Duration::from_secs(10))
+        let timeout = match &shown {
+            Some((existing, shown))
+                if !self.is_active() || self.timeout.trim() == shown.timeout =>
+            {
+                Some(existing.timeout)
+            }
+            _ if self.is_active() => {
+                number::<u64>(&self.timeout, "timeout", &mut errors).map(Duration::from_secs)
+            }
+            _ => Some(Duration::from_secs(10)),
         };
         let threshold = number::<u32>(&self.failure_threshold, "failure_threshold", &mut errors)
             .and_then(|n| {
@@ -292,7 +291,10 @@ impl MonitorForm {
                 }
                 threshold
             });
-        let check = self.check(&mut errors);
+        let check = match &shown {
+            Some((existing, shown)) if self.same_check_as(shown) => Some(existing.check.clone()),
+            _ => self.check(&mut errors),
+        };
         let (Some(interval), Some(timeout), Some(failure_threshold), Some(check)) =
             (interval, timeout, threshold, check)
         else {
@@ -647,7 +649,7 @@ mod tests {
         for check in checks {
             let original = monitor(check);
             let form = MonitorForm::from_monitor(&original);
-            let parsed = form.to_monitor(MonitorId(1), false).unwrap();
+            let parsed = form.to_monitor(MonitorId(1), false, None).unwrap();
             assert_eq!(parsed, original, "{}", form.kind);
         }
     }
@@ -665,16 +667,18 @@ mod tests {
         // As a browser posts a textarea back.
         form.expected_values = form.expected_values.replace('\n', "\r\n");
         form.name = "Renamed".into();
-        let mut parsed = form.to_monitor(original.id, false).unwrap();
-        form.keep_unchanged(&original, &mut parsed);
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
         assert_eq!(parsed.check, original.check);
         assert_eq!(parsed.timeout, original.timeout);
         assert_eq!(parsed.name, "Renamed");
 
         // An edited TXT value keeps its outer spaces.
         form.expected_values = " ready \r\n  set ".into();
-        let mut parsed = form.to_monitor(original.id, false).unwrap();
-        form.keep_unchanged(&original, &mut parsed);
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
         let Check::Dns(dns) = &parsed.check else {
             panic!("not DNS");
         };
@@ -693,10 +697,36 @@ mod tests {
         let mut form = MonitorForm::from_monitor(&json);
         form.timeout = "3".into();
         form.json_value = "2".into();
-        let mut parsed = form.to_monitor(json.id, false).unwrap();
-        form.keep_unchanged(&json, &mut parsed);
+        let parsed = form.to_monitor(json.id, false, Some(&json)).unwrap();
         assert_eq!(parsed.timeout, Duration::from_secs(3));
         assert_ne!(parsed.check, json.check);
+    }
+
+    /// TXT values with line breaks can't be shown one per line; an unchanged
+    /// save keeps them whole, even when splitting them would be invalid.
+    #[test]
+    fn saving_unchanged_keeps_multiline_txt_values() {
+        let mut values: Vec<String> = (1..32).map(|i| format!("v{i}")).collect();
+        values.push("line1\r\nline2\rline3\nline4".into());
+        let original = monitor(Check::Dns(DnsCheck {
+            name: "example.com".into(),
+            record_type: DnsRecordType::Txt,
+            expected_values: values,
+        }));
+        original.validate().unwrap();
+        let mut form = MonitorForm::from_monitor(&original);
+        // A textarea shows any line break as LF and posts each back as CRLF.
+        form.expected_values = form
+            .expected_values
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        form.name = "Renamed".into();
+        let parsed = form
+            .to_monitor(original.id, false, Some(&original))
+            .unwrap();
+        assert_eq!(parsed.check, original.check);
+        assert_eq!(parsed.name, "Renamed");
     }
 
     #[test]
@@ -706,7 +736,7 @@ mod tests {
         form.url = "not a url".into();
         form.interval = "5".into();
         form.accepted_status = "abc".into();
-        let errors = form.to_monitor(MonitorId(0), false).unwrap_err();
+        let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
         assert!(errors.has("url"));
         assert!(errors.has("interval"));
         assert!(errors.has("accepted_status"));
@@ -714,7 +744,7 @@ mod tests {
         let mut form = MonitorForm::new("http");
         form.name = " ".into();
         form.url = "ftp://example.com".into();
-        let errors = form.to_monitor(MonitorId(0), false).unwrap_err();
+        let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
         assert!(errors.has("name"), "{errors:?}");
 
         let mut form = MonitorForm::new("json");
@@ -723,7 +753,7 @@ mod tests {
         form.json_expect = "equals".into();
         form.json_value = "unquoted".into();
         assert!(
-            form.to_monitor(MonitorId(0), false)
+            form.to_monitor(MonitorId(0), false, None)
                 .unwrap_err()
                 .has("json_value")
         );
@@ -733,7 +763,7 @@ mod tests {
         form.host = "db.example.com".into();
         form.port = "70000".into();
         assert!(
-            form.to_monitor(MonitorId(0), false)
+            form.to_monitor(MonitorId(0), false, None)
                 .unwrap_err()
                 .has("port")
         );

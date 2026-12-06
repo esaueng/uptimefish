@@ -426,7 +426,7 @@ pub(crate) async fn create(
             },
         )
     };
-    let monitor = match form.to_monitor(MonitorId(0), false) {
+    let monitor = match form.to_monitor(MonitorId(0), false, None) {
         Ok(monitor) => monitor,
         Err(errors) => return invalid(form, errors),
     };
@@ -517,11 +517,14 @@ pub(crate) async fn update(
             },
         )
     };
-    let mut monitor = match form.to_monitor(MonitorId(id), existing.monitor.paused) {
+    let monitor = match form.to_monitor(
+        MonitorId(id),
+        existing.monitor.paused,
+        Some(&existing.monitor),
+    ) {
         Ok(monitor) => monitor,
         Err(errors) => return invalid(form, errors),
     };
-    form.keep_unchanged(&existing.monitor, &mut monitor);
     let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
         Ok(updated) => updated,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
