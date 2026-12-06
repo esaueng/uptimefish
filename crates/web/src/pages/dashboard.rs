@@ -122,7 +122,7 @@ fn custom_host(state: &WebState, headers: &HeaderMap) -> Option<String> {
         .config()
         .base_url
         .host_str()
-        .map(str::to_ascii_lowercase);
+        .map(|own| own.trim_end_matches('.').to_ascii_lowercase());
     // IP addresses and single labels such as `localhost` are never status
     // page hostnames.
     let possible = host.contains('.')

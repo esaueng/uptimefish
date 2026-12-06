@@ -95,12 +95,8 @@ async fn checked(
     }
     // Requests for the service's own hostname go to the dashboard, so a
     // page there could never be shown.
-    if let Some(host) = input.custom_hostname.as_deref().map(str::trim)
-        && let Some(own) = state.config().base_url.host_str()
-        && host
-            .strip_suffix('.')
-            .unwrap_or(host)
-            .eq_ignore_ascii_case(own)
+    if let Some(host) = input.custom_hostname.as_deref()
+        && is_own_hostname(&state.config().base_url, host)
     {
         return Err(ApiError::invalid(
             "the custom hostname is this service's own hostname",
@@ -271,4 +267,30 @@ pub(super) async fn delete(
         .delete_status_page(current.account(), StatusPageId(id))
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Whether `host` names the service itself, ignoring case, outer spaces and
+/// trailing dots on either side.
+fn is_own_hostname(base_url: &url::Url, host: &str) -> bool {
+    base_url.host_str().is_some_and(|own| {
+        host.trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(own.trim_end_matches('.'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_hostname_ignores_case_and_trailing_dots() {
+        for base in ["https://uptime.example/", "https://uptime.example./"] {
+            let base = url::Url::parse(base).unwrap();
+            for host in ["uptime.example", "Uptime.Example.", " uptime.example "] {
+                assert!(is_own_hostname(&base, host), "{base} {host:?}");
+            }
+            assert!(!is_own_hostname(&base, "status.uptime.example"), "{base}");
+        }
+    }
 }
