@@ -17,7 +17,7 @@ reqwest.workspace = true
 # Only for recognising their error types in a failed request; versions
 # match the ones reqwest uses.
 hyper = { version = "1.13", default-features = false }
-rustls = { version = "0.23.48", default-features = false }
+rustls.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }

@@ -15,5 +15,7 @@ mod http;
 mod network;
 mod resolve;
 
+pub use classify::classify as classify_request_error;
 pub use http::{BuildError, Checker, Config, DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
 pub use network::{Network, is_public};
+pub use resolve::PolicyResolver;

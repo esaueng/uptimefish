@@ -8,7 +8,7 @@ use uptimeworker_core::Failure;
 use crate::resolve::{Blocked, DnsFailed};
 
 /// The failure kind for a request or body error.
-pub(crate) fn classify(error: &reqwest::Error) -> Failure {
+pub fn classify(error: &reqwest::Error) -> Failure {
     let mut next: Option<&(dyn Error + 'static)> = Some(error);
     let mut by_io_kind = None;
     while let Some(err) = next {

@@ -10,3 +10,22 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+uptimeworker-core.workspace = true
+uptimeworker-checker.workspace = true
+httpdate.workspace = true
+lettre.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls.workspace = true
