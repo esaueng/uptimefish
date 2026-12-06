@@ -13,7 +13,9 @@ names, email addresses or commit messages.
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,8 +26,6 @@ PROTECTED = {"petertoday": {"Peter"}}
 
 NOREPLY = re.compile(r"(?:\d+\+)?([A-Za-z0-9-]+(?:\[bot\])?)@users\.noreply\.github\.com", re.IGNORECASE)
 SIGNOFF = re.compile(r"^Signed-off-by:[ \t]*(.*?)[ \t]*<([^<>\s]+)>[ \t]*$", re.MULTILINE)
-TRAILER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*:[ \t]")
-GIT_GENERATED = ("Signed-off-by:", "(cherry picked from commit ")
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 WEB_FLOW = ("GitHub", "noreply@github.com")
@@ -50,12 +50,14 @@ def privacy_problems(commit, actor=""):
     `actor` is the login that pushed or opened the change. A commit identity that
     GitHub links to no account is treated as the actor's, so a protected account
     committing with an unlinked private email is still caught. Commits GitHub
-    itself created (squash and merge commits, web-flow committer) keep their
-    authors' identities and are not attributed to the actor.
+    itself created (squash and merge commits: web-flow committer with a verified
+    GitHub signature) keep their authors' identities and are not attributed to
+    the actor.
     """
     protected = _protected()
     committer = commit["commit"]["committer"]
-    made_by_github = (committer.get("name"), committer.get("email")) == WEB_FLOW
+    verified = (commit["commit"].get("verification") or {}).get("verified") is True
+    made_by_github = verified and (committer.get("name"), committer.get("email")) == WEB_FLOW
     problems = []
     for field in ("author", "committer"):
         raw = commit["commit"][field]
@@ -80,31 +82,20 @@ def privacy_problems(commit, actor=""):
 
 
 def trailers(message):
-    """Trailer lines as Git recognises them (git interpret-trailers).
+    """Trailer lines exactly as `git interpret-trailers --parse` reads them.
 
-    The trailer block is the last paragraph after the subject. Git accepts it when
-    every line is a trailer, or when at least 25% are and one is Git-generated,
-    such as Signed-off-by. Indented lines continue the trailer above them.
+    Git itself parses the message text, so wrapped trailers, the 25% rule and
+    Git-generated lines behave as in Git. Only the message is passed in; nothing
+    is run from the change. System, global and repository config are ignored.
     """
     text = (message or "").replace("\r\n", "\n").replace("\r", "\n")
-    paragraphs = re.split(r"\n[ \t]*\n", text.strip())
-    if len(paragraphs) < 2:
-        return []
-    found, other, generated = [], 0, False
-    for line in paragraphs[-1].split("\n"):
-        if line[:1] in (" ", "\t") and found:
-            continue
-        if TRAILER.match(line):
-            found.append(line.rstrip())
-            generated = generated or line.startswith(GIT_GENERATED)
-        elif line.startswith(GIT_GENERATED[1]):
-            other += 1
-            generated = True
-        else:
-            other += 1
-    if other == 0 or (generated and len(found) * 4 >= len(found) + other):
-        return found
-    return []
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    with tempfile.TemporaryDirectory() as empty:
+        result = subprocess.run(
+            ["git", "interpret-trailers", "--parse"],
+            input=text, capture_output=True, text=True, env=env, cwd=empty, check=True, timeout=30,
+        )
+    return result.stdout.splitlines()
 
 
 def dco_problems(commit, actor=""):
@@ -244,7 +235,13 @@ def self_test():
     # A squash or merge made by GitHub keeps an unlinked contributor author.
     squash = commit("Contributor", "c@example.invalid")
     squash["commit"]["committer"] = {"name": "GitHub", "email": "noreply@github.com"}
+    squash["commit"]["verification"] = {"verified": True}
     assert privacy_problems(squash, login) == []
+    # Without GitHub's verified signature, web-flow committer metadata proves nothing.
+    forged = commit("Real Name", "private@example.invalid")
+    forged["commit"]["committer"] = {"name": "GitHub", "email": "noreply@github.com"}
+    forged["commit"]["verification"] = {"verified": False}
+    assert len(privacy_problems(forged, login)) == 1
 
     signed = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=signed)) == []
@@ -268,6 +265,13 @@ def self_test():
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=short)) == []
     crlf = with_coauthor.replace("\n", "\r\n")
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=crlf)) == []
+    # Cases where an approximate parser diverged from Git.
+    after_prose = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\nProse.\n  one\n  two\n  three\n"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=after_prose))) == 1
+    folded = "Fix\n\nSigned-off-by: Example Dev\n <dev@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=folded)) == []
+    cherry = "Fix\n\nOne.\nTwo.\nThree.\nSigned-off-by: Example Dev <dev@example.invalid>\n(cherry picked from commit " + "c" * 40 + ")\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=cherry)) == []
     wrapped = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\nReviewed-by: A Reviewer\n  <r@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=wrapped)) == []
 
