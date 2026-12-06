@@ -20,6 +20,7 @@ use tokio_rustls::TlsConnector;
 use uptimeworker_core::{Check, CheckResult, Failure, LocationId, Monitor, Outcome, Timestamp};
 
 mod classify;
+mod crypto;
 mod dns;
 mod http;
 mod network;
