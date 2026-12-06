@@ -10,6 +10,7 @@
 //! entries) is far too small for that. The policy filters every answer,
 //! cached or not.
 
+use std::cmp::Reverse;
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -145,7 +146,7 @@ impl Targets {
             return Err(ResolveError::Blocked);
         }
         if let (false, Some(cached)) = (sorted, &self.cached) {
-            order_families(&mut addrs, &cached.precedence, has_route);
+            order(&mut addrs, &cached.precedence, has_route);
         }
         Ok(addrs)
     }
@@ -192,7 +193,7 @@ impl Cached {
         options.positive_max_ttl = Some(positive_ttl_cap);
         options.negative_max_ttl = Some(negative_ttl_cap);
         // Both families in parallel, as getaddrinfo asks for them, AAAA
-        // first: see `order_families` for the order.
+        // first: see `order` for the order.
         options.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
         // The hosts file is consulted in `lookup` instead, as glibc's `files`
         // source is: a name it lists is answered from it alone.
@@ -259,31 +260,35 @@ fn numeric_tail(host: &str) -> bool {
         .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Orders dual-stack answers as getaddrinfo's RFC 6724 sorting does when
-/// it chooses between the two families. The resolver lists AAAA answers
-/// first. IPv4 goes first instead when the node has no route to the IPv6
-/// answer (rule 1, avoid unusable destinations), or when the precedence
-/// table ranks the IPv4 answer higher and the node can reach it (rule 6,
-/// as with `precedence ::ffff:0:0/96 100` in `/etc/gai.conf`). reqwest's
-/// happy eyeballs tries the first address's family first and the other
-/// family 300 ms later; TCP and TLS checks try addresses in order. Each
-/// family keeps the upstream's order: rules that only rank addresses within
-/// a family, such as the longest matching prefix, are not applied.
-fn order_families(
+/// Orders answers as getaddrinfo's RFC 6724 sorting does, by the two rules
+/// that decide between global destinations on a node with a default route,
+/// applied to each address: ones the node has no route to go last (rule 1,
+/// avoid unusable destinations), then higher precedence goes first (rule 6;
+/// `precedence ::ffff:0:0/96 100` in `/etc/gai.conf` prefers IPv4). Ties
+/// keep the resolver's order, AAAA answers first, each family in the
+/// upstream's order; the rules that only break such ties, such as the
+/// longest matching prefix, are not applied. reqwest's happy eyeballs tries
+/// the first address's family first and the other family 300 ms later; TCP
+/// and TLS checks try addresses in order.
+fn order(
     addrs: &mut [SocketAddr],
     precedence: &Precedence,
     mut has_route: impl FnMut(IpAddr) -> bool,
 ) {
-    let (Some(v6), Some(v4)) = (
-        addrs.iter().find(|addr| addr.is_ipv6()).map(SocketAddr::ip),
-        addrs.iter().find(|addr| addr.is_ipv4()).map(SocketAddr::ip),
-    ) else {
+    if addrs.len() < 2 {
         return;
-    };
-    let v4_first = !has_route(v6) || (precedence.of(v4) > precedence.of(v6) && has_route(v4));
-    if v4_first {
-        // A stable sort: IPv4 first, each family in its own order.
-        addrs.sort_by_key(SocketAddr::is_ipv6);
+    }
+    let mut keyed: Vec<_> = addrs
+        .iter()
+        .map(|addr| {
+            let unusable = !has_route(addr.ip());
+            ((unusable, Reverse(precedence.of(addr.ip()))), *addr)
+        })
+        .collect();
+    // A stable sort, so ties keep their order.
+    keyed.sort_by_key(|&(key, _)| key);
+    for (slot, (_, addr)) in addrs.iter_mut().zip(keyed) {
+        *slot = addr;
     }
 }
 
@@ -318,7 +323,13 @@ impl Precedence {
                 if words.next() != Some("precedence") {
                     return None;
                 }
-                let (prefix, value) = (words.next()?, words.next()?.parse().ok()?);
+                let prefix = words.next()?;
+                // glibc takes values up to `INT_MAX`.
+                let value = words
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| i32::try_from(*value).is_ok())?;
                 let (addr, len) = prefix.split_once('/').unwrap_or((prefix, "128"));
                 let addr = u128::from(addr.parse::<Ipv6Addr>().ok()?);
                 let len: u32 = len.parse().ok().filter(|len| *len <= 128)?;
@@ -331,7 +342,7 @@ impl Precedence {
         if !table.iter().any(|&(_, len, _)| len == 0) {
             table.push((0, 0, 40));
         }
-        table.sort_by_key(|&(_, len, _)| std::cmp::Reverse(len));
+        table.sort_by_key(|&(_, len, _)| Reverse(len));
         Self(table)
     }
 
@@ -733,9 +744,13 @@ mod tests {
         .collect()
     }
 
-    fn ordered(precedence: &Precedence, has_route: impl FnMut(IpAddr) -> bool) -> Vec<SocketAddr> {
-        let mut addrs = dual_stack();
-        order_families(&mut addrs, precedence, has_route);
+    fn ordered(
+        addrs: &[SocketAddr],
+        precedence: &Precedence,
+        has_route: impl FnMut(IpAddr) -> bool,
+    ) -> Vec<SocketAddr> {
+        let mut addrs = addrs.to_vec();
+        order(&mut addrs, precedence, has_route);
         addrs
     }
 
@@ -744,18 +759,39 @@ mod tests {
         let answer = dual_stack();
         let v4_first = [answer[2], answer[3], answer[0], answer[1]];
         let default = Precedence::default();
-        assert_eq!(ordered(&default, |_| true), answer);
+        assert_eq!(ordered(&answer, &default, |_| true), answer);
         // No IPv6 route (rule 1).
-        assert_eq!(ordered(&default, |ip| ip.is_ipv4()), v4_first);
+        assert_eq!(ordered(&answer, &default, |ip| ip.is_ipv4()), v4_first);
         // gai.conf ranks IPv4 higher (rule 6), unless IPv4 has no route.
         let prefer_v4 = Precedence::from_gai_conf("precedence ::ffff:0:0/96  100\n");
-        assert_eq!(ordered(&prefer_v4, |_| true), v4_first);
-        assert_eq!(ordered(&prefer_v4, |ip| ip.is_ipv6()), answer);
-        // A single family is never probed.
-        for single in [&answer[..2], &answer[2..]] {
-            let mut single = single.to_vec();
-            order_families(&mut single, &default, |_| panic!("probed"));
+        assert_eq!(ordered(&answer, &prefer_v4, |_| true), v4_first);
+        assert_eq!(ordered(&answer, &prefer_v4, |ip| ip.is_ipv6()), answer);
+        // A single address is never probed.
+        for single in &answer {
+            let one = ordered(&[*single], &default, |_| panic!("probed"));
+            assert_eq!(one, [*single]);
         }
+    }
+
+    #[test]
+    fn each_address_is_ranked_on_its_own() {
+        let [v6, high, low, unrouted]: [SocketAddr; 4] = [
+            "[2001:db8::1]:80",
+            "192.0.2.1:80",
+            "198.51.100.1:80",
+            "203.0.113.1:80",
+        ]
+        .map(|addr| addr.parse().unwrap());
+        let table = Precedence::from_gai_conf(
+            "precedence ::ffff:192.0.2.0/120 100\nprecedence ::ffff:0:0/96 10\n",
+        );
+        let routed = |ip: IpAddr| ip != unrouted.ip();
+        // The higher-ranked IPv4 address goes before IPv6 and the other
+        // IPv4 address after it, not with it. An unrouted one goes last.
+        assert_eq!(
+            ordered(&[unrouted, v6, low, high], &table, routed),
+            [high, v6, low, unrouted]
+        );
     }
 
     #[test]
@@ -778,6 +814,11 @@ mod tests {
         assert_eq!(prefer_v4.of("::1".parse().unwrap()), 40);
         let listed = Precedence::from_gai_conf("precedence ::/0 5\nprecedence ::ffff:0:0/96 3");
         assert_eq!((listed.of(v6), listed.of(v4)), (5, 3));
+        // glibc refuses a value above INT_MAX, leaving the default table.
+        let too_big = Precedence::from_gai_conf("precedence ::ffff:0:0/96 2147483648\n");
+        assert_eq!(too_big, default);
+        let max = Precedence::from_gai_conf("precedence ::ffff:0:0/96 2147483647\n");
+        assert_eq!(max.of(v4), 2_147_483_647);
     }
 
     #[test]
