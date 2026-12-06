@@ -22,13 +22,18 @@ Files in this directory:
 ```sh
 docker volume create uptimeworker
 docker run -d --name uptimeworker \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v uptimeworker:/var/lib/uptimeworker \
   -e UPTIMEWORKER_DATABASE_URL=sqlite:///var/lib/uptimeworker/uptimeworker.db \
   ghcr.io/esaueng/uptimeworker:latest
 ```
 
 Open <http://localhost:8080> and complete first-run setup.
+
+The port is published on the host's loopback address only. Until setup is
+done, anyone who can reach the server can make themselves the owner. Keep it
+that way and put a reverse proxy in front (see below). On a remote host, use
+an SSH tunnel for setup: `ssh -L 8080:127.0.0.1:8080 your-server`.
 
 The image runs as UID 10001, keeps its data in the `/var/lib/uptimeworker`
 volume and listens on port 8080. It starts `uptimeworker serve` by default.
@@ -140,13 +145,19 @@ docker exec -it uptimeworker uptimeworker create-user --email you@example.com --
 docker compose -f deploy/docker-compose.yml exec uptimeworker \
   uptimeworker create-user --email you@example.com --role owner
 
-# systemd
-sudo -u uptimeworker UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml \
-  uptimeworker create-user --email you@example.com --role owner
+# systemd: the same user, config and environment file as the service
+sudo systemd-run --pty --wait --collect \
+  -p User=uptimeworker -p Group=uptimeworker \
+  -p WorkingDirectory=/var/lib/uptimeworker \
+  -p EnvironmentFile=-/etc/uptimeworker/env \
+  -E UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml \
+  /usr/local/bin/uptimeworker create-user --email you@example.com --role owner
 ```
 
-Roles are `owner`, `admin` and `viewer`. Run admin commands as the service
-user, as above, so files in the data directory keep the right owner.
+Roles are `owner`, `admin` and `viewer`. Run admin commands such as
+`create-user` and `migrate` the same way as the service, as above. Then they
+use the same database, and files in the data directory keep the right
+owner.
 
 ## Configuration
 
@@ -247,14 +258,26 @@ and set `trusted_proxy_header` so UptimeWorker sees the real client address
 instead of the proxy's.
 
 Only set `trusted_proxy_header` when every request comes through the proxy.
-If clients can reach port 8080 directly, they can forge the header. Bind to
-loopback in that case: `listen = "127.0.0.1:8080"`.
+If clients can reach port 8080 directly, they can forge the header.
+
+With systemd, bind UptimeWorker to loopback:
 
 ```toml
 [server]
 listen = "127.0.0.1:8080"
 base_url = "https://uptime.example.com"
 trusted_proxy_header = "X-Forwarded-For"
+```
+
+With Docker, keep the default `listen = "0.0.0.0:8080"` inside the
+container. Docker forwards to the container's own network address, so a
+container listening on loopback gets no traffic. Restrict the host side
+instead, with `-p 127.0.0.1:8080:8080` as in the examples, and set the other
+two keys:
+
+```sh
+  -e UPTIMEWORKER_SERVER_BASE_URL=https://uptime.example.com \
+  -e UPTIMEWORKER_SERVER_TRUSTED_PROXY_HEADER=X-Forwarded-For \
 ```
 
 **Caddy**, which gets certificates by itself:
@@ -314,9 +337,11 @@ sudo -u uptimeworker sqlite3 /var/lib/uptimeworker/uptimeworker.db \
   ".backup '/var/lib/uptimeworker/backup.db'"
 
 # Docker: the image has no sqlite3, so use a throwaway container that
-# mounts the same volume.
-docker run --rm -u 10001:10001 -v uptimeworker:/data -v "$PWD":/backup \
-  alpine:3 sh -c 'apk add -q sqlite && sqlite3 /data/uptimeworker.db ".backup /backup/uptimeworker.db"'
+# mounts the same volume. It installs sqlite3 as root, then runs it as
+# UID 10001 so any file it creates in the volume keeps the right owner.
+docker run --rm -v uptimeworker:/data -v "$PWD":/backup alpine:3 sh -c \
+  'apk add -q sqlite setpriv && setpriv --reuid=10001 --regid=10001 --clear-groups \
+     sqlite3 /data/uptimeworker.db ".backup /backup/uptimeworker.db"'
 ```
 
 For the Docker form, `$PWD` must be writable by UID 10001.

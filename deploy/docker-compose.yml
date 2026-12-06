@@ -16,7 +16,8 @@ services:
     #   dockerfile: deploy/Dockerfile
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Loopback only: put a reverse proxy in front. See deploy/README.md.
+      - "127.0.0.1:8080:8080"
     environment:
       UPTIMEWORKER_DATABASE_URL: sqlite:///var/lib/uptimeworker/uptimeworker.db
       UPTIMEWORKER_SERVER_BASE_URL: http://localhost:8080
