@@ -20,6 +20,7 @@ use uptimeworker_storage::MonitorRecord;
 use crate::clock::instant_at;
 use crate::engine::Shared;
 use crate::handle::{Counters, InFlight};
+use crate::maintenance;
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -222,9 +223,11 @@ impl MonitorTask {
     /// when the process stops in between, or reported while the write that
     /// recovers the monitor failed.
     ///
-    /// Every missed deadline is stored as a result, so the ping is newer
-    /// than the failures if it is newer than the last stored result and the
-    /// start of any open outage.
+    /// A missed deadline counts only once its result is stored, so the ping
+    /// is newer than the failures if no stored result starts at or after it
+    /// and any open outage began before it. Results are pruned after their
+    /// retention, so a ping older than that is never replayed: it is long
+    /// overdue anyway.
     async fn apply_stored_ping(&mut self) {
         let Some(record) = self.record.clone() else {
             return;
@@ -235,14 +238,25 @@ impl MonitorTask {
         if record.monitor.paused || !self.behind_a_ping() {
             return;
         }
-        if self.state.outage_since.is_some_and(|since| since >= ping) {
+        // A Down state saved before `outage_since` existed dates its outage
+        // from `since`, as `MonitorState::observe` does.
+        let outage = self
+            .state
+            .outage_since
+            .or(if self.state.status == Status::Down {
+                self.state.since
+            } else {
+                None
+            });
+        let now = self.shared.clock.now();
+        let kept_from = maintenance::before(now, self.shared.config.retention.results);
+        if outage.is_some_and(|since| since >= ping) || ping < kept_from {
             return;
         }
-        let now = self.shared.clock.now();
         let store = &self.shared.store;
-        match store.last_result_at(record.account, self.id, now).await {
-            Ok(last) if last.is_some_and(|at| at >= ping) => return,
-            Ok(_) => {}
+        match store.has_result_since(record.account, self.id, ping).await {
+            Ok(true) => return,
+            Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%error, "could not read the last result; will retry");
                 self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
@@ -353,7 +367,9 @@ impl MonitorTask {
         self.set_next(Some(Next::Check(next)));
     }
 
-    /// Records an overdue heartbeat as a failed result.
+    /// Records an overdue heartbeat as a failed result. The miss counts only
+    /// once its result is stored, since replaying a stored ping relies on
+    /// that; otherwise it is retried.
     async fn overdue(&mut self) {
         let Some(record) = self.record.clone() else {
             return;
@@ -370,9 +386,13 @@ impl MonitorTask {
             tls_days_remaining: None,
         };
         tracing::debug!("heartbeat overdue");
+        if let Err(error) = self.shared.store.append_result(&result).await {
+            tracing::warn!(%error, "could not store the missed heartbeat; will retry");
+            self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
+            return;
+        }
         self.missed_at = Some(now);
-        self.process(&record, Some(&result), &result.outcome, now)
-            .await;
+        self.process(&record, None, &result.outcome, now).await;
         let next = self.schedule(Some(&record), now);
         self.set_next(next);
     }

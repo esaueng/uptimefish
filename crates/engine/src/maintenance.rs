@@ -53,7 +53,7 @@ pub(crate) async fn prune(store: &dyn Store, now: Timestamp, retention: &Retenti
     }
 }
 
-fn before(now: Timestamp, keep: Duration) -> Timestamp {
+pub(crate) fn before(now: Timestamp, keep: Duration) -> Timestamp {
     let keep = i64::try_from(keep.as_millis()).unwrap_or(i64::MAX);
     Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep))
 }

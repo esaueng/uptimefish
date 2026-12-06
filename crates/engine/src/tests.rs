@@ -66,6 +66,8 @@ struct StoreInner {
     fail_monitor: u32,
     /// Upcoming `resolve_incident` calls to fail with a backend error.
     fail_resolve: u32,
+    /// Upcoming `append_result` calls to fail with a backend error.
+    fail_append: u32,
     /// Emails sent this month before the test started.
     prior_emails: u32,
     pruned: Vec<(&'static str, Timestamp)>,
@@ -166,25 +168,27 @@ impl Store for FakeStore {
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
         self.with(|s| {
+            if s.fail_append > 0 {
+                s.fail_append -= 1;
+                return Err(backend());
+            }
             if s.monitors.contains_key(&result.monitor) {
                 s.results.push(result.clone());
             }
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
-    async fn last_result_at(
+    async fn has_result_since(
         &self,
         _account: AccountId,
         id: MonitorId,
-        until: Timestamp,
-    ) -> Result<Option<Timestamp>> {
+        since: Timestamp,
+    ) -> Result<bool> {
         Ok(self.with(|s| {
             s.results
                 .iter()
-                .filter(|r| r.monitor == id && r.started_at <= until)
-                .map(|r| r.started_at)
-                .max()
+                .any(|r| r.monitor == id && r.started_at >= since)
         }))
     }
 
@@ -1393,6 +1397,73 @@ async fn a_stored_ping_older_than_the_last_miss_is_not_replayed() {
     settle().await;
     // The miss stands, and the overdue deadline adds a second.
     assert_eq!(h.store.state(1).consecutive_failures, 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ping_before_a_legacy_outage_is_not_replayed() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    // Down since T0 - 120 s, saved before `outage_since` existed, with the
+    // miss that took it down already pruned; pinged before that.
+    h.store.with(|s| {
+        let mut state = open_heartbeat_outage(s, ts(T0 - 120_000));
+        state.outage_since = None;
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 180_000));
+    });
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.incidents()[0].resolved_at, None);
+    assert!(h.notifier.events("hook").is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_miss_counts_only_once_stored() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
+    });
+    let engine = h.start();
+    settle().await;
+    // Storing the first miss fails, so it is not counted yet.
+    h.store.with(|s| s.fail_append = 1);
+    tokio::time::sleep(61 * SEC).await;
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    assert!(h.store.results(1).is_empty());
+    // Retried with the reload 30 s later, then counted.
+    tokio::time::sleep(30 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    // The next miss is the second of two.
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.incidents().len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ping_older_than_result_retention_is_not_replayed() {
+    let mut h = Harness::new();
+    h.config.retention.results = Duration::from_secs(3600);
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
+    // Two misses already pruned, and a ping older than the retention.
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 9_000_000), NonZeroU32::MIN);
+        let threshold = NonZeroU32::new(3).unwrap();
+        state.observe(&down(), ts(T0 - 7_200_000), threshold);
+        state.observe(&down(), ts(T0 - 7_140_000), threshold);
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 8_000_000));
+    });
+    let engine = h.start();
+    settle().await;
+    // The misses stand, and the overdue deadline is the third.
+    assert_eq!(h.store.state(1).consecutive_failures, 3);
+    assert_eq!(h.store.incidents().len(), 1);
     engine.stop().await;
 }
 

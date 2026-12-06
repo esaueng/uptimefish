@@ -28,13 +28,14 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// One monitor's saved state.
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>>;
     async fn append_result(&self, result: &CheckResult) -> Result<()>;
-    /// When the monitor's latest stored result up to `until` started.
-    async fn last_result_at(
+    /// Whether the monitor has a stored result that started at or after
+    /// `since`.
+    async fn has_result_since(
         &self,
         account: AccountId,
         id: MonitorId,
-        until: Timestamp,
-    ) -> Result<Option<Timestamp>>;
+        since: Timestamp,
+    ) -> Result<bool>;
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()>;
     /// Opens an incident and saves the state together.
     async fn open_incident(
@@ -105,15 +106,16 @@ impl Store for StorageStore {
         self.0.append_results(std::slice::from_ref(result)).await
     }
 
-    async fn last_result_at(
+    async fn has_result_since(
         &self,
         account: AccountId,
         id: MonitorId,
-        until: Timestamp,
-    ) -> Result<Option<Timestamp>> {
-        let range = TimeRange::new(Timestamp::from_unix_millis(0), until);
-        let latest = self.0.results(account, id, range, Page::first(1)).await?;
-        Ok(latest.first().map(|result| result.started_at))
+        since: Timestamp,
+    ) -> Result<bool> {
+        // Ranges exclude their end, so this one is open-ended.
+        let range = TimeRange::new(since, Timestamp::from_unix_millis(i64::MAX));
+        let found = self.0.results(account, id, range, Page::first(1)).await?;
+        Ok(!found.is_empty())
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
