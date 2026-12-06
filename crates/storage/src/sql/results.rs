@@ -156,67 +156,124 @@ impl TotalsRow {
     }
 }
 
-/// Sums the columns [`hours_and_edges`] produces.
-macro_rules! totals {
+/// Sums the check counts [`hours_and_edges`] produces.
+macro_rules! counts {
     () => {
         "COALESCE(CAST(SUM(checks) AS BIGINT), 0) AS checks, \
-         COALESCE(CAST(SUM(up_count) AS BIGINT), 0) AS up_count, \
-         COALESCE(CAST(SUM(latency_sum) AS BIGINT), 0) AS latency_sum, \
+         COALESCE(CAST(SUM(up_count) AS BIGINT), 0) AS up_count"
+    };
+}
+
+/// Sums the latency columns [`hours_and_edges`] produces.
+macro_rules! latency {
+    () => {
+        "COALESCE(CAST(SUM(latency_sum) AS BIGINT), 0) AS latency_sum, \
          MAX(latency_max) AS latency_max"
     };
 }
 
-/// One row per rollup hour in `[$2, $3)`, and one per raw result in the
-/// partial hours `[$6, $2)` and `[$3, $7)`, each keyed by bucket
-/// `k = (start - $4) / $5`. A single statement, so both sources come from the
-/// same snapshot.
+/// The edge hours `$8` and `$9` whose raw rows no longer match their rollup,
+/// because some were pruned. Those hours are read from the rollup whole.
+macro_rules! pruned {
+    () => {
+        "WITH pruned AS (SELECT r.hour_start FROM check_rollups r \
+         WHERE r.monitor_id = $1 AND r.hour_start IN ($8, $9) \
+         AND r.checks <> (SELECT COUNT(*) FROM check_results c WHERE c.monitor_id = $1 \
+         AND c.started_at >= r.hour_start AND c.started_at < r.hour_start + 3600000)) "
+    };
+}
+
+/// One row per rollup hour in `[$2, $3)` or in `pruned`, and one per raw
+/// result in the partial hours `[$6, $2)` and `[$3, $7)` outside `pruned`,
+/// each keyed by bucket `k = (start - $4) / $5`. A single statement, so both
+/// sources come from the same snapshot. Needs [`pruned`] in front.
 macro_rules! hours_and_edges {
     () => {
         "SELECT (hour_start - $4) / $5 AS k, checks, up AS up_count, \
          latency_sum_ms AS latency_sum, latency_max_ms AS latency_max \
-         FROM check_rollups WHERE monitor_id = $1 AND hour_start >= $2 AND hour_start < $3 \
+         FROM check_rollups WHERE monitor_id = $1 \
+         AND ((hour_start >= $2 AND hour_start < $3) \
+         OR hour_start IN (SELECT hour_start FROM pruned)) \
          UNION ALL \
          SELECT (started_at - $4) / $5, 1, CASE WHEN up THEN 1 ELSE 0 END, \
          CASE WHEN up THEN elapsed_ms ELSE 0 END, CASE WHEN up THEN elapsed_ms END \
          FROM check_results WHERE monitor_id = $1 \
-         AND ((started_at >= $6 AND started_at < $2) OR (started_at >= $3 AND started_at < $7))"
+         AND ((started_at >= $6 AND started_at < $2) OR (started_at >= $3 AND started_at < $7)) \
+         AND NOT EXISTS (SELECT 1 FROM pruned p \
+         WHERE started_at >= p.hour_start AND started_at < p.hour_start + 3600000)"
     };
 }
 
-/// The whole hours of `range` that rollups serve, as `[first, last)`. With
-/// none, or without rollups, an empty span at the end, so raw rows cover the
-/// whole range.
-fn whole_hours(range: TimeRange, rollups: bool) -> (i64, i64) {
-    let (from, to) = (ms(range.from), ms(range.to));
-    let (first, last) = (ceil_to(from, HOUR_MS), floor_to(to, HOUR_MS));
-    if rollups && first < last {
-        (first, last)
-    } else {
-        (to, to)
+/// How rollups and raw rows split a range.
+struct Plan {
+    /// The whole hours rollups serve, `[first, last)`. With none, or without
+    /// rollups, an empty span at the end, so raw rows cover the whole range.
+    first: i64,
+    last: i64,
+    /// The partial hours at either end, which fall back to their rollup once
+    /// their raw rows are pruned. `None` without rollups.
+    edges: [Option<i64>; 2],
+}
+
+impl Plan {
+    fn new(range: TimeRange, rollups: bool) -> Self {
+        let (from, to) = (ms(range.from), ms(range.to));
+        let (first, last) = (ceil_to(from, HOUR_MS), floor_to(to, HOUR_MS));
+        if !rollups || from == to {
+            return Self {
+                first: to,
+                last: to,
+                edges: [None, None],
+            };
+        }
+        if first < last {
+            Self {
+                first,
+                last,
+                edges: [
+                    (from < first).then_some(floor_to(from, HOUR_MS)),
+                    (to > last).then_some(last),
+                ],
+            }
+        } else {
+            // Within at most two hours, none of them whole.
+            Self {
+                first: to,
+                last: to,
+                edges: [
+                    Some(floor_to(from, HOUR_MS)),
+                    Some(floor_to(to - 1, HOUR_MS)),
+                ],
+            }
+        }
     }
 }
 
-/// Whole hours from rollups, partial hours at the ends from raw rows.
+/// Whole hours from rollups, partial hours at the ends from raw rows. Sums
+/// counts only, so no latency total can overflow.
 pub(super) async fn uptime(
     conn: &mut Conn,
     monitor: MonitorId,
     range: TimeRange,
 ) -> Result<Uptime> {
-    let (first, last) = whole_hours(range, true);
+    let plan = Plan::new(range, true);
     let row: TotalsRow = sqlx::query_as(concat!(
+        pruned!(),
         "SELECT ",
-        totals!(),
-        " FROM (",
+        counts!(),
+        ", CAST(0 AS BIGINT) AS latency_sum, CAST(NULL AS BIGINT) AS latency_max FROM (",
         hours_and_edges!(),
         ") AS t"
     ))
     .bind(sql_id(monitor.get()))
-    .bind(first)
-    .bind(last)
+    .bind(plan.first)
+    .bind(plan.last)
     .bind(0_i64)
     .bind(1_i64)
     .bind(ms(range.from))
     .bind(ms(range.to))
+    .bind(plan.edges[0])
+    .bind(plan.edges[1])
     .fetch_one(conn)
     .await?;
     Ok(row.totals().uptime())
@@ -235,21 +292,26 @@ pub(super) async fn series(
         return Ok(Vec::new());
     }
     let origin = floor_to(ms(range.from), width);
-    let (first, last) = whole_hours(range, uses_rollups(width));
+    let plan = Plan::new(range, uses_rollups(width));
     let rows: Vec<TotalsRow> = sqlx::query_as(concat!(
+        pruned!(),
         "SELECT k, ",
-        totals!(),
+        counts!(),
+        ", ",
+        latency!(),
         " FROM (",
         hours_and_edges!(),
         ") AS t GROUP BY k ORDER BY k"
     ))
     .bind(sql_id(monitor.get()))
-    .bind(first)
-    .bind(last)
+    .bind(plan.first)
+    .bind(plan.last)
     .bind(origin)
     .bind(width)
     .bind(ms(range.from))
     .bind(ms(range.to))
+    .bind(plan.edges[0])
+    .bind(plan.edges[1])
     .fetch_all(conn)
     .await?;
     Ok(rows

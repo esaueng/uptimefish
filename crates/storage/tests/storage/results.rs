@@ -14,6 +14,7 @@ suite!(
     results_are_listed_newest_first,
     aggregates_match_hand_computed_values,
     retention_prunes_raw_rows_and_keeps_rollups,
+    uptime_ignores_latency_totals,
 );
 
 fn up(monitor: MonitorId, at: i64, latency_ms: u64) -> CheckResult {
@@ -326,7 +327,40 @@ async fn retention_prunes_raw_rows_and_keeps_rollups(store: Arc<dyn Storage>) {
         .await
         .unwrap();
 
+    // While raw rows are kept, partial edge hours are exact: from 00:20 the
+    // 00:00 check is left out.
+    let edge = range(BASE + 20 * MINUTE, BASE + 3 * DAY);
+    let hourly = Duration::from_secs(3_600);
+    let first_bucket = |checks, up, latency: Option<u64>| Bucket {
+        start: ts(BASE),
+        uptime: uptime(checks, up),
+        latency_avg: latency.map(Duration::from_millis),
+        latency_max: latency.map(Duration::from_millis),
+    };
+    let inside = range(BASE + 20 * MINUTE, BASE + 40 * MINUTE);
+    assert_eq!(store.uptime(acme, id, edge).await.unwrap(), uptime(3, 2));
+    assert_eq!(store.uptime(acme, id, inside).await.unwrap(), uptime(1, 0));
+    assert_eq!(
+        store
+            .series(acme, id, range(BASE + 20 * MINUTE, BASE + 2 * HOUR), hourly)
+            .await
+            .unwrap(),
+        [first_bucket(1, 0, None)]
+    );
+
     assert_eq!(store.prune_results(ts(BASE + DAY)).await.unwrap(), 2);
+
+    // Once an edge hour's raw rows are pruned, its rollup counts whole
+    // rather than the hour dropping out.
+    assert_eq!(store.uptime(acme, id, edge).await.unwrap(), uptime(4, 3));
+    assert_eq!(store.uptime(acme, id, inside).await.unwrap(), uptime(2, 1));
+    assert_eq!(
+        store
+            .series(acme, id, range(BASE + 20 * MINUTE, BASE + 2 * HOUR), hourly)
+            .await
+            .unwrap(),
+        [first_bucket(2, 1, Some(10))]
+    );
     assert_eq!(store.prune_results(ts(BASE + DAY)).await.unwrap(), 0);
     let left = store
         .results(acme, id, range(BASE, BASE + 3 * DAY), Page::first(10))
@@ -354,5 +388,24 @@ async fn retention_prunes_raw_rows_and_keeps_rollups(store: Arc<dyn Storage>) {
             .await
             .unwrap(),
         uptime(1, 1)
+    );
+}
+
+/// Uptime sums counts only, so huge latencies in a whole hour and an edge
+/// hour cannot overflow a latency total it never returns.
+async fn uptime_ignores_latency_totals(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    let mut slow = up(id, BASE + HOUR + 10 * MINUTE, 0);
+    slow.elapsed = Duration::from_millis(u64::MAX);
+    store
+        .append_results(&[up(id, BASE + 10 * MINUTE, 1), slow])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .uptime(acme, id, range(BASE + 5 * MINUTE, BASE + 2 * HOUR))
+            .await
+            .unwrap(),
+        uptime(2, 2)
     );
 }
