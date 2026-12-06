@@ -35,6 +35,11 @@ done, anyone who can reach the server can make themselves the owner. Keep it
 that way and put a reverse proxy in front (see below). On a remote host, use
 an SSH tunnel for setup: `ssh -L 8080:127.0.0.1:8080 your-server`.
 
+Docker Engine before 28.0 lets other machines on the same local network
+reach ports published on `127.0.0.1`. On an older engine, upgrade, or create
+the owner before publishing the port: start the container without `-p`, run
+`create-user` (see [First run](#first-run)), then start it again with `-p`.
+
 The image runs as UID 10001, keeps its data in the `/var/lib/uptimeworker`
 volume and listens on port 8080. It starts `uptimeworker serve` by default.
 Run any other subcommand by naming it:
