@@ -131,14 +131,16 @@ impl MonitorTask {
         true
     }
 
+    /// When to wake next. While a failed reload waits to be retried, nothing
+    /// else runs: the settings in memory may be stale, for example a pause
+    /// that has not been read yet.
     fn wake_at(&self) -> Option<Instant> {
-        let due = self.next.map(|next| match next {
-            Next::Check(at) | Next::Deadline(at) => instant_at(&*self.shared.clock, at),
-        });
-        match (due, self.retry_reload) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        if self.retry_reload.is_some() {
+            return self.retry_reload;
         }
+        self.next.map(|next| match next {
+            Next::Check(at) | Next::Deadline(at) => instant_at(&*self.shared.clock, at),
+        })
     }
 
     async fn wake(
@@ -214,31 +216,51 @@ impl MonitorTask {
         self.apply_stored_ping().await;
     }
 
-    /// Observes a heartbeat monitor up if storage holds a ping newer than its
-    /// last status change. The API stores a ping before reporting it, so a
-    /// ping can be stored but never reported, for example when the process
-    /// stops in between; without this, its recovery would wait for the next
-    /// ping.
+    /// Observes a heartbeat monitor up if its stored last ping still covers
+    /// now but the state does not reflect it. The API stores a ping before
+    /// reporting it, so a ping can be stored but never reported, for example
+    /// when the process stops in between, or reported while the write that
+    /// recovers the monitor failed.
+    ///
+    /// A failure is only ever recorded once the deadline of the last ping
+    /// has passed. So if the stored ping's deadline is still ahead, every
+    /// recorded failure predates that ping, and the ping clears them.
     async fn apply_stored_ping(&mut self) {
         let Some(record) = self.record.clone() else {
             return;
         };
-        let Some(ping) = record.last_ping_at else {
+        let (Check::Heartbeat(heartbeat), Some(ping)) =
+            (&record.monitor.check, record.last_ping_at)
+        else {
             return;
         };
-        let newer = self.state.since.is_none_or(|since| ping > since);
-        if !matches!(record.monitor.check, Check::Heartbeat(_))
-            || self.state.status == Status::Up
-            || !newer
-        {
+        let now = self.shared.clock.now();
+        let current =
+            heartbeat.overdue_at(record.monitor.interval, record.created_at, Some(ping)) > now;
+        if record.monitor.paused || !current || !self.behind_a_ping() {
             return;
         }
         tracing::debug!("applying a stored heartbeat ping");
         self.missed_at = None;
         self.process(&record, None, &Outcome::Up { status: None }, ping)
             .await;
-        let next = self.schedule(Some(&record), self.shared.clock.now());
+        self.retry_if_not_up();
+        let next = self.schedule(Some(&record), now);
         self.set_next(next);
+    }
+
+    /// Whether the state still holds failures a ping would clear.
+    fn behind_a_ping(&self) -> bool {
+        self.state.status != Status::Up || self.state.consecutive_failures > 0
+    }
+
+    /// After an up observation whose write failed, retries it through a
+    /// reload, which applies the stored ping again.
+    fn retry_if_not_up(&mut self) {
+        if self.behind_a_ping() {
+            tracing::warn!("could not record the heartbeat; will retry");
+            self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
+        }
     }
 
     /// The next slot or deadline for the current settings.
@@ -365,6 +387,7 @@ impl MonitorTask {
         self.missed_at = None;
         self.process(&record, None, &Outcome::Up { status: None }, at)
             .await;
+        self.retry_if_not_up();
         let next = self.schedule(Some(&record), self.shared.clock.now());
         self.set_next(next);
     }

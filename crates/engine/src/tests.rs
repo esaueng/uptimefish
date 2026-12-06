@@ -62,6 +62,10 @@ struct StoreInner {
     fail_open_incident: u32,
     /// Upcoming `monitor_channels` calls to fail with a backend error.
     fail_channels: u32,
+    /// Upcoming `monitor` calls to fail with a backend error.
+    fail_monitor: u32,
+    /// Upcoming `resolve_incident` calls to fail with a backend error.
+    fail_resolve: u32,
     /// Emails sent this month before the test started.
     prior_emails: u32,
     pruned: Vec<(&'static str, Timestamp)>,
@@ -140,12 +144,16 @@ impl Store for FakeStore {
         account: Option<AccountId>,
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>> {
-        Ok(self.with(|s| {
-            s.monitors.get(&id).cloned().filter(|r| match account {
+        self.with(|s| {
+            if s.fail_monitor > 0 {
+                s.fail_monitor -= 1;
+                return Err(backend());
+            }
+            Ok(s.monitors.get(&id).cloned().filter(|r| match account {
                 Some(account) => r.account == account,
                 None => !r.monitor.paused,
-            })
-        }))
+            }))
+        })
     }
 
     async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
@@ -204,15 +212,22 @@ impl Store for FakeStore {
         at: Timestamp,
         state: &MonitorState,
     ) -> Result<Option<IncidentRecord>> {
-        Ok(self.with(|s| {
+        self.with(|s| {
+            if s.fail_resolve > 0 {
+                s.fail_resolve -= 1;
+                return Err(backend());
+            }
             Self::save(s, id, state);
-            let open = s
+            let Some(open) = s
                 .incidents
                 .iter_mut()
-                .find(|r| r.incident.monitor == id && r.incident.is_open())?;
+                .find(|r| r.incident.monitor == id && r.incident.is_open())
+            else {
+                return Ok(None);
+            };
             open.incident.resolve(at);
-            Some(*open)
-        }))
+            Ok(Some(*open))
+        })
     }
 
     async fn monitor_channels(&self, _account: AccountId, id: MonitorId) -> Result<Vec<Channel>> {
@@ -1235,6 +1250,135 @@ async fn a_stored_ping_that_was_never_reported_recovers_on_startup() {
     assert_eq!(h.store.incidents().len(), 1);
     tokio::time::sleep(2 * SEC).await;
     assert_eq!(h.store.incidents().len(), 2);
+    engine.stop().await;
+}
+
+/// An open heartbeat incident from before the start, as `down_at` left it.
+fn open_heartbeat_outage(s: &mut StoreInner, down_at: Timestamp) -> MonitorState {
+    let mut state = MonitorState::new();
+    state.observe(
+        &Outcome::Down {
+            failure: Failure::HeartbeatOverdue,
+        },
+        down_at,
+        NonZeroU32::MIN,
+    );
+    s.incidents.push(IncidentRecord {
+        id: IncidentId(s.incidents.len() as u64 + 1),
+        account: ACCOUNT,
+        incident: Incident {
+            monitor: MonitorId(1),
+            started_at: down_at,
+            resolved_at: None,
+            cause: Failure::HeartbeatOverdue,
+        },
+    });
+    state
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_ping_recovers_a_monitor_resumed_while_stopped() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    // Went down, was paused, then unpaused and pinged while the engine was
+    // stopped. Starting resumes it at T0, after the ping.
+    h.store.with(|s| {
+        let mut state = open_heartbeat_outage(s, ts(T0 - 300_000));
+        state.pause(ts(T0 - 200_000));
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 10_000));
+    });
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.incidents()[0].resolved_at, Some(ts(T0 - 10_000)));
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.notifier.events("hook"), ["recovered"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_ping_clears_misses_counted_before_a_restart() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
+    // Up with two misses counted, then pinged at T0 - 10 s while stopped.
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 300_000), NonZeroU32::MIN);
+        let threshold = NonZeroU32::new(3).unwrap();
+        state.observe(&down(), ts(T0 - 120_000), threshold);
+        state.observe(&down(), ts(T0 - 60_000), threshold);
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 10_000));
+    });
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    // The next miss, a minute after the ping, is the first of three.
+    tokio::time::sleep(51 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ping_whose_recovery_write_failed_is_retried() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.store.with(|s| {
+        let state = open_heartbeat_outage(s, ts(T0 - 120_000));
+        s.states.insert(MonitorId(1), state);
+        s.fail_resolve = 1;
+    });
+    let engine = h.start();
+    settle().await;
+    // The API stores the ping, then reports it; closing the incident fails.
+    let ping = h.clock.now();
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ping);
+    });
+    engine.handle.heartbeat(MonitorId(1), ping);
+    settle().await;
+    assert_eq!(h.store.incidents()[0].resolved_at, None);
+    assert!(h.notifier.events("hook").is_empty());
+    // Retried without another ping.
+    tokio::time::sleep(31 * SEC).await;
+    assert_eq!(h.store.incidents()[0].resolved_at, Some(ping));
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.notifier.events("hook"), ["recovered"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_whose_reload_failed_still_holds_back_a_waiting_check() {
+    let mut h = Harness::new();
+    h.config.max_concurrent_checks = 1;
+    h.add(http_monitor(1, 120, 1));
+    h.add(http_monitor(2, 20, 1));
+    // Monitor 1 holds the only permit for 100 s of every 120.
+    h.probe
+        .delays
+        .lock()
+        .unwrap()
+        .insert(MonitorId(1), 100 * SEC);
+    h.probe.set(2, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 120)).await;
+    tokio::time::sleep(25 * SEC).await;
+    let checks = h.probe.calls(2).len();
+    let incidents = h.store.incidents().len();
+
+    // Reading the pause fails once; the waiting check must not go ahead on
+    // the old settings before the reload is retried.
+    h.store.with(|s| s.fail_monitor = 1);
+    h.store.edit(2, |m| m.paused = true);
+    engine.handle.monitor_changed(MonitorId(2));
+    tokio::time::sleep(200 * SEC).await;
+    assert_eq!(h.store.state(2).status, Status::Paused);
+    assert_eq!(h.probe.calls(2).len(), checks);
+    assert_eq!(h.store.incidents().len(), incidents);
     engine.stop().await;
 }
 
