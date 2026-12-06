@@ -11,7 +11,7 @@ use std::net::IpAddr;
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{TokenHash, User};
+use uptimeworker_storage::{StorageError, TokenHash, User};
 
 use super::password::verify_password;
 use super::rate_limit::Limiters;
@@ -80,9 +80,14 @@ pub async fn start_session(
     // deleted the user's sessions, but not this one. Re-read after
     // inserting: either the change is visible here, or its deletion runs
     // after the insert and removes the session.
-    let current = state.storage().user(user.account, user.id).await;
-    if !current.is_ok_and(|current| current.password_hash == user.password_hash) {
+    let unchanged = match state.storage().user(user.account, user.id).await {
+        Ok(current) => Ok(current.password_hash == user.password_hash),
+        Err(StorageError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    };
+    if !matches!(unchanged, Ok(true)) {
         state.storage().delete_session(&hash).await?;
+        unchanged?;
         return Err(invalid_credentials());
     }
     let max_age = config.session_absolute.as_secs();
@@ -135,7 +140,8 @@ pub async fn verify_login(
         .map_err(ApiError::rate_limited)?;
     // Taken before verifying, so concurrent guesses cannot all pass a
     // check made before any of them failed. Success gives it back, so a
-    // user who logs in often never locks themselves out.
+    // user who logs in often never locks themselves out, without undoing
+    // what concurrent failed guesses took.
     limiters
         .login_account
         .take(&account_key, state.now())
@@ -146,7 +152,7 @@ pub async fn verify_login(
     if verify_password(password.to_owned(), hash).await?
         && let Some(user) = user
     {
-        limiters.login_account.reset(&account_key);
+        limiters.login_account.refund(&account_key);
         return Ok(user);
     }
     Err(invalid_credentials())

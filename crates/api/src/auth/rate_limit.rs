@@ -100,9 +100,12 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         }
     }
 
-    /// Forgets `key`, refilling its bucket.
-    pub(crate) fn reset(&self, key: &K) {
-        self.lock().remove(key);
+    /// Gives back one token taken for `key`, without touching tokens other
+    /// requests have taken meanwhile.
+    pub(crate) fn refund(&self, key: &K) {
+        if let Some(bucket) = self.lock().get_mut(key) {
+            bucket.tokens = (bucket.tokens + 1.0).min(self.capacity);
+        }
     }
 
     fn refilled(&self, bucket: Bucket, now: i64) -> f64 {
@@ -159,8 +162,29 @@ mod tests {
         assert_eq!(limiter.take(&"b", ts(0)), Ok(()), "keys are independent");
         assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
         assert!(limiter.take(&"a", ts(1_000)).is_err());
-        limiter.reset(&"a");
-        assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
+    }
+
+    #[test]
+    fn refunds_return_one_token() {
+        let limiter = RateLimiter::new((3, Duration::from_secs(3_000)), 10);
+        for _ in 0..3 {
+            limiter.take(&"a", ts(0)).unwrap();
+        }
+        limiter.refund(&"a");
+        assert_eq!(limiter.take(&"a", ts(0)), Ok(()));
+        assert!(limiter.take(&"a", ts(0)).is_err(), "only one was refunded");
+        // Never above capacity.
+        let fresh = RateLimiter::new((2, Duration::from_secs(60)), 10);
+        fresh.take(&"b", ts(0)).unwrap();
+        for _ in 0..5 {
+            fresh.refund(&"b");
+        }
+        fresh.take(&"b", ts(0)).unwrap();
+        fresh.take(&"b", ts(0)).unwrap();
+        assert!(fresh.take(&"b", ts(0)).is_err());
+        // Unknown keys are left alone.
+        fresh.refund(&"c");
+        assert_eq!(fresh.len(), 1);
     }
 
     #[test]

@@ -96,6 +96,26 @@ pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
 }
 
 impl App {
+    /// A second API process over the same store and clock, with its own
+    /// in-memory state (locks, rate limits), as in a multi-replica
+    /// deployment.
+    pub fn replica(&self) -> App {
+        let state = ApiState::new(
+            self.store.clone(),
+            self.state.dispatcher().clone(),
+            self.state.config().clone(),
+        )
+        .with_clock(self.clock.clone())
+        .with_events(self.events.clone());
+        App {
+            router: router(state.clone()),
+            state,
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            events: self.events.clone(),
+        }
+    }
+
     pub fn call(&self, method: Method, path: &str) -> Call<'_> {
         Call {
             app: self,

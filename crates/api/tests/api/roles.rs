@@ -3,7 +3,7 @@
 use axum::http::StatusCode;
 use serde_json::json;
 
-use crate::harness::{PASSWORD, app, http_monitor};
+use crate::harness::{App, Auth, PASSWORD, app, http_monitor};
 
 use std::future::Future;
 
@@ -220,6 +220,61 @@ async fn concurrent_demotions_keep_an_owner() {
         .filter(|u| u["role"] == "owner")
         .count();
     assert_eq!(owners, 1);
+}
+
+#[tokio::test]
+async fn demotions_on_two_processes_keep_an_owner() {
+    // The in-process lock does not span replicas; the re-count after each
+    // change must still leave an owner, whichever way the requests race.
+    for delete in [false, true] {
+        let app = app().await;
+        let other = app.replica();
+        let first = app.setup_owner().await;
+        let second = app.user(&first, "o2@example.com", "owner").await;
+        let ids = user_ids(&app, &first).await;
+        let (a, b) = join(
+            demote(&app, ids[1], &first, delete),
+            demote(&other, ids[0], &second, delete),
+        )
+        .await;
+        let statuses = [a.status.as_u16(), b.status.as_u16()];
+        assert!(
+            statuses.contains(&422),
+            "delete={delete}: {} / {}",
+            a.text,
+            b.text
+        );
+        let owners = app
+            .store
+            .users(uptimeworker_storage::AccountId(1))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|u| u.role == uptimeworker_storage::Role::Owner)
+            .count();
+        assert!(owners >= 1, "delete={delete}: {statuses:?}");
+    }
+}
+
+/// Demotes user `id` to admin, or deletes them.
+async fn demote(app: &App, id: u64, auth: &Auth, delete: bool) -> crate::harness::Response {
+    let path = format!("/api/v1/users/{id}");
+    let call = if delete {
+        app.delete(&path)
+    } else {
+        app.patch(&path).json(json!({ "role": "admin" }))
+    };
+    call.auth(auth).send().await
+}
+
+async fn user_ids(app: &App, auth: &Auth) -> Vec<u64> {
+    let users = app.get("/api/v1/users").auth(auth).send().await;
+    users.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["id"].as_u64().unwrap())
+        .collect()
 }
 
 /// Polls both futures concurrently on this task.
