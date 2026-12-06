@@ -179,6 +179,19 @@ impl Store for FakeStore {
         })
     }
 
+    async fn has_result_since(
+        &self,
+        _account: AccountId,
+        id: MonitorId,
+        since: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.with(|s| {
+            s.results
+                .iter()
+                .any(|r| r.monitor == id && r.started_at >= since)
+        }))
+    }
+
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         self.with(|s| Self::save(s, id, state));
         Ok(())
@@ -1452,6 +1465,33 @@ async fn misses_whose_results_were_pruned_outlast_an_older_ping() {
     assert_eq!(h.store.state(1).consecutive_failures, 3);
     assert_eq!(h.store.incidents().len(), 1);
     engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_miss_newer_than_the_ping_holds_it_back() {
+    // The state's last failure predates the ping, but a newer miss was
+    // stored: its state write failed, or the state predates failure times.
+    for legacy in [false, true] {
+        let h = Harness::new();
+        h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+        h.link(1, 10, "webhook", "hook");
+        h.store.with(|s| {
+            let mut state = open_heartbeat_outage(s, ts(T0 - 120_000));
+            if legacy {
+                state.outage_since = None;
+                state.last_failure_at = None;
+            }
+            s.states.insert(MonitorId(1), state);
+            s.results.push(missed(1, ts(T0 - 120_000)));
+            s.results.push(missed(1, ts(T0 - 30_000)));
+            s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 60_000));
+        });
+        let engine = h.start();
+        settle().await;
+        assert_eq!(h.store.incidents()[0].resolved_at, None, "legacy: {legacy}");
+        assert!(h.notifier.events("hook").is_empty(), "legacy: {legacy}");
+        engine.stop().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

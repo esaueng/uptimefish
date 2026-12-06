@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uptimeworker_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
 use uptimeworker_storage::{
-    AccountId, Channel, EMAIL_KIND, IncidentRecord, MonitorRecord, NewDelivery, Result, Storage,
-    StorageError,
+    AccountId, Channel, EMAIL_KIND, IncidentRecord, MonitorRecord, NewDelivery, Page, Result,
+    Storage, StorageError, TimeRange,
 };
 
 #[async_trait]
@@ -28,6 +28,14 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// One monitor's saved state.
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>>;
     async fn append_result(&self, result: &CheckResult) -> Result<()>;
+    /// Whether the monitor has a stored result that started at or after
+    /// `since`.
+    async fn has_result_since(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        since: Timestamp,
+    ) -> Result<bool>;
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()>;
     /// Opens an incident and saves the state together.
     async fn open_incident(
@@ -96,6 +104,18 @@ impl Store for StorageStore {
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
         self.0.append_results(std::slice::from_ref(result)).await
+    }
+
+    async fn has_result_since(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        since: Timestamp,
+    ) -> Result<bool> {
+        // Ranges exclude their end, so this one is open-ended.
+        let range = TimeRange::new(since, Timestamp::from_unix_millis(i64::MAX));
+        let found = self.0.results(account, id, range, Page::first(1)).await?;
+        Ok(!found.is_empty())
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
