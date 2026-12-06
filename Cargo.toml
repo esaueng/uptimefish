@@ -15,6 +15,8 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 uptimeworker-core = { path = "crates/core" }
 uptimeworker-checker = { path = "crates/checker" }
+uptimeworker-notify = { path = "crates/notify" }
+uptimeworker-storage = { path = "crates/storage" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"
@@ -36,3 +38,5 @@ async-trait = "0.1.92"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "sqlite-bundled", "tls-rustls-aws-lc-rs"] }
 tempfile = "3.27.0"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"

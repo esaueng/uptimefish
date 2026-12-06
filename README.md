@@ -12,6 +12,7 @@ crates/
   core/        # monitor model, schedules, state machine, incidents
   checker/     # http, keyword, json, tcp, dns, tls, heartbeat
   notify/      # email, slack, discord, telegram, teams, pushover, ntfy, webhook
+  engine/      # scheduler, state tracking, incidents and alert delivery
   storage/     # trait + sqlite and postgres backends, migrations
   api/         # axum REST API and auth
   web/         # dashboard and status page handlers, rendered by axum

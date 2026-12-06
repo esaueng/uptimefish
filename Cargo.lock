@@ -2325,6 +2325,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -2504,6 +2505,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "url",
+]
+
+[[package]]
+name = "uptimeworker-engine"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uptimeworker-checker",
+ "uptimeworker-core",
+ "uptimeworker-notify",
+ "uptimeworker-storage",
  "url",
 ]
 
