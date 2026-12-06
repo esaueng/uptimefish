@@ -24,6 +24,8 @@ PROTECTED = {"petertoday": {"Peter"}}
 
 NOREPLY = re.compile(r"(?:\d+\+)?([A-Za-z0-9-]+(?:\[bot\])?)@users\.noreply\.github\.com", re.IGNORECASE)
 SIGNOFF = re.compile(r"^Signed-off-by:[ \t]*(.*?)[ \t]*<([^<>\s]+)>[ \t]*$", re.MULTILINE)
+TRAILER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*:[ \t]")
+GIT_GENERATED = ("Signed-off-by:", "(cherry picked from commit ")
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 WEB_FLOW = ("GitHub", "noreply@github.com")
@@ -47,9 +49,13 @@ def privacy_problems(commit, actor=""):
 
     `actor` is the login that pushed or opened the change. A commit identity that
     GitHub links to no account is treated as the actor's, so a protected account
-    committing with an unlinked private email is still caught.
+    committing with an unlinked private email is still caught. Commits GitHub
+    itself created (squash and merge commits, web-flow committer) keep their
+    authors' identities and are not attributed to the actor.
     """
     protected = _protected()
+    committer = commit["commit"]["committer"]
+    made_by_github = (committer.get("name"), committer.get("email")) == WEB_FLOW
     problems = []
     for field in ("author", "committer"):
         raw = commit["commit"][field]
@@ -59,7 +65,7 @@ def privacy_problems(commit, actor=""):
         linked = ((commit.get(field) or {}).get("login") or "").casefold()
         email_login = noreply_login(email)
         claimed = {linked, email_login, name.casefold()}
-        if not linked:
+        if not linked and not made_by_github:
             claimed.add(actor.casefold())
         if not claimed & protected.keys():
             continue
@@ -73,10 +79,32 @@ def privacy_problems(commit, actor=""):
     return problems
 
 
-def trailer_block(message):
-    """The final paragraph of a commit message, where Git trailers live."""
-    paragraphs = re.split(r"\n[ \t]*\n", (message or "").strip())
-    return paragraphs[-1] if len(paragraphs) > 1 else ""
+def trailers(message):
+    """Trailer lines as Git recognises them (git interpret-trailers).
+
+    The trailer block is the last paragraph after the subject. Git accepts it when
+    every line is a trailer, or when at least 25% are and one is Git-generated,
+    such as Signed-off-by. Indented lines continue the trailer above them.
+    """
+    text = (message or "").replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = re.split(r"\n[ \t]*\n", text.strip())
+    if len(paragraphs) < 2:
+        return []
+    found, other, generated = [], 0, False
+    for line in paragraphs[-1].split("\n"):
+        if line[:1] in (" ", "\t") and found:
+            continue
+        if TRAILER.match(line):
+            found.append(line.rstrip())
+            generated = generated or line.startswith(GIT_GENERATED)
+        elif line.startswith(GIT_GENERATED[1]):
+            other += 1
+            generated = True
+        else:
+            other += 1
+    if other == 0 or (generated and len(found) * 4 >= len(found) + other):
+        return found
+    return []
 
 
 def dco_problems(commit, actor=""):
@@ -86,7 +114,7 @@ def dco_problems(commit, actor=""):
     if ((commit.get("author") or {}).get("login") or "").endswith("[bot]"):
         return []  # dependency bots cannot certify the DCO
     email = (commit["commit"]["author"].get("email") or "").casefold()
-    for name, address in SIGNOFF.findall(trailer_block(commit["commit"].get("message"))):
+    for name, address in SIGNOFF.findall("\n".join(trailers(commit["commit"].get("message")))):
         if name and address.casefold() == email:
             return []
     return ["has no Signed-off-by line matching its author email; amend with `git commit -s`"]
@@ -213,6 +241,10 @@ def self_test():
     assert privacy_problems(commit("Real Name", "private@example.invalid"), "contributor") == []
     assert privacy_problems(commit("Contributor", "c@example.invalid", "contributor"), login) == []
     assert privacy_problems(commit(display, noreply), login) == []
+    # A squash or merge made by GitHub keeps an unlinked contributor author.
+    squash = commit("Contributor", "c@example.invalid")
+    squash["commit"]["committer"] = {"name": "GitHub", "email": "noreply@github.com"}
+    assert privacy_problems(squash, login) == []
 
     signed = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=signed)) == []
@@ -227,8 +259,17 @@ def self_test():
     assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=quoted))) == 1
     subject_only = "Signed-off-by: Example Dev <dev@example.invalid>"
     assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=subject_only))) == 1
-    trailers = "Fix\n\nBody.\n\nCo-Authored-By: Bot <b@example.invalid>\nSigned-off-by: Example Dev <dev@example.invalid>\n"
-    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=trailers)) == []
+    with_coauthor = "Fix\n\nBody.\n\nCo-Authored-By: Bot <b@example.invalid>\nSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=with_coauthor)) == []
+    # Git's 25% rule: a sign-off closing a paragraph of prose is not a trailer.
+    prose = "Fix\n\nOne.\nTwo.\nThree.\nFour.\nSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=prose))) == 1
+    short = "Fix\n\nNote.\nSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=short)) == []
+    crlf = with_coauthor.replace("\n", "\r\n")
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=crlf)) == []
+    wrapped = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\nReviewed-by: A Reviewer\n  <r@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=wrapped)) == []
 
     pr = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
     assert commit_range("pull_request_target", pr, None) == ("a" * 40, "b" * 40)
