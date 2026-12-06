@@ -39,6 +39,9 @@ use raw::{Num, Raw};
 pub const SELF_HOSTED_LOCATION: LocationId = LocationId(1);
 /// How long shutdown waits for checks, notifications and requests in flight.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// The most `checks.max_concurrent` may be. Far above what one node can
+/// run, and well inside what the engine's semaphore accepts.
+pub const MAX_CONCURRENT_CHECKS: usize = 100_000;
 /// Longest one notification delivery attempt may take.
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -262,7 +265,16 @@ impl Config {
                 Some("public") => Network::Public,
                 Some(_) => return Err(invalid("checks.network", "expected public or any")),
             },
-            max_concurrent: at_least_one("checks.max_concurrent", raw.checks.max_concurrent, 256)?,
+            max_concurrent: {
+                let max = at_least_one("checks.max_concurrent", raw.checks.max_concurrent, 256)?;
+                if max > MAX_CONCURRENT_CHECKS {
+                    return Err(invalid(
+                        "checks.max_concurrent",
+                        format!("must be at most {MAX_CONCURRENT_CHECKS}"),
+                    ));
+                }
+                max
+            },
             dns_upstream: raw
                 .checks
                 .dns_upstream

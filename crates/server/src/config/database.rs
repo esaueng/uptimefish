@@ -50,6 +50,16 @@ impl DatabaseUrl {
             if url.host_str().is_none_or(str::is_empty) && url.query().is_none() {
                 return Err("a postgres:// URL needs a host");
             }
+            // The driver logs an unrecognized parameter with its value, which
+            // could be a misspelled password, so refuse those instead.
+            if url
+                .query_pairs()
+                .any(|(key, _)| !is_known_postgres_parameter(&key))
+            {
+                return Err(
+                    "a postgres:// URL has an unrecognized query parameter; see the driver's list",
+                );
+            }
             return Ok(Self::Postgres(Secret::new(value)));
         }
         Err("expected sqlite://<path>, sqlite::memory: or postgres://...")
@@ -115,24 +125,50 @@ impl fmt::Debug for DatabaseUrl {
     }
 }
 
+/// The query parameters the Postgres driver (sqlx 0.9) understands.
+fn is_known_postgres_parameter(key: &str) -> bool {
+    matches!(
+        key,
+        "sslmode"
+            | "ssl-mode"
+            | "sslrootcert"
+            | "ssl-root-cert"
+            | "ssl-ca"
+            | "sslcert"
+            | "ssl-cert"
+            | "sslkey"
+            | "ssl-key"
+            | "statement-cache-capacity"
+            | "host"
+            | "hostaddr"
+            | "port"
+            | "dbname"
+            | "user"
+            | "password"
+            | "application_name"
+            | "options"
+    ) || (key.starts_with("options[") && key.ends_with(']'))
+}
+
 /// Whether `dir` is a directory this process can create files in. Probes by
-/// creating and removing a file inside it, the only write outside a database
-/// path the binary makes.
+/// creating a new file with a name unique to this process and removing it:
+/// the only write outside a database path the binary makes, and it never
+/// opens a file it did not create.
 fn data_dir_usable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(".uptimeworker-write-test");
-    let usable = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&probe)
-        .is_ok();
-    if usable {
-        std::fs::remove_file(&probe).ok();
+    let probe = dir.join(format!(".uptimeworker-write-test-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            std::fs::remove_file(&probe).ok();
+            true
+        }
+        // Left by an earlier process with the same id: still writable here.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => false,
     }
-    usable
 }
 
 #[cfg(test)]
@@ -197,5 +233,34 @@ mod tests {
         assert!(data_dir_usable(dir.path()));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(!data_dir_usable(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn the_probe_never_touches_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir
+            .path()
+            .join(format!(".uptimeworker-write-test-{}", std::process::id()));
+        let other = dir.path().join(".uptimeworker-write-test");
+        for file in [&probe, &other] {
+            std::fs::write(file, "keep me").unwrap();
+        }
+        assert!(data_dir_usable(dir.path()));
+        for file in [&probe, &other] {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
+        }
+    }
+
+    #[test]
+    fn unknown_postgres_parameters_are_refused_without_echo() {
+        for ok in [
+            "postgres://uw@db/uw?sslmode=verify-full&application_name=uw",
+            "postgres://uw@db/uw?options[search_path]=uw",
+            "postgres:///uw?host=/var/run/postgresql",
+        ] {
+            assert!(DatabaseUrl::parse(ok).is_ok(), "{ok}");
+        }
+        let reason = DatabaseUrl::parse("postgres://uw@db/uw?passwd=s3cret").unwrap_err();
+        assert!(reason.contains("unrecognized") && !reason.contains("s3cret"));
     }
 }

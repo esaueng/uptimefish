@@ -6,11 +6,17 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{LogConfig, LogFormat};
 
+/// Targets that may log secrets, held to errors.
+const QUIET_SECRETS: &str = "sqlx_postgres::options=error";
+
 /// Installs the global subscriber. Does nothing if one is already set, as
 /// in tests that start several servers.
 pub fn init(config: &LogConfig) {
-    // The level was validated with the config.
-    let filter = EnvFilter::try_new(&config.level).unwrap_or_else(|_| EnvFilter::new("info"));
+    // The level was validated with the config. The Postgres driver's option
+    // parser can log URL parameter values and `.pgpass` lines, which may be
+    // secrets, so only its errors are shown, whatever the level.
+    let directives = format!("{},{QUIET_SECRETS}", config.level);
+    let filter = EnvFilter::try_new(&directives).unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr);

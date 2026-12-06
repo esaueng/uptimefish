@@ -27,6 +27,9 @@ use crate::events::EngineEvents;
 /// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
 /// the engine and open connections.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(2);
+/// Longest wait for database connections still in use to be returned at
+/// shutdown, for example by a request stuck on a lock.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Replacements for the clocks, for tests that move time forward. The
 /// defaults are the system clock for the API and a [`MonotonicClock`] for
@@ -224,6 +227,8 @@ async fn supervise(
     let mut http_done = None;
     let mut engine_done = None;
     tokio::select! {
+        // A requested shutdown wins over a task that ended because of it.
+        biased;
         () = shutdown.cancelled() => tracing::info!("shutting down"),
         joined = &mut http => http_done = Some(joined),
         joined = &mut engine => engine_done = Some(joined),
@@ -236,7 +241,7 @@ async fn supervise(
         finish(http, http_done, deadline, "HTTP connections"),
         finish(engine, engine_done, deadline, "engine"),
     );
-    database.close().await;
+    close_within(database.close(), CLOSE_TIMEOUT).await;
 
     let http_result = match http_done {
         Some(Ok(Ok(()))) | None => Ok(()),
@@ -259,6 +264,16 @@ async fn supervise(
     result
 }
 
+/// Closes the database, giving up after `timeout` on connections a stuck
+/// request still holds. They are dropped when the process exits.
+async fn close_within(closing: impl Future<Output = ()>, timeout: Duration) -> bool {
+    let closed = tokio::time::timeout(timeout, closing).await.is_ok();
+    if !closed {
+        tracing::warn!("database connections still in use; exiting without waiting for them");
+    }
+    closed
+}
+
 /// The task's result: `done` if it already finished, else what it returns
 /// by `deadline`. A task still running then is aborted and reported as
 /// `None`.
@@ -278,5 +293,62 @@ async fn finish<T>(
             task.abort();
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_gives_up_on_connections_still_in_use() {
+        // A pool close that never finishes, as with a request stuck on a lock.
+        assert!(!close_within(std::future::pending(), CLOSE_TIMEOUT).await);
+        assert!(close_within(async {}, CLOSE_TIMEOUT).await);
+    }
+
+    /// An engine that stopped because shutdown was requested is a clean
+    /// stop, even when the supervisor first sees both at once. Unbiased,
+    /// the select picked either about half the time.
+    #[tokio::test]
+    async fn a_requested_shutdown_is_clean_even_if_the_engine_finished_first() {
+        for _ in 0..20 {
+            let shutdown = CancellationToken::new();
+            shutdown.cancel();
+            let http = tokio::spawn(async { Ok(()) });
+            let engine = tokio::spawn(async { Ok(()) });
+            // Let both tasks finish before the supervisor looks.
+            tokio::task::yield_now().await;
+            while !(http.is_finished() && engine.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let store = uptimeworker_storage::SqliteStore::open_in_memory()
+                .await
+                .unwrap();
+            let result = supervise(http, engine, shutdown, Database::Sqlite(store)).await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_on_its_own_is_a_failure() {
+        let shutdown = CancellationToken::new();
+        let http = {
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                shutdown.cancelled().await;
+                Ok(())
+            })
+        };
+        let engine = tokio::spawn(async { Ok(()) });
+        let store = uptimeworker_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        let result = supervise(http, engine, shutdown.clone(), Database::Sqlite(store)).await;
+        assert!(
+            matches!(result, Err(ServeError::EngineStopped)),
+            "{result:?}"
+        );
+        assert!(shutdown.is_cancelled());
     }
 }
