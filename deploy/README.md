@@ -140,7 +140,8 @@ can complete it, so do this before exposing the server to a network you
 don't trust.
 
 **On the command line.** `create-user` takes the password from
-`UPTIMEWORKER_PASSWORD`, or prompts for it on a terminal:
+`UPTIMEWORKER_PASSWORD`, or from the file named by
+`UPTIMEWORKER_PASSWORD_FILE`, or prompts for it on a terminal:
 
 ```sh
 # Docker
@@ -184,18 +185,18 @@ uptimeworker check-config
 | `server.trusted_proxy_header` | unset | `UPTIMEWORKER_SERVER_TRUSTED_PROXY_HEADER` |
 | `database.url` | see below | `UPTIMEWORKER_DATABASE_URL` |
 | `checks.network` | `any` | `UPTIMEWORKER_CHECKS_NETWORK` |
-| `checks.max_concurrent` | `256` | `UPTIMEWORKER_CHECKS_MAX_CONCURRENT` |
+| `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEWORKER_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEWORKER_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEWORKER_CHECKS_LOCATION_NAME` |
 | `retention.results_days` | `90` | `UPTIMEWORKER_RETENTION_RESULTS_DAYS` |
 | `retention.rollups_days` | `400` | `UPTIMEWORKER_RETENTION_ROLLUPS_DAYS` |
 | `retention.deliveries_days` | `400` | `UPTIMEWORKER_RETENTION_DELIVERIES_DAYS` |
 | `smtp.host` | unset, no email | `UPTIMEWORKER_SMTP_HOST` |
-| `smtp.port` | unset | `UPTIMEWORKER_SMTP_PORT` |
-| `smtp.security` | unset; `starttls`, `tls` or `none` | `UPTIMEWORKER_SMTP_SECURITY` |
+| `smtp.port` | 587, 465 or 25, by `security` | `UPTIMEWORKER_SMTP_PORT` |
+| `smtp.security` | `starttls`; or `tls` or `none` | `UPTIMEWORKER_SMTP_SECURITY` |
 | `smtp.username` | unset | `UPTIMEWORKER_SMTP_USERNAME` |
 | `smtp.password` | unset | `UPTIMEWORKER_SMTP_PASSWORD` |
-| `smtp.from` | unset | `UPTIMEWORKER_SMTP_FROM` |
+| `smtp.from` | unset; an address without a display name | `UPTIMEWORKER_SMTP_FROM` |
 | `auth.allow_signup` | `false` | `UPTIMEWORKER_AUTH_ALLOW_SIGNUP` |
 | `auth.session_idle_hours` | `168` | `UPTIMEWORKER_AUTH_SESSION_IDLE_HOURS` |
 | `auth.session_absolute_days` | `30` | `UPTIMEWORKER_AUTH_SESSION_ABSOLUTE_DAYS` |
@@ -205,8 +206,23 @@ uptimeworker check-config
 `database.url` is either `sqlite:///var/lib/uptimeworker/uptimeworker.db`
 (three slashes, then an absolute path) or
 `postgres://user:password@host:5432/database`. Add `?sslmode=verify-full` to
-a Postgres URL to require TLS with a verified certificate. Run
-`uptimeworker check-config` to see what your build uses when it is unset.
+a Postgres URL to require TLS with a verified certificate. Postgres
+URLs may only carry query parameters the driver knows: `sslmode`,
+`sslrootcert`, `sslcert`, `sslkey` (or their hyphenated forms, such as
+`ssl-root-cert`, and `ssl-ca`), `host`, `hostaddr`, `port`, `dbname`,
+`user`, `password`, `application_name`, `options`, `options[<name>]` and
+`statement-cache-capacity`. Any other name is refused at startup, because
+the driver would log its value. When `database.url` is unset, the server
+uses `sqlite:///var/lib/uptimeworker/uptimeworker.db` if
+`/var/lib/uptimeworker` exists and is writable, and
+`sqlite://./uptimeworker.db` in the working directory otherwise. Run
+`uptimeworker check-config` to see the value it picks.
+
+Unknown keys are errors, in the file and in the environment: any variable
+starting with `UPTIMEWORKER_` must name a setting, apart from
+`UPTIMEWORKER_CONFIG`, and `UPTIMEWORKER_PASSWORD` and
+`UPTIMEWORKER_PASSWORD_FILE`, which `create-user` reads. An empty variable counts
+as unset.
 
 ### Secrets
 
@@ -219,7 +235,8 @@ instead of the environment, by adding `_FILE` to the variable's name:
 | `UPTIMEWORKER_DATABASE_URL` | `UPTIMEWORKER_DATABASE_URL_FILE` |
 | `UPTIMEWORKER_SMTP_PASSWORD` | `UPTIMEWORKER_SMTP_PASSWORD_FILE` |
 
-The file holds the value alone. Write it without a trailing newline. Use the file
+The file holds the value alone; one trailing newline is ignored. Any other
+setting takes a `_FILE` variant the same way. Use the file
 variants with Docker or Compose secrets, systemd credentials or Kubernetes
 secrets, so the value stays out of `docker inspect` and process listings.
 
@@ -402,7 +419,7 @@ Read the release notes before skipping versions.
 
 ## Logs and health
 
-UptimeWorker logs to standard output. Set `log.format = "json"` for a log
+UptimeWorker logs to standard error. Set `log.format = "json"` for a log
 collector.
 
 ```sh
@@ -411,7 +428,20 @@ docker compose -f deploy/docker-compose.yml logs -f
 journalctl -u uptimeworker -f
 ```
 
-`GET /healthz` reports the server's health as JSON. Point your load balancer, orchestrator or another monitor at it.
+`GET /healthz` answers `200 {"status":"ok"}` while the process serves
+requests: use it for liveness. `GET /readyz` also checks that the database
+answers and the check engine runs, and reports the engine's counters:
+
+```json
+{"status":"ready","version":"0.1.0","storage":{"reachable":true},
+ "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
+ "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0}}}
+```
+
+It answers 503, with `status` `unavailable` or `stopping`, when the database
+does not answer within 2 seconds, the engine has stopped, or shutdown has
+begun. Use it for readiness and for load balancer health checks. Neither
+endpoint needs authentication or shows secrets.
 
 The image has no shell or HTTP client, so it has no Docker `HEALTHCHECK`,
 and a Compose `healthcheck` has nothing to run inside the container. Probe
@@ -421,10 +451,14 @@ and a Compose `healthcheck` has nothing to run inside the container. Probe
 livenessProbe:
   httpGet: { path: /healthz, port: 8080 }
 readinessProbe:
-  httpGet: { path: /healthz, port: 8080 }
+  httpGet: { path: /readyz, port: 8080 }
 ```
 
-The server shuts down gracefully on `SIGTERM`.
+The server shuts down gracefully on `SIGTERM` or Ctrl-C: it stops accepting
+connections and gives checks and alerts in flight 10 seconds, and open
+requests 12, to finish. It then closes the database, waiting at most 3
+seconds for connections a stuck request still holds, and exits 0: at most
+about 15 seconds in all.
 `docker stop`, Compose (`stop_grace_period: 30s`) and the systemd unit
 (`TimeoutStopSec=30s`) give it 30 seconds before killing it.
 

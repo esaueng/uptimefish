@@ -1,0 +1,563 @@
+//! Configuration: defaults, then a TOML file, then environment variables.
+//!
+//! [`Config::load`] reads the file given by `--config` or
+//! `UPTIMEWORKER_CONFIG`, if any, applies `UPTIMEWORKER_<SECTION>_<KEY>`
+//! variables on top (see [`env`]), and validates the result. Unknown keys, in
+//! the file or the environment, are errors, so a typo fails at startup
+//! rather than being ignored. With no file and no variables, the defaults
+//! run a working local instance.
+//!
+//! Secrets, the database URL and the SMTP password, are held as
+//! [`Secret`]s and [`DatabaseUrl`]s, whose `Debug` and `Display` never show
+//! them, and errors never repeat a value that could be one.
+
+mod database;
+pub mod env;
+mod raw;
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::http::HeaderName;
+use thiserror::Error;
+use tracing_subscriber::EnvFilter;
+use uptimeworker_api::ApiConfig;
+use uptimeworker_core::{Limits, LocationId};
+use uptimeworker_engine::{EngineConfig, Retention};
+use uptimeworker_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
+use url::Url;
+
+pub use database::{DATA_DIR, DatabaseUrl, LOCAL_DATABASE, SERVICE_DATABASE};
+
+use raw::{Num, Raw};
+
+/// The location id of a self-hosted node's checks.
+pub const SELF_HOSTED_LOCATION: LocationId = LocationId(1);
+/// How long shutdown waits for checks, notifications and requests in flight.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// The most `checks.max_concurrent` may be. Far above what one node can
+/// run, and well inside what the engine's semaphore accepts.
+pub const MAX_CONCURRENT_CHECKS: usize = 100_000;
+/// Longest one notification delivery attempt may take.
+pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The validated configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub database: DatabaseUrl,
+    pub checks: ChecksConfig,
+    pub retention: Retention,
+    /// `None` when no `[smtp]` section is given: email channels then fail.
+    pub smtp: Option<SmtpConfig>,
+    pub auth: AuthConfig,
+    pub log: LogConfig,
+}
+
+/// `[server]`.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Address to listen on. Default `0.0.0.0:8080`.
+    pub listen: SocketAddr,
+    /// Where users reach the service. Default `http://localhost:8080`.
+    pub base_url: Url,
+    /// A header a trusted reverse proxy sets to the client's address, such
+    /// as `x-forwarded-for`. `None` uses the connection's address.
+    pub trusted_proxy_header: Option<HeaderName>,
+}
+
+/// `[checks]`.
+#[derive(Debug, Clone)]
+pub struct ChecksConfig {
+    /// Where checks and notifications may connect. Default [`Network::Any`].
+    pub network: Network,
+    /// Most checks running at once. Default 256.
+    pub max_concurrent: usize,
+    /// DNS server for DNS checks. `None` uses the system's.
+    pub dns_upstream: Option<SocketAddr>,
+    /// This node's name, for logs. Default `local`.
+    pub location_name: String,
+}
+
+/// `[auth]`.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthConfig {
+    /// Whether anyone may create an account. Default false.
+    pub allow_signup: bool,
+    /// Sessions end after this long unused. Default 168 hours.
+    pub session_idle: Duration,
+    /// Sessions end this long after login. Default 30 days.
+    pub session_absolute: Duration,
+}
+
+/// `[log]`.
+#[derive(Debug, Clone)]
+pub struct LogConfig {
+    /// A `tracing` filter, such as `info` or `info,uptimeworker_engine=debug`.
+    pub level: String,
+    pub format: LogFormat,
+}
+
+/// How log lines are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Human-readable lines.
+    Text,
+    /// One JSON object per line.
+    Json,
+}
+
+/// Why the configuration could not be loaded.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("could not read the config file {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// TOML syntax. Reports the line, not the text, which may be a secret.
+    #[error("{path}, line {line}: {message}")]
+    Syntax {
+        path: PathBuf,
+        line: usize,
+        message: String,
+    },
+    #[error("{origin}: {message}")]
+    Shape { origin: String, message: String },
+    #[error("environment variable {var}: {reason}")]
+    Env { var: String, reason: String },
+    #[error("environment variable {var}: could not read {path}")]
+    SecretFile {
+        var: String,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{key}: {reason}")]
+    Invalid { key: &'static str, reason: String },
+}
+
+fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        reason: reason.into(),
+    }
+}
+
+impl Config {
+    /// Loads the file at `path`, if given, and the environment.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let file = match path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: path.to_owned(),
+                    source,
+                })?;
+                Some((path.to_owned(), text))
+            }
+            None => None,
+        };
+        Self::from_sources(
+            file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
+            std::env::vars_os(),
+            |p| std::fs::read_to_string(p),
+            DatabaseUrl::default_for_host,
+        )
+    }
+
+    /// Builds a config from a file's text, environment variables, a way to
+    /// read `_FILE` secrets and the default database. [`Config::load`] passes
+    /// the real ones; tests pass their own.
+    pub fn from_sources(
+        file: Option<(&Path, &str)>,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        read_file: impl Fn(&Path) -> io::Result<String>,
+        default_database: impl FnOnce() -> DatabaseUrl,
+    ) -> Result<Self, ConfigError> {
+        let mut table = match file {
+            Some((path, text)) => text.parse::<toml::Table>().map_err(|error| {
+                let line = error
+                    .span()
+                    .map_or(1, |span| text[..span.start].matches('\n').count() + 1);
+                ConfigError::Syntax {
+                    path: path.to_owned(),
+                    line,
+                    message: error.message().trim().to_owned(),
+                }
+            })?,
+            None => toml::Table::new(),
+        };
+        let file_name = file.map_or_else(|| "config".to_owned(), |(p, _)| p.display().to_string());
+
+        let overrides = env::overrides(vars, read_file)?;
+        for o in &overrides {
+            let section = table
+                .entry(o.section.clone())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let toml::Value::Table(section) = section else {
+                return Err(ConfigError::Shape {
+                    origin: file_name,
+                    message: format!("{} must be a [{}] table", o.section, o.section),
+                });
+            };
+            section.insert(o.key.clone(), toml::Value::String(o.value.clone()));
+        }
+
+        let raw: Raw =
+            serde_path_to_error::deserialize(toml::Value::Table(table)).map_err(|error| {
+                let path = error.path().to_string();
+                let message = error.into_inner().message().trim().to_owned();
+                // A bad value's path is its key; an unknown key's is its table.
+                let from_env = overrides.iter().find(|o| {
+                    path == format!("{}.{}", o.section, o.key)
+                        || (path == o.section && message.contains(&format!("`{}`", o.key)))
+                });
+                let origin = match from_env {
+                    Some(o) => format!("environment variable {}", o.var),
+                    None if path.is_empty() || path == "." => file_name,
+                    None => format!("{file_name}: {path}"),
+                };
+                ConfigError::Shape { origin, message }
+            })?;
+        Self::validate(raw, default_database)
+    }
+
+    fn validate(
+        raw: Raw,
+        default_database: impl FnOnce() -> DatabaseUrl,
+    ) -> Result<Self, ConfigError> {
+        let server = ServerConfig {
+            listen: match raw.server.listen {
+                Some(listen) => listen.trim().parse().map_err(|_| {
+                    invalid(
+                        "server.listen",
+                        "expected an address and port, such as 0.0.0.0:8080 or [::]:8080",
+                    )
+                })?,
+                None => SocketAddr::from(([0, 0, 0, 0], 8080)),
+            },
+            base_url: parse_base_url(raw.server.base_url.as_deref())?,
+            trusted_proxy_header: raw
+                .server
+                .trusted_proxy_header
+                .map(|name| {
+                    HeaderName::try_from(name.trim().to_ascii_lowercase()).map_err(|_| {
+                        invalid("server.trusted_proxy_header", "not a valid header name")
+                    })
+                })
+                .transpose()?,
+        };
+
+        let database = match raw.database.url {
+            Some(url) => DatabaseUrl::parse(url.expose())
+                .map_err(|reason| invalid("database.url", reason))?,
+            None => default_database(),
+        };
+
+        let checks = ChecksConfig {
+            network: match raw.checks.network.as_deref().map(str::trim) {
+                None | Some("any") => Network::Any,
+                Some("public") => Network::Public,
+                Some(_) => return Err(invalid("checks.network", "expected public or any")),
+            },
+            max_concurrent: {
+                let max = at_least_one("checks.max_concurrent", raw.checks.max_concurrent, 256)?;
+                if max > MAX_CONCURRENT_CHECKS {
+                    return Err(invalid(
+                        "checks.max_concurrent",
+                        format!("must be at most {MAX_CONCURRENT_CHECKS}"),
+                    ));
+                }
+                max
+            },
+            dns_upstream: raw
+                .checks
+                .dns_upstream
+                .as_deref()
+                .map(parse_dns_upstream)
+                .transpose()?,
+            location_name: {
+                let name = raw.checks.location_name.unwrap_or_else(|| "local".into());
+                let name = name.trim().to_owned();
+                if name.is_empty() || name.chars().count() > 64 {
+                    return Err(invalid(
+                        "checks.location_name",
+                        "must be 1 to 64 characters",
+                    ));
+                }
+                name
+            },
+        };
+
+        const DAY: u64 = 86_400;
+        let days = |key, value: Option<Num<u32>>, default| -> Result<Duration, ConfigError> {
+            let days = at_least_one(key, value, default)?;
+            Ok(Duration::from_secs(u64::from(days) * DAY))
+        };
+        let retention = Retention {
+            results: days("retention.results_days", raw.retention.results_days, 90)?,
+            rollups: days("retention.rollups_days", raw.retention.rollups_days, 400)?,
+            deliveries: days(
+                "retention.deliveries_days",
+                raw.retention.deliveries_days,
+                400,
+            )?,
+        };
+
+        let smtp = raw.smtp.map(validate_smtp).transpose()?;
+
+        let auth = AuthConfig {
+            allow_signup: raw.auth.allow_signup.is_some_and(|f| f.0),
+            session_idle: Duration::from_secs(
+                u64::from(at_least_one(
+                    "auth.session_idle_hours",
+                    raw.auth.session_idle_hours,
+                    168,
+                )?) * 3600,
+            ),
+            session_absolute: days(
+                "auth.session_absolute_days",
+                raw.auth.session_absolute_days,
+                30,
+            )?,
+        };
+
+        let log = LogConfig {
+            level: {
+                let level = raw.log.level.unwrap_or_else(|| "info".into());
+                EnvFilter::try_new(&level)
+                    .map_err(|error| invalid("log.level", error.to_string()))?;
+                level
+            },
+            format: match raw.log.format.as_deref().map(str::trim) {
+                None | Some("text") => LogFormat::Text,
+                Some("json") => LogFormat::Json,
+                Some(_) => return Err(invalid("log.format", "expected text or json")),
+            },
+        };
+
+        Ok(Self {
+            server,
+            database,
+            checks,
+            retention,
+            smtp,
+            auth,
+            log,
+        })
+    }
+
+    /// Settings for the API.
+    pub fn api_config(&self) -> ApiConfig {
+        let mut config = ApiConfig::new(self.server.base_url.clone());
+        config.limits = Limits::UNLIMITED;
+        config.network = self.checks.network;
+        config.allow_signup = self.auth.allow_signup;
+        config.session_idle = self.auth.session_idle;
+        config.session_absolute = self.auth.session_absolute;
+        config.client_ip_header = self.server.trusted_proxy_header.clone();
+        config
+    }
+
+    /// Settings for the engine.
+    pub fn engine_config(&self) -> EngineConfig {
+        let mut config = EngineConfig::new(SELF_HOSTED_LOCATION);
+        config.max_concurrent_checks = self.checks.max_concurrent;
+        config.retention = self.retention;
+        config.notification_timeout = NOTIFICATION_TIMEOUT;
+        config.public_base_url = Some(self.server.base_url.clone());
+        config.limits = std::sync::Arc::new(Limits::UNLIMITED);
+        config.shutdown_grace = SHUTDOWN_GRACE;
+        config
+    }
+
+    /// Settings for the checker.
+    pub fn checker_config(&self) -> uptimeworker_checker::Config {
+        let mut config =
+            uptimeworker_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network);
+        config.dns_upstream = self.checks.dns_upstream;
+        config
+    }
+
+    /// The effective configuration as TOML, with secrets replaced, for
+    /// `check-config`.
+    pub fn to_redacted_toml(&self) -> String {
+        Redacted(self).to_string()
+    }
+}
+
+fn at_least_one<T>(key: &'static str, value: Option<Num<T>>, default: T) -> Result<T, ConfigError>
+where
+    T: PartialOrd + From<u8>,
+{
+    let value = value.map_or(default, |n| n.0);
+    if value < T::from(1) {
+        return Err(invalid(key, "must be at least 1"));
+    }
+    Ok(value)
+}
+
+fn parse_base_url(value: Option<&str>) -> Result<Url, ConfigError> {
+    const KEY: &str = "server.base_url";
+    let url = Url::parse(value.map_or("http://localhost:8080", str::trim))
+        .map_err(|_| invalid(KEY, "not a valid URL, such as https://uptime.example.com"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
+        return Err(invalid(KEY, "must be an http:// or https:// URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(KEY, "must not contain a user name or password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(KEY, "must not have a query string or fragment"));
+    }
+    Ok(url)
+}
+
+fn parse_dns_upstream(value: &str) -> Result<SocketAddr, ConfigError> {
+    const KEY: &str = "checks.dns_upstream";
+    let value = value.trim();
+    let addr = value
+        .parse::<SocketAddr>()
+        .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .map_err(|_| {
+            invalid(
+                KEY,
+                "expected an IP address, optionally with a port, such as 1.1.1.1 or 1.1.1.1:53",
+            )
+        })?;
+    if addr.port() == 0 {
+        return Err(invalid(KEY, "the port must not be 0"));
+    }
+    if let SocketAddr::V6(v6) = addr
+        && v6.scope_id() != 0
+    {
+        return Err(invalid(KEY, "IPv6 zone indexes are not supported"));
+    }
+    Ok(addr)
+}
+
+fn validate_smtp(raw: raw::RawSmtp) -> Result<SmtpConfig, ConfigError> {
+    let host = raw
+        .host
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid("smtp.host", "required when [smtp] is set"))?;
+    let from = raw
+        .from
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| invalid("smtp.from", "required when [smtp] is set"))?;
+    let tls = match raw.security.as_deref().map(str::trim) {
+        None | Some("starttls") => SmtpTls::StartTls,
+        Some("tls") => SmtpTls::Implicit,
+        Some("none") => SmtpTls::None,
+        Some(_) => return Err(invalid("smtp.security", "expected starttls, tls or none")),
+    };
+    let port = match raw.port {
+        Some(Num(0)) => return Err(invalid("smtp.port", "must not be 0")),
+        Some(Num(port)) => port,
+        None => match tls {
+            SmtpTls::StartTls => 587,
+            SmtpTls::Implicit => 465,
+            SmtpTls::None => 25,
+        },
+    };
+    let credentials = match (raw.username, raw.password) {
+        (Some(username), Some(password)) => Some(SmtpCredentials {
+            username,
+            password: password.expose().to_owned(),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(invalid(
+                "smtp.username",
+                "set both username and password, or neither",
+            ));
+        }
+    };
+    Ok(SmtpConfig {
+        host,
+        port,
+        tls,
+        credentials,
+        from,
+    })
+}
+
+/// Formats a [`Config`] as TOML with secrets replaced.
+struct Redacted<'a>(&'a Config);
+
+impl fmt::Display for Redacted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = self.0;
+        let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+        let days = |d: Duration| d.as_secs() / 86_400;
+
+        writeln!(f, "[server]")?;
+        writeln!(f, "listen = {}", quote(&c.server.listen.to_string()))?;
+        writeln!(f, "base_url = {}", quote(c.server.base_url.as_str()))?;
+        if let Some(header) = &c.server.trusted_proxy_header {
+            writeln!(f, "trusted_proxy_header = {}", quote(header.as_str()))?;
+        }
+        writeln!(f, "\n[database]")?;
+        writeln!(f, "url = {}", quote(&c.database.to_string()))?;
+        writeln!(f, "\n[checks]")?;
+        let network = match c.checks.network {
+            Network::Any => "any",
+            Network::Public => "public",
+        };
+        writeln!(f, "network = {}", quote(network))?;
+        writeln!(f, "max_concurrent = {}", c.checks.max_concurrent)?;
+        if let Some(dns) = c.checks.dns_upstream {
+            writeln!(f, "dns_upstream = {}", quote(&dns.to_string()))?;
+        }
+        writeln!(f, "location_name = {}", quote(&c.checks.location_name))?;
+        writeln!(f, "\n[retention]")?;
+        writeln!(f, "results_days = {}", days(c.retention.results))?;
+        writeln!(f, "rollups_days = {}", days(c.retention.rollups))?;
+        writeln!(f, "deliveries_days = {}", days(c.retention.deliveries))?;
+        if let Some(smtp) = &c.smtp {
+            writeln!(f, "\n[smtp]")?;
+            writeln!(f, "host = {}", quote(&smtp.host))?;
+            writeln!(f, "port = {}", smtp.port)?;
+            let security = match smtp.tls {
+                SmtpTls::StartTls => "starttls",
+                SmtpTls::Implicit => "tls",
+                SmtpTls::None => "none",
+            };
+            writeln!(f, "security = {}", quote(security))?;
+            if let Some(credentials) = &smtp.credentials {
+                writeln!(f, "username = {}", quote(&credentials.username))?;
+                writeln!(f, "password = {}", quote("[redacted]"))?;
+            }
+            writeln!(f, "from = {}", quote(&smtp.from))?;
+        }
+        writeln!(f, "\n[auth]")?;
+        writeln!(f, "allow_signup = {}", c.auth.allow_signup)?;
+        writeln!(
+            f,
+            "session_idle_hours = {}",
+            c.auth.session_idle.as_secs() / 3600
+        )?;
+        writeln!(
+            f,
+            "session_absolute_days = {}",
+            days(c.auth.session_absolute)
+        )?;
+        writeln!(f, "\n[log]")?;
+        writeln!(f, "level = {}", quote(&c.log.level))?;
+        let format = match c.log.format {
+            LogFormat::Text => "text",
+            LogFormat::Json => "json",
+        };
+        write!(f, "format = {}", quote(format))
+    }
+}
+
+#[cfg(test)]
+mod tests;

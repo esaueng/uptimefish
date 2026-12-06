@@ -1,0 +1,491 @@
+//! The real server on an ephemeral port, over a temporary SQLite file, with
+//! a local mock target and a local mock webhook.
+//!
+//! Monitors run on the core schedule grid, at least 20 s apart, so a test
+//! that waited for real slots would take minutes. Instead the server runs on
+//! a [`TestClock`] the test can move forward: before each check it jumps the
+//! clock to just before the monitor's next slot and edits the monitor's
+//! interval through the API, which makes the engine reschedule from the new
+//! time. The check then runs within about a second, through the real
+//! checker, pipeline, storage and dispatcher.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use reqwest::header::{COOKIE, SET_COOKIE};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use uptimeworker_core::schedule::first_due;
+use uptimeworker_core::{Interval, MonitorId, Timestamp};
+use uptimeworker_server::server::{self, Hooks, Running};
+use uptimeworker_server::{Config, config::DatabaseUrl};
+
+/// How far before a slot the clock is moved. Leaves the engine this long to
+/// pick up the edit before the slot passes.
+const LEAD: Duration = Duration::from_millis(1500);
+
+/// Wall-clock time plus an offset the test can only increase.
+struct TestClock {
+    origin: Instant,
+    start: i64,
+    offset: AtomicI64,
+}
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        Arc::new(Self {
+            origin: Instant::now(),
+            start,
+            offset: AtomicI64::new(0),
+        })
+    }
+
+    fn now(&self) -> Timestamp {
+        let elapsed = self.origin.elapsed().as_millis() as i64;
+        Timestamp::from_unix_millis(self.start + elapsed + self.offset.load(Ordering::SeqCst))
+    }
+
+    /// Moves the clock forward to `at`.
+    fn jump_to(&self, at: Timestamp) {
+        let ahead = at.as_unix_millis() - self.now().as_unix_millis();
+        assert!(ahead >= 0, "the clock only moves forward");
+        self.offset.fetch_add(ahead, Ordering::SeqCst);
+    }
+}
+
+impl uptimeworker_api::Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        TestClock::now(self)
+    }
+}
+
+impl uptimeworker_engine::Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        TestClock::now(self)
+    }
+}
+
+/// An HTTP target whose status the test sets, and a webhook receiver.
+#[derive(Clone, Default)]
+struct Mock {
+    status: Arc<AtomicU16>,
+    hooks: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Mock {
+    async fn start() -> (Self, SocketAddr) {
+        let mock = Self::default();
+        mock.status.store(200, Ordering::SeqCst);
+        let app = Router::new()
+            .route("/health", get(Self::health))
+            .route("/hook", post(Self::hook))
+            .with_state(mock.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (mock, addr)
+    }
+
+    async fn health(State(mock): State<Self>) -> StatusCode {
+        StatusCode::from_u16(mock.status.load(Ordering::SeqCst)).unwrap()
+    }
+
+    async fn hook(State(mock): State<Self>, body: axum::Json<Value>) -> StatusCode {
+        mock.hooks.lock().unwrap().push(body.0);
+        StatusCode::NO_CONTENT
+    }
+
+    fn set_status(&self, status: u16) {
+        self.status.store(status, Ordering::SeqCst);
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.hooks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|hook| hook["event"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+/// A running server and a signed-in client.
+struct Harness {
+    running: Running,
+    clock: Arc<TestClock>,
+    http: reqwest::Client,
+    base: String,
+    cookie: Option<String>,
+    _dir: tempfile::TempDir,
+}
+
+fn test_config(dir: &std::path::Path) -> Config {
+    let toml = r#"
+        [server]
+        listen = "127.0.0.1:0"
+        [log]
+        level = "warn"
+    "#;
+    let mut config = Config::from_sources(
+        Some((std::path::Path::new("test.toml"), toml)),
+        Vec::new(),
+        |_| unreachable!(),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap();
+    config.database = DatabaseUrl::Sqlite(dir.join("uptimeworker.db"));
+    config
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        uptimeworker_server::logging::init(&config.log);
+        let clock = TestClock::new();
+        let running = server::start(
+            &config,
+            Hooks {
+                api_clock: Some(clock.clone()),
+                engine_clock: Some(clock.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", running.local_addr());
+        Self {
+            running,
+            clock,
+            http: reqwest::Client::new(),
+            base,
+            cookie: None,
+            _dir: dir,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .header("x-uptimeworker-csrf", "1");
+        if let Some(cookie) = &self.cookie {
+            request = request.header(COOKIE, cookie);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        let text = response.text().await.unwrap();
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, value)
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.send(reqwest::Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {body}");
+        body
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Value,
+        expect: StatusCode,
+    ) -> Value {
+        let (status, body) = self.send(method.clone(), path, Some(body)).await;
+        assert_eq!(status, expect, "{method} {path}: {body}");
+        body
+    }
+
+    /// First-run setup: creates the owner and keeps the session cookie.
+    async fn set_up_owner(&mut self) {
+        let setup = self.get("/api/v1/setup").await;
+        assert_eq!(setup["required"], true);
+        let response = self
+            .http
+            .post(format!("{}/api/v1/setup", self.base))
+            .header("x-uptimeworker-csrf", "1")
+            .json(&json!({"email": "owner@example.com", "password": "correct horse battery"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 201);
+        let cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.starts_with("uw_session="), "{cookie}");
+        self.cookie = Some(cookie);
+        assert_eq!(self.get("/api/v1/setup").await["required"], false);
+    }
+
+    /// Moves the clock to just before monitor `id`'s next slot at `interval`
+    /// and saves `monitor` with that interval, so the engine reschedules and
+    /// checks at that slot.
+    async fn check_soon(&self, id: u64, monitor: &mut Value, interval: u32) {
+        let after = self.clock.now().saturating_add(Duration::from_secs(2));
+        let slot = first_due(MonitorId(id), Interval::from_secs(interval).unwrap(), after);
+        self.clock.jump_to(Timestamp::from_unix_millis(
+            slot.as_unix_millis() - LEAD.as_millis() as i64,
+        ));
+        monitor["interval"] = json!(interval);
+        monitor["paused"] = json!(false);
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/api/v1/monitors/{id}"),
+            monitor.clone(),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    async fn results(&self, id: u64) -> Vec<Value> {
+        let body = self
+            .get(&format!(
+                "/api/v1/monitors/{id}/results?from=0&to={}",
+                i64::MAX
+            ))
+            .await;
+        body["items"].as_array().unwrap().clone()
+    }
+}
+
+/// Waits up to fifteen seconds for `condition`.
+async fn eventually<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
+    let (mock, mock_addr) = Mock::start().await;
+    let mut app = Harness::start().await;
+    app.set_up_owner().await;
+
+    let ready = app.get("/readyz").await;
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["storage"]["reachable"], true);
+    assert_eq!(ready["engine"]["running"], true);
+
+    let channel = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/channels",
+            json!({
+                "name": "hook",
+                "config": {"kind": "webhook", "url": format!("http://{mock_addr}/hook")}
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut monitor = json!({
+        "name": "Target",
+        "check": {
+            "type": "http",
+            "url": format!("http://{mock_addr}/health"),
+            "method": "GET",
+            "headers": [],
+            "accepted_status": [{"min": 200, "max": 299}],
+            "follow_redirects": false
+        },
+        "interval": 20,
+        "timeout": 5000,
+        "failure_threshold": 1,
+        "paused": true
+    });
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            monitor.clone(),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    app.call(
+        reqwest::Method::PUT,
+        &format!("/api/v1/monitors/{id}/channels"),
+        json!({"channels": [channel["id"]]}),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Up: a result arrives and the engine counts the monitor.
+    app.check_soon(id, &mut monitor, 21).await;
+    eventually("the first result", || async {
+        !app.results(id).await.is_empty()
+    })
+    .await;
+    let results = app.results(id).await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(app.running.engine().stats().monitors_scheduled, 1);
+    let monitor_view = app.get(&format!("/api/v1/monitors/{id}")).await;
+    assert_eq!(monitor_view["state"]["status"], "up", "{monitor_view}");
+
+    // Down: the target fails, an incident opens and the webhook hears.
+    mock.set_status(503);
+    app.check_soon(id, &mut monitor, 20).await;
+    eventually("the down alert", || async {
+        mock.events() == ["monitor_down"]
+    })
+    .await;
+    let incidents = app.get("/api/v1/incidents").await;
+    let incident = &incidents["items"][0];
+    assert_eq!(incident["open"], true, "{incidents}");
+    assert_eq!(incident["monitor"], id);
+    assert_eq!(incident["cause"], json!({"kind": "status", "code": 503}));
+
+    // Recovered: the target is back, the incident closes and the webhook hears.
+    mock.set_status(200);
+    app.check_soon(id, &mut monitor, 21).await;
+    eventually("the recovery alert", || async {
+        mock.events() == ["monitor_down", "monitor_recovered"]
+    })
+    .await;
+    let incidents = app.get("/api/v1/incidents").await;
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
+    assert_eq!(incidents["items"][0]["open"], false, "{incidents}");
+    assert_eq!(app.results(id).await.len(), 3);
+
+    let ready = app.get("/readyz").await;
+    assert_eq!(ready["engine"]["stats"]["checks_completed"], 3, "{ready}");
+    assert_eq!(ready["engine"]["stats"]["notifications_sent"], 2, "{ready}");
+    app.running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_heartbeat_ping_reaches_the_engine() {
+    let mut app = Harness::start().await;
+    app.set_up_owner().await;
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            json!({
+                "name": "Backup",
+                "check": {"type": "heartbeat", "grace": 300000},
+                "interval": 3600
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    let token = created["ping_token"].as_str().unwrap().to_owned();
+    eventually("the engine to schedule the heartbeat", || async {
+        app.running.engine().stats().monitors_scheduled == 1
+    })
+    .await;
+    assert_eq!(
+        app.get(&format!("/api/v1/monitors/{id}")).await["state"],
+        Value::Null
+    );
+
+    let response = app
+        .http
+        .post(format!("{}/ping/{token}", app.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    // Only the engine saves states, so an up state means the ping reached it.
+    eventually("the engine to observe the ping", || async {
+        app.get(&format!("/api/v1/monitors/{id}")).await["state"]["status"] == "up"
+    })
+    .await;
+    app.running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_listening_and_closes_the_database() {
+    let app = Harness::start().await;
+    assert_eq!(app.get("/healthz").await["status"], "ok");
+    let addr = app.running.local_addr();
+    let token = app.running.shutdown_token();
+    let started = Instant::now();
+    token.cancel();
+    app.running.shutdown().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(12));
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    // With every connection closed, the files can be removed, even on Windows.
+    let db = app._dir.path().join("uptimeworker.db");
+    std::fs::remove_file(&db).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
+    let app = Harness::start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let get = |path: String| {
+        http.get(format!("{}{path}", app.base))
+            .header("accept-encoding", "gzip")
+            .send()
+    };
+
+    // With no users, the dashboard sends visitors to first-run setup.
+    let home = get("/".into()).await.unwrap();
+    assert!(home.status().is_redirection(), "{}", home.status());
+    assert_eq!(home.headers()["location"], "/setup");
+    let setup = get("/setup".into()).await.unwrap();
+    assert_eq!(setup.status().as_u16(), 200);
+    assert!(
+        setup.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(setup.headers().contains_key("content-security-policy"));
+    assert!(setup.headers().contains_key("x-request-id"));
+    assert!(!setup.headers().contains_key("content-encoding"));
+
+    let script = get(uptimeworker_web::assets::url("htmx.min.js"))
+        .await
+        .unwrap();
+    assert_eq!(script.status().as_u16(), 200);
+    assert_eq!(script.headers()["content-encoding"], "gzip");
+
+    let api = get("/api/v1/setup".into()).await.unwrap();
+    assert_eq!(api.status().as_u16(), 200);
+    assert!(!api.headers().contains_key("content-encoding"));
+
+    // Unknown paths outside the API get the dashboard's 404.
+    let missing = get("/no-such-page".into()).await.unwrap();
+    assert_eq!(missing.status().as_u16(), 404);
+    app.running.shutdown().await.unwrap();
+}

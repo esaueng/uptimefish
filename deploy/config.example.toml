@@ -20,6 +20,8 @@ base_url = "http://localhost:8080"
 
 [database]
 # sqlite:///absolute/path or postgres://user:password@host:5432/db.
+# Unset: this path if /var/lib/uptimeworker is writable, else
+# sqlite://./uptimeworker.db in the working directory.
 # Prefer UPTIMEWORKER_DATABASE_URL or UPTIMEWORKER_DATABASE_URL_FILE for a
 # Postgres URL with a password in it.
 url = "sqlite:///var/lib/uptimeworker/uptimeworker.db"
@@ -30,11 +32,12 @@ url = "sqlite:///var/lib/uptimeworker/uptimeworker.db"
 # cloud metadata addresses. Use "public" if people you don't fully trust can
 # create monitors.
 network = "any"
-# Most checks in flight at once.
+# Most checks in flight at once, 1 to 100000.
 max_concurrent = 256
-# DNS server for DNS checks, as "ip:port". Unset uses the system resolver.
+# DNS server for DNS checks, as "ip" or "ip:port" (port 53 by default).
+# Unset uses the system resolver.
 # dns_upstream = "1.1.1.1:53"
-# Name for this node's location, shown with results.
+# Name for this node's location, shown in logs and check-config.
 location_name = "local"
 
 [retention]
@@ -49,13 +52,16 @@ deliveries_days = 400
 # section out to disable email.
 # [smtp]
 # host = "smtp.example.com"
-# port = 587
-# # "starttls", "tls" (implicit TLS, usually port 465) or "none".
+# # "starttls" (the default), "tls" (implicit TLS) or "none".
 # security = "starttls"
+# # Defaults to 587 for starttls, 465 for tls and 25 for none.
+# port = 587
 # username = "uptimeworker@example.com"
-# # Prefer UPTIMEWORKER_SMTP_PASSWORD or UPTIMEWORKER_SMTP_PASSWORD_FILE.
-# password = ""
-# from = "UptimeWorker <uptimeworker@example.com>"
+# # Set username and password together, or neither. Prefer
+# # UPTIMEWORKER_SMTP_PASSWORD or UPTIMEWORKER_SMTP_PASSWORD_FILE.
+# password = "change-me"
+# # The sender address alone, without a display name.
+# from = "uptimeworker@example.com"
 
 [auth]
 # Let anyone who can reach the server create an account. First-run setup,
@@ -67,7 +73,8 @@ session_idle_hours = 168
 session_absolute_days = 30
 
 [log]
-# error, warn, info, debug or trace.
+# error, warn, info, debug or trace, or a tracing filter such as
+# "info,tower_http=debug" for a line per request.
 level = "info"
 # "text" for people, "json" for log collectors.
 format = "text"

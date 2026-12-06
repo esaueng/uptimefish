@@ -18,17 +18,38 @@ crates/
   web/         # dashboard and status page handlers, rendered by axum
     templates/ # Askama templates, checked at compile time
     assets/    # vendored htmx and uPlot, served from inside the binary
-  server/      # the single binary: self-host mode
+  server/      # the single binary: config, startup, shutdown, health
 deploy/        # docker image, systemd unit, example configs
 ```
 
 The web UI is server-rendered Rust: Askama templates, htmx and uPlot, with no
 JavaScript build step.
 
-## Running it
+## Run it
 
-See [deploy/README.md](deploy/README.md) for Docker, Docker Compose and
-systemd, configuration, backups and upgrades.
+```sh
+cargo run -p uptimeworker-server -- serve
+```
+
+With no config file this listens on `0.0.0.0:8080`, keeps its data in
+`./uptimeworker.db` and may check any address, private ones included. Open
+<http://localhost:8080> to create the owner account, or create one from the
+command line:
+
+```sh
+UPTIMEWORKER_PASSWORD='a long password' \
+  cargo run -p uptimeworker-server -- create-user --email you@example.com --role owner
+```
+
+The binary is `uptimeworker`. Its subcommands are `serve` (the default),
+`migrate`, `create-user`, `check-config` and `version`. Settings come from a
+TOML file (`--config` or `UPTIMEWORKER_CONFIG`) and
+`UPTIMEWORKER_<SECTION>_<KEY>` environment variables; `check-config` prints
+the effective settings with secrets hidden. `GET /healthz` answers while the
+process runs, and `GET /readyz` also checks the database and the engine.
+
+To run it as a service with Docker, Docker Compose or systemd, and for every
+setting, backups and upgrades, see [deploy/README.md](deploy/README.md).
 
 ## Development
 
