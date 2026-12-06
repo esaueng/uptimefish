@@ -1,0 +1,209 @@
+//! The router and its handlers, one module per resource.
+
+mod auth;
+mod channels;
+mod incidents;
+mod monitors;
+mod pages;
+mod ping;
+mod results;
+mod tokens;
+mod users;
+
+use axum::Router;
+use axum::error_handling::HandleErrorLayer;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use serde::{Deserialize, Serialize};
+use tower::timeout::TimeoutLayer;
+use tower::{BoxError, ServiceBuilder};
+use uptimeworker_storage::Page;
+
+use crate::auth::csrf_layer;
+use crate::error::ApiError;
+use crate::state::ApiState;
+
+/// Most items one page of a list may hold.
+const MAX_PAGE: u32 = 1000;
+/// Items per page when the request does not say.
+const DEFAULT_PAGE: u32 = 100;
+
+/// The API's routes: the JSON API under `/api/v1`, `/ping/{token}` and
+/// `/healthz`. Merge it into the server's router; the web dashboard's
+/// routes can share the same state.
+///
+/// The server must serve it with
+/// `into_make_service_with_connect_info::<SocketAddr>()`, unless
+/// [`ApiConfig::client_ip_header`](crate::ApiConfig::client_ip_header) is set,
+/// so rate limits can tell clients apart.
+pub fn router(state: ApiState) -> Router {
+    let config = state.config();
+    let api = Router::new()
+        .route("/setup", get(auth::setup_status).post(auth::setup))
+        .route("/signup", post(auth::signup))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/me", get(users::me))
+        .route("/me/password", post(users::change_password))
+        .route("/users", get(users::list).post(users::create))
+        .route(
+            "/users/{id}",
+            get(users::get).patch(users::update).delete(users::delete),
+        )
+        .route("/tokens", get(tokens::list).post(tokens::create))
+        .route("/tokens/{id}", axum::routing::delete(tokens::delete))
+        .route("/monitors", get(monitors::list).post(monitors::create))
+        .route(
+            "/monitors/{id}",
+            get(monitors::get)
+                .put(monitors::update)
+                .delete(monitors::delete),
+        )
+        .route("/monitors/{id}/pause", post(monitors::pause))
+        .route("/monitors/{id}/resume", post(monitors::resume))
+        .route(
+            "/monitors/{id}/ping-token",
+            post(monitors::regenerate_ping_token),
+        )
+        .route(
+            "/monitors/{id}/channels",
+            get(channels::for_monitor).put(channels::set_for_monitor),
+        )
+        .route(
+            "/monitors/{id}/channels/{channel}",
+            put(channels::link).delete(channels::unlink),
+        )
+        .route("/monitors/{id}/results", get(results::list))
+        .route("/monitors/{id}/series", get(results::series))
+        .route("/monitors/{id}/uptime", get(results::uptime))
+        .route("/monitors/{id}/daily", get(results::daily))
+        .route("/monitors/{id}/incidents", get(incidents::for_monitor))
+        .route("/incidents", get(incidents::list))
+        .route("/incidents/{id}", get(incidents::get))
+        .route(
+            "/incidents/{id}/notes",
+            get(incidents::notes).post(incidents::add_note),
+        )
+        .route("/channels", get(channels::list).post(channels::create))
+        .route(
+            "/channels/{id}",
+            get(channels::get)
+                .patch(channels::update)
+                .delete(channels::delete),
+        )
+        .route("/channels/{id}/test", post(channels::test))
+        .route("/status-pages", get(pages::list).post(pages::create))
+        .route(
+            "/status-pages/{id}",
+            get(pages::get).put(pages::update).delete(pages::delete),
+        )
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            csrf_layer,
+        ))
+        .layer(axum::middleware::map_response(no_store))
+        .layer(DefaultBodyLimit::max(config.max_body_bytes));
+
+    let public = Router::new()
+        .route(
+            "/ping/{token}",
+            get(ping::ping).post(ping::ping).head(ping::ping),
+        )
+        .route("/healthz", get(healthz));
+
+    Router::new()
+        .nest("/api/v1", api)
+        .merge(public)
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(timed_out))
+                .layer(TimeoutLayer::new(config.request_timeout)),
+        )
+        .with_state(state)
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found()
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
+}
+
+async fn timed_out(error: BoxError) -> ApiError {
+    if error.is::<tower::timeout::error::Elapsed>() {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "the request took too long",
+        )
+    } else {
+        ApiError::log("request failed", error)
+    }
+}
+
+async fn healthz() -> impl IntoResponse {
+    axum::Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// API responses are per-user and must not be cached.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `?limit=&offset=` for lists that grow without bound.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Paging {
+    limit: Option<u32>,
+    offset: Option<u64>,
+}
+
+impl Paging {
+    fn page(self) -> Result<Page, ApiError> {
+        let limit = self.limit.unwrap_or(DEFAULT_PAGE);
+        if limit == 0 || limit > MAX_PAGE {
+            return Err(ApiError::invalid("limit must be between 1 and 1000"));
+        }
+        Ok(Page::new(limit, self.offset.unwrap_or(0)))
+    }
+}
+
+/// A list response: `{"items": [...]}`, with paging for paged lists.
+#[derive(Debug, Serialize)]
+struct List<T> {
+    items: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
+}
+
+impl<T> List<T> {
+    fn all(items: Vec<T>) -> axum::Json<Self> {
+        axum::Json(Self {
+            items,
+            limit: None,
+            offset: None,
+        })
+    }
+
+    fn paged(items: Vec<T>, page: Page) -> axum::Json<Self> {
+        axum::Json(Self {
+            items,
+            limit: Some(page.limit),
+            offset: Some(page.offset),
+        })
+    }
+}
