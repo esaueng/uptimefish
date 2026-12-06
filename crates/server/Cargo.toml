@@ -1,0 +1,16 @@
+[package]
+name = "uptimeworker-server"
+description = "The single UptimeWorker binary for self-hosting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "uptimeworker"
+path = "src/main.rs"
