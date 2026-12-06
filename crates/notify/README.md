@@ -29,7 +29,7 @@ It includes integer `code` only for `kind: "status"`, where it is the HTTP
 status returned by the checked target. The initial kinds are `timeout`, `dns`,
 `connect`, `tls`, `protocol`, `blocked_address`, `redirect`, `status`,
 `body_too_large`, `keyword`, `invalid_json`, `json_missing`, `json_mismatch`,
-and `unknown`. Treat `description` as display text.
+`dns_mismatch`, `tls_expiring_soon`, `heartbeat_overdue`, and `unknown`. Treat `description` as display text.
 
 ```json
 {
