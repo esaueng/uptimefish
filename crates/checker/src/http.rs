@@ -1,7 +1,7 @@
 //! HTTP, keyword and JSON checks.
 
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Method, Response, StatusCode, redirect};
+use reqwest::{Certificate, Client, Method, Response, StatusCode, redirect};
 use serde_json::Value;
 use uptimeworker_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, KeywordMatch};
 use url::{Host, Url};
@@ -16,6 +16,11 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 pub const MAX_REDIRECTS: usize = 10;
 
 pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
+    let extra_roots = config
+        .extra_root_certs
+        .iter()
+        .map(|der| Certificate::from_der(der))
+        .collect::<Result<Vec<_>, _>>()?;
     Client::builder()
         .user_agent(config.user_agent.as_str())
         // Redirects are followed by hand, to check every hop.
@@ -28,6 +33,7 @@ pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
         .referer(false)
+        .tls_certs_merge(extra_roots)
         .build()
 }
 

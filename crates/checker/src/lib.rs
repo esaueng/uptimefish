@@ -43,6 +43,10 @@ pub struct Config {
     /// with TCP fallback. The port must be nonzero and IPv6 addresses use no
     /// zone index. `None` reads the system DNS configuration at startup.
     pub dns_upstream: Option<SocketAddr>,
+    /// DER certificates trusted as roots for HTTP checks, in addition to
+    /// the built-in ones: for agents that check services behind a private
+    /// CA, and for the benchmark's self-signed target. Empty by default.
+    pub extra_root_certs: Vec<Vec<u8>>,
 }
 
 impl Config {
@@ -53,11 +57,13 @@ impl Config {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             user_agent: concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")).to_owned(),
             dns_upstream: None,
+            extra_root_certs: Vec::new(),
         }
     }
 }
 
-/// An active check client or an explicitly configured DNS resolver could not be built.
+/// An active check client or an explicitly configured DNS resolver could not
+/// be built, for example because an extra root certificate is invalid.
 #[derive(Debug, thiserror::Error)]
 #[error("could not build the checker: {0}")]
 pub struct BuildError(#[source] Box<dyn Error + Send + Sync>);

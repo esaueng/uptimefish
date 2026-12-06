@@ -1857,8 +1857,11 @@ version = "0.0.0"
 name = "uptimeworker-bench"
 version = "0.0.0"
 dependencies = [
+ "rcgen",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "uptimeworker-checker",
  "uptimeworker-core",
  "url",
