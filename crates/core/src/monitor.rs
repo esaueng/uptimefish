@@ -40,10 +40,10 @@ pub struct Monitor {
     pub paused: bool,
 }
 
-/// The kind of check and its settings.
+/// The kind of check and its settings. Not `non_exhaustive`: a new type
+/// should fail to compile until every crate that runs or shows checks handles it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum Check {
     /// Up when the response status is accepted.
     Http(HttpCheck),
