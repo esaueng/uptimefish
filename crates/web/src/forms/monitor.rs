@@ -11,7 +11,9 @@ use uptimeworker_core::{
 };
 use url::Url;
 
-use super::{FieldErrors, SelectOption, checked, header_lines, header_text, lines, options};
+use super::{
+    FieldErrors, SelectOption, checked, exact_lines, header_lines, header_text, lines, options,
+};
 
 /// Check types, as the form's `type` values.
 pub(crate) const CHECK_TYPES: &[(&str, &str)] = &[
@@ -164,6 +166,69 @@ impl MonitorForm {
         form
     }
 
+    /// Keeps `existing`'s stored values where the form posted them back as
+    /// the edit form showed them, so saving an unchanged form changes
+    /// nothing. The form cannot show every value exactly: timeouts and grace
+    /// periods are whole seconds there, and a JSON value is re-spelled. Falls
+    /// back to the parsed values if the result would not validate.
+    pub(crate) fn keep_unchanged(&self, existing: &Monitor, monitor: &mut Monitor) {
+        let shown = Self::from_monitor(existing);
+        let mut kept = monitor.clone();
+        if self.is_active() && self.timeout.trim() == shown.timeout {
+            kept.timeout = existing.timeout;
+        }
+        if self.same_check_as(&shown) {
+            kept.check = existing.check.clone();
+        }
+        if kept.validate().is_ok() {
+            *monitor = kept;
+        }
+    }
+
+    /// Whether this form's check fields equal `shown`'s, as a browser posts
+    /// them back (CRLF line breaks, outer spaces on single-line fields).
+    fn same_check_as(&self, shown: &Self) -> bool {
+        let text = |value: &str| value.replace("\r\n", "\n");
+        let http = || {
+            self.url.trim() == shown.url
+                && self.method == shown.method
+                && text(&self.headers).trim() == shown.headers
+                && self.accepted_status.trim() == shown.accepted_status
+                && self.follows_redirects() == shown.follows_redirects()
+        };
+        self.kind == shown.kind
+            && match self.kind.as_str() {
+                "http" => http(),
+                "keyword" => {
+                    http()
+                        && self.keyword == shown.keyword
+                        && self.keyword_case_sensitive() == shown.keyword_case_sensitive()
+                        && self.keyword_absent() == shown.keyword_absent()
+                }
+                "json" => {
+                    http()
+                        && self.json_pointer == shown.json_pointer
+                        && self.json_expect == shown.json_expect
+                        && (self.json_expect != "equals"
+                            || self.json_value.trim() == shown.json_value)
+                }
+                "tcp" => self.host.trim() == shown.host && self.port.trim() == shown.port,
+                "dns" => {
+                    self.dns_name.trim() == shown.dns_name
+                        && self.record_type == shown.record_type
+                        && text(&self.expected_values) == shown.expected_values
+                }
+                "tls" => {
+                    self.host.trim() == shown.host
+                        && self.port.trim() == shown.port
+                        && self.sni.trim() == shown.sni
+                        && self.min_days.trim() == shown.min_days
+                }
+                "heartbeat" => self.grace.trim() == shown.grace,
+                _ => false,
+            }
+    }
+
     /// The type choices, with this form's selected.
     pub(crate) fn type_options(&self) -> Vec<SelectOption> {
         options(CHECK_TYPES, &self.kind)
@@ -308,7 +373,12 @@ impl MonitorForm {
                 Some(Check::Dns(DnsCheck {
                     name: self.dns_name.trim().to_owned(),
                     record_type,
-                    expected_values: lines(&self.expected_values),
+                    // TXT values match byte for byte, outer spaces included.
+                    expected_values: if record_type == DnsRecordType::Txt {
+                        exact_lines(&self.expected_values)
+                    } else {
+                        lines(&self.expected_values)
+                    },
                 }))
             }
             "tls" => {
@@ -580,6 +650,53 @@ mod tests {
             let parsed = form.to_monitor(MonitorId(1), false).unwrap();
             assert_eq!(parsed, original, "{}", form.kind);
         }
+    }
+
+    /// Values the form cannot show exactly survive saving an unchanged form.
+    #[test]
+    fn saving_unchanged_keeps_stored_values() {
+        let mut original = monitor(Check::Dns(DnsCheck {
+            name: "example.com".into(),
+            record_type: DnsRecordType::Txt,
+            expected_values: vec![" ready ".into(), "v=spf1 -all".into()],
+        }));
+        original.timeout = Duration::from_millis(2_500);
+        let mut form = MonitorForm::from_monitor(&original);
+        // As a browser posts a textarea back.
+        form.expected_values = form.expected_values.replace('\n', "\r\n");
+        form.name = "Renamed".into();
+        let mut parsed = form.to_monitor(original.id, false).unwrap();
+        form.keep_unchanged(&original, &mut parsed);
+        assert_eq!(parsed.check, original.check);
+        assert_eq!(parsed.timeout, original.timeout);
+        assert_eq!(parsed.name, "Renamed");
+
+        // An edited TXT value keeps its outer spaces.
+        form.expected_values = " ready \r\n  set ".into();
+        let mut parsed = form.to_monitor(original.id, false).unwrap();
+        form.keep_unchanged(&original, &mut parsed);
+        let Check::Dns(dns) = &parsed.check else {
+            panic!("not DNS");
+        };
+        assert_eq!(dns.expected_values, [" ready ", "  set "]);
+        assert_eq!(parsed.timeout, original.timeout);
+
+        // A changed timeout or JSON spelling still applies.
+        let mut json = monitor(Check::Json {
+            http: http(),
+            json: JsonMatch {
+                pointer: "/n".into(),
+                expect: JsonExpect::Equals(serde_json::json!(1.5)),
+            },
+        });
+        json.timeout = Duration::from_millis(2_500);
+        let mut form = MonitorForm::from_monitor(&json);
+        form.timeout = "3".into();
+        form.json_value = "2".into();
+        let mut parsed = form.to_monitor(json.id, false).unwrap();
+        form.keep_unchanged(&json, &mut parsed);
+        assert_eq!(parsed.timeout, Duration::from_secs(3));
+        assert_ne!(parsed.check, json.check);
     }
 
     #[test]

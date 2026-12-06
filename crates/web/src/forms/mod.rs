@@ -91,6 +91,15 @@ pub(crate) fn header_text(headers: &[(String, String)]) -> String {
         .join("\n")
 }
 
+/// Non-empty lines exactly as typed, apart from the line break.
+pub(crate) fn exact_lines(text: &str) -> Vec<String> {
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Non-empty trimmed lines.
 pub(crate) fn lines(text: &str) -> Vec<String> {
     text.lines()
