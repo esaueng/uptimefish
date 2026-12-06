@@ -11,6 +11,7 @@
 //!                        [--ca-cert FILE]
 //! uptimeworker-bench mock [--listen ADDR] [--delay-ms MS]
 //!                         [--tls-name NAME]... [--cert-out FILE]
+//!                         [--tls-chain ecdsa|rsa|self-p256|self-p384]
 //! ```
 //!
 //! Without `--target`, `run` starts a mock in the same process on its own
@@ -19,9 +20,11 @@
 //! opens a connection, so raise `ulimit -n` above twice the concurrency.
 //!
 //! To look more like real sites, `mock --delay-ms` waits before answering,
-//! and `mock --tls-name` serves HTTPS with a fresh self-signed certificate
-//! for those names, written in DER to `--cert-out`. Pass that file to
+//! and `mock --tls-name` serves HTTPS with a fresh certificate chain for
+//! those names, its root written in DER to `--cert-out`. Pass that file to
 //! `run --ca-cert` so the checker trusts it, and use an `https://` target.
+//! `--tls-chain` picks the chain; the default, `ecdsa`, is shaped like the
+//! Let's Encrypt chain most sites serve.
 
 mod mock;
 mod proc;
@@ -55,7 +58,8 @@ const USAGE: &str = "usage:
                          [--check http|keyword|json|tcp] [--target URL]
                          [--ca-cert FILE]
   uptimeworker-bench mock [--listen ADDR] [--delay-ms MS]
-                          [--tls-name NAME]... [--cert-out FILE]";
+                          [--tls-name NAME]... [--cert-out FILE]
+                          [--tls-chain ecdsa|rsa|self-p256|self-p384]";
 
 /// Longest run, which keeps every deadline far from overflow.
 const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -466,6 +470,7 @@ struct MockArgs {
     /// Names for the TLS certificate; empty serves plain HTTP.
     tls_names: Vec<String>,
     cert_out: Option<PathBuf>,
+    chain: Option<mock::Chain>,
 }
 
 fn parse_mock(args: &[String]) -> Result<MockArgs, String> {
@@ -474,6 +479,7 @@ fn parse_mock(args: &[String]) -> Result<MockArgs, String> {
         delay: Duration::ZERO,
         tls_names: Vec::new(),
         cert_out: None,
+        chain: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -491,12 +497,21 @@ fn parse_mock(args: &[String]) -> Result<MockArgs, String> {
             }
             ("--tls-name", Some(name)) => mock.tls_names.push(name.clone()),
             ("--cert-out", Some(path)) => mock.cert_out = Some(PathBuf::from(path)),
+            ("--tls-chain", Some(name)) => {
+                mock.chain = Some(
+                    mock::Chain::parse(name)
+                        .ok_or(format!("--tls-chain must be {}", mock::Chain::NAMES))?,
+                );
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }
     // A certificate nobody can read is one no checker can trust.
     if mock.tls_names.is_empty() != mock.cert_out.is_none() {
         return Err("--tls-name and --cert-out go together".into());
+    }
+    if mock.chain.is_some() && mock.tls_names.is_empty() {
+        return Err("--tls-chain needs --tls-name and --cert-out".into());
     }
     Ok(mock)
 }
@@ -507,8 +522,9 @@ async fn serve_mock(args: MockArgs) -> Result<(), String> {
         tls: None,
     };
     let mut cert = None;
+    let chain = args.chain.unwrap_or(mock::Chain::Ecdsa);
     if args.cert_out.is_some() {
-        let (config, der) = mock::self_signed(args.tls_names.clone())?;
+        let (config, der) = mock::tls_config(chain, args.tls_names.clone())?;
         options.tls = Some(config);
         cert = Some(der);
     }
@@ -522,11 +538,16 @@ async fn serve_mock(args: MockArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // Written only once the port is ours, so a second mock that fails to
     // bind cannot replace the certificate of the one already serving.
-    if let (Some(path), Some(der)) = (&args.cert_out, cert) {
+    if let (Some(path), Some(der)) = (&args.cert_out, &cert) {
         std::fs::write(path, der).map_err(|e| format!("--cert-out {}: {e}", path.display()))?;
     }
+    let chain = if cert.is_some() {
+        format!(" with the {} chain", chain.name())
+    } else {
+        String::new()
+    };
     eprintln!(
-        "mock target listening on {scheme}://{bound}/, answering after {} ms",
+        "mock target listening on {scheme}://{bound}/{chain}, answering after {} ms",
         args.delay.as_millis()
     );
     std::future::pending::<()>().await;
@@ -763,6 +784,29 @@ mod tests {
         assert_eq!(mock.delay, Duration::from_millis(200));
         assert_eq!(mock.tls_names, ["10.0.0.5", "mock.internal"]);
         assert_eq!(mock.cert_out, Some(PathBuf::from("/tmp/mock.der")));
+        assert_eq!(mock.chain, None);
+        let rsa = parse_mock(&strings(&[
+            "--tls-name",
+            "x",
+            "--cert-out",
+            "/tmp/x",
+            "--tls-chain",
+            "rsa",
+        ]))
+        .unwrap();
+        assert_eq!(rsa.chain, Some(mock::Chain::Rsa));
+        assert!(parse_mock(&strings(&["--tls-chain", "rsa"])).is_err());
+        assert!(
+            parse_mock(&strings(&[
+                "--tls-name",
+                "x",
+                "--cert-out",
+                "/tmp/x",
+                "--tls-chain",
+                "dsa"
+            ]))
+            .is_err()
+        );
         let plain = parse_mock(&[]).unwrap();
         assert!(plain.tls_names.is_empty() && plain.delay.is_zero());
         assert!(parse_mock(&strings(&["--tls-name", "x"])).is_err());
@@ -775,7 +819,11 @@ mod tests {
     /// Starts the mock on 127.0.0.1 over TLS with `delay`, writes its
     /// certificate to a temporary file, and returns its URL and that file.
     async fn tls_mock(delay: Duration) -> (Url, PathBuf) {
-        let (config, der) = mock::self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        tls_mock_with(mock::Chain::Ecdsa, delay).await
+    }
+
+    async fn tls_mock_with(chain: mock::Chain, delay: Duration) -> (Url, PathBuf) {
+        let (config, der) = mock::tls_config(chain, vec!["127.0.0.1".to_owned()]).unwrap();
         let addr = mock::serve(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             mock::Options {
@@ -786,8 +834,9 @@ mod tests {
         .await
         .unwrap();
         let path = std::env::temp_dir().join(format!(
-            "uptimeworker-bench-{}-{}.der",
+            "uptimeworker-bench-{}-{}-{}.der",
             std::process::id(),
+            chain.name(),
             addr.port()
         ));
         std::fs::write(&path, der).unwrap();
@@ -826,6 +875,33 @@ mod tests {
         assert_eq!(checks["failures"]["tls"], checks["started"], "{report:#}");
 
         let _ = std::fs::remove_file(cert);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_chain_verifies_with_only_its_root_trusted() {
+        use mock::Chain;
+        for chain in [Chain::Ecdsa, Chain::Rsa, Chain::SelfP256, Chain::SelfP384] {
+            let (target, cert) = tls_mock_with(chain, Duration::ZERO).await;
+            let report = run(RunArgs {
+                monitors: 100,
+                interval: Interval::from_secs(20).unwrap(),
+                duration: Duration::from_secs(1),
+                concurrency: 16,
+                timeout: Duration::from_secs(5),
+                kind: Kind::Http,
+                target: Some(target),
+                ca_cert: Some(cert.clone()),
+            })
+            .await
+            .unwrap();
+            let checks = &report["checks"];
+            assert!(
+                checks["started"].as_u64().unwrap() > 0,
+                "{chain:?}: {report:#}"
+            );
+            assert_eq!(checks["started"], checks["up"], "{chain:?}: {report:#}");
+            let _ = std::fs::remove_file(cert);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
