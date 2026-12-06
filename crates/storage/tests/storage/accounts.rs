@@ -13,6 +13,7 @@ suite!(
     default_account_is_created_once,
     users,
     emails_are_unique_ignoring_case,
+    first_user_is_created_once,
     sessions,
     api_tokens,
 );
@@ -27,6 +28,37 @@ async fn default_account_is_created_once(store: Arc<dyn Storage>) {
         store.create_account(" ", now()).await,
         Err(StorageError::Invalid(_))
     ));
+}
+
+async fn first_user_is_created_once(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    // Concurrent setups with different emails: exactly one wins.
+    let attempts = (0..8).map(|i| {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let user = new_user(&format!("owner{i}@example.com"), Role::Owner);
+            store.create_first_user(acme.id, &user, now()).await
+        })
+    });
+    let mut created = Vec::new();
+    for attempt in attempts.collect::<Vec<_>>() {
+        if let Some(user) = attempt.await.unwrap().unwrap() {
+            created.push(user);
+        }
+    }
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].role, Role::Owner);
+    assert_eq!(created[0].account, acme.id);
+    assert_eq!(store.count_users().await.unwrap(), 1);
+    let late = new_user("late@example.com", Role::Owner);
+    assert_eq!(
+        store
+            .create_first_user(acme.id, &late, now())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.user_by_email("late@example.com").await.unwrap(), None);
 }
 
 async fn users(store: Arc<dyn Storage>) {

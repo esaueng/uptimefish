@@ -68,6 +68,16 @@ pub trait Storage: Send + Sync + 'static {
     async fn create_user(&self, account: AccountId, user: &NewUser, now: Timestamp)
     -> Result<User>;
 
+    /// First-run setup: creates the user only if no account has any user
+    /// yet, and returns `None`, changing nothing, otherwise. The check and
+    /// the insert are one transaction that concurrent calls cannot both pass.
+    async fn create_first_user(
+        &self,
+        account: AccountId,
+        user: &NewUser,
+        now: Timestamp,
+    ) -> Result<Option<User>>;
+
     async fn user(&self, account: AccountId, id: UserId) -> Result<User>;
 
     /// For login: the user with this email in any account, ignoring case.

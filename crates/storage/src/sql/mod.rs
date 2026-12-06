@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
-use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, SHARE_MONITOR};
+use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_USERS, SHARE_MONITOR};
 use crate::error::{Result, StorageError};
 use crate::id::{
     AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
@@ -151,6 +151,22 @@ impl Storage for Store {
         now: Timestamp,
     ) -> Result<User> {
         accounts::create_user(&self.pool, account, user, now).await
+    }
+
+    async fn create_first_user(
+        &self,
+        account: AccountId,
+        user: &NewUser,
+        now: Timestamp,
+    ) -> Result<Option<User>> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_USERS).execute(&mut *tx).await?;
+        if accounts::count_users(&mut *tx).await? > 0 {
+            return Ok(None);
+        }
+        let user = accounts::create_user(&mut *tx, account, user, now).await?;
+        tx.commit().await?;
+        Ok(Some(user))
     }
 
     async fn user(&self, account: AccountId, id: UserId) -> Result<User> {

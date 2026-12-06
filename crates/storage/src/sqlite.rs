@@ -21,6 +21,7 @@ const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1";
+const LOCK_USERS: &str = "SELECT 1";
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]
