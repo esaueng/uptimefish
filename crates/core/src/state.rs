@@ -3,7 +3,8 @@
 //! A monitor goes down after `failure_threshold` consecutive failed checks and
 //! comes back up on the first passing check. Only those two changes produce a
 //! [`Transition`], and transitions are what open and close incidents and send
-//! alerts. Confirming a failure from a second location happens before a result
+//! alerts. Every `Down` is followed by exactly one `Recovered`, even when the
+//! monitor is paused and resumed in between. Confirming a failure from a second location happens before a result
 //! reaches this machine, so it needs nothing here.
 
 use std::num::NonZeroU32;
@@ -46,6 +47,10 @@ pub struct MonitorState {
     pub consecutive_failures: u32,
     /// When the status last changed, if it has.
     pub since: Option<Timestamp>,
+    /// Start of the outage that has had its `Down` but not yet its
+    /// `Recovered`. Survives pausing, so the incident can still be closed.
+    #[serde(default)]
+    pub outage_since: Option<Timestamp>,
 }
 
 impl Default for MonitorState {
@@ -60,6 +65,7 @@ impl MonitorState {
             status: Status::Pending,
             consecutive_failures: 0,
             since: None,
+            outage_since: None,
         }
     }
 
@@ -67,7 +73,9 @@ impl MonitorState {
     ///
     /// Results that arrive while paused are ignored. A first passing check
     /// moves Pending to Up without a transition, so creating a monitor never
-    /// sends a "recovered" alert.
+    /// sends a "recovered" alert. After resuming a monitor that was down, the
+    /// first pass emits `Recovered` for that outage, and failing again emits
+    /// no second `Down`.
     pub fn observe(
         &mut self,
         outcome: &Outcome,
@@ -80,33 +88,34 @@ impl MonitorState {
         match outcome.failure() {
             None => {
                 self.consecutive_failures = 0;
-                match self.status {
-                    Status::Down => {
-                        let down_since = self.since.unwrap_or(at);
+                if let Some(down_since) = self.outage_since.take() {
+                    self.set(Status::Up, at);
+                    Some(Transition::Recovered { at, down_since })
+                } else {
+                    if self.status != Status::Up {
                         self.set(Status::Up, at);
-                        Some(Transition::Recovered { at, down_since })
                     }
-                    Status::Pending => {
-                        self.set(Status::Up, at);
-                        None
-                    }
-                    Status::Up | Status::Paused => None,
+                    None
                 }
             }
             Some(cause) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                if self.status != Status::Down && self.consecutive_failures >= threshold.get() {
-                    self.set(Status::Down, at);
-                    Some(Transition::Down { at, cause })
-                } else {
-                    None
+                if self.status == Status::Down || self.consecutive_failures < threshold.get() {
+                    return None;
                 }
+                self.set(Status::Down, at);
+                if self.outage_since.is_some() {
+                    // The outage from before a pause, already alerted.
+                    return None;
+                }
+                self.outage_since = Some(at);
+                Some(Transition::Down { at, cause })
             }
         }
     }
 
-    /// Stops acting on results. An open incident stays open until resumed and
-    /// checked again.
+    /// Stops acting on results. An open outage stays open until the monitor is
+    /// resumed and passes a check.
     pub fn pause(&mut self, at: Timestamp) {
         if self.status != Status::Paused {
             self.set(Status::Paused, at);
@@ -213,7 +222,17 @@ mod tests {
         assert_eq!(s.status, Status::Paused);
         s.resume(ts(5));
         assert_eq!(s.status, Status::Pending);
-        assert_eq!(s.observe(&UP, ts(6), n(1)), None);
+        assert!(matches!(
+            s.observe(&UP, ts(6), n(1)),
+            Some(Transition::Recovered { .. })
+        ));
+        assert_eq!(s.status, Status::Up);
+
+        // Never down: resuming then passing is silent.
+        let mut s = MonitorState::new();
+        s.pause(ts(1));
+        s.resume(ts(2));
+        assert_eq!(s.observe(&UP, ts(3), n(1)), None);
         assert_eq!(s.status, Status::Up);
     }
 
@@ -223,8 +242,50 @@ mod tests {
             status: Status::Down,
             consecutive_failures: u32::MAX,
             since: Some(ts(0)),
+            outage_since: Some(ts(0)),
         };
         assert_eq!(s.observe(&DOWN, ts(1), n(1)), None);
         assert_eq!(s.consecutive_failures, u32::MAX);
+    }
+
+    #[test]
+    fn resuming_after_an_outage_recovers_it() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(1));
+        s.pause(ts(2));
+        s.resume(ts(3));
+        assert_eq!(
+            s.observe(&UP, ts(4), n(1)),
+            Some(Transition::Recovered {
+                at: ts(4),
+                down_since: ts(1)
+            })
+        );
+        assert_eq!(s.status, Status::Up);
+        assert_eq!(s.outage_since, None);
+    }
+
+    #[test]
+    fn resuming_into_the_same_outage_does_not_alert_twice() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(1));
+        s.pause(ts(2));
+        s.resume(ts(3));
+        assert_eq!(s.observe(&DOWN, ts(4), n(1)), None);
+        assert_eq!(s.status, Status::Down);
+        assert_eq!(
+            s.observe(&UP, ts(5), n(1)),
+            Some(Transition::Recovered {
+                at: ts(5),
+                down_since: ts(1)
+            })
+        );
+    }
+
+    #[test]
+    fn state_without_outage_field_still_loads() {
+        let s: MonitorState =
+            serde_json::from_str(r#"{"status":"up","consecutive_failures":0,"since":5}"#).unwrap();
+        assert_eq!(s.outage_since, None);
     }
 }

@@ -148,10 +148,19 @@ impl KeywordMatch {
         let found = if self.case_sensitive {
             body.contains(&self.text)
         } else {
-            body.to_lowercase().contains(&self.text.to_lowercase())
+            fold_case(body).contains(&fold_case(&self.text))
         };
         found == self.present
     }
+}
+
+/// Simple case folding: per-character lowercase, so no context rule such as
+/// the Greek final sigma applies, then `ς` folded to `σ`.
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
 }
 
 /// A rule on one value in a JSON response.
@@ -194,16 +203,16 @@ impl JsonMatch {
     }
 }
 
-/// JSON equality with numbers compared by value.
+/// JSON equality with numbers compared by exact value, so `1` equals `1.0` but
+/// `9007199254740993` does not equal `9007199254740992.0`.
 fn json_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
-                (Some(x), Some(y), _, _) => x == y,
-                (_, _, Some(x), Some(y)) => x == y,
-                _ => x.as_f64() == y.as_f64(),
-            }
-        }
+        (Value::Number(x), Value::Number(y)) => match (integer(x), integer(y)) {
+            (Some(x), Some(y)) => x == y,
+            (Some(i), None) => float_equals_integer(y.as_f64(), i),
+            (None, Some(i)) => float_equals_integer(x.as_f64(), i),
+            (None, None) => x.as_f64() == y.as_f64(),
+        },
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_equal(x, y))
         }
@@ -214,6 +223,18 @@ fn json_equal(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+fn integer(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+/// Compares without rounding the integer to `f64`. A whole float converts to
+/// `i128` exactly within the `i64`/`u64` range and saturates beyond it.
+fn float_equals_integer(float: Option<f64>, integer: i128) -> bool {
+    float.is_some_and(|f| f.fract() == 0.0 && f as i128 == integer)
 }
 
 /// Why a monitor's settings are invalid.
@@ -244,7 +265,9 @@ pub enum ValidationError {
     BodyNeedsGet,
     #[error("the keyword is empty or longer than 1024 bytes")]
     InvalidKeyword,
-    #[error("the JSON Pointer must be empty or start with '/', and be at most 1024 bytes")]
+    #[error(
+        "the JSON Pointer must be empty or start with '/', use only the escapes ~0 and ~1, and be at most 1024 bytes"
+    )]
     InvalidJsonPointer,
 }
 
@@ -274,15 +297,27 @@ impl Monitor {
             }
             Check::Json { json, .. } => {
                 let pointer = &json.pointer;
-                if pointer.len() > MAX_PATTERN_BYTES
-                    || !(pointer.is_empty() || pointer.starts_with('/'))
-                {
+                if pointer.len() > MAX_PATTERN_BYTES || !valid_json_pointer(pointer) {
                     return Err(ValidationError::InvalidJsonPointer);
                 }
             }
         }
         Ok(())
     }
+}
+
+/// RFC 6901: empty, or starting with `/`, with `~` only in `~0` and `~1`.
+fn valid_json_pointer(pointer: &str) -> bool {
+    if !(pointer.is_empty() || pointer.starts_with('/')) {
+        return false;
+    }
+    let mut chars = pointer.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_http(http: &HttpCheck) -> Result<(), ValidationError> {
@@ -464,17 +499,21 @@ mod tests {
             InvalidKeyword
         );
 
-        let json = JsonMatch {
-            pointer: "status".into(),
-            expect: JsonExpect::Exists,
-        };
-        assert_eq!(
-            check(monitor(Check::Json {
-                http: http("https://example.com"),
-                json
-            })),
-            InvalidJsonPointer
-        );
+        for pointer in ["status", "/a~2", "/a~", "/~0/~1/~"] {
+            let json = JsonMatch {
+                pointer: pointer.into(),
+                expect: JsonExpect::Exists,
+            };
+            assert_eq!(
+                check(monitor(Check::Json {
+                    http: http("https://example.com"),
+                    json
+                })),
+                InvalidJsonPointer,
+                "{pointer}"
+            );
+        }
+        assert!(valid_json_pointer("/a~0b/c~1d/0"));
     }
 
     #[test]
@@ -498,6 +537,9 @@ mod tests {
         assert!(rule("ok", false, true).matches("status: OK"));
         assert!(rule("error", false, false).matches("all good"));
         assert!(!rule("error", false, false).matches("Error: down"));
+        // Final sigma: "ΟΣ" lowercases to "ος" as a whole string.
+        assert!(rule("οσ", false, true).matches("ΟΣ"));
+        assert!(rule("ΟΣ", false, true).matches("ος"));
     }
 
     #[test]
@@ -547,6 +589,19 @@ mod tests {
             expect: JsonExpect::Equals(json!(9_007_199_254_740_992_u64)),
         };
         assert_eq!(rule.evaluate(&doc), Err(JsonMiss::Mismatch));
+
+        // An integer must not round to a float it differs from.
+        let doc: Value = serde_json::from_str(r#"{"n": 9007199254740993}"#).unwrap();
+        let expected: Value = serde_json::from_str("9007199254740992.0").unwrap();
+        let rule = JsonMatch {
+            pointer: "/n".into(),
+            expect: JsonExpect::Equals(expected.clone()),
+        };
+        assert_eq!(rule.evaluate(&doc), Err(JsonMiss::Mismatch));
+        assert!(json_equal(&expected, &json!(9_007_199_254_740_992_u64)));
+        assert!(json_equal(&json!(-3.0), &json!(-3)));
+        assert!(!json_equal(&json!(2.5), &json!(2)));
+        assert!(!json_equal(&json!(1e300), &json!(u64::MAX)));
     }
 
     #[test]
