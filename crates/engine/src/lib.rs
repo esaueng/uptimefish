@@ -1,0 +1,98 @@
+//! Runs scheduled checks, tracks monitor state, raises incidents and sends alerts.
+//!
+//! The engine is the long-running part of a node. The server builds one with
+//! [`Engine::new`], keeps an [`EngineHandle`] for the API, and calls
+//! [`Engine::run`] until shutdown.
+//!
+//! # Scheduling
+//!
+//! Every monitor gets its own small task. An active check runs on the core
+//! schedule grid, `phase + k * interval`, so a monitor keeps the same slots
+//! across restarts and on every node. Checks share a semaphore of
+//! [`EngineConfig::max_concurrent_checks`] permits. A monitor that falls behind,
+//! because permits ran out or storage was slow, runs once and then moves to the
+//! next slot after now: missed slots are skipped and counted, never burst.
+//!
+//! The API tells the engine about changes through the [`EngineHandle`]. A
+//! changed monitor is reloaded from storage by its own task, so pausing,
+//! resuming and editing take effect without a restart. Because one task owns
+//! each monitor, its results, reloads and heartbeats are handled one at a
+//! time and never race.
+//!
+//! # The per-result pipeline
+//!
+//! 1. Store the [`CheckResult`](uptimeworker_core::CheckResult).
+//! 2. Apply it to the [`MonitorState`](uptimeworker_core::MonitorState).
+//! 3. On `Down`, open an incident; on `Recovered`, resolve the open one.
+//!    Otherwise save the state.
+//! 4. Notify, in the background.
+//!
+//! Step 3 is one storage transaction: storage opens or resolves the incident
+//! and saves the state that caused it together, and allows at most one open
+//! incident per monitor. The state only advances in memory once that write
+//! commits. If it fails, the monitor keeps its previous state, so the next
+//! check produces the same transition and the write is retried. After a
+//! crash, the restarted engine reads the saved state: a monitor that was down
+//! stays down without a second incident or alert, and a recovery always finds
+//! the incident it closes.
+//!
+//! Alerts go out after the write commits, so a crash between the two loses
+//! that alert rather than sending it twice.
+//!
+//! # Heartbeats
+//!
+//! Heartbeat monitors are never checked. Their task sleeps until the deadline
+//! from [`HeartbeatCheck::overdue_at`](uptimeworker_core::HeartbeatCheck::overdue_at)
+//! and then records a failed result, [`Failure::HeartbeatOverdue`], which
+//! goes through the same pipeline. Each further interval without a ping
+//! counts as one more failure, so `failure_threshold` means missed intervals.
+//! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
+//! at once, so recovery needs no wait.
+//!
+//! # Notifications
+//!
+//! Each enabled channel linked to the monitor gets its own task, so a slow or
+//! failing channel never holds up checks or other channels. Retryable errors
+//! are retried with jittered exponential backoff, honouring `Retry-After`
+//! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
+//! channels count against [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails);
+//! over the limit, the delivery is skipped and logged as `email_limit`.
+//!
+//! # Shutdown
+//!
+//! When the token passed to [`Engine::run`] is cancelled, no new checks
+//! start. Checks in flight finish and go through the pipeline, and pending
+//! notifications keep trying, until [`EngineConfig::shutdown_grace`] runs
+//! out; whatever is left then is dropped. State is written after every
+//! result, so there is nothing else to flush.
+//!
+//! # Time
+//!
+//! Every timestamp the engine writes comes from its [`Clock`]. Use
+//! [`MonotonicClock`]: it reads the wall clock once and then advances with
+//! the monotonic clock, so a wall-clock step neither bursts nor stalls the
+//! schedule.
+//!
+//! [`Failure::HeartbeatOverdue`]: uptimeworker_core::Failure::HeartbeatOverdue
+
+mod alert;
+mod clock;
+mod config;
+mod engine;
+mod handle;
+mod maintenance;
+mod monitor_task;
+mod pipeline;
+mod ports;
+mod retry;
+mod store;
+
+pub use clock::{Clock, MonotonicClock, SystemClock};
+pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
+pub use engine::{Engine, EngineError};
+pub use handle::{EngineHandle, EngineStats};
+pub use retry::RetryPolicy;
+pub use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;

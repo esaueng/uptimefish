@@ -1,0 +1,392 @@
+//! The task that owns one monitor.
+//!
+//! It sleeps until the monitor's next slot or heartbeat deadline, runs the
+//! check, and feeds the result through the pipeline. Reloads, heartbeats and
+//! removal arrive as messages and are handled between checks, so nothing
+//! about one monitor ever runs concurrently.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uptimeworker_core::schedule::{first_due, next_due};
+use uptimeworker_core::{
+    Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
+};
+use uptimeworker_storage::MonitorRecord;
+
+use crate::clock::instant_at;
+use crate::engine::Shared;
+use crate::handle::{Counters, InFlight};
+use crate::pipeline;
+
+/// How long to wait before retrying a reload that storage failed.
+const RELOAD_RETRY: Duration = Duration::from_secs(30);
+
+/// Messages from the engine to a monitor's task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Msg {
+    Reload,
+    Heartbeat(Timestamp),
+    Remove,
+}
+
+/// A monitor and its state, loaded at startup.
+pub(crate) struct Loaded {
+    pub record: MonitorRecord,
+    pub state: MonitorState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Run an active check in the slot at this time.
+    Check(Timestamp),
+    /// A heartbeat ping is overdue at this time.
+    Deadline(Timestamp),
+}
+
+pub(crate) struct MonitorTask {
+    id: MonitorId,
+    shared: Arc<Shared>,
+    record: Option<MonitorRecord>,
+    state: MonitorState,
+    /// Whether `state` came from storage, rather than being the default.
+    state_loaded: bool,
+    next: Option<Next>,
+    /// When a heartbeat monitor was resumed. Its deadline counts from here
+    /// if that is later than the last ping.
+    resumed_at: Option<Timestamp>,
+    /// When the last overdue heartbeat was recorded. The next one is due an
+    /// interval later, until a ping arrives.
+    missed_at: Option<Timestamp>,
+    retry_reload: Option<Instant>,
+    /// Whether this task counts in `monitors_scheduled`.
+    counted: bool,
+}
+
+impl MonitorTask {
+    pub fn new(id: MonitorId, shared: Arc<Shared>, loaded: Option<Loaded>) -> Self {
+        let (record, state, state_loaded) = match loaded {
+            Some(Loaded { record, state }) => (Some(record), state, true),
+            None => (None, MonitorState::new(), false),
+        };
+        Self {
+            id,
+            shared,
+            record,
+            state,
+            state_loaded,
+            next: None,
+            resumed_at: None,
+            missed_at: None,
+            retry_reload: None,
+            counted: false,
+        }
+    }
+
+    pub async fn run(
+        mut self,
+        mut messages: mpsc::UnboundedReceiver<Msg>,
+        stop: CancellationToken,
+    ) {
+        match self.record.take() {
+            Some(record) => self.apply(record).await,
+            None => self.reload().await,
+        }
+        loop {
+            let wake = self.wake_at();
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                msg = messages.recv() => match msg {
+                    Some(Msg::Reload) => self.reload().await,
+                    Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
+                    Some(Msg::Remove) | None => {
+                        tracing::debug!("monitor removed");
+                        return;
+                    }
+                },
+                () = sleep_until(wake) => self.wake(&stop).await,
+            }
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        let due = self.next.map(|next| match next {
+            Next::Check(at) | Next::Deadline(at) => instant_at(&*self.shared.clock, at),
+        });
+        match (due, self.retry_reload) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    async fn wake(&mut self, stop: &CancellationToken) {
+        if self.retry_reload.is_some_and(|at| at <= Instant::now()) {
+            self.retry_reload = None;
+            self.reload().await;
+            return;
+        }
+        match self.next {
+            Some(Next::Check(due)) => self.check(due, stop).await,
+            Some(Next::Deadline(_)) => self.overdue().await,
+            None => {}
+        }
+    }
+
+    /// Reads the monitor from storage and applies it.
+    async fn reload(&mut self) {
+        let account = self.record.as_ref().map(|r| r.account);
+        let record = match self.shared.store.monitor(account, self.id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                tracing::debug!("monitor not found or not active; not scheduling it");
+                self.record = None;
+                self.set_next(None);
+                return;
+            }
+            Err(error) => return self.reload_failed(error),
+        };
+        if !self.state_loaded {
+            match self.shared.store.state(record.account, self.id).await {
+                Ok(state) => {
+                    self.state = state.unwrap_or_default();
+                    self.state_loaded = true;
+                }
+                Err(error) => return self.reload_failed(error),
+            }
+        }
+        self.retry_reload = None;
+        self.apply(record).await;
+    }
+
+    fn reload_failed(&mut self, error: uptimeworker_storage::StorageError) {
+        tracing::warn!(%error, "could not load the monitor; will retry");
+        self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
+    }
+
+    /// Takes on `record`'s settings: pauses, resumes and reschedules.
+    async fn apply(&mut self, record: MonitorRecord) {
+        let now = self.shared.clock.now();
+        if record.monitor.paused {
+            if self.state.status != Status::Paused {
+                self.state.pause(now);
+                self.save_state().await;
+            }
+            self.record = Some(record);
+            self.set_next(None);
+            tracing::debug!("monitor paused");
+            return;
+        }
+        if self.state.status == Status::Paused {
+            self.state.resume(now);
+            self.resumed_at = Some(now);
+            self.save_state().await;
+            tracing::debug!("monitor resumed");
+        }
+        let previous = self.record.replace(record);
+        let next = self.schedule(previous.as_ref(), now);
+        self.set_next(next);
+    }
+
+    /// The next slot or deadline for the current settings.
+    fn schedule(&self, previous: Option<&MonitorRecord>, now: Timestamp) -> Option<Next> {
+        let record = self.record.as_ref()?;
+        let monitor = &record.monitor;
+        match &monitor.check {
+            Check::Heartbeat(heartbeat) => {
+                let last = record.last_ping_at.max(self.resumed_at);
+                let deadline = heartbeat.overdue_at(monitor.interval, record.created_at, last);
+                let after_miss = self
+                    .missed_at
+                    .map(|missed| missed.saturating_add(monitor.interval.duration()));
+                Some(Next::Deadline(deadline.max(after_miss.unwrap_or(deadline))))
+            }
+            check if !self.shared.probe.can_run(check) => {
+                tracing::warn!("this node cannot run the monitor's check type; not scheduling it");
+                None
+            }
+            _ => match (self.next, previous) {
+                // Same interval: keep the slot already booked, so an edit
+                // neither adds nor skips a check.
+                (Some(Next::Check(due)), Some(previous))
+                    if previous.monitor.interval == monitor.interval =>
+                {
+                    Some(Next::Check(due))
+                }
+                _ => Some(Next::Check(first_due(self.id, monitor.interval, now))),
+            },
+        }
+    }
+
+    /// Runs the check booked for slot `due`, then books the next slot.
+    async fn check(&mut self, due: Timestamp, stop: &CancellationToken) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let shared = self.shared.clone();
+        let permit = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            permit = shared.permits.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
+        let started_at = shared.clock.now();
+        let result = {
+            let _in_flight = InFlight::start(&shared.counters);
+            shared.probe.check(&record.monitor, started_at).await
+        };
+        drop(permit);
+        Counters::add(&shared.counters.checks_completed, 1);
+        tracing::debug!(
+            up = result.outcome.is_up(),
+            elapsed_ms = result.elapsed.as_millis(),
+            "check finished"
+        );
+        self.process(&record, Some(&result), &result.outcome, started_at)
+            .await;
+
+        let interval = record.monitor.interval;
+        let next = next_due(self.id, interval, due, shared.clock.now());
+        let skipped = slots_skipped(due, next, interval.duration());
+        if skipped > 0 {
+            Counters::add(&shared.counters.skipped_slots, skipped);
+            tracing::warn!(skipped, "monitor fell behind; skipped slots");
+        }
+        self.set_next(Some(Next::Check(next)));
+    }
+
+    /// Records an overdue heartbeat as a failed result.
+    async fn overdue(&mut self) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let now = self.shared.clock.now();
+        let result = CheckResult {
+            monitor: self.id,
+            location: self.shared.config.location,
+            started_at: now,
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Down {
+                failure: Failure::HeartbeatOverdue,
+            },
+            tls_days_remaining: None,
+        };
+        tracing::debug!("heartbeat overdue");
+        self.missed_at = Some(now);
+        self.process(&record, Some(&result), &result.outcome, now)
+            .await;
+        let next = self.schedule(Some(&record), now);
+        self.set_next(next);
+    }
+
+    /// A ping arrived at `at`. The API stored it; this observes the monitor
+    /// up and moves the deadline.
+    async fn heartbeat(&mut self, at: Timestamp) {
+        let Some(record) = self.record.as_mut() else {
+            tracing::debug!("heartbeat for a monitor that is not loaded; ignored");
+            return;
+        };
+        if !matches!(record.monitor.check, Check::Heartbeat(_)) {
+            tracing::debug!("heartbeat for a monitor that is not a heartbeat; ignored");
+            return;
+        }
+        record.last_ping_at = record.last_ping_at.max(Some(at));
+        if record.monitor.paused {
+            return;
+        }
+        let record = record.clone();
+        self.missed_at = None;
+        self.process(&record, None, &Outcome::Up { status: None }, at)
+            .await;
+        let next = self.schedule(Some(&record), self.shared.clock.now());
+        self.set_next(next);
+    }
+
+    /// Stores `result`, if any, then applies `outcome` and sends any alert.
+    async fn process(
+        &mut self,
+        record: &MonitorRecord,
+        result: Option<&CheckResult>,
+        outcome: &Outcome,
+        at: Timestamp,
+    ) {
+        if let Some(result) = result
+            && let Err(error) = self.shared.store.append_result(result).await
+        {
+            tracing::warn!(%error, "could not store the check result");
+        }
+        let store = &*self.shared.store;
+        if let Some(alert) = pipeline::observe(store, record, &mut self.state, outcome, at).await {
+            self.shared.alerts.dispatch(alert);
+        }
+    }
+
+    async fn save_state(&self) {
+        if let Err(error) = self.shared.store.save_state(self.id, &self.state).await {
+            tracing::warn!(%error, "could not save the monitor state");
+        }
+    }
+
+    fn set_next(&mut self, next: Option<Next>) {
+        self.next = next;
+        let scheduled = next.is_some();
+        if scheduled != self.counted {
+            let gauge = &self.shared.counters.monitors_scheduled;
+            if scheduled {
+                Counters::add(gauge, 1);
+            } else {
+                Counters::sub(gauge, 1);
+            }
+            self.counted = scheduled;
+        }
+    }
+}
+
+impl Drop for MonitorTask {
+    fn drop(&mut self) {
+        if self.counted {
+            Counters::sub(&self.shared.counters.monitors_scheduled, 1);
+        }
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Slots strictly between `due` and `next` on a grid of `step`: the ones
+/// passed over without a check.
+fn slots_skipped(due: Timestamp, next: Timestamp, step: Duration) -> u64 {
+    let step = u64::try_from(step.as_millis()).unwrap_or(u64::MAX).max(1);
+    match next.duration_since(due) {
+        Some(gap) if !gap.is_zero() => {
+            let gap = u64::try_from(gap.as_millis()).unwrap_or(u64::MAX);
+            (gap - 1) / step
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_skipped_slots() {
+        let ts = Timestamp::from_unix_millis;
+        let step = Duration::from_secs(20);
+        assert_eq!(slots_skipped(ts(0), ts(20_000), step), 0);
+        assert_eq!(slots_skipped(ts(0), ts(40_000), step), 1);
+        assert_eq!(slots_skipped(ts(0), ts(100_000), step), 4);
+        assert_eq!(slots_skipped(ts(0), ts(0), step), 0);
+        assert_eq!(slots_skipped(ts(10), ts(0), step), 0);
+    }
+}

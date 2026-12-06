@@ -1,0 +1,214 @@
+//! Engine settings.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use thiserror::Error;
+use uptimeworker_core::{Limits, LocationId};
+use uptimeworker_storage::AccountId;
+use url::Url;
+
+use crate::retry::RetryPolicy;
+
+/// How the engine runs. [`EngineConfig::new`] gives self-hosting defaults.
+#[derive(Clone)]
+pub struct EngineConfig {
+    /// This node, recorded on results the engine makes itself, such as an
+    /// overdue heartbeat. Use the same id as the checker's config.
+    pub location: LocationId,
+    /// Most checks running at once.
+    pub max_concurrent_checks: usize,
+    /// How long data is kept.
+    pub retention: Retention,
+    /// How often expired data is pruned. Storage updates hourly rollups as it
+    /// appends results, so this pass only deletes.
+    pub maintenance_interval: Duration,
+    /// Retries for failed notifications.
+    pub retry: RetryPolicy,
+    /// Longest one delivery attempt to one channel may take.
+    pub notification_timeout: Duration,
+    /// Root of the web UI, for dashboard links in alerts. `None` sends no links.
+    pub public_base_url: Option<Url>,
+    /// Each account's limits. Self-hosting passes [`Limits::UNLIMITED`].
+    pub limits: Arc<dyn LimitsSource>,
+    /// How long shutdown waits for checks in flight and pending notifications.
+    pub shutdown_grace: Duration,
+}
+
+impl EngineConfig {
+    /// Self-hosting defaults: 256 concurrent checks, no limits, no links.
+    pub fn new(location: LocationId) -> Self {
+        Self {
+            location,
+            max_concurrent_checks: 256,
+            retention: Retention::default(),
+            maintenance_interval: Duration::from_secs(3600),
+            retry: RetryPolicy::default(),
+            notification_timeout: Duration::from_secs(30),
+            public_base_url: None,
+            limits: Arc::new(Limits::UNLIMITED),
+            shutdown_grace: Duration::from_secs(15),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_concurrent_checks == 0 {
+            return Err(ConfigError::NoConcurrency);
+        }
+        if self.maintenance_interval.is_zero() {
+            return Err(ConfigError::MaintenanceInterval);
+        }
+        if self.retry.max_attempts == 0 {
+            return Err(ConfigError::NoAttempts);
+        }
+        if self.notification_timeout.is_zero() {
+            return Err(ConfigError::NotificationTimeout);
+        }
+        if let Some(url) = &self.public_base_url
+            && (!matches!(url.scheme(), "http" | "https")
+                || url.cannot_be_a_base()
+                || !url.username().is_empty()
+                || url.password().is_some())
+        {
+            return Err(ConfigError::BaseUrl);
+        }
+        Ok(())
+    }
+
+    /// The dashboard page of monitor `id`, under the base URL.
+    pub(crate) fn monitor_link(&self, id: u64) -> Option<Url> {
+        let mut base = self.public_base_url.clone()?;
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        base.join(&format!("monitors/{id}")).ok()
+    }
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("location", &self.location)
+            .field("max_concurrent_checks", &self.max_concurrent_checks)
+            .field("retention", &self.retention)
+            .field("maintenance_interval", &self.maintenance_interval)
+            .field("retry", &self.retry)
+            .field("notification_timeout", &self.notification_timeout)
+            .field("has_public_base_url", &self.public_base_url.is_some())
+            .field("shutdown_grace", &self.shutdown_grace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long each kind of data is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Raw check results.
+    pub results: Duration,
+    /// Hourly rollups, which charts and status pages read.
+    pub rollups: Duration,
+    /// The notification delivery log.
+    pub deliveries: Duration,
+}
+
+impl Default for Retention {
+    /// 30 days of raw results, 400 of rollups and 90 of deliveries.
+    fn default() -> Self {
+        const DAY: u64 = 86_400;
+        Self {
+            results: Duration::from_secs(30 * DAY),
+            rollups: Duration::from_secs(400 * DAY),
+            deliveries: Duration::from_secs(90 * DAY),
+        }
+    }
+}
+
+/// Looks up an account's limits. A hosted platform maps the account's plan;
+/// a fixed [`Limits`] value applies to every account.
+#[async_trait]
+pub trait LimitsSource: Send + Sync + 'static {
+    async fn limits(&self, account: AccountId) -> Limits;
+}
+
+#[async_trait]
+impl LimitsSource for Limits {
+    async fn limits(&self, _account: AccountId) -> Limits {
+        *self
+    }
+}
+
+/// An invalid [`EngineConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    #[error("max_concurrent_checks must be at least 1")]
+    NoConcurrency,
+    #[error("maintenance_interval must be positive")]
+    MaintenanceInterval,
+    #[error("the retry policy must allow at least one attempt")]
+    NoAttempts,
+    #[error("notification_timeout must be positive")]
+    NotificationTimeout,
+    #[error("public_base_url must be an http or https URL without credentials")]
+    BaseUrl,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> EngineConfig {
+        EngineConfig::new(LocationId(1))
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        assert_eq!(config().validate(), Ok(()));
+    }
+
+    #[test]
+    fn rejects_unusable_settings() {
+        let mut c = config();
+        c.max_concurrent_checks = 0;
+        assert_eq!(c.validate(), Err(ConfigError::NoConcurrency));
+        let mut c = config();
+        c.maintenance_interval = Duration::ZERO;
+        assert_eq!(c.validate(), Err(ConfigError::MaintenanceInterval));
+        let mut c = config();
+        c.retry.max_attempts = 0;
+        assert_eq!(c.validate(), Err(ConfigError::NoAttempts));
+        let mut c = config();
+        c.notification_timeout = Duration::ZERO;
+        assert_eq!(c.validate(), Err(ConfigError::NotificationTimeout));
+        for url in ["ftp://example.com/", "https://user:pw@example.com/"] {
+            let mut c = config();
+            c.public_base_url = Some(Url::parse(url).unwrap());
+            assert_eq!(c.validate(), Err(ConfigError::BaseUrl), "{url}");
+        }
+    }
+
+    #[test]
+    fn monitor_links_sit_under_the_base_path() {
+        let mut c = config();
+        assert_eq!(c.monitor_link(4), None);
+        for base in ["https://up.example.com", "https://up.example.com/"] {
+            c.public_base_url = Some(Url::parse(base).unwrap());
+            assert_eq!(
+                c.monitor_link(4).unwrap().as_str(),
+                "https://up.example.com/monitors/4"
+            );
+        }
+        c.public_base_url = Some(Url::parse("https://example.com/uptime").unwrap());
+        assert_eq!(
+            c.monitor_link(7).unwrap().as_str(),
+            "https://example.com/uptime/monitors/7"
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_limits_apply_to_every_account() {
+        let source: Arc<dyn LimitsSource> = Arc::new(Limits::UNLIMITED);
+        assert_eq!(source.limits(AccountId(9)).await, Limits::UNLIMITED);
+    }
+}
