@@ -127,9 +127,12 @@ pub async fn verify_login(
         .login_ip
         .take(&ip, state.now())
         .map_err(ApiError::rate_limited)?;
+    // Taken before verifying, so concurrent guesses cannot all pass a
+    // check made before any of them failed. Success gives it back, so a
+    // user who logs in often never locks themselves out.
     limiters
         .login_account
-        .check(&account_key, state.now())
+        .take(&account_key, state.now())
         .map_err(ApiError::rate_limited)?;
 
     let user = state.storage().user_by_email(email.trim()).await?;
@@ -140,9 +143,6 @@ pub async fn verify_login(
         limiters.login_account.reset(&account_key);
         return Ok(user);
     }
-    // Counting only failures keeps a user who logs in often from locking
-    // themselves out, while capping guesses against one account.
-    limiters.login_account.take(&account_key, state.now()).ok();
     Err(ApiError::new(
         axum::http::StatusCode::UNAUTHORIZED,
         "invalid_credentials",
