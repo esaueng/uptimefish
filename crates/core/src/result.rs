@@ -1,7 +1,7 @@
 //! The result of one check.
 //!
-//! Results carry status codes, timings and failure kinds only, never response
-//! bodies or error text from the target. That keeps private data inside the
+//! Results carry status codes, timings, certificate lifetime and failure kinds.
+//! They omit response bodies and error text to keep private data inside the
 //! network that produced it, which matters most for customer agents.
 
 use std::fmt;
@@ -22,6 +22,9 @@ pub struct CheckResult {
     #[serde(with = "millis")]
     pub elapsed: Duration,
     pub outcome: Outcome,
+    /// Whole 24-hour days remaining on a verified TLS leaf certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_days_remaining: Option<u32>,
 }
 
 /// Whether the check passed.
@@ -59,10 +62,18 @@ pub enum Failure {
     Timeout,
     /// The host name did not resolve.
     Dns,
+    /// No answer of the requested type, or an expected value was absent.
+    DnsMismatch,
     /// The connection was refused, reset or unreachable.
     Connect,
     /// The TLS handshake or certificate check failed.
     Tls,
+    /// The verified leaf expires within the configured minimum lifetime.
+    TlsExpiringSoon,
+    /// A passive monitor was passed to an active checker.
+    PassiveCheck,
+    /// A heartbeat ping was due and did not arrive.
+    HeartbeatOverdue,
     /// The server sent something that is not valid HTTP.
     Protocol,
     /// The target resolved to an address checks may not reach, such as a
@@ -89,8 +100,12 @@ impl fmt::Display for Failure {
         match self {
             Failure::Timeout => f.write_str("timed out"),
             Failure::Dns => f.write_str("DNS lookup failed"),
+            Failure::DnsMismatch => f.write_str("DNS answer did not match"),
             Failure::Connect => f.write_str("connection failed"),
             Failure::Tls => f.write_str("TLS error"),
+            Failure::TlsExpiringSoon => f.write_str("TLS certificate expiring soon"),
+            Failure::PassiveCheck => f.write_str("passive monitor cannot be probed"),
+            Failure::HeartbeatOverdue => f.write_str("heartbeat overdue"),
             Failure::Protocol => f.write_str("invalid HTTP response"),
             Failure::BlockedAddress => f.write_str("address not allowed"),
             Failure::Redirect => f.write_str("redirect error"),
@@ -115,6 +130,7 @@ mod tests {
             location: LocationId(2),
             started_at: Timestamp::from_unix_millis(1_000),
             elapsed: Duration::from_millis(250),
+            tls_days_remaining: None,
             outcome: Outcome::Down {
                 failure: Failure::Status { code: 503 },
             },

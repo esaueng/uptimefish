@@ -20,8 +20,8 @@ pub use incident::Incident;
 pub use limits::{LimitError, Limits};
 pub use location::{Location, LocationKind};
 pub use monitor::{
-    Check, HttpCheck, HttpMethod, JsonExpect, JsonMatch, JsonMiss, KeywordMatch, Monitor,
-    StatusRange, ValidationError,
+    Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, JsonExpect, JsonMatch,
+    JsonMiss, KeywordMatch, Monitor, StatusRange, TcpCheck, TlsCheck, ValidationError,
 };
 pub use result::{CheckResult, Failure, Outcome};
 pub use schedule::{Interval, IntervalError};

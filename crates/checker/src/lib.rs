@@ -2,20 +2,189 @@
 //!
 //! The same code runs on hosted nodes and in customer agents, so it assumes
 //! no server: give it a [`Monitor`](uptimeworker_core::Monitor) and get back a
-//! [`CheckResult`](uptimeworker_core::CheckResult). Results carry a status,
-//! timing and failure kind only; response bodies and error text never leave
-//! the checker.
+//! [`CheckResult`](uptimeworker_core::CheckResult) for HTTP, keyword, JSON, TCP,
+//! DNS and TLS. Results omit response bodies and error text. Heartbeats are
+//! passive and are evaluated by the service from recorded pings.
 //!
 //! Hosted nodes use [`Network::Public`], which refuses private, loopback,
 //! link-local and other special addresses at every redirect hop and after
-//! DNS resolution. Agents use [`Network::Any`].
+//! DNS resolution for HTTP, TCP and TLS. Agents use [`Network::Any`]. DNS
+//! checks send questions to the node's resolver and compare the answers.
+
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+
+use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+use uptimeworker_core::{Check, CheckResult, Failure, LocationId, Monitor, Outcome, Timestamp};
 
 mod classify;
+mod dns;
 mod http;
 mod network;
 mod resolve;
+mod tls;
 
 pub use classify::classify as classify_request_error;
-pub use http::{BuildError, Checker, Config, DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
+pub use http::{DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
 pub use network::{Network, is_public};
 pub use resolve::PolicyResolver;
+
+/// How a [`Checker`] behaves.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Recorded on every result.
+    pub location: LocationId,
+    pub network: Network,
+    pub max_body_bytes: usize,
+    pub user_agent: String,
+    /// An operator-configured recursive DNS server for DNS checks, using UDP
+    /// with TCP fallback. IPv6 addresses use no zone index. `None` reads the
+    /// system DNS configuration at startup.
+    pub dns_upstream: Option<SocketAddr>,
+}
+
+impl Config {
+    pub fn new(location: LocationId, network: Network) -> Self {
+        Self {
+            location,
+            network,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            user_agent: concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")).to_owned(),
+            dns_upstream: None,
+        }
+    }
+}
+
+/// The HTTP or TLS client could not be built.
+#[derive(Debug, thiserror::Error)]
+#[error("could not build the checker")]
+pub struct BuildError(#[source] Box<dyn Error + Send + Sync>);
+
+/// Runs checks. Cheap to clone; clones share clients and the DNS server pool.
+#[derive(Clone)]
+pub struct Checker {
+    client: reqwest::Client,
+    tls: TlsConnector,
+    dns: Option<dns::Resolver>,
+    config: Config,
+}
+
+impl fmt::Debug for Checker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Checker")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+enum Measurement {
+    Http(u16),
+    Reachable,
+    Tls { days_remaining: u32, expiring: bool },
+}
+
+impl Checker {
+    pub fn new(config: Config) -> Result<Self, BuildError> {
+        let client = http::client(&config).map_err(|err| BuildError(Box::new(err)))?;
+        let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
+        let dns = dns::resolver(config.dns_upstream);
+        Ok(Self {
+            client,
+            tls,
+            dns,
+            config,
+        })
+    }
+
+    /// Runs one active check of `monitor` within its timeout. The caller
+    /// validates monitors and skips paused or passive ones. A passive monitor
+    /// passed here returns [`Failure::PassiveCheck`] without sending a probe.
+    pub async fn check(&self, monitor: &Monitor, started_at: Timestamp) -> CheckResult {
+        let start = Instant::now();
+        let result = tokio::time::timeout(monitor.timeout, self.run(&monitor.check)).await;
+        let elapsed = start.elapsed();
+        let (outcome, tls_days_remaining) = match result {
+            Ok(Err(Failure::PassiveCheck)) => (
+                Outcome::Down {
+                    failure: Failure::PassiveCheck,
+                },
+                None,
+            ),
+            // Finishing after the deadline, such as parsing a body that
+            // arrived just in time, still counts as too slow.
+            _ if elapsed > monitor.timeout => (
+                Outcome::Down {
+                    failure: Failure::Timeout,
+                },
+                None,
+            ),
+            Ok(Ok(Measurement::Http(status))) => (
+                Outcome::Up {
+                    status: Some(status),
+                },
+                None,
+            ),
+            Ok(Ok(Measurement::Reachable)) => (Outcome::Up { status: None }, None),
+            Ok(Ok(Measurement::Tls {
+                days_remaining,
+                expiring,
+            })) => {
+                let outcome = if expiring {
+                    Outcome::Down {
+                        failure: Failure::TlsExpiringSoon,
+                    }
+                } else {
+                    Outcome::Up { status: None }
+                };
+                (outcome, Some(days_remaining))
+            }
+            Ok(Err(failure)) => (Outcome::Down { failure }, None),
+            Err(_) => (
+                Outcome::Down {
+                    failure: Failure::Timeout,
+                },
+                None,
+            ),
+        };
+        CheckResult {
+            monitor: monitor.id,
+            location: self.config.location,
+            started_at,
+            elapsed,
+            outcome,
+            tls_days_remaining,
+        }
+    }
+
+    async fn run(&self, check: &Check) -> Result<Measurement, Failure> {
+        match check {
+            Check::Http(http) => Ok(Measurement::Http(
+                self.check_http(http).await?.status().as_u16(),
+            )),
+            Check::Keyword { http, keyword } => self
+                .check_keyword(http, keyword)
+                .await
+                .map(Measurement::Http),
+            Check::Json { http, json } => self.check_json(http, json).await.map(Measurement::Http),
+            Check::Tcp(tcp) => {
+                resolve::connect(&tcp.host, tcp.port, self.config.network).await?;
+                Ok(Measurement::Reachable)
+            }
+            Check::Dns(dns) => {
+                dns::check(self.dns.as_ref(), dns).await?;
+                Ok(Measurement::Reachable)
+            }
+            Check::Tls(tls) => {
+                let (days_remaining, expiring) =
+                    tls::check(&self.tls, tls, self.config.network).await?;
+                Ok(Measurement::Tls {
+                    days_remaining,
+                    expiring,
+                })
+            }
+            Check::Heartbeat(_) => Err(Failure::PassiveCheck),
+        }
+    }
+}
