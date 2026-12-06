@@ -1,0 +1,23 @@
+[package]
+name = "uptimeworker-bench"
+description = "Measures how many checks a machine sustains, against a mock target."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "uptimeworker-bench"
+path = "src/main.rs"
+
+[dependencies]
+uptimeworker-checker.workspace = true
+uptimeworker-core.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url.workspace = true
