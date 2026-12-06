@@ -86,16 +86,20 @@ def trailers(message):
 
     Git itself parses the message text, so wrapped trailers, the 25% rule and
     Git-generated lines behave as in Git. Only the message is passed in; nothing
-    is run from the change. System, global and repository config are ignored.
+    is run from the change. System, global and repository config and inherited
+    GIT_* variables are ignored. `--no-divider` stops a "---" line in the message
+    from being taken for a patch divider. Output is split on "\n" only, the
+    boundary Git uses, so Unicode line separators inside a value stay inside it.
     """
     text = (message or "").replace("\r\n", "\n").replace("\r", "\n")
-    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     with tempfile.TemporaryDirectory() as empty:
         result = subprocess.run(
-            ["git", "interpret-trailers", "--parse"],
+            ["git", "interpret-trailers", "--parse", "--no-divider"],
             input=text, capture_output=True, text=True, env=env, cwd=empty, check=True, timeout=30,
         )
-    return result.stdout.splitlines()
+    return [line for line in result.stdout.split("\n") if line]
 
 
 def dco_problems(commit, actor=""):
@@ -272,6 +276,10 @@ def self_test():
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=folded)) == []
     cherry = "Fix\n\nOne.\nTwo.\nThree.\nSigned-off-by: Example Dev <dev@example.invalid>\n(cherry picked from commit " + "c" * 40 + ")\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=cherry)) == []
+    notes = "Fix\n\n--- Notes ---\nDetails.\n\nSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert dco_problems(commit("Example Dev", "dev@example.invalid", message=notes)) == []
+    hidden = "Fix\n\nReviewed-by: A\u2028Signed-off-by: Example Dev <dev@example.invalid>\n"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=hidden))) == 1
     wrapped = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\nReviewed-by: A Reviewer\n  <r@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=wrapped)) == []
 
