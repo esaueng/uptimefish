@@ -411,7 +411,8 @@ impl MonitorTask {
     }
 
     /// Applies `outcome`, stores it with `result`, if any, and sends any
-    /// alert.
+    /// alert. A transition's alert is handed off before its result is
+    /// appended, so a stuck append, cut short at shutdown, cannot lose it.
     async fn process(
         &mut self,
         record: &MonitorRecord,
@@ -421,8 +422,12 @@ impl MonitorTask {
     ) {
         let store = &*self.shared.store;
         let state = &mut self.state;
-        if let Some(alert) = pipeline::observe(store, record, state, result, outcome, at).await {
+        let applied = pipeline::observe(store, record, state, result, outcome, at).await;
+        if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
+        }
+        if applied.append_result {
+            pipeline::append(store, result).await;
         }
     }
 

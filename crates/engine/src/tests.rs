@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +72,8 @@ struct StoreInner {
     /// Upcoming `record_observation` calls to fail with a backend error,
     /// writing neither the result nor the state.
     fail_record: u32,
+    /// How long each `append_result` call takes.
+    append_delay: Duration,
     /// Emails sent this month before the test started.
     prior_emails: u32,
     pruned: Vec<(&'static str, Timestamp)>,
@@ -170,6 +173,8 @@ impl Store for FakeStore {
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
+        let delay = self.with(|s| s.append_delay);
+        tokio::time::sleep(delay).await;
         self.with(|s| {
             if s.fail_append > 0 {
                 s.fail_append -= 1;
@@ -487,12 +492,40 @@ fn heartbeat_monitor(id: u64, interval_secs: u32, grace: Duration, threshold: u3
     }
 }
 
+/// The engine's clock in these tests: Tokio's paused time from a start,
+/// which a test can step back like an adjusted wall clock.
+struct TestClock {
+    time: MonotonicClock,
+    back_ms: AtomicI64,
+}
+
+impl TestClock {
+    fn starting_at(start: Timestamp) -> Self {
+        Self {
+            time: MonotonicClock::starting_at(start),
+            back_ms: AtomicI64::new(0),
+        }
+    }
+
+    fn step_back(&self, by: Duration) {
+        let by = i64::try_from(by.as_millis()).unwrap();
+        self.back_ms.fetch_add(by, Ordering::Relaxed);
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        let back = self.back_ms.load(Ordering::Relaxed);
+        ts(self.time.now().as_unix_millis() - back)
+    }
+}
+
 struct Harness {
     store: Arc<FakeStore>,
     probe: Arc<FakeProbe>,
     notifier: Arc<FakeNotifier>,
     config: EngineConfig,
-    clock: Arc<MonotonicClock>,
+    clock: Arc<TestClock>,
 }
 
 struct Running {
@@ -519,7 +552,7 @@ impl Harness {
             probe: Arc::default(),
             notifier: Arc::default(),
             config,
-            clock: Arc::new(MonotonicClock::starting_at(ts(T0))),
+            clock: Arc::new(TestClock::starting_at(ts(T0))),
         }
     }
 
@@ -948,6 +981,25 @@ async fn a_failed_incident_write_is_retried_by_the_next_check() {
     assert_eq!(h.notifier.events("hook"), ["down"]);
     // The result of the check that opened it is stored after the incident.
     assert_eq!(h.store.results(1).len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_does_not_wait_for_its_result_to_be_stored() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    // Appending results is stuck, as behind a locked rollup row.
+    h.store.with(|s| s.append_delay = Duration::from_secs(3600));
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    settle().await;
+    // The incident committed and its alert went out; the result has not
+    // been stored yet.
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert!(h.store.results(1).is_empty());
     engine.stop().await;
 }
 
@@ -1548,6 +1600,34 @@ async fn an_unreported_ping_does_not_outlast_a_later_miss_after_pruning() {
     assert!(h.store.incidents()[0].is_open());
     assert_eq!(h.store.incidents().len(), 1);
     assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_stepping_back_does_not_let_an_older_ping_outlast_a_miss() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    // Down at 60 s, a ping at 70 s that is never reported, a miss at 120 s.
+    tokio::time::sleep(70 * SEC).await;
+    store_unreported_ping(&h, h.clock.now());
+    tokio::time::sleep(51 * SEC).await;
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 120_000)));
+    // The clock steps back 115 s; the deadline already armed for 180 s
+    // fires a minute later and records a miss at 65 s.
+    h.clock.step_back(115 * SEC);
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 3);
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 120_000)));
+    engine.stop().await;
+
+    // Pruned and restarted, the ping at 70 s still came before a miss.
+    h.store.with(|s| s.results.clear());
+    let engine = h.start();
+    settle().await;
+    assert!(h.store.incidents()[0].is_open());
     assert_eq!(h.notifier.events("hook"), ["down"]);
     engine.stop().await;
 }

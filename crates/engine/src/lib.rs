@@ -26,7 +26,7 @@
 //! 2. On `Down`, open an incident; on `Recovered`, resolve the open one.
 //!    Either way, storage saves the new state in the same transaction, and
 //!    allows at most one open incident per monitor. The result is appended
-//!    once that commits.
+//!    once that commits and the alert is handed off.
 //! 3. Otherwise, store the result and the new state in one transaction.
 //! 4. Notify, in the background.
 //!

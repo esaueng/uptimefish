@@ -51,9 +51,10 @@ pub struct MonitorState {
     /// `Recovered`. Survives pausing, so the incident can still be closed.
     #[serde(default)]
     pub outage_since: Option<Timestamp>,
-    /// When the latest failed check was observed. Lets a result reported
-    /// late, such as a heartbeat ping, tell whether it came after the
-    /// failures counted. `None` in states saved before it existed.
+    /// When the latest failed check was observed: the latest time any
+    /// failure carried, so a clock stepping back never lowers it. Lets a
+    /// result reported late, such as a heartbeat ping, tell whether it came
+    /// after the failures counted. `None` in states saved before it existed.
     #[serde(default)]
     pub last_failure_at: Option<Timestamp>,
 }
@@ -107,7 +108,9 @@ impl MonitorState {
             }
             Some(cause) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.last_failure_at = Some(at);
+                // Never moves back, even if the observer's clock does, so
+                // a late report can always tell it came before this one.
+                self.last_failure_at = self.last_failure_at.max(Some(at));
                 if self.status == Status::Down || self.consecutive_failures < threshold.get() {
                     return None;
                 }
@@ -312,6 +315,16 @@ mod tests {
         s.pause(ts(4));
         s.observe(&DOWN, ts(5), n(3));
         assert_eq!(s.last_failure_at, Some(ts(2)));
+    }
+
+    #[test]
+    fn the_last_failure_time_never_moves_back() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(10), n(3));
+        // An observer whose clock stepped back still counts the failure.
+        s.observe(&DOWN, ts(4), n(3));
+        assert_eq!(s.consecutive_failures, 2);
+        assert_eq!(s.last_failure_at, Some(ts(10)));
     }
 
     #[test]
