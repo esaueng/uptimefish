@@ -91,15 +91,20 @@ def trailers(message):
     from being taken for a patch divider. Output is split on "\n" only, the
     boundary Git uses, so Unicode line separators inside a value stay inside it.
     """
-    text = (message or "").replace("\r\n", "\n").replace("\r", "\n")
+    # CRLF line endings become LF; a bare CR stays inside its line, as in Git.
+    text = (message or "").replace("\r\n", "\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     with tempfile.TemporaryDirectory() as empty:
         result = subprocess.run(
             ["git", "interpret-trailers", "--parse", "--no-divider"],
-            input=text, capture_output=True, text=True, env=env, cwd=empty, check=True, timeout=30,
+            input=text.encode("utf-8", "surrogateescape"),
+            capture_output=True, env=env, cwd=empty, check=True, timeout=30,
         )
-    return [line for line in result.stdout.split("\n") if line]
+    # Bytes, not text mode: text mode's universal newlines would turn a CR inside
+    # a trailer value into a line break.
+    output = result.stdout.decode("utf-8", "surrogateescape")
+    return [line for line in output.split("\n") if line]
 
 
 def dco_problems(commit, actor=""):
@@ -280,6 +285,8 @@ def self_test():
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=notes)) == []
     hidden = "Fix\n\nReviewed-by: A\u2028Signed-off-by: Example Dev <dev@example.invalid>\n"
     assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=hidden))) == 1
+    bare_cr = "Fix\n\nReviewed-by: A\rSigned-off-by: Example Dev <dev@example.invalid>\n"
+    assert len(dco_problems(commit("Example Dev", "dev@example.invalid", message=bare_cr))) == 1
     wrapped = "Fix\n\nSigned-off-by: Example Dev <dev@example.invalid>\nReviewed-by: A Reviewer\n  <r@example.invalid>\n"
     assert dco_problems(commit("Example Dev", "dev@example.invalid", message=wrapped)) == []
 
