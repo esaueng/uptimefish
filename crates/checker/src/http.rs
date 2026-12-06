@@ -44,8 +44,9 @@ pub(crate) fn client(config: &Config) -> Result<(Client, bool), Box<dyn Error + 
 }
 
 /// The TLS setup reqwest would build by default (the platform verifier, with
-/// any extra roots), except that verified chains are cached where that is
-/// safe: see [`CachingVerifier`]. Also says whether they are.
+/// any extra roots), except that sessions are never resumed, and verified
+/// chains are cached where that is safe: see [`CachingVerifier`]. Also says
+/// whether they are.
 fn tls_config(
     config: &Config,
 ) -> Result<(rustls::ClientConfig, bool), Box<dyn Error + Send + Sync>> {
@@ -82,6 +83,10 @@ fn tls_config(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // A resumed session skips the certificate, so a check could miss one
+    // that changed or expired since the last: every check does a full
+    // handshake, as the TLS expiry check does.
+    tls.resumption = rustls::client::Resumption::disabled();
     Ok((tls, caches_chains))
 }
 

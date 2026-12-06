@@ -79,3 +79,23 @@ async fn a_cached_chain_does_not_vouch_for_another_certificate() {
         );
     }
 }
+
+#[tokio::test]
+async fn every_check_verifies_the_certificate_in_a_full_handshake() {
+    // A resumed session skips the certificate, so a check would not see
+    // one that changed or expired since.
+    let (addr, cert, kinds) = common::serve_tls_resumable().await;
+    let now = Timestamp::from_unix_millis(0);
+    let mut config = Config::new(LocationId(1), Network::Any);
+    config.extra_root_certs = vec![cert];
+    let checker = Checker::new(config).unwrap();
+    for _ in 0..3 {
+        let result = checker.check(&monitor(addr), now).await;
+        assert_eq!(result.outcome, Outcome::Up { status: Some(200) });
+    }
+    assert_eq!(
+        *kinds.lock().unwrap(),
+        vec![rustls::HandshakeKind::Full; 3],
+        "a check resumed a session"
+    );
+}
