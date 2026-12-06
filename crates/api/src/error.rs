@@ -161,6 +161,7 @@ impl From<StorageError> for ApiError {
                     ConflictKind::Email => "email_taken",
                     ConflictKind::Slug => "slug_taken",
                     ConflictKind::Hostname => "hostname_taken",
+                    ConflictKind::Name => "name_taken",
                     _ => "conflict",
                 };
                 Self::conflict(code, kind.to_string())

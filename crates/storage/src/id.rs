@@ -67,3 +67,23 @@ id_type!(
     /// Identifies a status page.
     StatusPageId
 );
+id_type!(
+    /// Identifies a monitor group.
+    MonitorGroupId
+);
+id_type!(
+    /// Identifies a tag.
+    TagId
+);
+id_type!(
+    /// Identifies a maintenance window.
+    MaintenanceId
+);
+id_type!(
+    /// Identifies a section of a status page.
+    SectionId
+);
+id_type!(
+    /// Identifies an email subscriber of a status page.
+    SubscriberId
+);

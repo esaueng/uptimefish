@@ -196,6 +196,9 @@ impl PageForm {
             published: self.published,
             custom_hostname: Some(self.custom_hostname.clone()),
             monitors: listed.into_iter().map(|(_, _, entry)| entry).collect(),
+            sections: None,
+            bar_window: None,
+            subscriptions_enabled: None,
         })
     }
 }

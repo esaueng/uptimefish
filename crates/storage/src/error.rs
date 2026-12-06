@@ -50,6 +50,8 @@ pub enum ConflictKind {
     Token,
     /// The change would leave an account that has an owner with none.
     LastOwner,
+    /// Another group or tag of the account has this name, ignoring case.
+    Name,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -63,6 +65,7 @@ impl fmt::Display for ConflictKind {
             ConflictKind::OpenIncident => "the monitor already has an open incident",
             ConflictKind::Token => "the token is already in use",
             ConflictKind::LastOwner => "the account must keep at least one owner",
+            ConflictKind::Name => "an item with this name already exists",
             ConflictKind::Other => "the change conflicts with existing data",
         })
     }
@@ -118,6 +121,7 @@ fn unique_conflict(constraint: Option<&str>, message: &str) -> ConflictKind {
         ("incidents_one_open", ConflictKind::OpenIncident),
         ("incidents.monitor_id", ConflictKind::OpenIncident),
         ("token_hash", ConflictKind::Token),
+        ("name_key", ConflictKind::Name),
     ];
     MARKERS
         .iter()
@@ -158,6 +162,17 @@ mod tests {
         assert_eq!(
             unique_conflict(Some("monitors_ping_token_hash_key"), ""),
             ConflictKind::Token
+        );
+        assert_eq!(
+            unique_conflict(Some("tags_account_name_key"), ""),
+            ConflictKind::Name
+        );
+        assert_eq!(
+            unique_conflict(
+                None,
+                "UNIQUE constraint failed: monitor_groups.account_id, monitor_groups.name_key"
+            ),
+            ConflictKind::Name
         );
         assert_eq!(
             unique_conflict(

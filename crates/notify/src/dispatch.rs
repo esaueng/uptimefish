@@ -11,6 +11,7 @@ use crate::config::{ChannelConfig, ValidationError};
 use crate::email::{Email, MailTransport, SmtpConfig};
 use crate::event::Event;
 use crate::http::Http;
+use crate::subscriber::OutgoingEmail;
 
 /// Why a dispatcher could not be configured.
 #[derive(Debug, Error)]
@@ -166,6 +167,20 @@ impl Dispatcher {
             http: Http::new(network)?,
             email,
         })
+    }
+
+    /// Whether email can be sent: SMTP or a mail transport was configured.
+    pub fn email_configured(&self) -> bool {
+        self.email.is_some()
+    }
+
+    /// Sends one subscriber email once, within the delivery timeout.
+    /// [`DeliveryError::EmailUnavailable`] without SMTP.
+    pub async fn send_email(&self, email: &OutgoingEmail) -> Result<(), DeliveryError> {
+        let mailer = self.email.as_ref().ok_or(DeliveryError::EmailUnavailable)?;
+        tokio::time::timeout(self.timeout, mailer.send_outgoing(email))
+            .await
+            .map_err(|_| DeliveryError::Timeout)?
     }
 
     /// Validates and attempts delivery once. A timeout covers the whole

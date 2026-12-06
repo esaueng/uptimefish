@@ -34,14 +34,23 @@
 //! hashes made by the API ([`PasswordHash`]). Channel configs do hold
 //! secrets, so [`ChannelConfig`] never prints them.
 //!
-//! See [`results`] for how hourly rollups keep charts and status pages fast.
+//! See [`results`] for how hourly rollups keep charts and status pages fast,
+//! [`dashboard`] for the batched reads behind the monitor list and status
+//! pages, and [`maintenance`] for how maintenance windows affect results.
+//!
+//! Monitors can be organised in groups and tagged (see [`MonitorGroup`] and
+//! [`Tag`]), and status pages list them in sections and take email
+//! subscribers (see [`Subscriber`]).
 
 mod account;
 mod calendar;
 mod channel;
+pub mod dashboard;
 mod error;
+mod group;
 mod id;
 mod incident;
+pub mod maintenance;
 mod monitor;
 pub mod postgres;
 pub mod results;
@@ -50,6 +59,7 @@ mod setting;
 pub mod sqlite;
 mod status_page;
 mod store;
+mod subscriber;
 
 pub use account::{
     Account, ApiToken, DEFAULT_ACCOUNT_NAME, MAX_NAME_BYTES, NewApiToken, NewUser, Role, Session,
@@ -57,12 +67,17 @@ pub use account::{
 };
 pub use calendar::month_bounds;
 pub use channel::{Channel, ChannelConfig, ChannelInput, Delivery, EMAIL_KIND, NewDelivery};
+pub use dashboard::{
+    BarStatus, CheckStatus, MonitorSummary, RecentCheck, RollupBucket, SearchHit, SearchKind,
+};
 pub use error::{ConflictKind, Result, StorageError};
+pub use group::{MAX_LABELS, MonitorGroup, Tag};
 pub use id::{
-    AccountId, ApiTokenId, ChannelId, DeliveryId, IncidentId, NoteId, SessionId, StatusPageId,
-    UserId,
+    AccountId, ApiTokenId, ChannelId, DeliveryId, IncidentId, MaintenanceId, MonitorGroupId,
+    NoteId, SectionId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 pub use incident::{IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
+pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
 pub use postgres::PostgresStore;
 pub use results::{Bucket, DayUptime, Page, TimeRange, Uptime};
@@ -70,7 +85,9 @@ pub use secret::{PasswordHash, TokenHash};
 pub use setting::{MAX_KEY_BYTES, MAX_VALUE_BYTES};
 pub use sqlite::SqliteStore;
 pub use status_page::{
-    MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, StatusPage, StatusPageInput, StatusPageMonitor,
-    is_valid_slug, normalize_hostname,
+    BarWindow, MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, SectionInput,
+    StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, is_valid_slug,
+    normalize_hostname,
 };
 pub use store::Storage;
+pub use subscriber::{Subscriber, SubscriberTarget, Subscription};

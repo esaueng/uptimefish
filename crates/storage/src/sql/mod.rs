@@ -11,11 +11,15 @@
 
 mod accounts;
 mod channels;
+mod dashboard;
+mod groups;
 mod incidents;
+mod maintenance;
 mod monitors;
 mod pages;
 mod results;
 mod settings;
+mod subscribers;
 
 use std::fmt;
 use std::time::Duration;
@@ -27,12 +31,16 @@ use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState,
 use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_USERS, SHARE_MONITOR};
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
-    AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
+    AccountId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId, NoteId, SessionId,
+    StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::{
     Account, ApiToken, Bucket, Channel, ChannelInput, DayUptime, Delivery, IncidentNote,
-    IncidentRecord, MonitorRecord, NewApiToken, NewDelivery, NewUser, Page, Session, StatusPage,
-    StatusPageInput, StatusPageMonitor, Storage, TimeRange, TokenHash, Uptime, User, UserUpdate,
+    IncidentRecord, MaintenanceFilter, MaintenanceInput, MaintenanceWindow, MonitorGroup,
+    MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page, RollupBucket,
+    SearchHit, SectionInput, Session, StatusPage, StatusPageInput, StatusPageMonitor,
+    StatusPageSection, Storage, Subscriber, SubscriberTarget, Subscription, Tag, TimeRange,
+    TokenHash, Uptime, User, UserUpdate,
 };
 
 type Pool = sqlx::Pool<Db>;
@@ -348,7 +356,19 @@ impl Storage for Store {
         }
         let mut tx = self.begin_write().await?;
         for result in batch {
-            results::append(&mut tx, result).await?;
+            results::append(&mut tx, result, false).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn append_maintenance_results(&self, batch: &[CheckResult]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        for result in batch {
+            results::append(&mut tx, result, true).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -596,7 +616,10 @@ impl Storage for Store {
         page: &StatusPageInput,
         now: Timestamp,
     ) -> Result<StatusPage> {
-        pages::create(&self.pool, account, page, now).await
+        let mut tx = self.begin_write().await?;
+        let page = pages::create(&mut tx, account, page, now).await?;
+        tx.commit().await?;
+        Ok(page)
     }
 
     async fn status_page(&self, account: AccountId, id: StatusPageId) -> Result<StatusPage> {
@@ -651,6 +674,340 @@ impl Storage for Store {
         let mut conn = self.pool.acquire().await?;
         pages::get(&mut *conn, account, page).await?;
         pages::monitors(&mut conn, page).await
+    }
+
+    async fn status_page_sections(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+    ) -> Result<Vec<StatusPageSection>> {
+        let mut conn = self.pool.acquire().await?;
+        pages::get(&mut *conn, account, page).await?;
+        pages::sections(&mut conn, page).await
+    }
+
+    async fn set_status_page_sections(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        sections: &[SectionInput],
+    ) -> Result<()> {
+        pages::check_sections(sections)?;
+        let mut tx = self.begin_write().await?;
+        pages::get(&mut *tx, account, page).await?;
+        pages::set_sections(&mut tx, account, page, sections).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_group(
+        &self,
+        account: AccountId,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<MonitorGroup> {
+        let mut tx = self.begin_write().await?;
+        let group = groups::create_group(&mut tx, account, name, now).await?;
+        tx.commit().await?;
+        Ok(group)
+    }
+
+    async fn groups(&self, account: AccountId) -> Result<Vec<MonitorGroup>> {
+        groups::groups(&self.pool, account).await
+    }
+
+    async fn rename_group(
+        &self,
+        account: AccountId,
+        id: MonitorGroupId,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<MonitorGroup> {
+        groups::rename_group(&self.pool, account, id, name, now).await
+    }
+
+    async fn reorder_groups(
+        &self,
+        account: AccountId,
+        order: &[MonitorGroupId],
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::reorder_groups(&mut tx, account, order, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_group(&self, account: AccountId, id: MonitorGroupId) -> Result<()> {
+        groups::delete_group(&self.pool, account, id).await
+    }
+
+    async fn set_monitors_group(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        group: Option<MonitorGroupId>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::set_monitors_group(&mut tx, account, monitors, group, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_tag(&self, account: AccountId, name: &str, now: Timestamp) -> Result<Tag> {
+        let mut tx = self.begin_write().await?;
+        let tag = groups::create_tag(&mut tx, account, name, now).await?;
+        tx.commit().await?;
+        Ok(tag)
+    }
+
+    async fn tags(&self, account: AccountId) -> Result<Vec<Tag>> {
+        groups::tags(&self.pool, account).await
+    }
+
+    async fn rename_tag(&self, account: AccountId, id: TagId, name: &str) -> Result<Tag> {
+        groups::rename_tag(&self.pool, account, id, name).await
+    }
+
+    async fn delete_tag(&self, account: AccountId, id: TagId) -> Result<()> {
+        groups::delete_tag(&self.pool, account, id).await
+    }
+
+    async fn monitor_tags(&self, account: AccountId) -> Result<Vec<(MonitorId, TagId)>> {
+        groups::monitor_tags(&self.pool, account).await
+    }
+
+    async fn set_monitor_tags(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        tags: &[TagId],
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::set_monitor_tags(&mut tx, account, monitor, tags).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn tag_monitors(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        tag: TagId,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::tag_monitors(&mut tx, account, monitors, tag, true).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn untag_monitors(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        tag: TagId,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::tag_monitors(&mut tx, account, monitors, tag, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_monitors_paused(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        paused: bool,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorId>> {
+        let mut tx = self.begin_write().await?;
+        let changed = groups::set_monitors_paused(&mut tx, account, monitors, paused, now).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn delete_monitors(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        groups::delete_monitors(&mut tx, account, monitors).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn monitor_summaries(
+        &self,
+        account: AccountId,
+        recent: u32,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorSummary>> {
+        let mut conn = self.pool.acquire().await?;
+        dashboard::summaries(&mut conn, account, recent, now).await
+    }
+
+    async fn hourly_buckets(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        hours: u32,
+        now: Timestamp,
+    ) -> Result<Vec<(MonitorId, Vec<RollupBucket>)>> {
+        let mut conn = self.pool.acquire().await?;
+        dashboard::buckets(&mut conn, account, monitors, hours, dashboard::HOURLY, now).await
+    }
+
+    async fn daily_buckets(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        days: u32,
+        now: Timestamp,
+    ) -> Result<Vec<(MonitorId, Vec<RollupBucket>)>> {
+        let mut conn = self.pool.acquire().await?;
+        dashboard::buckets(&mut conn, account, monitors, days, dashboard::DAILY, now).await
+    }
+
+    async fn search(&self, account: AccountId, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
+        let mut conn = self.pool.acquire().await?;
+        dashboard::search(&mut conn, account, query, limit).await
+    }
+
+    async fn create_maintenance(
+        &self,
+        account: AccountId,
+        window: &MaintenanceInput,
+        now: Timestamp,
+    ) -> Result<MaintenanceWindow> {
+        let mut tx = self.begin_write().await?;
+        let window = maintenance::create(&mut tx, account, window, now).await?;
+        tx.commit().await?;
+        Ok(window)
+    }
+
+    async fn maintenance(
+        &self,
+        account: AccountId,
+        id: MaintenanceId,
+    ) -> Result<MaintenanceWindow> {
+        let mut conn = self.pool.acquire().await?;
+        maintenance::get(&mut conn, account, id).await
+    }
+
+    async fn maintenance_windows(
+        &self,
+        account: AccountId,
+        filter: MaintenanceFilter,
+        page: Page,
+    ) -> Result<Vec<MaintenanceWindow>> {
+        let mut conn = self.pool.acquire().await?;
+        maintenance::list(&mut conn, account, filter, page).await
+    }
+
+    async fn update_maintenance(
+        &self,
+        account: AccountId,
+        id: MaintenanceId,
+        window: &MaintenanceInput,
+        now: Timestamp,
+    ) -> Result<MaintenanceWindow> {
+        let mut tx = self.begin_write().await?;
+        let window = maintenance::update(&mut tx, account, id, window, now).await?;
+        tx.commit().await?;
+        Ok(window)
+    }
+
+    async fn delete_maintenance(&self, account: AccountId, id: MaintenanceId) -> Result<()> {
+        maintenance::delete(&self.pool, account, id).await
+    }
+
+    async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
+        let mut conn = self.pool.acquire().await?;
+        maintenance::current(&mut conn, now).await
+    }
+
+    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool> {
+        maintenance::claim_start(&self.pool, id).await
+    }
+
+    async fn status_page_maintenance(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        now: Timestamp,
+    ) -> Result<Vec<MaintenanceWindow>> {
+        let mut conn = self.pool.acquire().await?;
+        pages::get(&mut *conn, account, page).await?;
+        maintenance::for_page(&mut conn, page, now).await
+    }
+
+    async fn subscribe(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        email: &str,
+        nonce: &[u8],
+        now: Timestamp,
+    ) -> Result<Subscription> {
+        let mut tx = self.begin_write().await?;
+        pages::get(&mut *tx, account, page).await?;
+        let subscription = subscribers::subscribe(&mut tx, page, email, nonce, now).await?;
+        tx.commit().await?;
+        Ok(subscription)
+    }
+
+    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Timestamp) -> Result<()> {
+        subscribers::mark_confirmation_sent(&self.pool, id, at).await
+    }
+
+    async fn subscriber(&self, id: SubscriberId) -> Result<Option<Subscriber>> {
+        let mut conn = self.pool.acquire().await?;
+        subscribers::get(&mut conn, id).await
+    }
+
+    async fn confirm_subscriber(&self, id: SubscriberId, at: Timestamp) -> Result<Subscriber> {
+        let mut tx = self.begin_write().await?;
+        let subscriber = subscribers::confirm(&mut tx, id, at).await?;
+        tx.commit().await?;
+        Ok(subscriber)
+    }
+
+    async fn delete_subscriber(&self, id: SubscriberId) -> Result<bool> {
+        subscribers::delete(&self.pool, id).await
+    }
+
+    async fn page_subscribers(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        paging: Page,
+    ) -> Result<Vec<Subscriber>> {
+        let mut conn = self.pool.acquire().await?;
+        pages::get(&mut *conn, account, page).await?;
+        subscribers::for_page(&mut conn, page, paging).await
+    }
+
+    async fn remove_page_subscriber(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        id: SubscriberId,
+    ) -> Result<()> {
+        subscribers::remove(&self.pool, account, page, id).await
+    }
+
+    async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>> {
+        subscribers::for_monitor(&self.pool, monitor).await
+    }
+
+    async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>> {
+        subscribers::for_maintenance(&self.pool, id).await
+    }
+
+    async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64> {
+        subscribers::prune_unconfirmed(&self.pool, before).await
+    }
+
+    async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>> {
+        subscribers::server_secret(&self.pool, name, candidate).await
     }
 
     async fn setting(&self, account: AccountId, key: &str) -> Result<Option<Value>> {

@@ -2,6 +2,8 @@
 
 pub(crate) mod auth;
 pub(crate) mod channels;
+pub(crate) mod dashboard;
+pub(crate) mod groups;
 mod incidents;
 pub(crate) mod monitors;
 pub(crate) mod pages;
@@ -55,6 +57,24 @@ pub fn router(state: ApiState) -> Router {
         .route("/tokens", get(tokens::list).post(tokens::create))
         .route("/tokens/{id}", axum::routing::delete(tokens::delete))
         .route("/monitors", get(monitors::list).post(monitors::create))
+        .route("/monitors/bulk", post(dashboard::bulk))
+        .route("/dashboard", get(dashboard::dashboard))
+        .route("/search", get(dashboard::search))
+        .route(
+            "/groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
+        .route("/groups/order", put(groups::reorder_groups))
+        .route(
+            "/groups/{id}",
+            axum::routing::patch(groups::rename_group).delete(groups::delete_group),
+        )
+        .route("/tags", get(groups::list_tags).post(groups::create_tag))
+        .route(
+            "/tags/{id}",
+            axum::routing::patch(groups::rename_tag).delete(groups::delete_tag),
+        )
+        .route("/monitors/{id}/tags", put(groups::set_monitor_tags))
         .route(
             "/monitors/{id}",
             get(monitors::get)
@@ -98,6 +118,11 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/status-pages/{id}",
             get(pages::get).put(pages::update).delete(pages::delete),
+        )
+        .route("/status-pages/{id}/subscribers", get(pages::subscribers))
+        .route(
+            "/status-pages/{id}/subscribers/{subscriber}",
+            axum::routing::delete(pages::remove_subscriber),
         )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)

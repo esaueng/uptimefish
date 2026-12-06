@@ -360,6 +360,8 @@ impl App {
                     description: "All our services".into(),
                     published,
                     custom_hostname: hostname.map(str::to_owned),
+                    bar_window: uptimeworker_storage::BarWindow::Days90,
+                    subscriptions_enabled: false,
                 },
                 self.now(),
             )

@@ -4,12 +4,24 @@
 //! are unique across all accounts, because they are what a visitor's request
 //! is routed by. Storage validates and normalises them: slugs are lowercase,
 //! and hostnames are lowercased before storing and looking up.
+//!
+//! A page lists monitors under named, ordered sections
+//! ([`StatusPageSection`]). Pages made before sections existed have one
+//! untitled section holding all their monitors.
+//! [`set_status_page_monitors`](crate::Storage::set_status_page_monitors)
+//! and [`status_page_monitors`](crate::Storage::status_page_monitors) still
+//! work on the flat list: setting one replaces the sections with a single
+//! section, keeping the first section's name.
 
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 
 use crate::account::MAX_NAME_BYTES;
 use crate::error::StorageError;
-use crate::id::{AccountId, StatusPageId};
+use crate::id::{AccountId, SectionId, StatusPageId};
 
 /// A status page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +35,11 @@ pub struct StatusPage {
     /// slug or hostname return them too; the web crate checks this flag.
     pub published: bool,
     pub custom_hostname: Option<String>,
+    /// Which uptime bars the page shows.
+    pub bar_window: BarWindow,
+    /// Whether visitors may subscribe by email. Subscribing also needs the
+    /// server to have SMTP configured.
+    pub subscriptions_enabled: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -35,6 +52,66 @@ pub struct StatusPageInput {
     pub description: String,
     pub published: bool,
     pub custom_hostname: Option<String>,
+    pub bar_window: BarWindow,
+    pub subscriptions_enabled: bool,
+}
+
+/// The uptime bars a status page shows for each monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BarWindow {
+    /// 24 hourly bars for the last 24 hours. The default for new pages.
+    #[default]
+    #[serde(rename = "24h")]
+    Hours24,
+    /// 90 daily bars for the last 90 UTC days. Pages made before the
+    /// setting existed keep this.
+    #[serde(rename = "90d")]
+    Days90,
+}
+
+impl BarWindow {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hours24 => "24h",
+            Self::Days90 => "90d",
+        }
+    }
+}
+
+impl fmt::Display for BarWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BarWindow {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "24h" => Ok(Self::Hours24),
+            "90d" => Ok(Self::Days90),
+            _ => Err(StorageError::Invalid("unknown bar window")),
+        }
+    }
+}
+
+/// A named, ordered group of monitors on a status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusPageSection {
+    pub id: SectionId,
+    /// Shown as the section's heading. Empty shows no heading.
+    pub name: String,
+    /// In display order.
+    pub monitors: Vec<StatusPageMonitor>,
+}
+
+/// A section to store, for
+/// [`set_status_page_sections`](crate::Storage::set_status_page_sections).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionInput {
+    pub name: String,
+    pub monitors: Vec<StatusPageMonitor>,
 }
 
 /// A monitor shown on a status page. Order is the order of the list.
@@ -49,6 +126,8 @@ pub struct StatusPageMonitor {
 pub const MAX_DESCRIPTION_BYTES: usize = 5_000;
 /// Most monitors on one page.
 pub const MAX_PAGE_MONITORS: usize = 500;
+/// Most sections on one page.
+pub const MAX_PAGE_SECTIONS: usize = 50;
 
 impl StatusPageInput {
     /// Checks the fields and returns the input with the hostname lowercased.
@@ -106,6 +185,14 @@ pub fn normalize_hostname(host: &str) -> Result<String, StorageError> {
     }
 }
 
+/// Checks a section name, which may be empty.
+pub(crate) fn check_section_name(name: &str) -> Result<(), StorageError> {
+    if name.len() > MAX_NAME_BYTES {
+        return Err(StorageError::Invalid("a section name is too long"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_display_name(name: Option<&str>) -> Result<(), StorageError> {
     match name {
         Some(name) if name.trim().is_empty() || name.len() > MAX_NAME_BYTES => {
@@ -149,6 +236,19 @@ mod tests {
     }
 
     #[test]
+    fn bar_windows_round_trip() {
+        for window in [BarWindow::Hours24, BarWindow::Days90] {
+            assert_eq!(window.as_str().parse::<BarWindow>().unwrap(), window);
+            assert_eq!(
+                serde_json::to_value(window).unwrap(),
+                serde_json::json!(window.as_str())
+            );
+        }
+        assert!("7d".parse::<BarWindow>().is_err());
+        assert_eq!(BarWindow::default(), BarWindow::Hours24);
+    }
+
+    #[test]
     fn input_is_normalized() {
         let input = StatusPageInput {
             slug: "acme".into(),
@@ -156,6 +256,8 @@ mod tests {
             description: String::new(),
             published: true,
             custom_hostname: Some("STATUS.acme.io".into()),
+            bar_window: BarWindow::Hours24,
+            subscriptions_enabled: false,
         };
         assert_eq!(
             input.normalized().unwrap().custom_hostname.as_deref(),

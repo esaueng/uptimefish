@@ -16,7 +16,10 @@ use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
 /// rollup. Takes a shared lock on the monitor first, so a concurrent delete
 /// either waits for this transaction or has already removed the monitor, and
 /// the result is skipped instead of failing the whole batch.
-pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> {
+///
+/// A `maintenance` result is flagged and counted only in the rollup's
+/// `maintenance_checks`, so uptime and latency leave it out.
+pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
         .bind(monitor)
@@ -35,7 +38,7 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> 
     sqlx::query(
         "INSERT INTO check_results \
          (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
-         tls_days_remaining) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(monitor)
     .bind(sql_id(result.location.get()))
@@ -45,8 +48,23 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult) -> Result<()> 
     .bind(status)
     .bind(failure)
     .bind(result.tls_days_remaining.map(i64::from))
+    .bind(maintenance)
     .execute(&mut *conn)
     .await?;
+    if maintenance {
+        sqlx::query(
+            "INSERT INTO check_rollups \
+             (monitor_id, hour_start, checks, up, latency_sum_ms, latency_max_ms, \
+             maintenance_checks) VALUES ($1, $2, 0, 0, 0, NULL, 1) \
+             ON CONFLICT (monitor_id, hour_start) DO UPDATE SET \
+             maintenance_checks = check_rollups.maintenance_checks + 1",
+        )
+        .bind(monitor)
+        .bind(floor_to(started_at, HOUR_MS))
+        .execute(conn)
+        .await?;
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO check_rollups \
          (monitor_id, hour_start, checks, up, latency_sum_ms, latency_max_ms) \
@@ -200,7 +218,7 @@ macro_rules! hours_and_edges {
          UNION ALL \
          SELECT (started_at - $4) / $5, 1, CASE WHEN up THEN 1 ELSE 0 END, \
          CASE WHEN up THEN elapsed_ms ELSE 0 END, CASE WHEN up THEN elapsed_ms END \
-         FROM check_results WHERE monitor_id = $1 \
+         FROM check_results WHERE monitor_id = $1 AND maintenance = FALSE \
          AND ((started_at >= $6 AND started_at < $2) OR (started_at >= $3 AND started_at < $7)) \
          AND NOT EXISTS (SELECT 1 FROM pruned p \
          WHERE started_at >= p.hour_start AND started_at < p.hour_start + 3600000)"
@@ -317,8 +335,10 @@ pub(super) async fn series(
     .bind(plan.edges[1])
     .fetch_all(conn)
     .await?;
+    // An hour with only maintenance checks has a rollup row but no checks.
     Ok(rows
         .iter()
+        .filter(|row| row.checks > 0)
         .map(|row| row.totals().bucket(origin + row.k * width))
         .collect())
 }

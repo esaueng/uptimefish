@@ -145,6 +145,8 @@ async fn concurrent_link_replacements_do_not_merge(store: Arc<dyn Storage>) {
                     description: String::new(),
                     published: true,
                     custom_hostname: None,
+                    bar_window: uptimeworker_storage::BarWindow::Days90,
+                    subscriptions_enabled: false,
                 },
                 now(),
             )

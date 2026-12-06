@@ -141,7 +141,7 @@ pub(super) async fn series(
 }
 
 #[derive(Debug, Serialize)]
-struct UptimeView {
+pub(crate) struct UptimeView {
     checks: u64,
     up: u64,
     /// Up checks over all checks, or `null` with no checks.

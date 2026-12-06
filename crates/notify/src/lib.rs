@@ -10,6 +10,10 @@
 //! [`Network::Any`] allows HTTP for self-hosted ntfy and generic webhooks.
 //! Notification HTTP clients do not use proxies or follow redirects.
 //!
+//! Status-page subscribers get their own emails, built by [`confirmation_email`]
+//! and [`notice_email`] and sent with [`Dispatcher::send_email`]; see the
+//! `subscriber` module for the signed links in them.
+//!
 //! The [webhook format](https://github.com/esaueng/uptimeworker/blob/main/crates/notify/README.md)
 //! documents version 1 of the JSON and how to verify a signature.
 
@@ -19,9 +23,14 @@ mod email;
 mod event;
 mod http;
 mod render;
+mod subscriber;
 
 pub use config::{ChannelConfig, RedactedChannel, ValidationError};
 pub use dispatch::{BuildError, DeliveryError, Dispatcher};
 pub use email::{MailTransport, SmtpConfig, SmtpCredentials, SmtpTls};
 pub use event::{Event, EventKind, Links, MonitorDetails};
+pub use subscriber::{
+    LinkError, LinkPurpose, LinkSigner, LinkToken, MAX_LINK_TOKEN_BYTES, Notice, OutgoingEmail,
+    confirm_url, confirmation_email, notice_email, unsubscribe_url,
+};
 pub use uptimeworker_checker::Network;

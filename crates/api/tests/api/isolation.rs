@@ -61,6 +61,8 @@ async fn other_accounts_objects_are_not_found() {
                 description: String::new(),
                 published: true,
                 custom_hostname: None,
+                bar_window: uptimeworker_storage::BarWindow::Days90,
+                subscriptions_enabled: false,
             },
             now,
         )

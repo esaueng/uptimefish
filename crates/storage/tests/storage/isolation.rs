@@ -114,6 +114,8 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
         description: String::new(),
         published: true,
         custom_hostname: None,
+        bar_window: uptimeworker_storage::BarWindow::Days90,
+        subscriptions_enabled: false,
     };
     let a_page = store
         .create_status_page(a.id, &page_input, now())

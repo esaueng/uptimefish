@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::Error as SmtpError;
 use lettre::transport::smtp::authentication::Credentials;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ValidationError, address, length};
 use crate::dispatch::{BuildError, DeliveryError};
 use crate::event::Event;
+use crate::subscriber::OutgoingEmail;
 
 /// SMTP settings supplied by the server administrator.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +147,33 @@ impl Email {
             .map_err(|_| DeliveryError::InvalidMessage)?;
         self.transport.send(message).await
     }
+
+    /// Sends one subscriber email, with RFC 8058 one-click unsubscribe headers
+    /// when it has an unsubscribe link.
+    pub async fn send_outgoing(&self, email: &OutgoingEmail) -> Result<(), DeliveryError> {
+        let mut builder = Message::builder()
+            .from(self.from.clone())
+            .to(Mailbox::new(None, address(&email.to, "recipient address")?))
+            .subject(&email.subject);
+        if let Some(url) = &email.unsubscribe {
+            builder = builder
+                .raw_header(HeaderValue::new(
+                    HeaderName::new_from_ascii_str("List-Unsubscribe"),
+                    format!("<{url}>"),
+                ))
+                .raw_header(HeaderValue::new(
+                    HeaderName::new_from_ascii_str("List-Unsubscribe-Post"),
+                    "List-Unsubscribe=One-Click".to_owned(),
+                ));
+        }
+        let message = builder
+            .multipart(MultiPart::alternative_plain_html(
+                email.text.clone(),
+                email.html.clone(),
+            ))
+            .map_err(|_| DeliveryError::InvalidMessage)?;
+        self.transport.send(message).await
+    }
 }
 
 struct SmtpTransport(AsyncSmtpTransport<Tokio1Executor>);
@@ -168,7 +197,7 @@ fn smtp_error(error: SmtpError) -> DeliveryError {
     }
 }
 
-fn html_escape(text: &str) -> String {
+pub(crate) fn html_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

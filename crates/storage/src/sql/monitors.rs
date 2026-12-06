@@ -9,14 +9,14 @@ use uptimeworker_core::{Check, Interval, Monitor, MonitorId, Timestamp};
 
 use super::{Pool, id_from, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
-use crate::id::AccountId;
+use crate::id::{AccountId, MonitorGroupId};
 use crate::{MonitorRecord, TokenHash};
 
 macro_rules! columns {
     () => {
         "id, account_id, name, check_config, interval_secs, timeout_ms, failure_threshold, \
          paused, ping_token_hash IS NOT NULL AS has_ping_token, last_ping_at, created_at, \
-         updated_at"
+         updated_at, group_id"
     };
 }
 
@@ -34,6 +34,7 @@ struct MonitorRow {
     last_ping_at: Option<i64>,
     created_at: i64,
     updated_at: i64,
+    group_id: Option<i64>,
 }
 
 impl MonitorRow {
@@ -60,6 +61,7 @@ impl MonitorRow {
                 failure_threshold,
                 paused: self.paused,
             },
+            group: self.group_id.map(|id| MonitorGroupId(id_from(id))),
             created_at: time(self.created_at),
             updated_at: time(self.updated_at),
             has_ping_token: self.has_ping_token,

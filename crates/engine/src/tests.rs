@@ -563,6 +563,7 @@ impl Harness {
         let record = MonitorRecord {
             account: ACCOUNT,
             monitor,
+            group: None,
             created_at: ts(T0),
             updated_at: ts(T0),
             has_ping_token: false,

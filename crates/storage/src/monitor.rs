@@ -8,13 +8,16 @@
 
 use uptimeworker_core::{Monitor, Timestamp};
 
-use crate::id::AccountId;
+use crate::id::{AccountId, MonitorGroupId};
 
 /// A monitor with what storage knows about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorRecord {
     pub account: AccountId,
     pub monitor: Monitor,
+    /// The dashboard group it sits in, if any. Set with
+    /// [`set_monitors_group`](crate::Storage::set_monitors_group).
+    pub group: Option<MonitorGroupId>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     /// Whether a heartbeat ping token is set. The token itself is never stored.
