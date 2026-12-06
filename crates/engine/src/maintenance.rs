@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uptimeworker_core::Timestamp;
+use uptimeworker_storage::month_bounds;
 
 use crate::config::Retention;
 use crate::engine::Shared;
@@ -27,11 +28,15 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
 
 /// Deletes results, rollups and delivery log entries older than their
 /// retention, and expired sessions. Each step runs even if another fails.
+///
+/// Deliveries from the current UTC month are always kept, whatever the
+/// retention, because they are the count behind the monthly email limit.
 pub(crate) async fn prune(store: &dyn Store, now: Timestamp, retention: &Retention) {
     let results = store.prune_results(before(now, retention.results)).await;
     let rollups = store.prune_rollups(before(now, retention.rollups)).await;
+    let (month_start, _) = month_bounds(now);
     let deliveries = store
-        .prune_deliveries(before(now, retention.deliveries))
+        .prune_deliveries(before(now, retention.deliveries).min(month_start))
         .await;
     let sessions = store.prune_sessions(now).await;
     for (what, outcome) in [

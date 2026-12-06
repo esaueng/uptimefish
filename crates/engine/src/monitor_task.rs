@@ -62,6 +62,9 @@ pub(crate) struct MonitorTask {
     /// interval later, until a ping arrives.
     missed_at: Option<Timestamp>,
     retry_reload: Option<Instant>,
+    /// A message that arrived while a check waited for a permit. It is
+    /// handled before the check is tried again.
+    deferred: Option<Option<Msg>>,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
 }
@@ -82,6 +85,7 @@ impl MonitorTask {
             resumed_at: None,
             missed_at: None,
             retry_reload: None,
+            deferred: None,
             counted: false,
         }
     }
@@ -96,21 +100,35 @@ impl MonitorTask {
             None => self.reload().await,
         }
         loop {
+            if let Some(msg) = self.deferred.take() {
+                if !self.handle(msg).await {
+                    return;
+                }
+                continue;
+            }
             let wake = self.wake_at();
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                msg = messages.recv() => match msg {
-                    Some(Msg::Reload) => self.reload().await,
-                    Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
-                    Some(Msg::Remove) | None => {
-                        tracing::debug!("monitor removed");
-                        return;
-                    }
+                msg = messages.recv() => if !self.handle(msg).await {
+                    return;
                 },
-                () = sleep_until(wake) => self.wake(&stop).await,
+                () = sleep_until(wake) => self.wake(&mut messages, &stop).await,
             }
         }
+    }
+
+    /// Handles a message. Returns `false` when the task should end.
+    async fn handle(&mut self, msg: Option<Msg>) -> bool {
+        match msg {
+            Some(Msg::Reload) => self.reload().await,
+            Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
+            Some(Msg::Remove) | None => {
+                tracing::debug!("monitor removed");
+                return false;
+            }
+        }
+        true
     }
 
     fn wake_at(&self) -> Option<Instant> {
@@ -123,14 +141,18 @@ impl MonitorTask {
         }
     }
 
-    async fn wake(&mut self, stop: &CancellationToken) {
+    async fn wake(
+        &mut self,
+        messages: &mut mpsc::UnboundedReceiver<Msg>,
+        stop: &CancellationToken,
+    ) {
         if self.retry_reload.is_some_and(|at| at <= Instant::now()) {
             self.retry_reload = None;
             self.reload().await;
             return;
         }
         match self.next {
-            Some(Next::Check(due)) => self.check(due, stop).await,
+            Some(Next::Check(due)) => self.check(due, messages, stop).await,
             Some(Next::Deadline(_)) => self.overdue().await,
             None => {}
         }
@@ -189,6 +211,34 @@ impl MonitorTask {
         let previous = self.record.replace(record);
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
+        self.apply_stored_ping().await;
+    }
+
+    /// Observes a heartbeat monitor up if storage holds a ping newer than its
+    /// last status change. The API stores a ping before reporting it, so a
+    /// ping can be stored but never reported, for example when the process
+    /// stops in between; without this, its recovery would wait for the next
+    /// ping.
+    async fn apply_stored_ping(&mut self) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let Some(ping) = record.last_ping_at else {
+            return;
+        };
+        let newer = self.state.since.is_none_or(|since| ping > since);
+        if !matches!(record.monitor.check, Check::Heartbeat(_))
+            || self.state.status == Status::Up
+            || !newer
+        {
+            return;
+        }
+        tracing::debug!("applying a stored heartbeat ping");
+        self.missed_at = None;
+        self.process(&record, None, &Outcome::Up { status: None }, ping)
+            .await;
+        let next = self.schedule(Some(&record), self.shared.clock.now());
+        self.set_next(next);
     }
 
     /// The next slot or deadline for the current settings.
@@ -222,7 +272,15 @@ impl MonitorTask {
     }
 
     /// Runs the check booked for slot `due`, then books the next slot.
-    async fn check(&mut self, due: Timestamp, stop: &CancellationToken) {
+    ///
+    /// A message that arrives while waiting for a permit, such as a pause,
+    /// abandons the wait: it is handled first, and the slot is retried after.
+    async fn check(
+        &mut self,
+        due: Timestamp,
+        messages: &mut mpsc::UnboundedReceiver<Msg>,
+        stop: &CancellationToken,
+    ) {
         let Some(record) = self.record.clone() else {
             return;
         };
@@ -230,6 +288,10 @@ impl MonitorTask {
         let permit = tokio::select! {
             biased;
             () = stop.cancelled() => return,
+            msg = messages.recv() => {
+                self.deferred = Some(msg);
+                return;
+            }
             permit = shared.permits.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => return,

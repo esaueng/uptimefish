@@ -47,12 +47,16 @@
 //! goes through the same pipeline. Each further interval without a ping
 //! counts as one more failure, so `failure_threshold` means missed intervals.
 //! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
-//! at once, so recovery needs no wait.
+//! at once, so recovery needs no wait. A ping stored but never reported, for
+//! example because the process stopped in between, is applied when the
+//! monitor is loaded.
 //!
 //! # Notifications
 //!
 //! Each enabled channel linked to the monitor gets its own task, so a slow or
-//! failing channel never holds up checks or other channels. Retryable errors
+//! failing channel never holds up checks or other channels. A channel gets a
+//! monitor's alerts in order, so "recovered" never overtakes a "down" that is
+//! still being retried. Retryable errors
 //! are retried with jittered exponential backoff, honouring `Retry-After`
 //! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
 //! channels count against [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails);
@@ -80,6 +84,7 @@ mod clock;
 mod config;
 mod engine;
 mod handle;
+mod lanes;
 mod maintenance;
 mod monitor_task;
 mod pipeline;

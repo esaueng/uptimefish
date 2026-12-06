@@ -44,6 +44,12 @@ impl RetryPolicy {
         if let Some(wait) = error.retry_after() {
             return (wait <= self.max_retry_after).then_some(wait);
         }
+        Some(self.backoff(attempt, jitter))
+    }
+
+    /// The jittered backoff after attempt number `attempt` failed, ignoring
+    /// the attempt limit.
+    pub(crate) fn backoff(&self, attempt: u32, jitter: f64) -> Duration {
         let doublings = attempt.saturating_sub(1).min(31);
         let base = self
             .initial_backoff
@@ -57,7 +63,7 @@ impl RetryPolicy {
         let extra = Duration::try_from_secs_f64(base.as_secs_f64() * jitter)
             .unwrap_or(base)
             .min(base);
-        Some((base / 2).saturating_add(extra / 2))
+        (base / 2).saturating_add(extra / 2)
     }
 }
 
