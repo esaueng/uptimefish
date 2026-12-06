@@ -68,6 +68,9 @@ struct StoreInner {
     fail_resolve: u32,
     /// Upcoming `append_result` calls to fail with a backend error.
     fail_append: u32,
+    /// Upcoming `record_observation` calls to fail with a backend error,
+    /// writing neither the result nor the state.
+    fail_record: u32,
     /// Emails sent this month before the test started.
     prior_emails: u32,
     pruned: Vec<(&'static str, Timestamp)>,
@@ -179,22 +182,24 @@ impl Store for FakeStore {
         })
     }
 
-    async fn has_result_since(
-        &self,
-        _account: AccountId,
-        id: MonitorId,
-        since: Timestamp,
-    ) -> Result<bool> {
-        Ok(self.with(|s| {
-            s.results
-                .iter()
-                .any(|r| r.monitor == id && r.started_at >= since)
-        }))
-    }
-
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         self.with(|s| Self::save(s, id, state));
         Ok(())
+    }
+
+    async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()> {
+        self.with(|s| {
+            if s.fail_record > 0 {
+                s.fail_record -= 1;
+                return Err(backend());
+            }
+            if !s.monitors.contains_key(&result.monitor) {
+                return Err(StorageError::NotFound);
+            }
+            s.results.push(result.clone());
+            Self::save(s, result.monitor, state);
+            Ok(())
+        })
     }
 
     async fn open_incident(
@@ -931,14 +936,18 @@ async fn a_failed_incident_write_is_retried_by_the_next_check() {
     let engine = h.start();
 
     h.sleep_past(h.first_slot(1, 20)).await;
-    // The write failed: no incident, no alert, and the state did not advance.
+    // The write failed: no incident, no alert, no result, and the state did
+    // not advance.
     assert!(h.store.incidents().is_empty());
     assert!(h.notifier.sent("hook").is_empty());
+    assert!(h.store.results(1).is_empty());
     assert_ne!(h.store.state(1).status, Status::Down);
 
     tokio::time::sleep(20 * SEC).await;
     assert_eq!(h.store.incidents().len(), 1);
     assert_eq!(h.notifier.events("hook"), ["down"]);
+    // The result of the check that opened it is stored after the incident.
+    assert_eq!(h.store.results(1).len(), 1);
     engine.stop().await;
 }
 
@@ -1424,24 +1433,122 @@ async fn a_ping_before_a_legacy_outage_is_not_replayed() {
 #[tokio::test(start_paused = true)]
 async fn a_miss_whose_result_was_not_stored_still_outlasts_an_older_ping() {
     let h = Harness::new();
-    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
     h.store.with(|s| {
         s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
     });
     let engine = h.start();
     settle().await;
-    // Storing the first miss fails, but it is counted.
+    // The first miss opens an incident, but appending its result after that
+    // commits fails: the state counts a miss that has no result.
     h.store.with(|s| s.fail_append = 1);
     tokio::time::sleep(61 * SEC).await;
     assert!(h.store.results(1).is_empty());
-    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
     // A reload does not let the older ping clear it.
     engine.handle.monitor_changed(MonitorId(1));
     settle().await;
-    assert_eq!(h.store.state(1).consecutive_failures, 1);
-    // The next miss is the second of two.
+    assert!(h.store.incidents()[0].is_open());
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_observation_write_stores_and_counts_nothing() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    let engine = h.start();
+    // Writing the first miss, at 60 s, fails: neither its result nor the
+    // state it led to is stored.
+    h.store.with(|s| s.fail_record = 1);
+    tokio::time::sleep(61 * SEC).await;
+    assert!(h.store.results(1).is_empty());
+    assert_eq!(h.store.state(1), MonitorState::new());
+    // The engine did not count it either, so the miss at 120 s, also after
+    // a reload, is the first of two.
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
     tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 120_000)));
+    assert!(h.store.incidents().is_empty());
+    // The one at 180 s is the second.
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 2);
+    assert_eq!(h.store.state(1).consecutive_failures, 2);
     assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.incidents()[0].started_at, ts(T0 + 180_000));
+    engine.stop().await;
+}
+
+/// Stores a heartbeat ping for monitor 1 at `at` without reporting it, as
+/// the API does when its report to the engine is lost.
+fn store_unreported_ping(h: &Harness, at: Timestamp) {
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(at);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreported_ping_does_not_end_a_later_outage_after_pruning() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    // A miss at 60 s, a ping at 70 s that the engine never hears about,
+    // then a miss at 120 s that takes the monitor down.
+    tokio::time::sleep(61 * SEC).await;
+    tokio::time::sleep(9 * SEC).await;
+    store_unreported_ping(&h, h.clock.now());
+    tokio::time::sleep(51 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert_eq!(h.store.incidents()[0].started_at, ts(T0 + 120_000));
+    engine.stop().await;
+
+    // Retention prunes the misses' results; then the engine restarts.
+    h.store.with(|s| s.results.clear());
+    let engine = h.start();
+    settle().await;
+    assert!(h.store.incidents()[0].is_open());
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreported_ping_does_not_outlast_a_later_miss_after_pruning() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    // Down at 60 s. A ping at 70 s is stored but never reported.
+    tokio::time::sleep(61 * SEC).await;
+    tokio::time::sleep(9 * SEC).await;
+    store_unreported_ping(&h, h.clock.now());
+    // The miss at 120 s comes after the ping, but writing it fails; the one
+    // at 180 s is stored, result and state together.
+    h.store.with(|s| s.fail_record = 1);
+    tokio::time::sleep(51 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 60_000)));
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 2);
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 180_000)));
+    engine.stop().await;
+
+    // Retention prunes the results; then the engine restarts. The ping came
+    // after the outage began but before a miss, so it does not end it.
+    h.store.with(|s| s.results.clear());
+    let engine = h.start();
+    settle().await;
+    assert!(h.store.incidents()[0].is_open());
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
     engine.stop().await;
 }
 
@@ -1465,33 +1572,6 @@ async fn misses_whose_results_were_pruned_outlast_an_older_ping() {
     assert_eq!(h.store.state(1).consecutive_failures, 3);
     assert_eq!(h.store.incidents().len(), 1);
     engine.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_stored_miss_newer_than_the_ping_holds_it_back() {
-    // The state's last failure predates the ping, but a newer miss was
-    // stored: its state write failed, or the state predates failure times.
-    for legacy in [false, true] {
-        let h = Harness::new();
-        h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
-        h.link(1, 10, "webhook", "hook");
-        h.store.with(|s| {
-            let mut state = open_heartbeat_outage(s, ts(T0 - 120_000));
-            if legacy {
-                state.outage_since = None;
-                state.last_failure_at = None;
-            }
-            s.states.insert(MonitorId(1), state);
-            s.results.push(missed(1, ts(T0 - 120_000)));
-            s.results.push(missed(1, ts(T0 - 30_000)));
-            s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 60_000));
-        });
-        let engine = h.start();
-        settle().await;
-        assert_eq!(h.store.incidents()[0].resolved_at, None, "legacy: {legacy}");
-        assert!(h.notifier.events("hook").is_empty(), "legacy: {legacy}");
-        engine.stop().await;
-    }
 }
 
 #[tokio::test(start_paused = true)]

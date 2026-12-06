@@ -21,23 +21,28 @@
 //!
 //! # The per-result pipeline
 //!
-//! 1. Store the [`CheckResult`](uptimeworker_core::CheckResult).
-//! 2. Apply it to the [`MonitorState`](uptimeworker_core::MonitorState).
-//! 3. On `Down`, open an incident; on `Recovered`, resolve the open one.
-//!    Otherwise save the state.
+//! 1. Apply the [`CheckResult`](uptimeworker_core::CheckResult) to a copy of
+//!    the [`MonitorState`](uptimeworker_core::MonitorState).
+//! 2. On `Down`, open an incident; on `Recovered`, resolve the open one.
+//!    Either way, storage saves the new state in the same transaction, and
+//!    allows at most one open incident per monitor. The result is appended
+//!    once that commits.
+//! 3. Otherwise, store the result and the new state in one transaction.
 //! 4. Notify, in the background.
 //!
-//! Step 3 is one storage transaction: storage opens or resolves the incident
-//! and saves the state that caused it together, and allows at most one open
-//! incident per monitor. The state only advances in memory once that write
-//! commits. If it fails, the monitor keeps its previous state, so the next
-//! check produces the same transition and the write is retried. After a
-//! crash, the restarted engine reads the saved state: a monitor that was down
-//! stays down without a second incident or alert, and a recovery always finds
-//! the incident it closes.
+//! The state only advances in memory once its write commits. If the write
+//! fails, nothing of the observation is stored and the monitor keeps its
+//! previous state, so the next check produces the same change and the write
+//! is retried. So the saved state always counts every stored failure and
+//! everything the engine has counted. After a crash, the restarted engine
+//! reads the saved state: a monitor that was down stays down without a
+//! second incident or alert, and a recovery always finds the incident it
+//! closes.
 //!
 //! Alerts go out after the write commits, so a crash between the two loses
-//! that alert rather than sending it twice.
+//! that alert rather than sending it twice. Likewise, a crash between a
+//! transition's commit and appending its result loses that result from the
+//! history, never the state that counts it.
 //!
 //! # Heartbeats
 //!
@@ -49,10 +54,9 @@
 //! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
 //! at once, so recovery needs no wait. A ping stored but never reported, for
 //! example because the process stopped in between, is applied when the
-//! monitor is loaded, if it is newer than the state's last failure, the
-//! start of any open outage and any stored result. If recording a
-//! ping fails, the task reloads the monitor and applies the stored ping
-//! again. While a failed reload waits to be retried, the task runs nothing
+//! monitor is loaded, if it is newer than the state's last failure and the
+//! start of any open outage. If recording a ping fails, the task reloads the
+//! monitor and applies the stored ping again. While a failed reload waits to be retried, the task runs nothing
 //! else, so a pause it has not read yet cannot be ignored.
 //!
 //! # Notifications

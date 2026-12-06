@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 use uptimeworker_checker::{Checker, Config, Network};
 use uptimeworker_core::schedule::first_due;
 use uptimeworker_core::{
-    Check, Failure, HeartbeatCheck, HttpCheck, Interval, LocationId, Monitor, MonitorId, Timestamp,
+    Check, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, LocationId, Monitor, MonitorId,
+    MonitorState, Outcome, Status, Timestamp,
 };
 use uptimeworker_engine::{
     CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MonotonicClock,
@@ -26,7 +27,7 @@ use uptimeworker_engine::{
 };
 use uptimeworker_notify::Dispatcher;
 use uptimeworker_storage::{
-    AccountId, ChannelConfig, ChannelInput, IncidentRecord, Page, SqliteStore, Storage,
+    AccountId, ChannelConfig, ChannelInput, IncidentRecord, Page, SqliteStore, Storage, TimeRange,
 };
 use url::Url;
 
@@ -413,5 +414,80 @@ async fn a_restart_replays_only_pings_newer_than_the_last_miss() {
     eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
     assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
     assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreported_ping_does_not_outlast_a_later_pruned_miss() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    });
+    let now = SystemClock.now().as_unix_millis();
+    let at = Timestamp::from_unix_millis;
+    // Never pinged, so its next deadline is an interval after creation,
+    // two seconds from now.
+    let created = at(now - 18_000);
+    let id = setup.monitor(check, 1, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    // Down since ten seconds ago, with its incident open.
+    let down_at = at(now - 10_000);
+    let mut down = MonitorState::new();
+    let overdue = Outcome::Down {
+        failure: Failure::HeartbeatOverdue,
+    };
+    down.observe(&overdue, down_at, NonZeroU32::MIN);
+    let incident = Incident {
+        monitor: id,
+        started_at: down_at,
+        resolved_at: None,
+        cause: Failure::HeartbeatOverdue,
+    };
+    setup.store.open_incident(&incident, &down).await.unwrap();
+    let last_failure = || async {
+        let states = setup.store.states().await.unwrap();
+        states
+            .into_iter()
+            .find_map(|(monitor, state)| (monitor == id).then_some(state.last_failure_at))
+            .flatten()
+    };
+
+    // The API stores a ping after the outage began, but its report to the
+    // engine is lost. The deadline then passes: the miss is stored with the
+    // state that counts it.
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the monitor to load", || async {
+        engine.handle.stats().monitors_scheduled == 1
+    })
+    .await;
+    let ping = SystemClock.now();
+    setup.store.record_ping(id, ping).await.unwrap();
+    eventually("the miss after the ping", || async {
+        last_failure().await > Some(ping)
+    })
+    .await;
+    engine.stop().await;
+
+    // Retention prunes that miss's result.
+    let everything = TimeRange::new(at(0), at(i64::MAX));
+    setup.store.prune_results(at(i64::MAX)).await.unwrap();
+    let left = setup
+        .store
+        .results(setup.account, id, everything, Page::first(10))
+        .await
+        .unwrap();
+    assert!(left.is_empty());
+
+    // After a restart, the saved state alone keeps the older ping from
+    // ending the outage.
+    let engine = setup.start_at(MonotonicClock::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let incidents = setup.incidents(id).await;
+    assert_eq!(incidents.len(), 1);
+    assert!(incidents[0].incident.is_open());
+    let states = setup.store.states().await.unwrap();
+    assert_eq!(states[0].1.status, Status::Down);
+    assert!(hook.bodies().is_empty());
     engine.stop().await;
 }
