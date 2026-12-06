@@ -80,29 +80,10 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
 
     /// Takes a token for `key`, or returns how long until one is available.
     pub(crate) fn take(&self, key: &K, now: Timestamp) -> Result<(), Duration> {
-        self.update(key, now, true)
-    }
-
-    /// Whether `key` has a token, without taking it.
-    pub(crate) fn check(&self, key: &K, now: Timestamp) -> Result<(), Duration> {
-        self.update(key, now, false)
-    }
-
-    /// Forgets `key`, refilling its bucket.
-    pub(crate) fn reset(&self, key: &K) {
-        self.lock().remove(key);
-    }
-
-    fn update(&self, key: &K, now: Timestamp, take: bool) -> Result<(), Duration> {
         let now = now.as_unix_millis();
         let mut buckets = self.lock();
-        if !buckets.contains_key(key) {
-            if !take {
-                return Ok(());
-            }
-            if buckets.len() >= self.max_keys {
-                self.evict(&mut buckets, now);
-            }
+        if !buckets.contains_key(key) && buckets.len() >= self.max_keys {
+            self.evict(&mut buckets, now);
         }
         let bucket = buckets.entry(key.clone()).or_insert(Bucket {
             tokens: self.capacity,
@@ -111,14 +92,17 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         bucket.tokens = self.refilled(*bucket, now);
         bucket.updated = bucket.updated.max(now);
         if bucket.tokens >= 1.0 {
-            if take {
-                bucket.tokens -= 1.0;
-            }
+            bucket.tokens -= 1.0;
             Ok(())
         } else {
             let wait = ((1.0 - bucket.tokens) * self.refill_ms).ceil();
             Err(Duration::from_millis(wait as u64))
         }
+    }
+
+    /// Forgets `key`, refilling its bucket.
+    pub(crate) fn reset(&self, key: &K) {
+        self.lock().remove(key);
     }
 
     fn refilled(&self, bucket: Bucket, now: i64) -> f64 {
@@ -172,21 +156,11 @@ mod tests {
             assert_eq!(limiter.take(&"a", ts(0)), Ok(()));
         }
         assert_eq!(limiter.take(&"a", ts(0)), Err(Duration::from_millis(1_000)));
-        assert!(limiter.check(&"a", ts(500)).is_err());
         assert_eq!(limiter.take(&"b", ts(0)), Ok(()), "keys are independent");
         assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
         assert!(limiter.take(&"a", ts(1_000)).is_err());
         limiter.reset(&"a");
         assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
-    }
-
-    #[test]
-    fn check_does_not_consume_or_store() {
-        let limiter = RateLimiter::new((1, Duration::from_secs(60)), 10);
-        assert_eq!(limiter.check(&1, ts(0)), Ok(()));
-        assert_eq!(limiter.len(), 0);
-        assert_eq!(limiter.take(&1, ts(0)), Ok(()));
-        assert!(limiter.check(&1, ts(0)).is_err());
     }
 
     #[test]
