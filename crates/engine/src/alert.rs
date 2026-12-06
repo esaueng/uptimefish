@@ -1,7 +1,9 @@
 //! Sending alerts to a monitor's channels.
 //!
 //! Each channel is delivered by its own task, with retries, so a slow or
-//! failing destination never holds up checks or other channels. Every
+//! failing destination never holds up checks or other channels. Alerts for
+//! one monitor reach each channel in order: a channel still retrying "down"
+//! gets "recovered" only after it. Every
 //! attempt goes in the delivery log, which also gives the monthly email
 //! count for [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
 
@@ -12,14 +14,16 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
+use uptimeworker_core::MonitorId;
 use uptimeworker_core::{Check, DnsRecordType, Failure, Timestamp};
 use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, Links, MonitorDetails};
-use uptimeworker_storage::{AccountId, Channel, IncidentId, MonitorRecord, NewDelivery};
+use uptimeworker_storage::{AccountId, Channel, ChannelId, IncidentId, MonitorRecord, NewDelivery};
 use url::Url;
 
 use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::handle::Counters;
+use crate::lanes::Lanes;
 use crate::ports::Notifier;
 use crate::retry::{RetryPolicy, jitter};
 use crate::store::Store;
@@ -123,6 +127,10 @@ pub(crate) struct Alerts {
     /// Email deliveries started but not yet in the log, per account, so
     /// concurrent alerts cannot all pass the limit check.
     pending_emails: Mutex<HashMap<AccountId, u32>>,
+    /// Orders each monitor's alerts while their channels are looked up.
+    monitor_lanes: Arc<Lanes<MonitorId>>,
+    /// Orders deliveries to each channel of each monitor.
+    channel_lanes: Arc<Lanes<(MonitorId, ChannelId)>>,
 }
 
 impl Alerts {
@@ -142,6 +150,8 @@ impl Alerts {
             tasks: TaskTracker::new(),
             abandon: CancellationToken::new(),
             pending_emails: Mutex::new(HashMap::new()),
+            monitor_lanes: Arc::new(Lanes::new()),
+            channel_lanes: Arc::new(Lanes::new()),
         }
     }
 
@@ -154,16 +164,10 @@ impl Alerts {
             event = alert.kind.name(),
         );
         let this = self.clone();
-        self.tasks.spawn(
-            async move {
-                tokio::select! {
-                    biased;
-                    () = this.abandon.cancelled() => {}
-                    () = this.fan_out(alert) => {}
-                }
-            }
-            .instrument(span),
-        );
+        let monitor = alert.monitor.id;
+        let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span));
+        self.monitor_lanes
+            .push(monitor, job, &self.tasks, &self.abandon);
     }
 
     /// Waits for pending deliveries until `deadline`, then drops the rest.
@@ -182,34 +186,49 @@ impl Alerts {
         }
     }
 
+    /// Looks up the monitor's channels and queues a delivery to each. Runs
+    /// in the monitor's lane, so deliveries are queued in alert order.
     async fn fan_out(self: &Arc<Self>, alert: Alert) {
-        let channels = match self
-            .store
-            .monitor_channels(alert.account, alert.monitor.id)
-            .await
-        {
-            Ok(channels) => channels,
-            Err(error) => {
-                tracing::error!(%error, "could not load the monitor's channels");
-                Counters::add(&self.counters.notification_failures, 1);
-                return;
-            }
+        let Some(channels) = self.channels(&alert).await else {
+            Counters::add(&self.counters.notification_failures, 1);
+            return;
         };
         let event = Arc::new(self.event(&alert));
         let alert = Arc::new(alert);
         for channel in channels.into_iter().filter(|c| c.enabled) {
             let span = tracing::info_span!("delivery", channel = %channel.id, kind = %channel.kind);
+            let key = (alert.monitor.id, channel.id);
             let (this, alert, event) = (self.clone(), alert.clone(), event.clone());
-            self.tasks.spawn(
-                async move {
-                    tokio::select! {
-                        biased;
-                        () = this.abandon.cancelled() => {}
-                        () = this.deliver(&channel, &alert, &event) => {}
-                    }
-                }
-                .instrument(span),
+            let job = Box::pin(
+                async move { this.deliver(&channel, &alert, &event).await }.instrument(span),
             );
+            self.channel_lanes
+                .push(key, job, &self.tasks, &self.abandon);
+        }
+    }
+
+    /// The monitor's channels, retrying a storage failure as a delivery
+    /// would be retried, since the alert exists only in memory.
+    async fn channels(&self, alert: &Alert) -> Option<Vec<Channel>> {
+        let mut attempt = 1;
+        loop {
+            match self
+                .store
+                .monitor_channels(alert.account, alert.monitor.id)
+                .await
+            {
+                Ok(channels) => return Some(channels),
+                Err(error) if attempt < self.config.retry.max_attempts => {
+                    let delay = self.config.retry.backoff(attempt, jitter());
+                    tracing::warn!(%error, attempt, ?delay, "could not load the monitor's channels; will retry");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(error) => {
+                    tracing::error!(%error, attempt, "could not load the monitor's channels; alert dropped");
+                    return None;
+                }
+            }
         }
     }
 
