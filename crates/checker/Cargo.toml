@@ -1,6 +1,6 @@
 [package]
 name = "uptimeworker-checker"
-description = "HTTP, keyword, JSON, TCP, DNS, TLS-expiry and heartbeat checks."
+description = "Runs HTTP, keyword and JSON checks from hosted nodes and agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,18 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+uptimeworker-core.workspace = true
+reqwest.workspace = true
+# Only for recognising their error types in a failed request; versions
+# match the ones reqwest uses.
+hyper = { version = "1.13", default-features = false }
+rustls = { version = "0.23.48", default-features = false }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
