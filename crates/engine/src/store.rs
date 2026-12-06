@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uptimeworker_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
 use uptimeworker_storage::{
-    AccountId, Channel, EMAIL_KIND, IncidentRecord, MonitorRecord, NewDelivery, Result, Storage,
-    StorageError,
+    AccountId, Channel, EMAIL_KIND, IncidentRecord, MonitorRecord, NewDelivery, Page, Result,
+    Storage, StorageError, TimeRange,
 };
 
 #[async_trait]
@@ -28,6 +28,13 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// One monitor's saved state.
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>>;
     async fn append_result(&self, result: &CheckResult) -> Result<()>;
+    /// When the monitor's latest stored result up to `until` started.
+    async fn last_result_at(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        until: Timestamp,
+    ) -> Result<Option<Timestamp>>;
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()>;
     /// Opens an incident and saves the state together.
     async fn open_incident(
@@ -96,6 +103,17 @@ impl Store for StorageStore {
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
         self.0.append_results(std::slice::from_ref(result)).await
+    }
+
+    async fn last_result_at(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        until: Timestamp,
+    ) -> Result<Option<Timestamp>> {
+        let range = TimeRange::new(Timestamp::from_unix_millis(0), until);
+        let latest = self.0.results(account, id, range, Page::first(1)).await?;
+        Ok(latest.first().map(|result| result.started_at))
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {

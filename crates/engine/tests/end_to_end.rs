@@ -371,3 +371,47 @@ async fn an_overdue_heartbeat_goes_down_and_a_ping_recovers_it() {
     assert!(!setup.incidents(id).await[0].incident.is_open());
     engine.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_replays_only_pings_newer_than_the_last_miss() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    });
+    let created = Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() - 25_000);
+    let id = setup.monitor(check, 2, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    let failures = || async {
+        let states = setup.store.states().await.unwrap();
+        states
+            .into_iter()
+            .find_map(|(monitor, state)| (monitor == id).then_some(state.consecutive_failures))
+    };
+
+    // Overdue at once: one miss of two, no alert.
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the first miss", || async { failures().await == Some(1) }).await;
+    engine.stop().await;
+    assert!(hook.bodies().is_empty());
+
+    // A ping from before that miss is no reason to clear it.
+    let old = Timestamp::from_unix_millis(created.as_unix_millis() + 1_000);
+    setup.store.record_ping(id, old).await.unwrap();
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
+    assert_eq!(hook.bodies()[0]["event"], "monitor_down");
+    engine.stop().await;
+
+    // A ping stored after it, but never reported, recovers on restart.
+    setup
+        .store
+        .record_ping(id, SystemClock.now())
+        .await
+        .unwrap();
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
+    assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
+    assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}

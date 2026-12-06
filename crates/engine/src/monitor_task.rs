@@ -216,29 +216,38 @@ impl MonitorTask {
         self.apply_stored_ping().await;
     }
 
-    /// Observes a heartbeat monitor up if its stored last ping still covers
-    /// now but the state does not reflect it. The API stores a ping before
+    /// Observes a heartbeat monitor up at its stored last ping if that ping
+    /// came after every failure the state holds. The API stores a ping before
     /// reporting it, so a ping can be stored but never reported, for example
     /// when the process stops in between, or reported while the write that
     /// recovers the monitor failed.
     ///
-    /// A failure is only ever recorded once the deadline of the last ping
-    /// has passed. So if the stored ping's deadline is still ahead, every
-    /// recorded failure predates that ping, and the ping clears them.
+    /// Every missed deadline is stored as a result, so the ping is newer
+    /// than the failures if it is newer than the last stored result and the
+    /// start of any open outage.
     async fn apply_stored_ping(&mut self) {
         let Some(record) = self.record.clone() else {
             return;
         };
-        let (Check::Heartbeat(heartbeat), Some(ping)) =
-            (&record.monitor.check, record.last_ping_at)
-        else {
+        let (Check::Heartbeat(_), Some(ping)) = (&record.monitor.check, record.last_ping_at) else {
             return;
         };
-        let now = self.shared.clock.now();
-        let current =
-            heartbeat.overdue_at(record.monitor.interval, record.created_at, Some(ping)) > now;
-        if record.monitor.paused || !current || !self.behind_a_ping() {
+        if record.monitor.paused || !self.behind_a_ping() {
             return;
+        }
+        if self.state.outage_since.is_some_and(|since| since >= ping) {
+            return;
+        }
+        let now = self.shared.clock.now();
+        let store = &self.shared.store;
+        match store.last_result_at(record.account, self.id, now).await {
+            Ok(last) if last.is_some_and(|at| at >= ping) => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not read the last result; will retry");
+                self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
+                return;
+            }
         }
         tracing::debug!("applying a stored heartbeat ping");
         self.missed_at = None;

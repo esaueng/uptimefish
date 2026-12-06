@@ -173,6 +173,21 @@ impl Store for FakeStore {
         Ok(())
     }
 
+    async fn last_result_at(
+        &self,
+        _account: AccountId,
+        id: MonitorId,
+        until: Timestamp,
+    ) -> Result<Option<Timestamp>> {
+        Ok(self.with(|s| {
+            s.results
+                .iter()
+                .filter(|r| r.monitor == id && r.started_at <= until)
+                .map(|r| r.started_at)
+                .max()
+        }))
+    }
+
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         self.with(|s| Self::save(s, id, state));
         Ok(())
@@ -1322,10 +1337,93 @@ async fn a_stored_ping_clears_misses_counted_before_a_restart() {
     engine.stop().await;
 }
 
+/// A missed heartbeat deadline as the engine stores it.
+fn missed(id: u64, at: Timestamp) -> CheckResult {
+    CheckResult {
+        monitor: MonitorId(id),
+        location: LocationId(1),
+        started_at: at,
+        elapsed: Duration::ZERO,
+        outcome: Outcome::Down {
+            failure: Failure::HeartbeatOverdue,
+        },
+        tls_days_remaining: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_stored_ping_still_clears_older_misses() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
+    // Two misses, then a ping at T0 - 90 s whose deadline passed while the
+    // engine was stopped.
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 300_000), NonZeroU32::MIN);
+        let threshold = NonZeroU32::new(3).unwrap();
+        for at in [ts(T0 - 200_000), ts(T0 - 140_000)] {
+            state.observe(&down(), at, threshold);
+            s.results.push(missed(1, at));
+        }
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 90_000));
+    });
+    let engine = h.start();
+    settle().await;
+    // The ping cleared both; the deadline it missed is the first of three.
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_ping_older_than_the_last_miss_is_not_replayed() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 3));
+    // Pinged at T0 - 100 s and missed its deadline at T0 - 40 s.
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 100_000), NonZeroU32::MIN);
+        state.observe(&down(), ts(T0 - 40_000), NonZeroU32::new(3).unwrap());
+        s.results.push(missed(1, ts(T0 - 40_000)));
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0 - 100_000));
+    });
+    let engine = h.start();
+    settle().await;
+    // The miss stands, and the overdue deadline adds a second.
+    assert_eq!(h.store.state(1).consecutive_failures, 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_longer_interval_does_not_recover_from_an_old_ping() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 20, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
+    });
+    let engine = h.start();
+    tokio::time::sleep(21 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    // At 30 s, the ping at 0 s is within a 60 s interval, but it came before
+    // the outage, so it does not end it.
+    tokio::time::sleep(9 * SEC).await;
+    h.store.edit(1, |m| m.interval = interval(60));
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_eq!(h.store.incidents()[0].resolved_at, None);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_ping_whose_recovery_write_failed_is_retried() {
     let h = Harness::new();
-    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    // The retry comes after the ping's deadline.
+    h.add(heartbeat_monitor(1, 20, Duration::ZERO, 2));
     h.link(1, 10, "webhook", "hook");
     h.store.with(|s| {
         let state = open_heartbeat_outage(s, ts(T0 - 120_000));
@@ -1343,10 +1441,13 @@ async fn a_ping_whose_recovery_write_failed_is_retried() {
     settle().await;
     assert_eq!(h.store.incidents()[0].resolved_at, None);
     assert!(h.notifier.events("hook").is_empty());
-    // Retried without another ping.
+    // Retried without another ping, though the ping's deadline has passed
+    // by then and counts as one miss.
     tokio::time::sleep(31 * SEC).await;
     assert_eq!(h.store.incidents()[0].resolved_at, Some(ping));
+    assert_eq!(h.store.incidents().len(), 1);
     assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
     assert_eq!(h.notifier.events("hook"), ["recovered"]);
     engine.stop().await;
 }
