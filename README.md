@@ -25,6 +25,11 @@ deploy/        # docker image, systemd unit, example configs
 The web UI is server-rendered Rust: Askama templates, htmx and uPlot, with no
 JavaScript build step.
 
+## Running it
+
+See [deploy/README.md](deploy/README.md) for Docker, Docker Compose and
+systemd, configuration, backups and upgrades.
+
 ## Development
 
 ```sh

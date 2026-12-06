@@ -1,0 +1,73 @@
+# UptimeWorker configuration.
+#
+# Pass the file with --config <path> or UPTIMEWORKER_CONFIG. Every key can
+# also be set by an environment variable named UPTIMEWORKER_<SECTION>_<KEY>,
+# such as UPTIMEWORKER_SERVER_LISTEN, which wins over this file.
+#
+# The values below are the defaults unless a comment says otherwise.
+# Commented-out keys are optional and unset by default.
+
+[server]
+# Address and port to listen on.
+listen = "0.0.0.0:8080"
+# The public URL, used in links in alerts and emails. Set it to your https
+# URL when running behind a reverse proxy.
+base_url = "http://localhost:8080"
+# Header that carries the client address from a trusted reverse proxy, such
+# as "X-Forwarded-For". Leave unset when nothing sits in front, or clients
+# can forge their address.
+# trusted_proxy_header = "X-Forwarded-For"
+
+[database]
+# sqlite:///absolute/path or postgres://user:password@host:5432/db.
+# Prefer UPTIMEWORKER_DATABASE_URL or UPTIMEWORKER_DATABASE_URL_FILE for a
+# Postgres URL with a password in it.
+url = "sqlite:///var/lib/uptimeworker/uptimeworker.db"
+
+[checks]
+# "any" lets checks reach any address, including private networks; this is
+# the self-host default. "public" blocks private, loopback, link-local and
+# cloud metadata addresses. Use "public" if people you don't fully trust can
+# create monitors.
+network = "any"
+# Most checks in flight at once.
+max_concurrent = 256
+# DNS server for DNS checks, as "ip:port". Unset uses the system resolver.
+# dns_upstream = "1.1.1.1:53"
+# Name for this node's location, shown with results.
+location_name = "local"
+
+[retention]
+# Days to keep raw check results.
+results_days = 90
+# Days to keep hourly and daily rollups.
+rollups_days = 400
+# Days to keep the alert delivery log.
+deliveries_days = 400
+
+# Outgoing email for alerts and account mail. Optional: leave the whole
+# section out to disable email.
+# [smtp]
+# host = "smtp.example.com"
+# port = 587
+# # "starttls", "tls" (implicit TLS, usually port 465) or "none".
+# security = "starttls"
+# username = "uptimeworker@example.com"
+# # Prefer UPTIMEWORKER_SMTP_PASSWORD or UPTIMEWORKER_SMTP_PASSWORD_FILE.
+# password = ""
+# from = "UptimeWorker <uptimeworker@example.com>"
+
+[auth]
+# Let anyone who can reach the server create an account. First-run setup,
+# which creates the owner while there are no users, works either way.
+allow_signup = false
+# Sign a session out after this many hours without use (7 days).
+session_idle_hours = 168
+# Sign a session out this many days after login, in use or not.
+session_absolute_days = 30
+
+[log]
+# error, warn, info, debug or trace.
+level = "info"
+# "text" for people, "json" for log collectors.
+format = "text"

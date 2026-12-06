@@ -1,0 +1,12 @@
+# Keep the build context to the sources the image needs.
+.git
+.github
+target
+**/*.rs.bk
+**/__pycache__
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+deploy/secrets

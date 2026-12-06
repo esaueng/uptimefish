@@ -1,0 +1,82 @@
+# systemd unit for the UptimeWorker binary.
+#
+# Install:
+#   install -m 0755 uptimeworker /usr/local/bin/uptimeworker
+#   useradd --system --home-dir /var/lib/uptimeworker --shell /usr/sbin/nologin uptimeworker
+#   install -m 0644 deploy/uptimeworker.service /etc/systemd/system/
+#   install -d -m 0755 /etc/uptimeworker
+#   install -m 0640 -g uptimeworker deploy/config.example.toml /etc/uptimeworker/config.toml
+#   systemctl daemon-reload
+#   systemctl enable --now uptimeworker
+#
+# See deploy/README.md for the full guide.
+
+[Unit]
+Description=UptimeWorker uptime monitoring
+Documentation=https://github.com/esaueng/uptimeworker/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+# With Postgres on the same host, also add:
+# After=postgresql.service
+
+[Service]
+Type=exec
+User=uptimeworker
+Group=uptimeworker
+ExecStart=/usr/local/bin/uptimeworker serve
+Environment=UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml
+# Optional secrets and overrides, such as UPTIMEWORKER_DATABASE_URL.
+# Keep this file mode 0640, owner root, group uptimeworker.
+EnvironmentFile=-/etc/uptimeworker/env
+
+# /var/lib/uptimeworker, owned by the service user.
+StateDirectory=uptimeworker
+StateDirectoryMode=0750
+# /etc/uptimeworker. systemd leaves it owned by root.
+ConfigurationDirectory=uptimeworker
+WorkingDirectory=/var/lib/uptimeworker
+UMask=0027
+
+Restart=on-failure
+RestartSec=5s
+# The server shuts down gracefully on SIGTERM.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=30s
+
+# Hardening. UptimeWorker needs outbound network access and its state
+# directory, and nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# To listen on port 80 or 443 directly, without a reverse proxy, set
+# listen = "0.0.0.0:443" in the config and replace the empty
+# CapabilityBoundingSet= above with these two lines:
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

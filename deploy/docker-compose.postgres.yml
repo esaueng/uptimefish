@@ -1,0 +1,65 @@
+# UptimeWorker on Postgres 17.
+#
+# Create the two secret files once, from the repository root:
+#
+#   mkdir -m 700 deploy/secrets
+#   pw="$(openssl rand -hex 24)"
+#   printf '%s' "$pw" > deploy/secrets/postgres_password
+#   printf 'postgres://uptimeworker:%s@postgres:5432/uptimeworker' "$pw" \
+#     > deploy/secrets/database_url
+#   chmod 644 deploy/secrets/*
+#
+# Compose mounts each file into the container as-is, so it must be readable
+# by the container user (UID 10001 for UptimeWorker). The 700 directory keeps
+# other users on the host out.
+#
+# Optionally copy deploy/.env.example to deploy/.env and set the public URL.
+# Then start it:
+#
+#   docker compose -f deploy/docker-compose.postgres.yml up -d
+
+name: uptimeworker
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: uptimeworker
+      POSTGRES_USER: uptimeworker
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "uptimeworker", "-d", "uptimeworker"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  uptimeworker:
+    image: ghcr.io/esaueng/uptimeworker:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      UPTIMEWORKER_DATABASE_URL_FILE: /run/secrets/database_url
+      UPTIMEWORKER_SERVER_BASE_URL: ${UPTIMEWORKER_BASE_URL:-http://localhost:8080}
+    secrets:
+      - database_url
+    stop_grace_period: 30s
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  # One line: postgres://uptimeworker:<password>@postgres:5432/uptimeworker
+  database_url:
+    file: ./secrets/database_url
+
+volumes:
+  postgres:
