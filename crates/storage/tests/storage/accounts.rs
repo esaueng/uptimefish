@@ -14,6 +14,7 @@ suite!(
     users,
     emails_are_unique_ignoring_case,
     first_user_is_created_once,
+    the_last_owner_is_kept,
     sessions,
     api_tokens,
 );
@@ -59,6 +60,103 @@ async fn first_user_is_created_once(store: Arc<dyn Storage>) {
         None
     );
     assert_eq!(store.user_by_email("late@example.com").await.unwrap(), None);
+}
+
+async fn the_last_owner_is_kept(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let create = |email: &str, role| {
+        let store = store.clone();
+        let user = new_user(email, role);
+        async move { store.create_user(acme.id, &user, now()).await.unwrap() }
+    };
+    let ada = create("ada@example.com", Role::Owner).await;
+    let bob = create("bob@example.com", Role::Admin).await;
+    let last_owner = |result: Result<_, StorageError>| {
+        assert!(
+            matches!(result, Err(StorageError::Conflict(ConflictKind::LastOwner))),
+            "{result:?}"
+        );
+    };
+
+    // Demoting or deleting the only owner changes nothing at all.
+    let demote = UserUpdate {
+        email: Some("new@example.com".into()),
+        password_hash: Some(PasswordHash::new("$argon2id$v=19$changed").unwrap()),
+        role: Some(Role::Viewer),
+    };
+    last_owner(
+        store
+            .update_user_keeping_owner(acme.id, ada.id, &demote, ts(1))
+            .await
+            .map(|_| ()),
+    );
+    last_owner(store.delete_user_keeping_owner(acme.id, ada.id).await);
+    assert_eq!(store.user(acme.id, ada.id).await.unwrap(), ada);
+    // Other changes go through.
+    let renamed = UserUpdate {
+        email: Some("ada@acme.example".into()),
+        ..UserUpdate::default()
+    };
+    store
+        .update_user_keeping_owner(acme.id, ada.id, &renamed, ts(2))
+        .await
+        .unwrap();
+    store
+        .delete_user_keeping_owner(acme.id, bob.id)
+        .await
+        .unwrap();
+    // An account that has no owner is not held to the rule.
+    let other = account(&*store, "Other").await;
+    let admin = store
+        .create_user(
+            other.id,
+            &new_user("admin@other.example", Role::Admin),
+            now(),
+        )
+        .await
+        .unwrap();
+    store
+        .delete_user_keeping_owner(other.id, admin.id)
+        .await
+        .unwrap();
+
+    // Many owners stepping down and leaving at once keep exactly one.
+    let mut owners = vec![ada.id];
+    for i in 0..5 {
+        owners.push(
+            create(&format!("owner{i}@example.com"), Role::Owner)
+                .await
+                .id,
+        );
+    }
+    let changes = owners.iter().enumerate().map(|(i, &id)| {
+        let store = store.clone();
+        tokio::spawn(async move {
+            if i % 2 == 0 {
+                let update = UserUpdate {
+                    role: Some(Role::Admin),
+                    ..UserUpdate::default()
+                };
+                store
+                    .update_user_keeping_owner(acme.id, id, &update, ts(3))
+                    .await
+                    .map(|_| ())
+            } else {
+                store.delete_user_keeping_owner(acme.id, id).await
+            }
+        })
+    });
+    let mut refused = 0;
+    for change in changes.collect::<Vec<_>>() {
+        match change.await.unwrap() {
+            Ok(()) => {}
+            Err(StorageError::Conflict(ConflictKind::LastOwner)) => refused += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let left = store.users(acme.id).await.unwrap();
+    let owners_left = left.iter().filter(|u| u.role == Role::Owner).count();
+    assert_eq!((refused, owners_left), (1, 1), "{left:?}");
 }
 
 async fn users(store: Arc<dyn Storage>) {

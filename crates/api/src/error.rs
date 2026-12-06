@@ -151,6 +151,11 @@ impl From<StorageError> for ApiError {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::NotFound => Self::not_found(),
+            StorageError::Conflict(ConflictKind::LastOwner) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "last_owner",
+                ConflictKind::LastOwner.to_string(),
+            ),
             StorageError::Conflict(kind) => {
                 let code = match kind {
                     ConflictKind::Email => "email_taken",

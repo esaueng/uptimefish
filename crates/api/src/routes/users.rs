@@ -9,7 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{AccountId, NewUser, Role, User, UserId, UserUpdate};
+use uptimeworker_storage::{NewUser, Role, User, UserId, UserUpdate};
 
 use super::List;
 use crate::auth::{
@@ -217,25 +217,17 @@ pub(super) async fn update(
     if target.role == Role::Owner || role == Some(Role::Owner) {
         current.require(Role::Owner)?;
     }
-    if target.role == Role::Owner
-        && role.is_some_and(|role| role != Role::Owner)
-        && owners(&state, account).await? <= 1
-    {
-        return Err(last_owner());
-    }
     let reset_password = password_hash.is_some();
     let update = UserUpdate {
         email: body.email.map(|email| email.trim().to_owned()),
         password_hash,
         role,
     };
+    // Storage refuses, changing nothing, if this would leave no owner.
     let user = state
         .storage()
-        .update_user(account, target.id, &update, state.now())
+        .update_user_keeping_owner(account, target.id, &update, state.now())
         .await?;
-    if target.role == Role::Owner && user.role != Role::Owner {
-        keep_an_owner(&state, account, target.id).await?;
-    }
     if reset_password {
         state
             .storage()
@@ -259,63 +251,9 @@ pub(super) async fn delete(
     if role_rank(target.role) > role_rank(current.role()) {
         current.require(target.role)?;
     }
-    if target.role == Role::Owner {
-        if owners(&state, current.account()).await? <= 1 {
-            return Err(last_owner());
-        }
-        // Step the owner down first, so the delete below only ever removes
-        // a non-owner and the check after the demotion covers both.
-        let demote = UserUpdate {
-            role: Some(Role::Admin),
-            ..UserUpdate::default()
-        };
-        state
-            .storage()
-            .update_user(current.account(), target.id, &demote, state.now())
-            .await?;
-        keep_an_owner(&state, current.account(), target.id).await?;
-    }
     state
         .storage()
-        .delete_user(current.account(), target.id)
+        .delete_user_keeping_owner(current.account(), target.id)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-async fn owners(state: &ApiState, account: AccountId) -> Result<usize, ApiError> {
-    let users = state.storage().users(account).await?;
-    Ok(users.iter().filter(|u| u.role == Role::Owner).count())
-}
-
-/// Runs after `demoted` stopped being an owner. The check before the
-/// change is serialized only within this process; another API process can
-/// demote a different owner at the same time, and both checks then see two
-/// owners. Re-counting after the change catches that: whichever demotion
-/// sees no owner left restores its own and fails, so every interleaving
-/// ends with at least one owner.
-async fn keep_an_owner(
-    state: &ApiState,
-    account: AccountId,
-    demoted: UserId,
-) -> Result<(), ApiError> {
-    if owners(state, account).await? > 0 {
-        return Ok(());
-    }
-    let restore = UserUpdate {
-        role: Some(Role::Owner),
-        ..UserUpdate::default()
-    };
-    state
-        .storage()
-        .update_user(account, demoted, &restore, state.now())
-        .await?;
-    Err(last_owner())
-}
-
-fn last_owner() -> ApiError {
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "last_owner",
-        "the account must keep at least one owner",
-    )
 }

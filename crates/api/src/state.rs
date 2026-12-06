@@ -95,10 +95,10 @@ impl ApiState {
         &self.inner.limiters
     }
 
-    /// Held while changing or deleting a user, so two changes cannot both
-    /// pass the "keep one owner" check and then both remove an owner. It
-    /// serialises one process; a hosted platform running several API
-    /// processes manages its owners through its own console.
+    /// Held while changing or deleting a user, so the role checks made on
+    /// the user as read stay true until the write, within this process.
+    /// Keeping an owner does not depend on it: storage enforces that in the
+    /// write's own transaction, across processes.
     pub(crate) async fn lock_user_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.user_changes.lock().await
     }

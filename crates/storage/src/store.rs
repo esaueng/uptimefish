@@ -96,6 +96,25 @@ pub trait Storage: Send + Sync + 'static {
     /// Also deletes the user's sessions and API tokens.
     async fn delete_user(&self, account: AccountId, id: UserId) -> Result<()>;
 
+    /// [`update_user`](Self::update_user), unless the change would leave an
+    /// account that has an owner with none: then it fails with
+    /// [`ConflictKind::LastOwner`](crate::ConflictKind::LastOwner) and
+    /// changes nothing, not even the other fields. The check and the write
+    /// are one transaction, serialized with every other `*_keeping_owner`
+    /// call, so concurrent calls, from other processes too, cannot remove
+    /// the last owner between them.
+    async fn update_user_keeping_owner(
+        &self,
+        account: AccountId,
+        id: UserId,
+        update: &UserUpdate,
+        now: Timestamp,
+    ) -> Result<User>;
+
+    /// [`delete_user`](Self::delete_user), under the same rule as
+    /// [`update_user_keeping_owner`](Self::update_user_keeping_owner).
+    async fn delete_user_keeping_owner(&self, account: AccountId, id: UserId) -> Result<()>;
+
     // Sessions.
 
     async fn create_session(
