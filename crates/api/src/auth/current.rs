@@ -259,11 +259,7 @@ where
 /// The client's IP address for rate limiting: from the configured proxy
 /// header, else the connection, else unspecified (so all such clients share
 /// one bucket).
-pub(crate) fn client_ip(
-    config: &ApiConfig,
-    headers: &HeaderMap,
-    extensions: &Extensions,
-) -> IpAddr {
+pub fn client_ip(config: &ApiConfig, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
     if let Some(name) = &config.client_ip_header {
         let forwarded = headers
             .get_all(name)

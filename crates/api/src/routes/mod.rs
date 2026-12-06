@@ -1,14 +1,14 @@
 //! The router and its handlers, one module per resource.
 
-mod auth;
-mod channels;
+pub(crate) mod auth;
+pub(crate) mod channels;
 mod incidents;
-mod monitors;
-mod pages;
+pub(crate) mod monitors;
+pub(crate) mod pages;
 mod ping;
 mod results;
-mod tokens;
-mod users;
+pub(crate) mod tokens;
+pub(crate) mod users;
 
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;

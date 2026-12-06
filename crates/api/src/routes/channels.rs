@@ -18,7 +18,7 @@ use serde_json::Value;
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, RedactedChannel};
 use uptimeworker_storage::{
-    Channel, ChannelConfig as StoredConfig, ChannelId, ChannelInput, EMAIL_KIND, NewDelivery,
+    Channel, ChannelConfig as StoredConfig, ChannelId, ChannelInput, EMAIL_KIND, NewDelivery, Role,
 };
 
 use super::List;
@@ -94,12 +94,14 @@ fn enabled() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// Changes to a channel; `None` keeps a field. See the module docs for how
+/// `config` merges with the stored settings.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ChannelChange {
-    name: Option<String>,
-    enabled: Option<bool>,
-    config: Option<Value>,
+pub struct ChannelChange {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub config: Option<Value>,
 }
 
 /// `GET /channels`.
@@ -130,18 +132,32 @@ pub(super) async fn create(
     current: RequireRole<Admin>,
     Json(body): Json<NewChannel>,
 ) -> Result<Response, ApiError> {
-    let (config, stored) = checked(&state, body.config)?;
+    let channel = create_channel(&state, &current, &body.name, body.enabled, body.config).await?;
+    Ok((StatusCode::CREATED, axum::Json(ChannelView::from(channel))).into_response())
+}
+
+/// Creates a channel for an owner or admin. `config` is notify's
+/// `ChannelConfig` as JSON, tagged by `kind`; it is validated against the
+/// deployment's network policy.
+pub async fn create_channel(
+    state: &ApiState,
+    current: &CurrentUser,
+    name: &str,
+    enabled: bool,
+    config: Value,
+) -> Result<Channel, ApiError> {
+    current.require(Role::Admin)?;
+    let (config, stored) = checked(state, config)?;
     let input = ChannelInput {
-        name: body.name.trim().to_owned(),
+        name: name.trim().to_owned(),
         kind: config.redacted().kind.to_owned(),
         config: stored,
-        enabled: body.enabled,
+        enabled,
     };
-    let channel = state
+    Ok(state
         .storage()
         .create_channel(current.account(), &input, state.now())
-        .await?;
-    Ok((StatusCode::CREATED, axum::Json(ChannelView::from(channel))).into_response())
+        .await?)
 }
 
 /// `PATCH /channels/{id}`: changes the given fields. See the module docs for
@@ -152,29 +168,43 @@ pub(super) async fn update(
     Path(id): Path<u64>,
     Json(body): Json<ChannelChange>,
 ) -> Result<Response, ApiError> {
+    let channel = update_channel(&state, &current, ChannelId(id), body).await?;
+    Ok(axum::Json(ChannelView::from(channel)).into_response())
+}
+
+/// Changes a channel for an owner or admin. A `config` of the stored kind
+/// (or naming none) is laid over the stored settings, so omitted fields,
+/// such as secrets the caller cannot see, keep their values and `null`
+/// clears an optional one. A `config` of another kind replaces them.
+pub async fn update_channel(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: ChannelId,
+    change: ChannelChange,
+) -> Result<Channel, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let channel = state.storage().channel(account, ChannelId(id)).await?;
-    let (kind, config) = match body.config {
+    let channel = state.storage().channel(account, id).await?;
+    let (kind, config) = match change.config {
         Some(update) => {
             let merged = merge_config(channel.config.expose(), update);
-            let (config, stored) = checked(&state, merged)?;
+            let (config, stored) = checked(state, merged)?;
             (config.redacted().kind.to_owned(), stored)
         }
         None => (channel.kind.clone(), channel.config.clone()),
     };
     let input = ChannelInput {
-        name: body
+        name: change
             .name
             .map_or(channel.name, |name| name.trim().to_owned()),
         kind,
         config,
-        enabled: body.enabled.unwrap_or(channel.enabled),
+        enabled: change.enabled.unwrap_or(channel.enabled),
     };
-    let channel = state
+    Ok(state
         .storage()
         .update_channel(account, channel.id, &input, state.now())
-        .await?;
-    Ok(axum::Json(ChannelView::from(channel)).into_response())
+        .await?)
 }
 
 /// Lays `update` over `stored` when both are objects of the same `kind`
@@ -219,8 +249,20 @@ pub(super) async fn test(
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
 ) -> Result<Response, ApiError> {
+    test_channel(&state, &current, ChannelId(id)).await?;
+    Ok(axum::Json(serde_json::json!({ "delivered": true })).into_response())
+}
+
+/// Sends a test notification through a channel for an owner or admin, and
+/// logs the delivery. Errors are as for `POST /channels/{id}/test`.
+pub async fn test_channel(
+    state: &ApiState,
+    current: &CurrentUser,
+    id: ChannelId,
+) -> Result<(), ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
-    let channel = state.storage().channel(account, ChannelId(id)).await?;
+    let channel = state.storage().channel(account, id).await?;
     let config = parse(channel.config.expose().clone())
         .map_err(|error| ApiError::log("stored channel config is unreadable", error))?;
     let now = state.now();
@@ -260,10 +302,7 @@ pub(super) async fn test(
             error_code: outcome.err().map(|error| error.code().to_owned()),
         })
         .await?;
-    match outcome {
-        Ok(()) => Ok(axum::Json(serde_json::json!({ "delivered": true })).into_response()),
-        Err(error) => Err(delivery_error(error)),
-    }
+    outcome.map_err(delivery_error)
 }
 
 fn delivery_error(error: DeliveryError) -> ApiError {
@@ -353,6 +392,20 @@ async fn replace(
     monitor: MonitorId,
     ids: BTreeSet<ChannelId>,
 ) -> Result<Response, ApiError> {
+    let channels = set_monitor_channels(state, current, monitor, ids).await?;
+    Ok(List::all(channels.into_iter().map(ChannelView::from).collect()).into_response())
+}
+
+/// Replaces the channels that alert for a monitor, for an owner or admin,
+/// tells the engine and returns the new set. 404, changing nothing, if the
+/// monitor or any channel is not the caller's.
+pub async fn set_monitor_channels(
+    state: &ApiState,
+    current: &CurrentUser,
+    monitor: MonitorId,
+    ids: BTreeSet<ChannelId>,
+) -> Result<Vec<Channel>, ApiError> {
+    current.require(Role::Admin)?;
     let account = current.account();
     let ids: Vec<ChannelId> = ids.into_iter().collect();
     state
@@ -360,8 +413,7 @@ async fn replace(
         .set_monitor_channels(account, monitor, &ids)
         .await?;
     state.events().monitor_changed(monitor);
-    let channels = state.storage().monitor_channels(account, monitor).await?;
-    Ok(List::all(channels.into_iter().map(ChannelView::from).collect()).into_response())
+    Ok(state.storage().monitor_channels(account, monitor).await?)
 }
 
 #[cfg(test)]
