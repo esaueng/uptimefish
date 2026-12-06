@@ -15,6 +15,7 @@ suite!(
     aggregates_match_hand_computed_values,
     retention_prunes_raw_rows_and_keeps_rollups,
     uptime_ignores_latency_totals,
+    rebuilt_rollup_does_not_hide_raw_rows,
 );
 
 fn up(monitor: MonitorId, at: i64, latency_ms: u64) -> CheckResult {
@@ -388,6 +389,35 @@ async fn retention_prunes_raw_rows_and_keeps_rollups(store: Arc<dyn Storage>) {
             .await
             .unwrap(),
         uptime(1, 1)
+    );
+}
+
+/// A rollup pruned while its raw rows are kept, then rebuilt by a late result,
+/// counts fewer checks than the raw rows, which stay the source for the edge.
+async fn rebuilt_rollup_does_not_hide_raw_rows(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    store
+        .append_results(&[up(id, BASE + 15 * MINUTE, 40)])
+        .await
+        .unwrap();
+    assert_eq!(store.prune_rollups(ts(BASE + HOUR)).await.unwrap(), 1);
+    store
+        .append_results(&[down(id, BASE + 30 * MINUTE)])
+        .await
+        .unwrap();
+    let edge = range(BASE + 10 * MINUTE, BASE + 40 * MINUTE);
+    assert_eq!(store.uptime(acme, id, edge).await.unwrap(), uptime(2, 1));
+    assert_eq!(
+        store
+            .series(acme, id, edge, Duration::from_secs(3_600))
+            .await
+            .unwrap(),
+        [Bucket {
+            start: ts(BASE),
+            uptime: uptime(2, 1),
+            latency_avg: Some(Duration::from_millis(40)),
+            latency_max: Some(Duration::from_millis(40)),
+        }]
     );
 }
 

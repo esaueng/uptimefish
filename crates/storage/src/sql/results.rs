@@ -172,13 +172,15 @@ macro_rules! latency {
     };
 }
 
-/// The edge hours `$8` and `$9` whose raw rows no longer match their rollup,
-/// because some were pruned. Those hours are read from the rollup whole.
+/// The edge hours `$8` and `$9` with fewer raw rows than their rollup counts,
+/// because some were pruned. Those hours are read from the rollup whole. An
+/// hour with more raw rows than its rollup had its rollup pruned and rebuilt
+/// by later results, so its raw rows are the complete source.
 macro_rules! pruned {
     () => {
         "WITH pruned AS (SELECT r.hour_start FROM check_rollups r \
          WHERE r.monitor_id = $1 AND r.hour_start IN ($8, $9) \
-         AND r.checks <> (SELECT COUNT(*) FROM check_results c WHERE c.monitor_id = $1 \
+         AND r.checks > (SELECT COUNT(*) FROM check_results c WHERE c.monitor_id = $1 \
          AND c.started_at >= r.hour_start AND c.started_at < r.hour_start + 3600000)) "
     };
 }
