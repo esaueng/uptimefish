@@ -13,8 +13,16 @@ use crate::network::Network;
 
 /// Resolves with the system resolver and drops refused addresses.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PolicyResolver {
-    pub(crate) network: Network,
+pub struct PolicyResolver {
+    network: Network,
+}
+
+impl PolicyResolver {
+    /// Applies `network` to DNS answers before the client can connect.
+    /// Clients must also check IP literals and disable or validate proxies and redirects.
+    pub const fn new(network: Network) -> Self {
+        Self { network }
+    }
 }
 
 impl Resolve for PolicyResolver {

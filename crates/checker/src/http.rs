@@ -62,9 +62,7 @@ impl Checker {
             .redirect(redirect::Policy::none())
             // A proxy would connect on the check's behalf, past the policy.
             .no_proxy()
-            .dns_resolver(PolicyResolver {
-                network: config.network,
-            })
+            .dns_resolver(PolicyResolver::new(config.network))
             // Every check opens a fresh connection, so it measures and
             // catches DNS, connect and TLS failures each time.
             .pool_max_idle_per_host(0)
