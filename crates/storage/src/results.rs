@@ -17,9 +17,13 @@
 //!
 //! - [`uptime`](crate::Storage::uptime) reads rollups for the whole hours in
 //!   the range and raw rows for the partial hours at either end, so it is
-//!   exact while raw rows for the ends are kept. Once some of an end hour's
-//!   raw rows are pruned, that hour's rollup is counted whole instead, which
-//!   may include checks just outside the range but never drops the hour.
+//!   exact while raw rows for the ends are kept. Storage records the highest
+//!   cutoff [`prune_results`](crate::Storage::prune_results) has applied, and
+//!   an end hour whose in-range part starts before it is read from its rollup
+//!   whole instead, which may include checks just outside the range but
+//!   never drops the hour. If that rollup was pruned too, the raw rows left
+//!   are counted, and if it was then rebuilt by late results, only those
+//!   late results are; keeping rollups at least as long as raw rows avoids both.
 //! - [`series`](crate::Storage::series) does the same per bucket when the
 //!   bucket width is a whole number of hours, and reads raw rows otherwise,
 //!   so narrower buckets only cover times whose raw rows are kept.

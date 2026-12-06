@@ -89,6 +89,13 @@ CREATE INDEX check_results_time ON check_results (started_at);
 
 -- One row per monitor per UTC hour, updated with every result. Latency
 -- figures cover up results only.
+-- One row: the highest cutoff prune_results has applied. Raw results
+-- before it may be gone, so aggregates read those hours from rollups.
+CREATE TABLE raw_retention (
+    id BIGINT PRIMARY KEY CHECK (id = 1),
+    pruned_before BIGINT NOT NULL
+);
+
 CREATE TABLE check_rollups (
     monitor_id BIGINT NOT NULL REFERENCES monitors (id) ON DELETE CASCADE,
     hour_start BIGINT NOT NULL,

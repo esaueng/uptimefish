@@ -172,16 +172,17 @@ macro_rules! latency {
     };
 }
 
-/// The edge hours `$8` and `$9` with fewer raw rows than their rollup counts,
-/// because some were pruned. Those hours are read from the rollup whole. An
-/// hour with more raw rows than its rollup had its rollup pruned and rebuilt
-/// by later results, so its raw rows are the complete source.
+/// The edge hours `$8` and `$9` whose in-range part starts before the
+/// highest `prune_results` cutoff, so its raw rows may be gone. Those hours
+/// are read from their rollup whole. The in-range part of an edge hour
+/// starts at `$6` (the range start) for the first hour and at the hour start
+/// otherwise, so it starts before the cutoff when both do. Before any prune,
+/// `raw_retention` is empty and no hour falls back.
 macro_rules! pruned {
     () => {
         "WITH pruned AS (SELECT r.hour_start FROM check_rollups r \
-         WHERE r.monitor_id = $1 AND r.hour_start IN ($8, $9) \
-         AND r.checks > (SELECT COUNT(*) FROM check_results c WHERE c.monitor_id = $1 \
-         AND c.started_at >= r.hour_start AND c.started_at < r.hour_start + 3600000)) "
+         JOIN raw_retention m ON r.hour_start < m.pruned_before AND $6 < m.pruned_before \
+         WHERE r.monitor_id = $1 AND r.hour_start IN ($8, $9)) "
     };
 }
 
@@ -357,10 +358,21 @@ pub(super) async fn daily(
     Ok(out)
 }
 
-pub(super) async fn prune_results(pool: &Pool, before: Timestamp) -> Result<u64> {
+/// Raises the raw retention mark to `before`, never lowering it, and deletes
+/// raw results before it. Run in one transaction.
+pub(super) async fn prune_results(conn: &mut Conn, before: Timestamp) -> Result<u64> {
+    sqlx::query(
+        "INSERT INTO raw_retention (id, pruned_before) VALUES (1, $1) \
+         ON CONFLICT (id) DO UPDATE SET pruned_before = CASE \
+             WHEN excluded.pruned_before > raw_retention.pruned_before \
+             THEN excluded.pruned_before ELSE raw_retention.pruned_before END",
+    )
+    .bind(ms(before))
+    .execute(&mut *conn)
+    .await?;
     let done = sqlx::query("DELETE FROM check_results WHERE started_at < $1")
         .bind(ms(before))
-        .execute(pool)
+        .execute(conn)
         .await?;
     Ok(done.rows_affected())
 }

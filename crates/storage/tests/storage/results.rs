@@ -16,6 +16,7 @@ suite!(
     retention_prunes_raw_rows_and_keeps_rollups,
     uptime_ignores_latency_totals,
     rebuilt_rollup_does_not_hide_raw_rows,
+    raw_retention_mark_picks_the_edge_source,
 );
 
 fn up(monitor: MonitorId, at: i64, latency_ms: u64) -> CheckResult {
@@ -418,6 +419,54 @@ async fn rebuilt_rollup_does_not_hide_raw_rows(store: Arc<dyn Storage>) {
             latency_avg: Some(Duration::from_millis(40)),
             latency_max: Some(Duration::from_millis(40)),
         }]
+    );
+}
+
+/// Whether an edge hour reads raw rows or its rollup follows the highest
+/// `prune_results` cutoff, not a comparison of counts: here the rebuilt
+/// rollup holds only the late 00:15 check while two later raw rows survive.
+async fn raw_retention_mark_picks_the_edge_source(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    store
+        .append_results(&[
+            up(id, BASE + 45 * MINUTE, 10),
+            up(id, BASE + 50 * MINUTE, 10),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(store.prune_rollups(ts(BASE + HOUR)).await.unwrap(), 1);
+    store
+        .append_results(&[down(id, BASE + 15 * MINUTE)])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.prune_results(ts(BASE + 30 * MINUTE)).await.unwrap(),
+        1
+    );
+
+    let edge = range(BASE + 10 * MINUTE, BASE + 20 * MINUTE);
+    let hourly = Duration::from_secs(3_600);
+    let down_bucket = [Bucket {
+        start: ts(BASE),
+        uptime: uptime(1, 0),
+        latency_avg: None,
+        latency_max: None,
+    }];
+    assert_eq!(store.uptime(acme, id, edge).await.unwrap(), uptime(1, 0));
+    assert_eq!(
+        store.series(acme, id, edge, hourly).await.unwrap(),
+        down_bucket
+    );
+    // A later prune with an earlier cutoff does not lower the mark.
+    assert_eq!(store.prune_results(ts(BASE)).await.unwrap(), 0);
+    assert_eq!(store.uptime(acme, id, edge).await.unwrap(), uptime(1, 0));
+    // Edges starting at or after the mark still read raw rows exactly.
+    assert_eq!(
+        store
+            .uptime(acme, id, range(BASE + 40 * MINUTE, BASE + 48 * MINUTE))
+            .await
+            .unwrap(),
+        uptime(1, 1)
     );
 }
 

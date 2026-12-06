@@ -360,7 +360,10 @@ impl Storage for Store {
     }
 
     async fn prune_results(&self, before: Timestamp) -> Result<u64> {
-        results::prune_results(&self.pool, before).await
+        let mut tx = self.begin_write().await?;
+        let pruned = results::prune_results(&mut tx, before).await?;
+        tx.commit().await?;
+        Ok(pruned)
     }
 
     async fn prune_rollups(&self, before: Timestamp) -> Result<u64> {

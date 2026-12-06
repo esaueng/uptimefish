@@ -237,7 +237,9 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Vec<DayUptime>>;
 
-    /// Deletes raw results that started before `before`. Rollups are kept.
+    /// Deletes raw results that started before `before`. Rollups are kept,
+    /// and [`uptime`](Self::uptime) and [`series`](Self::series) read hours
+    /// before the highest cutoff so far from them.
     async fn prune_results(&self, before: Timestamp) -> Result<u64>;
 
     /// Deletes rollups for hours that started before `before`.
