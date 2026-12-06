@@ -120,29 +120,34 @@ mod tests {
             .await
             .unwrap();
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from(der)).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        // One client config, so its session cache would offer resumption.
-        let connector = TlsConnector::from(Arc::new(client));
-        let name = ServerName::try_from("127.0.0.1").unwrap();
-        for _ in 0..3 {
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = connector.connect(name.clone(), tcp).await.unwrap();
-            tls.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-                .await
-                .unwrap();
-            let mut body = Vec::new();
-            // Reading to the end also takes in any tickets the server sent.
-            let _ = tls.read_to_end(&mut body).await;
-            assert!(body.starts_with(b"HTTP/1.1 200 OK"));
-            assert_eq!(tls.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
+        // TLS 1.3 would resume with tickets, TLS 1.2 with session IDs too.
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(der.clone())).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            // One client config, so its session cache would offer resumption.
+            let connector = TlsConnector::from(Arc::new(client));
+            let name = ServerName::try_from("127.0.0.1").unwrap();
+            for _ in 0..3 {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut tls = connector.connect(name.clone(), tcp).await.unwrap();
+                tls.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut body = Vec::new();
+                // Reading to the end also takes in any tickets the server sent.
+                let _ = tls.read_to_end(&mut body).await;
+                assert!(body.starts_with(b"HTTP/1.1 200 OK"));
+                let conn = tls.get_ref().1;
+                assert_eq!(conn.protocol_version(), Some(version.version));
+                assert_eq!(conn.handshake_kind(), Some(HandshakeKind::Full));
+            }
         }
     }
 }
