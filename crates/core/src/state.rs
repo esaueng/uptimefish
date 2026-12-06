@@ -51,10 +51,12 @@ pub struct MonitorState {
     /// `Recovered`. Survives pausing, so the incident can still be closed.
     #[serde(default)]
     pub outage_since: Option<Timestamp>,
-    /// When the latest failed check was observed: the latest time any
-    /// failure carried, so a clock stepping back never lowers it. Lets a
-    /// result reported late, such as a heartbeat ping, tell whether it came
-    /// after the failures counted. `None` in states saved before it existed.
+    /// When the latest failed check was observed. While failures are still
+    /// counted or an outage is open, it is the latest time any of them
+    /// carried, so a clock stepping back never lowers it; the first failure
+    /// after they were cleared starts afresh. Lets a result reported late,
+    /// such as a heartbeat ping, tell whether it came after the failures
+    /// counted. `None` in states saved before it existed.
     #[serde(default)]
     pub last_failure_at: Option<Timestamp>,
 }
@@ -107,10 +109,17 @@ impl MonitorState {
                 }
             }
             Some(cause) => {
+                // Within failures still to be cleared, never moves back, even
+                // if the observer's clock does, so a late report can always
+                // tell it came before them. Once a pass has cleared them,
+                // older times no longer count.
+                let uncleared = self.consecutive_failures > 0 || self.outage_since.is_some();
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                // Never moves back, even if the observer's clock does, so
-                // a late report can always tell it came before this one.
-                self.last_failure_at = self.last_failure_at.max(Some(at));
+                self.last_failure_at = if uncleared {
+                    self.last_failure_at.max(Some(at))
+                } else {
+                    Some(at)
+                };
                 if self.status == Status::Down || self.consecutive_failures < threshold.get() {
                     return None;
                 }
@@ -325,6 +334,16 @@ mod tests {
         s.observe(&DOWN, ts(4), n(3));
         assert_eq!(s.consecutive_failures, 2);
         assert_eq!(s.last_failure_at, Some(ts(10)));
+        // Nor within an open outage, across a pause.
+        s.observe(&DOWN, ts(11), n(3));
+        s.pause(ts(12));
+        s.resume(ts(13));
+        s.observe(&DOWN, ts(5), n(3));
+        assert_eq!(s.last_failure_at, Some(ts(11)));
+        // Once a pass clears them, the next failure starts afresh.
+        s.observe(&UP, ts(6), n(3));
+        s.observe(&DOWN, ts(7), n(3));
+        assert_eq!(s.last_failure_at, Some(ts(7)));
     }
 
     #[test]

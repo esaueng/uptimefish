@@ -254,7 +254,10 @@ impl Store for FakeStore {
             else {
                 return Ok(None);
             };
-            open.incident.resolve(at);
+            // Like storage, a resolution before the start, from clock
+            // skew, is moved up to the start.
+            let started_at = open.incident.started_at;
+            open.incident.resolve(at.max(started_at));
             Ok(Some(*open))
         })
     }
@@ -1629,6 +1632,36 @@ async fn a_clock_stepping_back_does_not_let_an_older_ping_outlast_a_miss() {
     settle().await;
     assert!(h.store.incidents()[0].is_open());
     assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_after_a_clock_step_ends_the_old_misses_hold() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    // Down at 60 s, missed again at 120 s; then the clock steps back 115 s
+    // and a ping reported at once, at 6 s, recovers it.
+    tokio::time::sleep(121 * SEC).await;
+    h.clock.step_back(115 * SEC);
+    engine.handle.heartbeat(MonitorId(1), h.clock.now());
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    // A new outage at 66 s; a ping at 70 s is stored but never reported.
+    tokio::time::sleep(64 * SEC).await;
+    assert_eq!(h.store.incidents().len(), 2);
+    assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 66_000)));
+    store_unreported_ping(&h, h.clock.now());
+    let ping = h.clock.now();
+    engine.stop().await;
+
+    // The miss at 120 s belonged to the cleared outage, so it does not keep
+    // the ping from ending the new one on restart.
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.incidents()[1].resolved_at, Some(ping));
+    assert_eq!(h.store.state(1).status, Status::Up);
     engine.stop().await;
 }
 
