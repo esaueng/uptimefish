@@ -260,9 +260,12 @@ impl MonitorTask {
         let now = self.shared.clock.now();
         tracing::debug!("applying a stored heartbeat ping");
         self.missed_at = None;
-        self.process(&record, None, &Outcome::Up { status: None }, ping)
-            .await;
-        self.retry_if_not_up();
+        if self
+            .process(&record, None, &Outcome::Up { status: None }, ping)
+            .await
+        {
+            self.retry_if_not_up();
+        }
         let next = self.schedule(Some(&record), now);
         self.set_next(next);
     }
@@ -403,9 +406,12 @@ impl MonitorTask {
         }
         let record = record.clone();
         self.missed_at = None;
-        self.process(&record, None, &Outcome::Up { status: None }, at)
-            .await;
-        self.retry_if_not_up();
+        if self
+            .process(&record, None, &Outcome::Up { status: None }, at)
+            .await
+        {
+            self.retry_if_not_up();
+        }
         let next = self.schedule(Some(&record), self.shared.clock.now());
         self.set_next(next);
     }
@@ -413,13 +419,24 @@ impl MonitorTask {
     /// Applies `outcome`, stores it with `result`, if any, and sends any
     /// alert. A transition's alert is handed off before its result is
     /// appended, so a stuck append, cut short at shutdown, cannot lose it.
+    /// In a maintenance window, only stores `result`, flagged, and returns
+    /// `false`: the state stays as it was.
     async fn process(
         &mut self,
         record: &MonitorRecord,
         result: Option<&CheckResult>,
         outcome: &Outcome,
         at: Timestamp,
-    ) {
+    ) -> bool {
+        if self.shared.windows.covers(self.id, at) {
+            if let Some(result) = result
+                && let Err(error) = self.shared.store.append_maintenance_result(result).await
+            {
+                tracing::warn!(%error, "could not store the check result");
+            }
+            tracing::debug!("in maintenance; result not applied");
+            return false;
+        }
         let store = &*self.shared.store;
         let state = &mut self.state;
         let applied = pipeline::observe(store, record, state, result, outcome, at).await;
@@ -429,6 +446,7 @@ impl MonitorTask {
         if applied.append_result {
             pipeline::append(store, result).await;
         }
+        true
     }
 
     async fn save_state(&self) {

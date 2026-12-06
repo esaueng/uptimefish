@@ -19,6 +19,10 @@ pub trait MonitorEvents: Send + Sync + 'static {
 
     /// A heartbeat ping for the monitor arrived at `at` and was recorded.
     fn heartbeat(&self, id: MonitorId, at: Timestamp);
+
+    /// A maintenance window was created, changed, ended or deleted. Reload
+    /// the current windows. Engines that poll for them may ignore it.
+    fn maintenance_changed(&self) {}
 }
 
 /// Ignores every event, for tools and tests that run no engine.

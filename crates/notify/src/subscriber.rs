@@ -6,9 +6,12 @@
 //! - [`confirmation_email`] carries a [`LinkPurpose::Confirm`] link that
 //!   expires. The subscription is active only once it is followed.
 //! - [`notice_email`] carries a [`LinkPurpose::Unsubscribe`] link in the
-//!   body and in the `List-Unsubscribe` header, with
+//!   body, to a page that asks before unsubscribing, and the same token in
+//!   the `List-Unsubscribe` header, with
 //!   `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058), so mail
-//!   clients can unsubscribe with one POST.
+//!   clients can unsubscribe with one POST. The header points at an API
+//!   endpoint that only acts on POST, because mail scanners follow links
+//!   with GET.
 //!
 //! # Links
 //!
@@ -23,7 +26,9 @@
 //!
 //! Links point at `{base}/subscriptions/confirm/{token}` and
 //! `{base}/subscriptions/unsubscribe/{token}` ([`confirm_url`],
-//! [`unsubscribe_url`]).
+//! [`unsubscribe_url`]), pages the web dashboard serves; the one-click
+//! header at `{base}/api/v1/public/subscriptions/unsubscribe/{token}`
+//! ([`one_click_url`]).
 
 use std::fmt;
 
@@ -32,6 +37,10 @@ use uptimeworker_core::Timestamp;
 use url::Url;
 
 use crate::email::html_escape;
+
+/// The name of the server secret that keys subscriber links, in
+/// `Storage::server_secret`. The API and the engine must use the same one.
+pub const SUBSCRIBER_LINK_SECRET: &str = "subscriber_links";
 
 /// Longest token accepted, to skip work on junk.
 pub const MAX_LINK_TOKEN_BYTES: usize = 160;
@@ -234,6 +243,15 @@ pub fn unsubscribe_url(base: &Url, token: &str) -> Option<Url> {
     under(base, &format!("subscriptions/unsubscribe/{token}"))
 }
 
+/// `{base}/api/v1/public/subscriptions/unsubscribe/{token}`, for the
+/// `List-Unsubscribe` header: a POST there unsubscribes.
+pub fn one_click_url(base: &Url, token: &str) -> Option<Url> {
+    under(
+        base,
+        &format!("api/v1/public/subscriptions/unsubscribe/{token}"),
+    )
+}
+
 fn under(base: &Url, path: &str) -> Option<Url> {
     let mut base = base.clone();
     if !base.path().ends_with('/') {
@@ -326,13 +344,16 @@ pub fn confirmation_email(to: &str, page_title: &str, confirm: &Url) -> Outgoing
     }
 }
 
-/// Tells `to` about `notice` on `page_title`, with a one-click unsubscribe.
+/// Tells `to` about `notice` on `page_title`, with an unsubscribe link
+/// in the body (`unsubscribe`) and a one-click one in the headers
+/// (`one_click`).
 pub fn notice_email(
     to: &str,
     page_title: &str,
     notice: &Notice,
     page: Option<&Url>,
     unsubscribe: &Url,
+    one_click: &Url,
 ) -> OutgoingEmail {
     let title = line(page_title, 120);
     let (subject, body) = match notice {
@@ -391,7 +412,7 @@ pub fn notice_email(
         subject,
         text,
         html,
-        unsubscribe: Some(unsubscribe.clone()),
+        unsubscribe: Some(one_click.clone()),
     }
 }
 
@@ -489,11 +510,17 @@ mod tests {
             confirm_url(&root, "c.1.2.ab").unwrap().as_str(),
             "https://up.example.com/subscriptions/confirm/c.1.2.ab"
         );
+        assert_eq!(
+            one_click_url(&base, "u.1.0.ab").unwrap().as_str(),
+            "https://up.example.com/uptime/api/v1/public/subscriptions/unsubscribe/u.1.0.ab"
+        );
     }
 
     #[test]
     fn notices_carry_unsubscribe_links_and_escape_text() {
         let unsubscribe = Url::parse("https://up.example.com/subscriptions/unsubscribe/u").unwrap();
+        let one_click =
+            Url::parse("https://up.example.com/api/v1/public/subscriptions/unsubscribe/u").unwrap();
         let email = notice_email(
             "a@example.com",
             "Acme <Status>",
@@ -502,6 +529,7 @@ mod tests {
             },
             None,
             &unsubscribe,
+            &one_click,
         );
         assert_eq!(
             email.subject,
@@ -510,7 +538,8 @@ mod tests {
         assert!(!email.subject.contains('\n'));
         assert!(email.html.contains("Acme &lt;Status&gt;"));
         assert!(email.text.contains(unsubscribe.as_str()));
-        assert_eq!(email.unsubscribe.as_ref(), Some(&unsubscribe));
+        assert!(email.html.contains(unsubscribe.as_str()));
+        assert_eq!(email.unsubscribe.as_ref(), Some(&one_click));
         let confirm = confirmation_email(
             "a@example.com",
             "Acme",

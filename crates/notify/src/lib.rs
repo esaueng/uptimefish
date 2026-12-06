@@ -31,6 +31,7 @@ pub use email::{MailTransport, SmtpConfig, SmtpCredentials, SmtpTls};
 pub use event::{Event, EventKind, Links, MonitorDetails};
 pub use subscriber::{
     LinkError, LinkPurpose, LinkSigner, LinkToken, MAX_LINK_TOKEN_BYTES, Notice, OutgoingEmail,
-    confirm_url, confirmation_email, notice_email, unsubscribe_url,
+    SUBSCRIBER_LINK_SECRET, confirm_url, confirmation_email, notice_email, one_click_url,
+    unsubscribe_url,
 };
 pub use uptimeworker_checker::Network;

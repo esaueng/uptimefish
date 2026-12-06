@@ -4,12 +4,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use uptimeworker_core::Timestamp;
-use uptimeworker_notify::Dispatcher;
+use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
 use uptimeworker_storage::Storage;
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
 use crate::config::ApiConfig;
+use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 
 /// Everything the API needs. Cheap to clone; clones share one storage
@@ -34,6 +35,7 @@ struct Inner {
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
+    link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
 impl ApiState {
@@ -48,6 +50,7 @@ impl ApiState {
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
+                link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
     }
@@ -93,6 +96,25 @@ impl ApiState {
 
     pub(crate) fn limiters(&self) -> &Limiters {
         &self.inner.limiters
+    }
+
+    /// Signs and checks subscriber links, with the key every process of
+    /// the deployment shares through storage. Loaded once.
+    pub async fn link_signer(&self) -> Result<Arc<LinkSigner>, ApiError> {
+        self.inner
+            .link_signer
+            .get_or_try_init(|| async {
+                let mut candidate = [0u8; 32];
+                getrandom::fill(&mut candidate)
+                    .map_err(|error| ApiError::log("no randomness for a secret", error))?;
+                let secret = self
+                    .storage()
+                    .server_secret(SUBSCRIBER_LINK_SECRET, &candidate)
+                    .await?;
+                Ok(Arc::new(LinkSigner::new(&secret)))
+            })
+            .await
+            .cloned()
     }
 
     /// Held while changing or deleting a user, so the role checks made on

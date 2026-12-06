@@ -3099,6 +3099,7 @@ name = "uptimeworker-engine"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "thiserror",

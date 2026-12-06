@@ -23,6 +23,7 @@ use crate::maintenance;
 use crate::monitor_task::{Loaded, MonitorTask, Msg};
 use crate::ports::{Notifier, Probe};
 use crate::store::{StorageStore, Store};
+use crate::windows::{self, Windows};
 
 /// The engine could not run.
 #[derive(Debug, Error)]
@@ -41,6 +42,7 @@ pub(crate) struct Shared {
     pub counters: Arc<Counters>,
     pub permits: Arc<Semaphore>,
     pub alerts: Arc<Alerts>,
+    pub windows: Arc<Windows>,
 }
 
 /// Runs checks, tracks state, raises incidents and sends alerts.
@@ -105,6 +107,7 @@ impl Engine {
             clock,
             counters: counters.clone(),
             alerts,
+            windows: Arc::new(Windows::default()),
         });
         Ok(Self {
             shared,
@@ -145,6 +148,8 @@ impl Engine {
                 .map_err(EngineError::Startup)?;
         let mut states: HashMap<_, _> = states.into_iter().collect();
         tracing::info!(monitors = monitors.len(), "engine starting");
+        // Before any check, so none runs outside a window it is in.
+        windows::reload(&shared).await;
 
         let mut tasks = Tasks::new(shared.clone(), shutdown.clone());
         for record in monitors {
@@ -154,6 +159,8 @@ impl Engine {
         }
         let maintenance =
             tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
+        let windows =
+            tokio::spawn(windows::run(shared.clone(), shutdown.clone()).in_current_span());
 
         let mut commands_open = true;
         loop {
@@ -174,6 +181,8 @@ impl Engine {
         shared.alerts.shut_down(deadline).await;
         maintenance.abort();
         let _ = maintenance.await;
+        windows.abort();
+        let _ = windows.await;
         tracing::info!("engine stopped");
         Ok(())
     }
@@ -230,6 +239,7 @@ impl Tasks {
         match command {
             Command::Changed(id) => self.send(id, Msg::Reload),
             Command::Heartbeat(id, at) => self.send(id, Msg::Heartbeat(at)),
+            Command::MaintenanceChanged => self.shared.windows.changed(),
             Command::Removed(id) => {
                 if let Some(tx) = self.senders.remove(&id) {
                     let _ = tx.send(Msg::Remove);

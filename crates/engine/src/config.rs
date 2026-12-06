@@ -35,6 +35,11 @@ pub struct EngineConfig {
     pub limits: Arc<dyn LimitsSource>,
     /// How long shutdown waits for checks in flight and pending notifications.
     pub shutdown_grace: Duration,
+    /// How often maintenance windows are reloaded from storage, besides
+    /// whenever [`EngineHandle::maintenance_changed`](crate::EngineHandle::maintenance_changed)
+    /// is called. Another process's changes, and the emails for a window
+    /// that starts, wait at most this long.
+    pub maintenance_refresh: Duration,
 }
 
 impl EngineConfig {
@@ -50,6 +55,7 @@ impl EngineConfig {
             public_base_url: None,
             limits: Arc::new(Limits::UNLIMITED),
             shutdown_grace: Duration::from_secs(15),
+            maintenance_refresh: Duration::from_secs(60),
         }
     }
 
@@ -65,6 +71,9 @@ impl EngineConfig {
         }
         if self.notification_timeout.is_zero() {
             return Err(ConfigError::NotificationTimeout);
+        }
+        if self.maintenance_refresh.is_zero() {
+            return Err(ConfigError::MaintenanceRefresh);
         }
         if let Some(url) = &self.public_base_url
             && (!matches!(url.scheme(), "http" | "https")
@@ -98,6 +107,7 @@ impl fmt::Debug for EngineConfig {
             .field("notification_timeout", &self.notification_timeout)
             .field("has_public_base_url", &self.public_base_url.is_some())
             .field("shutdown_grace", &self.shutdown_grace)
+            .field("maintenance_refresh", &self.maintenance_refresh)
             .finish_non_exhaustive()
     }
 }
@@ -111,16 +121,20 @@ pub struct Retention {
     pub rollups: Duration,
     /// The notification delivery log.
     pub deliveries: Duration,
+    /// Status-page subscribers who never confirmed.
+    pub unconfirmed_subscribers: Duration,
 }
 
 impl Default for Retention {
-    /// 30 days of raw results, 400 of rollups and 90 of deliveries.
+    /// 30 days of raw results, 400 of rollups and 90 of deliveries; 7 days
+    /// for unconfirmed subscribers.
     fn default() -> Self {
         const DAY: u64 = 86_400;
         Self {
             results: Duration::from_secs(30 * DAY),
             rollups: Duration::from_secs(400 * DAY),
             deliveries: Duration::from_secs(90 * DAY),
+            unconfirmed_subscribers: Duration::from_secs(7 * DAY),
         }
     }
 }
@@ -150,6 +164,8 @@ pub enum ConfigError {
     NoAttempts,
     #[error("notification_timeout must be positive")]
     NotificationTimeout,
+    #[error("maintenance_refresh must be positive")]
+    MaintenanceRefresh,
     #[error("public_base_url must be an http or https URL without credentials")]
     BaseUrl,
 }

@@ -442,7 +442,7 @@ impl Storage for Store {
         // The append's shared lock keeps the monitor until the commit. If it
         // is already gone, the append skips the result and saving the state
         // fails with `NotFound`, which rolls the transaction back.
-        results::append(&mut tx, result).await?;
+        results::append(&mut tx, result, false).await?;
         incidents::save_state(&mut tx, result.monitor, state).await?;
         tx.commit().await?;
         Ok(())
