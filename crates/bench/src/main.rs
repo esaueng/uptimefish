@@ -23,6 +23,10 @@
 //! and `mock --tls-name` serves HTTPS with a fresh certificate chain for
 //! those names, its root written in DER to `--cert-out`. Pass that file to
 //! `run --ca-cert` so the checker trusts it, and use an `https://` target.
+//!
+//! A `{i}` in `--target` becomes each monitor's number, so monitors can
+//! check distinct host names (`https://m{i}.bench.test:8443/`) and pay for
+//! a name lookup each, as monitors of different sites do.
 //! `--tls-chain` picks the chain; the default, `ecdsa`, is shaped like the
 //! Let's Encrypt chain most sites serve.
 
@@ -81,6 +85,9 @@ struct RunArgs {
     timeout: Duration,
     kind: Kind,
     target: Option<Url>,
+    /// `--target` as given when it holds `{i}`, which each monitor replaces
+    /// with its number, so monitors can check distinct host names.
+    target_template: Option<String>,
     /// A DER certificate the checker trusts in addition to the built-in
     /// roots, such as the one `mock --cert-out` writes.
     ca_cert: Option<PathBuf>,
@@ -96,6 +103,7 @@ impl Default for RunArgs {
             timeout: Duration::from_secs(10),
             kind: Kind::Http,
             target: None,
+            target_template: None,
             ca_cert: None,
         }
     }
@@ -143,13 +151,28 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 }
             }
             "--target" => {
-                run.target = Some(Url::parse(value).map_err(|e| format!("--target: {e}"))?);
+                // Validated with monitor 0 standing in for `{i}`.
+                let first = value.replace(TARGET_INDEX, "0");
+                run.target = Some(Url::parse(&first).map_err(|e| format!("--target: {e}"))?);
+                run.target_template = value.contains(TARGET_INDEX).then(|| value.to_owned());
             }
             "--ca-cert" => run.ca_cert = Some(PathBuf::from(value)),
             other => return Err(format!("unknown option {other}")),
         }
     }
     Ok(run)
+}
+
+/// Replaced in `--target` by each monitor's number.
+const TARGET_INDEX: &str = "{i}";
+
+/// The target of monitor `i`: `--target` with `{i}` replaced, or as given.
+fn target_for(args: &RunArgs, base: &Url, i: u64) -> Result<Url, String> {
+    match &args.target_template {
+        Some(template) => Url::parse(&template.replace(TARGET_INDEX, &i.to_string()))
+            .map_err(|e| format!("--target for monitor {i}: {e}")),
+        None => Ok(base.clone()),
+    }
 }
 
 fn now() -> Timestamp {
@@ -278,9 +301,10 @@ fn millis(d: Duration) -> u64 {
 }
 
 async fn run(args: RunArgs) -> Result<Value, String> {
-    let (target, target_label) = match &args.target {
-        Some(url) => (url.clone(), url.to_string()),
-        None => {
+    let (target, target_label) = match (&args.target, &args.target_template) {
+        (Some(_), Some(template)) => (args.target.clone().unwrap(), template.clone()),
+        (Some(url), None) => (url.clone(), url.to_string()),
+        (None, _) => {
             let addr = spawn_mock()?;
             let url = Url::parse(&format!("http://{addr}/")).map_err(|e| e.to_string())?;
             (url, "in-process mock".to_owned())
@@ -288,19 +312,26 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     };
     // A TCP check only connects, so it never handshakes even on https.
     let tls = target.scheme() == "https" && !matches!(args.kind, Kind::Tcp);
-    let check = make_check(args.kind, target)?;
+    let shared = make_check(args.kind, target.clone())?;
     let monitors: Arc<Vec<Monitor>> = Arc::new(
         (0..args.monitors)
-            .map(|i| Monitor {
-                id: MonitorId(i),
-                name: format!("bench-{i}"),
-                check: check.clone(),
-                interval: args.interval,
-                timeout: args.timeout,
-                failure_threshold: NonZeroU32::MIN,
-                paused: false,
+            .map(|i| {
+                let check = if args.target_template.is_some() {
+                    make_check(args.kind, target_for(&args, &target, i)?)?
+                } else {
+                    shared.clone()
+                };
+                Ok(Monitor {
+                    id: MonitorId(i),
+                    name: format!("bench-{i}"),
+                    check,
+                    interval: args.interval,
+                    timeout: args.timeout,
+                    failure_threshold: NonZeroU32::MIN,
+                    paused: false,
+                })
             })
-            .collect(),
+            .collect::<Result<_, String>>()?,
     );
     if let Some(m) = monitors.first() {
         m.validate().map_err(|e| e.to_string())?;
@@ -401,6 +432,7 @@ async fn run(args: RunArgs) -> Result<Value, String> {
             "timeout_ms": millis(args.timeout),
             "check": format!("{:?}", args.kind).to_lowercase(),
             "target": target_label,
+            "distinct_targets": args.target_template.is_some(),
             "tls": tls,
         },
         // The window plus the time for checks in flight at its end to finish.
@@ -629,6 +661,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 kind,
                 target: None,
+                target_template: None,
                 ca_cert: None,
             })
             .await
@@ -696,6 +729,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             kind: Kind::Http,
             target: Some(slow_target(Duration::from_millis(350)).await),
+            target_template: None,
             ca_cert: None,
         })
         .await
@@ -724,6 +758,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             kind: Kind::Http,
             target: None,
+            target_template: None,
             ca_cert: None,
         })
         .await
@@ -854,6 +889,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             kind: Kind::Json,
             target: Some(target.clone()),
+            target_template: None,
             ca_cert,
         };
 
@@ -890,6 +926,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 kind: Kind::Http,
                 target: Some(target),
+                target_template: None,
                 ca_cert: Some(cert.clone()),
             })
             .await
@@ -902,6 +939,52 @@ mod tests {
             assert_eq!(checks["started"], checks["up"], "{chain:?}: {report:#}");
             let _ = std::fs::remove_file(cert);
         }
+    }
+
+    #[test]
+    fn a_target_template_gives_each_monitor_its_own_url() {
+        let run = parse_run(&strings(&["--target", "https://m{i}.bench.test:8443/x"])).unwrap();
+        assert_eq!(
+            run.target.as_ref().unwrap().as_str(),
+            "https://m0.bench.test:8443/x"
+        );
+        let base = run.target.clone().unwrap();
+        assert_eq!(
+            target_for(&run, &base, 42).unwrap().as_str(),
+            "https://m42.bench.test:8443/x"
+        );
+        let plain = parse_run(&strings(&["--target", "https://a.test/"])).unwrap();
+        assert!(plain.target_template.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn short_run_with_distinct_targets_resolves_names() {
+        let addr = mock::serve(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock::Options::default(),
+        )
+        .await
+        .unwrap();
+        // localhost goes through the resolver, as a real host name does.
+        let template = format!("http://localhost:{}/m{{i}}", addr.port());
+        let mut args = parse_run(&strings(&[
+            "--monitors",
+            "200",
+            "--interval",
+            "20",
+            "--duration",
+            "1",
+            "--target",
+            &template,
+        ]))
+        .unwrap();
+        args.concurrency = 16;
+        let report = run(args).await.unwrap();
+        let checks = &report["checks"];
+        assert!(checks["started"].as_u64().unwrap() > 0, "{report:#}");
+        assert_eq!(checks["started"], checks["up"], "{report:#}");
+        assert_eq!(report["config"]["distinct_targets"], true, "{report:#}");
+        assert_eq!(report["config"]["target"], template, "{report:#}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
