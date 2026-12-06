@@ -88,7 +88,13 @@ impl MonitorState {
         match outcome.failure() {
             None => {
                 self.consecutive_failures = 0;
-                if let Some(down_since) = self.outage_since.take() {
+                // A Down state saved without `outage_since` dates its outage
+                // from `since`.
+                let outage = self.outage_since.take().or(match self.status {
+                    Status::Down => Some(self.since.unwrap_or(at)),
+                    _ => None,
+                });
+                if let Some(down_since) = outage {
                     self.set(Status::Up, at);
                     Some(Transition::Recovered { at, down_since })
                 } else {
@@ -287,5 +293,17 @@ mod tests {
         let s: MonitorState =
             serde_json::from_str(r#"{"status":"up","consecutive_failures":0,"since":5}"#).unwrap();
         assert_eq!(s.outage_since, None);
+
+        let mut s: MonitorState =
+            serde_json::from_str(r#"{"status":"down","consecutive_failures":4,"since":5}"#)
+                .unwrap();
+        assert_eq!(s.observe(&DOWN, ts(6), n(1)), None);
+        assert_eq!(
+            s.observe(&UP, ts(7), n(1)),
+            Some(Transition::Recovered {
+                at: ts(7),
+                down_since: ts(5)
+            })
+        );
     }
 }

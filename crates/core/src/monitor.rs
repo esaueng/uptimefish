@@ -178,7 +178,11 @@ pub struct JsonMatch {
 pub enum JsonExpect {
     /// Any value, including `null`, is present.
     Exists,
-    /// The value equals this one. Numbers compare by value, so `1` equals `1.0`.
+    /// The value equals this one. Numbers compare by exact value, so `1` equals
+    /// `1.0`. A number written with a fraction or exponent is parsed as `f64`
+    /// first, so beyond 2^53 it may already be rounded: `9007199254740993.0`
+    /// then fails to equal `9007199254740993`. Such a mismatch can only report
+    /// a monitor down, never wrongly up.
     Equals(Value),
 }
 
