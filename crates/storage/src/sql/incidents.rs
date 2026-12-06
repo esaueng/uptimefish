@@ -1,0 +1,277 @@
+//! Monitor state, incidents and incident notes.
+
+use sqlx::types::Json;
+use sqlx::{Executor, FromRow};
+use uptimeworker_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
+
+use super::{Conn, Db, LOCK_MONITOR, Pool, id_from, lock_row, ms, one, sql_id, time};
+use crate::error::{Result, StorageError};
+use crate::id::{AccountId, IncidentId, NoteId};
+use crate::incident::check_note;
+use crate::{IncidentNote, IncidentRecord, Page};
+
+/// Saves a monitor's state. `NotFound` if the monitor is gone.
+pub(super) async fn save_state(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    state: &MonitorState,
+) -> Result<()> {
+    let done = sqlx::query(
+        "INSERT INTO monitor_states (monitor_id, state) \
+         SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM monitors WHERE id = $1) \
+         ON CONFLICT (monitor_id) DO UPDATE SET state = excluded.state",
+    )
+    .bind(sql_id(monitor.get()))
+    .bind(Json(state))
+    .execute(conn)
+    .await?;
+    one(done.rows_affected())
+}
+
+pub(super) async fn states(
+    pool: &Pool,
+    account: Option<AccountId>,
+) -> Result<Vec<(MonitorId, MonitorState)>> {
+    let rows: Vec<(i64, Json<MonitorState>)> = match account {
+        None => {
+            sqlx::query_as("SELECT monitor_id, state FROM monitor_states ORDER BY monitor_id")
+                .fetch_all(pool)
+                .await?
+        }
+        Some(account) => {
+            sqlx::query_as(
+                "SELECT s.monitor_id, s.state FROM monitor_states s \
+                 JOIN monitors m ON m.id = s.monitor_id WHERE m.account_id = $1 \
+                 ORDER BY s.monitor_id",
+            )
+            .bind(sql_id(account.get()))
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(id, state)| (MonitorId(id_from(id)), state.0))
+        .collect())
+}
+
+macro_rules! columns {
+    () => {
+        "i.id, m.account_id, i.monitor_id, i.started_at, i.resolved_at, i.cause \
+         FROM incidents i JOIN monitors m ON m.id = i.monitor_id"
+    };
+}
+
+#[derive(FromRow)]
+struct IncidentRow {
+    id: i64,
+    account_id: i64,
+    monitor_id: i64,
+    started_at: i64,
+    resolved_at: Option<i64>,
+    cause: Json<Failure>,
+}
+
+impl From<IncidentRow> for IncidentRecord {
+    fn from(row: IncidentRow) -> Self {
+        IncidentRecord {
+            id: IncidentId(id_from(row.id)),
+            account: AccountId(id_from(row.account_id)),
+            incident: Incident {
+                monitor: MonitorId(id_from(row.monitor_id)),
+                started_at: time(row.started_at),
+                resolved_at: row.resolved_at.map(time),
+                cause: row.cause.0,
+            },
+        }
+    }
+}
+
+async fn by_id(conn: &mut Conn, id: i64) -> Result<IncidentRecord> {
+    let row: IncidentRow = sqlx::query_as(concat!("SELECT ", columns!(), " WHERE i.id = $1"))
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+    Ok(row.into())
+}
+
+/// `NotFound` if the monitor is gone; `Conflict(OpenIncident)` if one is open.
+/// Locks the monitor, so a concurrent resolve waits and then sees the
+/// incident.
+pub(super) async fn open(conn: &mut Conn, incident: &Incident) -> Result<IncidentRecord> {
+    let monitor = sql_id(incident.monitor.get());
+    lock_row(&mut *conn, LOCK_MONITOR, monitor).await?;
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO incidents (monitor_id, started_at, resolved_at, cause) \
+         VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(monitor)
+    .bind(ms(incident.started_at))
+    .bind(incident.resolved_at.map(ms))
+    .bind(Json(incident.cause))
+    .fetch_one(&mut *conn)
+    .await?;
+    by_id(conn, id).await
+}
+
+/// Resolves the open incident, if any. A resolution time before the start,
+/// from clock skew between nodes, is moved up to the start. Locks the
+/// monitor like [`open`]; `NotFound` if it is gone.
+pub(super) async fn resolve(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    at: Timestamp,
+) -> Result<Option<IncidentRecord>> {
+    lock_row(&mut *conn, LOCK_MONITOR, sql_id(monitor.get())).await?;
+    let resolved: Option<(i64,)> = sqlx::query_as(
+        "UPDATE incidents \
+         SET resolved_at = CASE WHEN $1 < started_at THEN started_at ELSE $1 END \
+         WHERE monitor_id = $2 AND resolved_at IS NULL RETURNING id",
+    )
+    .bind(ms(at))
+    .bind(sql_id(monitor.get()))
+    .fetch_optional(&mut *conn)
+    .await?;
+    match resolved {
+        Some((id,)) => Ok(Some(by_id(conn, id).await?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn open_for(
+    pool: &Pool,
+    account: AccountId,
+    monitor: MonitorId,
+) -> Result<Option<IncidentRecord>> {
+    let row: Option<IncidentRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " WHERE i.monitor_id = $1 AND m.account_id = $2 AND i.resolved_at IS NULL"
+    ))
+    .bind(sql_id(monitor.get()))
+    .bind(sql_id(account.get()))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(IncidentRecord::from))
+}
+
+pub(super) async fn get<'e>(
+    executor: impl Executor<'e, Database = Db>,
+    account: AccountId,
+    id: IncidentId,
+) -> Result<IncidentRecord> {
+    let row: IncidentRow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " WHERE i.id = $1 AND m.account_id = $2"
+    ))
+    .bind(sql_id(id.get()))
+    .bind(sql_id(account.get()))
+    .fetch_one(executor)
+    .await?;
+    Ok(row.into())
+}
+
+pub(super) async fn list(
+    pool: &Pool,
+    account: AccountId,
+    page: Page,
+) -> Result<Vec<IncidentRecord>> {
+    let (limit, offset) = page.sql();
+    let rows: Vec<IncidentRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " WHERE m.account_id = $1 ORDER BY i.started_at DESC, i.id DESC LIMIT $2 OFFSET $3"
+    ))
+    .bind(sql_id(account.get()))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(IncidentRecord::from).collect())
+}
+
+pub(super) async fn list_for_monitor(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    page: Page,
+) -> Result<Vec<IncidentRecord>> {
+    let (limit, offset) = page.sql();
+    let rows: Vec<IncidentRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " WHERE i.monitor_id = $1 ORDER BY i.started_at DESC, i.id DESC LIMIT $2 OFFSET $3"
+    ))
+    .bind(sql_id(monitor.get()))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(IncidentRecord::from).collect())
+}
+
+#[derive(FromRow)]
+struct NoteRow {
+    id: i64,
+    incident_id: i64,
+    at: i64,
+    body: String,
+}
+
+impl From<NoteRow> for IncidentNote {
+    fn from(row: NoteRow) -> Self {
+        IncidentNote {
+            id: NoteId(id_from(row.id)),
+            incident: IncidentId(id_from(row.incident_id)),
+            at: time(row.at),
+            body: row.body,
+        }
+    }
+}
+
+pub(super) async fn add_note(
+    pool: &Pool,
+    account: AccountId,
+    incident: IncidentId,
+    at: Timestamp,
+    body: &str,
+) -> Result<IncidentNote> {
+    check_note(body)?;
+    let row: Option<NoteRow> = sqlx::query_as(
+        "INSERT INTO incident_notes (incident_id, at, body) \
+         SELECT i.id, $2, $3 FROM incidents i JOIN monitors m ON m.id = i.monitor_id \
+         WHERE i.id = $1 AND m.account_id = $4 \
+         RETURNING id, incident_id, at, body",
+    )
+    .bind(sql_id(incident.get()))
+    .bind(ms(at))
+    .bind(body)
+    .bind(sql_id(account.get()))
+    .fetch_optional(pool)
+    .await?;
+    row.map(IncidentNote::from).ok_or(StorageError::NotFound)
+}
+
+pub(super) async fn notes(conn: &mut Conn, incident: IncidentId) -> Result<Vec<IncidentNote>> {
+    let rows: Vec<NoteRow> = sqlx::query_as(
+        "SELECT id, incident_id, at, body FROM incident_notes WHERE incident_id = $1 \
+         ORDER BY at, id",
+    )
+    .bind(sql_id(incident.get()))
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(IncidentNote::from).collect())
+}
+
+pub(super) async fn delete_note(pool: &Pool, account: AccountId, id: NoteId) -> Result<()> {
+    let done = sqlx::query(
+        "DELETE FROM incident_notes WHERE id = $1 AND incident_id IN \
+         (SELECT i.id FROM incidents i JOIN monitors m ON m.id = i.monitor_id \
+         WHERE m.account_id = $2)",
+    )
+    .bind(sql_id(id.get()))
+    .bind(sql_id(account.get()))
+    .execute(pool)
+    .await?;
+    one(done.rows_affected())
+}

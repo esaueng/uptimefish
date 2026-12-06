@@ -1,0 +1,80 @@
+//! The SQLite backend, for self-hosting.
+//!
+//! One database file next to the binary. Connections use write-ahead
+//! logging, so the dashboard reads while the engine writes, foreign keys (off
+//! by default in SQLite), and a busy timeout, so a writer waits for another
+//! instead of failing. Write transactions start with `BEGIN IMMEDIATE`, which
+//! takes the write lock up front and so cannot fail halfway with a deadlock.
+
+use std::path::Path;
+use std::time::Duration;
+
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+
+use crate::error::Result;
+
+type Db = sqlx::Sqlite;
+const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
+// Row locks are not needed: `BEGIN IMMEDIATE` already makes write
+// transactions run one at a time.
+const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
+const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
+const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1";
+
+// The shared SQL implementation, compiled once per backend on purpose.
+#[allow(clippy::duplicate_mod)]
+#[path = "sql/mod.rs"]
+mod sql;
+
+pub use sql::Store as SqliteStore;
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
+
+/// How long a connection waits for another writer before failing.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connections in a file-backed pool. SQLite has one writer at a time, so
+/// more mostly helps concurrent readers.
+pub const MAX_CONNECTIONS: u32 = 8;
+
+impl SqliteStore {
+    /// Opens or creates the database file at `path` and migrates it.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            // Safe with WAL: a crash can lose the last commits, never corrupt.
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(MAX_CONNECTIONS)
+            .connect_with(options)
+            .await?;
+        Self::migrated(pool).await
+    }
+
+    /// A private in-memory database, for tests and trying things out. It
+    /// lives on one connection that is never closed, and is gone when the
+    /// store is dropped.
+    pub async fn open_in_memory() -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(options)
+            .await?;
+        Self::migrated(pool).await
+    }
+
+    async fn migrated(pool: sqlx::SqlitePool) -> Result<Self> {
+        MIGRATOR.run(&pool).await?;
+        Ok(Self::new(pool))
+    }
+}
