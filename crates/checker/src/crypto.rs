@@ -60,21 +60,22 @@ mod tests {
             .find(|s| s.tls13().is_some())
             .map(|s| s.suite());
         assert_eq!(first_tls13, Some(CipherSuite::TLS13_AES_128_GCM_SHA256));
-        let first_tls12 = provider()
+        // Both TLS 1.2 AES-128-GCM suites, ECDSA and RSA, lead the TLS 1.2
+        // suites, so a server of either key type picks one.
+        let tls12: Vec<CipherSuite> = provider()
             .cipher_suites
             .iter()
-            .find(|s| s.tls13().is_none())
-            .map(|s| s.suite());
-        assert!(
-            matches!(
-                first_tls12,
-                Some(
-                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-                        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-                )
-            ),
-            "{first_tls12:?}"
-        );
+            .filter(|s| s.tls13().is_none())
+            .map(|s| s.suite())
+            .collect();
+        let mut leading = tls12[..2].to_vec();
+        leading.sort_by_key(|s| u16::from(*s));
+        let mut expected = vec![
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        ];
+        expected.sort_by_key(|s| u16::from(*s));
+        assert_eq!(leading, expected, "{tls12:?}");
         assert_eq!(
             provider().kx_groups.len(),
             aws_lc_rs::default_provider().kx_groups.len()
