@@ -11,8 +11,13 @@
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"(400|403|404|409|422|429)","swap":true},{"code":"...","swap":false,"error":true}]}'>
 <title>{{ layout.title }} · UptimeWorker</title>
 <link rel="stylesheet" href="{{ layout.asset("app.css") }}">
-{% block head %}{% endblock %}
+{#- Chart assets load on every page: htmx swaps only the body, so a monitor
+    page shown after a form post (a new heartbeat's ping URL) needs them
+    already loaded. They are cached for a year. -#}
+<link rel="stylesheet" href="{{ layout.asset("uplot.min.css") }}">
 <script src="{{ layout.asset("htmx.min.js") }}" defer></script>
+<script src="{{ layout.asset("uplot.min.js") }}" defer></script>
+<script src="{{ layout.asset("app.js") }}" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>

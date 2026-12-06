@@ -64,6 +64,10 @@ async fn every_check_type_creates_renders_and_edits() {
             .send()
             .await;
         blank.ok();
+        // A new heartbeat's page is swapped in from this one, so the chart
+        // scripts must already be loaded here.
+        assert!(blank.text.contains("/uplot.min.js\""), "{kind}");
+        assert!(blank.text.contains("/app.js\""), "{kind}");
         let swapped = app
             .get(&format!("/monitors/check-fields?type={kind}"))
             .cookie(&owner)

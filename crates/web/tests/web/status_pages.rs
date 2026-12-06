@@ -154,6 +154,20 @@ async fn pages_are_managed_from_the_form() {
     assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(invalid.text.contains("Bad Slug!"));
 
+    // The dashboard's own hostname can't be a status page's.
+    let own_host = app
+        .post("/status-pages")
+        .cookie(&owner)
+        .form(&[
+            ("slug", "own"),
+            ("title", "Own"),
+            ("custom_hostname", "Uptime.Example"),
+        ])
+        .send()
+        .await;
+    assert_eq!(own_host.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(own_host.text.contains("own hostname"), "{}", own_host.text);
+
     let listed = format!("listed_{first}");
     let listed2 = format!("listed_{second}");
     let position = format!("position_{first}");
