@@ -136,6 +136,30 @@ async fn login_is_rate_limited_per_account() {
 }
 
 #[tokio::test]
+async fn concurrent_guesses_share_the_account_limit() {
+    let app = app().await;
+    app.setup_owner().await;
+    let guesses: Vec<_> = (0..10)
+        .map(|i| {
+            app.post("/api/v1/auth/login")
+                .json(json!({ "email": OWNER_EMAIL, "password": format!("guess {i}") }))
+                .client_ip(&format!("198.51.100.{i}"))
+                .send()
+        })
+        .collect();
+    let responses = futures_join(guesses).await;
+    let failed = responses
+        .iter()
+        .filter(|r| r.status == StatusCode::UNAUTHORIZED)
+        .count();
+    let limited = responses
+        .iter()
+        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((failed, limited), (5, 5));
+}
+
+#[tokio::test]
 async fn login_is_rate_limited_per_ip() {
     let app = app().await;
     for i in 0..20 {

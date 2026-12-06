@@ -99,17 +99,17 @@ pub(super) async fn change_password(
     let key = current.user.email.to_lowercase();
     let limiter = &state.limiters().login_account;
     limiter
-        .check(&key, state.now())
+        .take(&key, state.now())
         .map_err(ApiError::rate_limited)?;
     let hash = Some(current.user.password_hash.clone());
     if !verify_password(body.current_password, hash).await? {
-        limiter.take(&key, state.now()).ok();
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "invalid_credentials",
             "the current password is incorrect",
         ));
     }
+    limiter.reset(&key);
     let update = UserUpdate {
         password_hash: Some(hash_password(body.new_password).await?),
         ..UserUpdate::default()
