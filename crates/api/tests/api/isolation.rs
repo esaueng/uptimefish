@@ -80,6 +80,7 @@ async fn other_accounts_objects_are_not_found() {
                 consecutive_failures: 2,
                 since: Some(now),
                 outage_since: Some(now),
+                last_failure_at: Some(now),
             },
         )
         .await

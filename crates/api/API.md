@@ -154,7 +154,9 @@ checked against the deployment's limits (422 `limit_reached`).
 
 A monitor is the request's fields plus `id`, `created_at`, `updated_at`,
 `has_ping_token`, `last_ping_at` and `state` (the engine's last saved
-`{status, consecutive_failures, since, outage_since}`, or `null`).
+`{status, consecutive_failures, since, outage_since, last_failure_at}`, or
+`null`; `last_failure_at` is when the latest failed check was observed, and
+`null` in states saved before it existed).
 
 Creating a heartbeat monitor, or changing a monitor into one, adds
 `ping_url` and `ping_token` to that one response. Only the token's hash is
