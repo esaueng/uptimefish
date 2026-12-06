@@ -63,10 +63,7 @@ fn tls_config(
     // verdicts on a chain may change at run time, so they are not cached.
     let (provider, stock) = match CryptoProvider::get_default() {
         Some(installed) => (installed.clone(), false),
-        None => (
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            true,
-        ),
+        None => (Arc::new(crate::crypto::provider()), true),
     };
     let platform: Arc<dyn ServerCertVerifier> =
         Arc::new(platform_verifier(extra_roots, &provider)?);
