@@ -176,6 +176,7 @@ async fn slack_sends_a_text_block_and_mrkdwn_link_without_mentions() {
     mock.dispatcher().send(&channel, &down()).await.unwrap();
     let data = mock.received.await.unwrap().json("/services/example");
     assert_eq!(data["mrkdwn"], false);
+    assert_eq!(data["text"], "Monitor down: Shop &lt;!channel&gt; [**]");
     assert_eq!(data["unfurl_links"], false);
     assert_eq!(data["blocks"][0]["text"]["type"], "plain_text");
     assert!(

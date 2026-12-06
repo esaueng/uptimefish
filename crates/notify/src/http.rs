@@ -210,12 +210,15 @@ fn discord_url(url: &Url) -> Url {
 }
 
 fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    const MAX_DELAY: Duration = Duration::from_secs(86_400);
     let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        return value.parse().ok().map(Duration::from_secs);
-    }
-    let at = httpdate::parse_http_date(value).ok()?;
-    Some(at.duration_since(now).unwrap_or_default())
+    let delay = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse().unwrap_or(MAX_DELAY.as_secs()))
+    } else {
+        let at = httpdate::parse_http_date(value).ok()?;
+        at.duration_since(now).unwrap_or_default()
+    };
+    Some(delay.min(MAX_DELAY))
 }
 
 fn request_error(error: reqwest::Error) -> DeliveryError {
@@ -270,6 +273,20 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(retry_after("-1", now), None);
-        assert_eq!(retry_after("18446744073709551616", now), None);
+    }
+
+    #[test]
+    fn retry_after_caps_large_delays_in_both_formats() {
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_776);
+        let max = Duration::from_secs(86_400);
+        let future = httpdate::fmt_http_date(now + Duration::from_secs(365 * 86_400));
+        for value in [
+            "86401",
+            "18446744073709551615",
+            "18446744073709551616",
+            &future,
+        ] {
+            assert_eq!(retry_after(value, now), Some(max));
+        }
     }
 }

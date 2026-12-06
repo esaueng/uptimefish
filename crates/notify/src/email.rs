@@ -42,7 +42,8 @@ pub enum SmtpTls {
     StartTls,
     /// Start with a TLS handshake, as on port 465.
     Implicit,
-    /// Use unencrypted SMTP, for a trusted local relay.
+    /// Use unencrypted SMTP for a trusted local relay. If credentials are
+    /// configured, SMTP authentication also takes place without TLS.
     None,
 }
 

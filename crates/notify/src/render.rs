@@ -21,7 +21,12 @@ pub(crate) fn slack(event: &Event) -> Value {
             "type": "section", "text": {"type": "mrkdwn", "text": format!("<{url}|{label}>"), "verbatim": true},
         }));
     }
-    json!({"text": text.title, "mrkdwn": false, "blocks": blocks, "unfurl_links": false, "unfurl_media": false})
+    let fallback = text
+        .title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    json!({"text": fallback, "mrkdwn": false, "blocks": blocks, "unfurl_links": false, "unfurl_media": false})
 }
 
 pub(crate) fn discord(event: &Event) -> Value {

@@ -84,6 +84,7 @@ impl DeliveryError {
     }
 
     /// The delay requested by a rate-limiting destination, if present.
+    /// The dispatcher caps HTTP retry hints at 24 hours.
     pub const fn retry_after(self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => retry_after,
