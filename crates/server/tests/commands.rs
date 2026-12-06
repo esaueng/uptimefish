@@ -84,7 +84,32 @@ async fn create_user_adds_a_user_with_its_role() {
         .env("UPTIMEWORKER_PASSWORD", "another good password"));
     assert!(output.status.success());
 
+    // The password can come from a file, for Docker secrets.
+    let password_file = dir.path().join("admin-password");
+    std::fs::write(
+        &password_file,
+        "a password from a file
+",
+    )
+    .unwrap();
+    let output = run(uptimeworker(dir.path())
+        .args([
+            "create-user",
+            "--email",
+            "admin@example.com",
+            "--role",
+            "admin",
+        ])
+        .env("UPTIMEWORKER_PASSWORD_FILE", &password_file));
+    assert!(output.status.success());
+
     let store = open(dir.path()).await;
+    let admin = store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admin.role, Role::Admin);
     let owner = store
         .user_by_email("owner@example.com")
         .await
@@ -117,7 +142,7 @@ async fn create_user_adds_a_user_with_its_role() {
         .args([
             "create-user",
             "--email",
-            "admin@example.com",
+            "admin2@example.com",
             "--role",
             "admin",
         ])
@@ -128,7 +153,7 @@ async fn create_user_adds_a_user_with_its_role() {
     let output = run(uptimeworker(dir.path()).args([
         "create-user",
         "--email",
-        "admin@example.com",
+        "admin3@example.com",
         "--role",
         "admin",
     ]));

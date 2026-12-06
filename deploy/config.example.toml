@@ -37,7 +37,7 @@ max_concurrent = 256
 # DNS server for DNS checks, as "ip" or "ip:port" (port 53 by default).
 # Unset uses the system resolver.
 # dns_upstream = "1.1.1.1:53"
-# Name for this node's location, shown with results.
+# Name for this node's location, shown in logs and check-config.
 location_name = "local"
 
 [retention]

@@ -22,6 +22,8 @@ pub const PREFIX: &str = "UPTIMEWORKER_";
 pub const CONFIG_VAR: &str = "UPTIMEWORKER_CONFIG";
 /// The new user's password for `create-user`.
 pub const PASSWORD_VAR: &str = "UPTIMEWORKER_PASSWORD";
+/// A file holding the new user's password, for `create-user`.
+pub const PASSWORD_FILE_VAR: &str = "UPTIMEWORKER_PASSWORD_FILE";
 
 /// The config file's sections.
 pub(super) const SECTIONS: [&str; 7] = [
@@ -110,7 +112,7 @@ pub(super) fn overrides(
 }
 
 /// Removes one trailing newline, as editors and `echo` add.
-fn strip_newline(mut value: String) -> String {
+pub(crate) fn strip_newline(mut value: String) -> String {
     if value.ends_with('\n') {
         value.pop();
         if value.ends_with('\r') {

@@ -9,7 +9,8 @@ use uptimeworker_checker::Checker;
 use uptimeworker_notify::Dispatcher;
 use uptimeworker_storage::{ConflictKind, NewUser, Role, StorageError, User};
 
-use crate::config::{Config, NOTIFICATION_TIMEOUT, env::PASSWORD_VAR};
+use crate::config::env::{PASSWORD_FILE_VAR, PASSWORD_VAR, strip_newline};
+use crate::config::{Config, NOTIFICATION_TIMEOUT};
 use crate::database::Database;
 
 /// Longest email address accepted, as in RFC 5321.
@@ -44,8 +45,9 @@ pub async fn migrate(config: &Config) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Creates a user in the default account. The password comes from
-/// `UPTIMEWORKER_PASSWORD`, or a prompt without echo on a terminal.
+/// Creates a user in the default account. The password comes from the file
+/// named by `UPTIMEWORKER_PASSWORD_FILE`, `UPTIMEWORKER_PASSWORD`, or a
+/// prompt without echo on a terminal.
 pub async fn create_user(config: &Config, email: &str, role: Role) -> Result<User, CommandError> {
     let email = validate_email(email)?;
     let password = read_password()?;
@@ -109,6 +111,10 @@ fn validate_email(email: &str) -> Result<String, CommandError> {
 }
 
 fn read_password() -> Result<String, CommandError> {
+    if let Some(path) = std::env::var_os(PASSWORD_FILE_VAR) {
+        let password = std::fs::read_to_string(&path).map_err(CommandError::Prompt)?;
+        return Ok(strip_newline(password));
+    }
     if let Some(password) = std::env::var_os(PASSWORD_VAR) {
         return password
             .into_string()
@@ -116,7 +122,7 @@ fn read_password() -> Result<String, CommandError> {
     }
     if !std::io::stdin().is_terminal() {
         return Err(CommandError::Invalid(format!(
-            "set {PASSWORD_VAR}, or run on a terminal to be asked for the password"
+            "set {PASSWORD_VAR} or {PASSWORD_FILE_VAR}, or run on a terminal to be asked for the password"
         )));
     }
     let first = rpassword::prompt_password("Password: ").map_err(CommandError::Prompt)?;

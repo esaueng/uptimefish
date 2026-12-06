@@ -140,7 +140,8 @@ can complete it, so do this before exposing the server to a network you
 don't trust.
 
 **On the command line.** `create-user` takes the password from
-`UPTIMEWORKER_PASSWORD`, or prompts for it on a terminal:
+`UPTIMEWORKER_PASSWORD`, or from the file named by
+`UPTIMEWORKER_PASSWORD_FILE`, or prompts for it on a terminal:
 
 ```sh
 # Docker
@@ -206,10 +207,11 @@ uptimeworker check-config
 (three slashes, then an absolute path) or
 `postgres://user:password@host:5432/database`. Add `?sslmode=verify-full` to
 a Postgres URL to require TLS with a verified certificate. Postgres
-URLs may only carry the driver's own query parameters (`sslmode`,
-`sslrootcert`, `sslcert`, `sslkey`, `host`, `hostaddr`, `port`, `dbname`,
-`user`, `password`, `application_name`, `options` and
-`statement-cache-capacity`); any other name is refused at startup, because
+URLs may only carry query parameters the driver knows: `sslmode`,
+`sslrootcert`, `sslcert`, `sslkey` (or their hyphenated forms, such as
+`ssl-root-cert`, and `ssl-ca`), `host`, `hostaddr`, `port`, `dbname`,
+`user`, `password`, `application_name`, `options`, `options[<name>]` and
+`statement-cache-capacity`. Any other name is refused at startup, because
 the driver would log its value. When `database.url` is unset, the server
 uses `sqlite:///var/lib/uptimeworker/uptimeworker.db` if
 `/var/lib/uptimeworker` exists and is writable, and
@@ -218,7 +220,8 @@ uses `sqlite:///var/lib/uptimeworker/uptimeworker.db` if
 
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEWORKER_` must name a setting, apart from
-`UPTIMEWORKER_CONFIG` and `UPTIMEWORKER_PASSWORD`. An empty variable counts
+`UPTIMEWORKER_CONFIG`, and `UPTIMEWORKER_PASSWORD` and
+`UPTIMEWORKER_PASSWORD_FILE`, which `create-user` reads. An empty variable counts
 as unset.
 
 ### Secrets
@@ -452,8 +455,10 @@ readinessProbe:
 ```
 
 The server shuts down gracefully on `SIGTERM` or Ctrl-C: it stops accepting
-connections, gives requests, checks and alerts in flight 10 seconds to
-finish, closes the database and exits 0, usually well within 15 seconds.
+connections and gives checks and alerts in flight 10 seconds, and open
+requests 12, to finish. It then closes the database, waiting at most 3
+seconds for connections a stuck request still holds, and exits 0: at most
+about 15 seconds in all.
 `docker stop`, Compose (`stop_grace_period: 30s`) and the systemd unit
 (`TimeoutStopSec=30s`) give it 30 seconds before killing it.
 
