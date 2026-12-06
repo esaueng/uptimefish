@@ -24,6 +24,7 @@ lettre = { version = "0.11.25", default-features = false, features = ["aws-lc-rs
 ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
+rustls-platform-verifier = "0.7.1"
 tokio = "1.54.1"
 tokio-rustls = { version = "0.26.6", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }

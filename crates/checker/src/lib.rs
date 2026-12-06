@@ -25,6 +25,7 @@ mod http;
 mod network;
 mod resolve;
 mod tls;
+mod verify_cache;
 
 pub use classify::classify as classify_request_error;
 pub use http::{DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
@@ -74,6 +75,7 @@ pub struct Checker {
     client: reqwest::Client,
     tls: TlsConnector,
     dns: Option<dns::Resolver>,
+    caches_chains: bool,
     config: Config,
 }
 
@@ -93,7 +95,7 @@ enum Measurement {
 
 impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
-        let client = http::client(&config).map_err(|err| BuildError(Box::new(err)))?;
+        let (client, caches_chains) = http::client(&config).map_err(BuildError)?;
         let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
         let dns = match dns::resolver(config.dns_upstream) {
             Ok(resolver) => Some(resolver),
@@ -104,8 +106,20 @@ impl Checker {
             client,
             tls,
             dns,
+            caches_chains,
             config,
         })
+    }
+
+    /// Whether HTTPS checks reuse verified certificate chains, which saves
+    /// most of a check's CPU. Only on Unix targets other than Apple's and
+    /// Android, where the platform verifier trusts a fixed set of roots, and
+    /// only if the process had not installed a rustls `CryptoProvider` of its
+    /// own when this checker was built: that provider's verdicts could change
+    /// at run time. A checker built before such an install keeps its own
+    /// provider, and its cache.
+    pub fn caches_verified_chains(&self) -> bool {
+        self.caches_chains
     }
 
     /// Whether DNS checks have a configured resolver. A node without a usable
