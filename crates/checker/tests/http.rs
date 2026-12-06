@@ -65,6 +65,27 @@ async fn handle(mut socket: TcpStream, port: u16) {
                 173, 40, 1, 0, 69, 137, 76, 4, 14, 0, 0, 0,
             ],
         ),
+        "/gzip" => response(
+            "200 OK",
+            &[("Content-Encoding", "gzip")],
+            &[
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 203, 47, 74, 202, 76, 73, 73, 205, 83, 40, 73,
+                173, 40, 1, 0, 69, 137, 76, 4, 14, 0, 0, 0,
+            ],
+        ),
+        "/stacked" => response(
+            "200 OK",
+            &[("Content-Encoding", "gzip"), ("Content-Encoding", "gzip")],
+            b"\x1f\x8b",
+        ),
+        "/bounce" => {
+            let target = format!("http://localhost:{port}/back");
+            response("302 Found", &[("Location", &target)], b"")
+        }
+        "/back" => {
+            let target = format!("http://127.0.0.1:{port}/headers");
+            response("302 Found", &[("Location", &target)], b"")
+        }
         "/unknown-coding" => response(
             "200 OK",
             &[("Content-Encoding", "x-custom")],
@@ -259,6 +280,14 @@ async fn headers_and_credentials() {
         .await,
         None
     );
+    // Nor once the chain comes back to the origin: A -> B -> A.
+    for text in ["s3cret", "x-probe"] {
+        assert_eq!(
+            failure(keyword(with_headers("/bounce"), text, false)).await,
+            None,
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -307,25 +336,24 @@ async fn keyword_and_json() {
         Some(Failure::BodyTooLarge)
     );
 
-    // A body the client did not decode must not pass an absence rule by
-    // being matched as encoded bytes.
+    // The checker asks for no content coding and decodes none. A body that
+    // is encoded anyway fails, rather than passing an absence rule by being
+    // matched as encoded bytes.
+    for path in ["/gzip", "/gzip-upper", "/stacked", "/unknown-coding"] {
+        assert_eq!(
+            failure(keyword(get(&format!("{base}{path}")), "forbidden", false)).await,
+            Some(Failure::Protocol),
+            "{path}"
+        );
+    }
     assert_eq!(
         failure(keyword(
-            get(&format!("{base}/unknown-coding")),
-            "forbidden",
+            get(&format!("{base}/headers")),
+            "accept-encoding",
             false
         ))
         .await,
-        Some(Failure::Protocol)
-    );
-    assert!(
-        failure(keyword(
-            get(&format!("{base}/gzip-upper")),
-            "forbidden",
-            false
-        ))
-        .await
-        .is_some()
+        None
     );
 }
 

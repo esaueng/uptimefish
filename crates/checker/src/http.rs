@@ -15,7 +15,7 @@ use crate::classify::classify;
 use crate::network::Network;
 use crate::resolve::PolicyResolver;
 
-/// Largest body read for keyword and JSON checks, after decompression.
+/// Largest body read for keyword and JSON checks.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 /// Most redirects followed before a check fails.
 pub const MAX_REDIRECTS: usize = 10;
@@ -139,19 +139,17 @@ impl Checker {
             HttpMethod::Get => Method::GET,
             HttpMethod::Head => Method::HEAD,
         };
-        let headers = request_headers(&http.headers)?;
-        // Any custom header may carry a key, such as X-API-Key, so none
-        // follow a redirect to another origin.
-        let cross_origin = HeaderMap::new();
+        let mut headers = request_headers(&http.headers)?;
         let origin = http.url.origin();
         let mut url = http.url.clone();
         for _ in 0..=MAX_REDIRECTS {
             self.allow_host(&url)?;
-            let headers = if url.origin() == origin {
-                &headers
-            } else {
-                &cross_origin
-            };
+            // Any custom header may carry a key, such as X-API-Key, so none
+            // are sent once a redirect has left the origin, even if a later
+            // one comes back.
+            if url.origin() != origin {
+                headers.clear();
+            }
             let response = self
                 .client
                 .request(method.clone(), url.clone())
@@ -186,11 +184,11 @@ impl Checker {
         }
     }
 
-    /// Reads the decoded body up to the size limit.
+    /// Reads the body up to the size limit.
     async fn read_body(&self, mut response: Response) -> Result<Vec<u8>, Failure> {
-        // The client removes Content-Encoding when it decodes. One that is
-        // left is a coding it could not decode, and rules matched against
-        // encoded bytes could pass wrongly.
+        // The client asks for no content coding and decodes none, so the body
+        // is plain unless the server encoded it anyway. Rules matched against
+        // encoded bytes could pass wrongly, so such a body fails instead.
         if response
             .headers()
             .get_all(header::CONTENT_ENCODING)
