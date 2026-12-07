@@ -713,6 +713,21 @@ mod tests {
     /// on a 15.6 ms tick, and a loaded CI runner can be later still.
     const EDGE: Duration = Duration::from_millis(50);
 
+    /// Checks that a run with capacity to spare skipped no slot, except ones
+    /// due within [`EDGE`] of the window's end. Such a slot can wake after
+    /// the window closes. The bench counts it as skipped, as it should; the
+    /// tests let it go.
+    fn assert_skips_only_at_the_edge(report: &Value, trace: Trace, duration: Duration) {
+        let end = trace.start.saturating_add(duration);
+        if let Some(first) = trace.first_skipped {
+            assert!(
+                end.duration_since(first).is_some_and(|d| d <= EDGE),
+                "skipped a slot {:?} before the end: {report:#}",
+                end.duration_since(first),
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn short_run_against_the_mock() {
         // 400 monitors on a 20 s grid: about 20 fall due per second.
@@ -739,17 +754,7 @@ mod tests {
             );
             assert_eq!(n("started"), n("completed"), "{report:#}");
             assert_eq!(n("started"), n("up"), "{report:#}");
-            // With capacity to spare, every slot starts, except that one due
-            // in the window's last moments can wake after it closes. The bench
-            // counts that slot as skipped, as it should; the test lets it go.
-            let end = trace.start.saturating_add(args.duration);
-            if let Some(first) = trace.first_skipped {
-                assert!(
-                    end.duration_since(first).is_some_and(|d| d <= EDGE),
-                    "skipped a slot {:?} before the end: {report:#}",
-                    end.duration_since(first),
-                );
-            }
+            assert_skips_only_at_the_edge(&report, trace, args.duration);
         }
     }
 
@@ -837,7 +842,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn rates_are_per_second_of_the_window() {
-        let report = run(RunArgs {
+        let args = RunArgs {
             monitors: 1,
             interval: Interval::from_secs(20).unwrap(),
             duration: Duration::from_secs(2),
@@ -847,14 +852,25 @@ mod tests {
             target: None,
             target_template: None,
             ca_cert: None,
-        })
-        .await
-        .unwrap();
-        let scheduled = report["checks"]["scheduled"].as_u64().unwrap();
-        assert!(scheduled <= 1, "{report:#}");
+        };
+        let (report, trace) = run_traced(args.clone()).await.unwrap();
+        let n = |key: &str| report["checks"][key].as_u64().unwrap();
+        assert!(n("scheduled") <= 1, "{report:#}");
         assert_eq!(
-            report["started_per_s"].as_f64().unwrap(),
-            scheduled as f64 / 2.0,
+            n("scheduled"),
+            n("started") + n("skipped_slots"),
+            "{report:#}"
+        );
+        assert_skips_only_at_the_edge(&report, trace, args.duration);
+        let rate = |key: &str| report[key].as_f64().unwrap();
+        assert_eq!(
+            rate("scheduled_per_s"),
+            n("scheduled") as f64 / 2.0,
+            "{report:#}"
+        );
+        assert_eq!(
+            rate("started_per_s"),
+            n("started") as f64 / 2.0,
             "{report:#}"
         );
         assert!(report["wall_s"].as_f64().unwrap() >= 2.0, "{report:#}");
