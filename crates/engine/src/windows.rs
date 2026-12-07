@@ -13,9 +13,9 @@
 //! emails. Besides the regular reloads, one runs as each window starts, so
 //! a window shorter than the refresh interval is still announced on time.
 //! A start a reload passes over, as when the window started while it ran,
-//! is announced by the next one, even if the window has ended by then. A
-//! window entered (or last changed) after it ended is history, not news,
-//! and is not announced.
+//! is announced by the next one, even if the window has ended by then, as
+//! when it was ended early. A window entered, or moved, wholly into the
+//! past is a record, not news: storage keeps it from being announced.
 //!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
@@ -126,11 +126,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
     };
     let started: Vec<MaintenanceWindow> = windows
         .iter()
-        .filter(|w| {
-            !w.start_notified
-                && w.starts_at <= now
-                && (w.is_active(now) || w.updated_at < w.ends_at)
-        })
+        .filter(|w| !w.start_notified && w.starts_at <= now)
         .cloned()
         .collect();
     shared.windows.replace(windows);

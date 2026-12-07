@@ -642,7 +642,9 @@ pub trait Storage: Send + Sync + 'static {
 
     // Maintenance windows. See the `maintenance` module.
 
-    /// `NotFound`, changing nothing, if any monitor is not in `account`.
+    /// `NotFound`, changing nothing, if any monitor is not in `account`. A
+    /// window already over at `now` is made with its start announced: it is
+    /// a record, not news.
     async fn create_maintenance(
         &self,
         account: AccountId,
@@ -661,7 +663,8 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<Vec<MaintenanceWindow>>;
 
     /// Replaces the window's fields and monitors. Moving the start resets
-    /// whether subscribers were told it started.
+    /// whether subscribers were told it started, unless the window is then
+    /// over at `now`; keeping the start, as when ending it early, keeps it.
     async fn update_maintenance(
         &self,
         account: AccountId,
@@ -703,9 +706,26 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Subscription>;
 
-    /// Records when a confirmation email last went out, or `None` for
-    /// never, as when a send failed. `NotFound` if the subscriber is gone.
-    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Option<Timestamp>) -> Result<()>;
+    /// Claims the next confirmation email for an unconfirmed subscriber at
+    /// `at`, unless one was sent after `since`: records `at` as the send
+    /// time and returns `true`, or `false`, changing nothing, if the
+    /// subscriber is gone, confirmed or was sent one after `since`. Of
+    /// several concurrent claims, only one wins.
+    async fn claim_confirmation(
+        &self,
+        id: SubscriberId,
+        at: Timestamp,
+        since: Timestamp,
+    ) -> Result<bool>;
+
+    /// Undoes a claim made at `claimed_at` whose email failed, putting
+    /// `previous` back, unless another claim has replaced it since.
+    async fn unclaim_confirmation(
+        &self,
+        id: SubscriberId,
+        claimed_at: Timestamp,
+        previous: Option<Timestamp>,
+    ) -> Result<()>;
 
     /// For signed links: the subscriber with this id, in any account.
     async fn subscriber(&self, id: SubscriberId) -> Result<Option<Subscriber>>;

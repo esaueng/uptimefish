@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use uptimeworker_api::{ApiConfig, ApiState, ManualClock, MonitorEvents, router};
+use uptimeworker_api::{ApiConfig, ApiState, EmailPauses, ManualClock, MonitorEvents, router};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimeworker_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
@@ -65,16 +65,34 @@ impl MonitorEvents for Recorder {
 /// A mail transport that keeps what it is given, as wire text, or fails
 /// while told to.
 #[derive(Debug, Default)]
-pub struct Mailbox(Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
+pub struct Mailbox {
+    messages: Mutex<Vec<String>>,
+    failing: std::sync::atomic::AtomicBool,
+    /// Sends so far, kept or failed.
+    calls: std::sync::atomic::AtomicUsize,
+    /// Sends, by number from 0, that fail.
+    failing_calls: Mutex<Vec<usize>>,
+}
 
 impl Mailbox {
     /// Makes every send fail, or work again.
     pub fn fail(&self, failing: bool) {
-        self.1.store(failing, std::sync::atomic::Ordering::SeqCst);
+        self.failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the send numbered `call`, from 0, fail.
+    pub fn fail_call(&self, call: usize) {
+        self.failing_calls.lock().unwrap().push(call);
+    }
+
+    /// Sends attempted so far.
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn messages(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.messages.lock().unwrap().clone()
     }
 
     /// Waits up to two seconds for at least `n` messages, as emails are
@@ -97,13 +115,16 @@ impl MailTransport for Mailbox {
         message: lettre::Message,
     ) -> Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + '_>> {
         Box::pin(async move {
-            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst)
+                || self.failing_calls.lock().unwrap().contains(&call)
+            {
                 return Err(DeliveryError::Timeout);
             }
             let wire = String::from_utf8_lossy(&message.formatted())
                 .replace("=\r\n", "")
                 .replace("=3D", "=");
-            self.0.lock().unwrap().push(wire);
+            self.messages.lock().unwrap().push(wire);
             Ok(())
         })
     }
@@ -130,16 +151,31 @@ pub async fn app() -> App {
 }
 
 pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
-    build(configure, None).await
+    build(configure, None, EmailPauses::default()).await
 }
 
 /// An app whose dispatcher sends email into the returned mailbox.
 pub async fn app_with_mail(configure: impl FnOnce(&mut ApiConfig)) -> (App, Arc<Mailbox>) {
-    let mailbox = Arc::new(Mailbox::default());
-    (build(configure, Some(mailbox.clone())).await, mailbox)
+    app_with_pauses(configure, EmailPauses::default()).await
 }
 
-async fn build(configure: impl FnOnce(&mut ApiConfig), mail: Option<Arc<Mailbox>>) -> App {
+/// [`app_with_mail`], pausing the confirmation email path where told.
+pub async fn app_with_pauses(
+    configure: impl FnOnce(&mut ApiConfig),
+    pauses: EmailPauses,
+) -> (App, Arc<Mailbox>) {
+    let mailbox = Arc::new(Mailbox::default());
+    (
+        build(configure, Some(mailbox.clone()), pauses).await,
+        mailbox,
+    )
+}
+
+async fn build(
+    configure: impl FnOnce(&mut ApiConfig),
+    mail: Option<Arc<Mailbox>>,
+    pauses: EmailPauses,
+) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
@@ -158,7 +194,8 @@ async fn build(configure: impl FnOnce(&mut ApiConfig), mail: Option<Arc<Mailbox>
     let events = Arc::new(Recorder::default());
     let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)
         .with_clock(clock.clone())
-        .with_events(events.clone());
+        .with_events(events.clone())
+        .with_email_pauses(pauses);
     App {
         router: router(state.clone()),
         state,

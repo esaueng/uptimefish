@@ -1,11 +1,14 @@
 //! Status-page sections, the public page and email subscriptions.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use serde_json::json;
+use tokio::sync::Semaphore;
+use uptimeworker_api::EmailPauses;
 
-use crate::harness::{App, Auth, Mailbox, START, app, app_with_mail};
+use crate::harness::{App, Auth, Mailbox, START, app, app_with_mail, app_with_pauses};
 
 const HOUR: i64 = 3_600_000;
 
@@ -641,19 +644,61 @@ async fn a_failed_confirmation_can_be_asked_for_again_at_once() {
 }
 
 #[tokio::test]
-async fn a_full_quota_slot_is_not_counted_twice() {
-    // Two slots: sent one after the other, both go out.
-    let (app, mail) = app_with_mail(|config| config.limits.monthly_alert_emails = Some(2)).await;
+async fn a_logged_email_is_not_counted_twice() {
+    // Two slots. The first email pauses after it is logged, before its
+    // reservation is given back, while the second is reserved.
+    let after_log = Arc::new(Semaphore::new(0));
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(2),
+        EmailPauses {
+            after_log: Some(after_log.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
     let owner = app.setup_owner().await;
     page(&app, &owner).await;
-    for (email, ip) in [
-        ("a@example.com", "198.51.100.1"),
-        ("b@example.com", "198.51.100.2"),
-    ] {
-        subscribe(&app, email, ip)
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    assert_eq!(mail.wait_for(1).await.len(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    after_log.add_permits(10);
+    assert_eq!(mail.wait_for(2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_another_requests_cooldown() {
+    // Both requests get past the cooldown before either send is claimed.
+    let before_claim = Arc::new(Semaphore::new(0));
+    let (app, mail) = app_with_pauses(
+        |_| {},
+        EmailPauses {
+            before_claim: Some(before_claim.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    mail.fail_call(1);
+    for _ in 0..2 {
+        subscribe(&app, "a@example.com", "198.51.100.1")
             .await
             .expect(StatusCode::ACCEPTED, "");
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(mail.messages().len(), 2);
+    before_claim.add_permits(10);
+    assert_eq!(mail.wait_for(1).await.len(), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The email that went out still holds the cooldown.
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mail.messages().len(), 1, "sends tried: {}", mail.calls());
 }

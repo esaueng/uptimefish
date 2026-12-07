@@ -295,7 +295,10 @@ an incident, or alert anyone. They are left out of every uptime figure
 and shown as `maintenance` in recent strips and status-page bars. After the
 window, checks count again: a monitor still failing goes down and alerts
 then. When a window starts, the subscribers of status pages listing one of
-its monitors are emailed once. Changes reach the engine at once.
+its monitors are emailed once, even if it was ended early; a window
+created, or moved, wholly into the past is a record and emails no one.
+Moving a window's start lets it be announced again. Changes reach the
+engine at once.
 
 ## Notification channels
 

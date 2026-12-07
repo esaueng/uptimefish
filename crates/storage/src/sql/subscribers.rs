@@ -128,18 +128,42 @@ pub(super) async fn subscribe(
     })
 }
 
-pub(super) async fn mark_confirmation_sent(
+pub(super) async fn claim_confirmation(
     pool: &Pool,
     id: SubscriberId,
-    at: Option<Timestamp>,
+    at: Timestamp,
+    since: Timestamp,
+) -> Result<bool> {
+    // One statement, so concurrent claims cannot both see the old time.
+    let done = sqlx::query(
+        "UPDATE status_page_subscribers SET confirmation_sent_at = $1 \
+         WHERE id = $2 AND confirmed_at IS NULL \
+         AND (confirmation_sent_at IS NULL OR confirmation_sent_at <= $3)",
+    )
+    .bind(ms(at))
+    .bind(sql_id(id.get()))
+    .bind(ms(since))
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub(super) async fn unclaim_confirmation(
+    pool: &Pool,
+    id: SubscriberId,
+    claimed_at: Timestamp,
+    previous: Option<Timestamp>,
 ) -> Result<()> {
-    let done =
-        sqlx::query("UPDATE status_page_subscribers SET confirmation_sent_at = $1 WHERE id = $2")
-            .bind(at.map(ms))
-            .bind(sql_id(id.get()))
-            .execute(pool)
-            .await?;
-    one(done.rows_affected())
+    sqlx::query(
+        "UPDATE status_page_subscribers SET confirmation_sent_at = $1 \
+         WHERE id = $2 AND confirmation_sent_at = $3",
+    )
+    .bind(previous.map(ms))
+    .bind(sql_id(id.get()))
+    .bind(ms(claimed_at))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn get(conn: &mut Conn, id: SubscriberId) -> Result<Option<Subscriber>> {
@@ -259,7 +283,8 @@ pub(super) async fn for_maintenance(
 
 pub(super) async fn prune_unconfirmed(pool: &Pool, before: Timestamp) -> Result<u64> {
     let done = sqlx::query(
-        "DELETE FROM status_page_subscribers WHERE confirmed_at IS NULL          AND COALESCE(confirmation_sent_at, created_at) < $1",
+        "DELETE FROM status_page_subscribers WHERE confirmed_at IS NULL \
+         AND COALESCE(confirmation_sent_at, created_at) < $1",
     )
     .bind(ms(before))
     .execute(pool)

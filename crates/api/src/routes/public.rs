@@ -46,13 +46,14 @@ use uptimeworker_notify::{
 };
 use uptimeworker_storage::{
     BarStatus, BarWindow, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket, StatusPage,
-    StorageError, Subscriber, Subscription, Uptime,
+    Subscriber, Subscription, Uptime,
 };
 
 use super::dashboard::MonitorStatus;
 use super::maintenance::WindowState;
 use super::results::UptimeView;
 use crate::auth::client_ip;
+use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::extract::{Json, Path};
 use crate::state::ApiState;
@@ -497,9 +498,10 @@ pub async fn subscribe(
 }
 
 /// Sends a confirmation email within the account's email limit and logs
-/// it. The send time is recorded first, so the subscriber is not pruned
-/// while the link is on its way and nothing goes to one already gone; a
-/// failed send puts the old time back, so the visitor can ask again.
+/// it. The send is claimed in storage first, which records its time: only
+/// one of several requests sends, the subscriber is not pruned while the
+/// link is on its way, and nothing goes to one already gone. A failed send
+/// gives the claim back, so the visitor can ask again.
 async fn send_confirmation(
     state: &ApiState,
     subscriber: &Subscriber,
@@ -508,24 +510,28 @@ async fn send_confirmation(
     let storage = state.storage();
     let account = subscriber.account;
     let now = state.now();
-    if !state.reserve_email(account, now).await {
+    let Some(reservation) = state.reserve_email(account, now).await else {
         tracing::info!(
             account = account.0,
             "monthly email limit reached; confirmation email not sent"
         );
         return;
-    }
-    if let Err(error) = storage
-        .mark_confirmation_sent(subscriber.id, Some(now))
-        .await
-    {
-        // Gone since, or not protected from pruning: either way the link
-        // might be dead on arrival.
-        if !matches!(error, StorageError::NotFound) {
-            tracing::warn!(%error, "could not record a confirmation email; not sending it");
+    };
+    EmailPauses::wait(state.email_pauses().before_claim.as_ref()).await;
+    let resend = i64::try_from(RESEND_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(resend));
+    match storage.claim_confirmation(subscriber.id, now, since).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // Sent by another request, confirmed or gone meanwhile.
+            reservation.release().await;
+            return;
         }
-        state.release_email(account).await;
-        return;
+        Err(error) => {
+            tracing::warn!(%error, "could not claim a confirmation email; not sending it");
+            reservation.release().await;
+            return;
+        }
     }
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
     let error_code = match &result {
@@ -536,11 +542,10 @@ async fn send_confirmation(
     if let Some(code) = &error_code {
         tracing::warn!(code, "confirmation email failed");
         if let Err(error) = storage
-            .mark_confirmation_sent(subscriber.id, subscriber.confirmation_sent_at)
+            .unclaim_confirmation(subscriber.id, now, subscriber.confirmation_sent_at)
             .await
-            && !matches!(error, StorageError::NotFound)
         {
-            tracing::warn!(%error, "could not clear a failed confirmation email");
+            tracing::warn!(%error, "could not give back a failed confirmation email");
         }
     }
     let delivery = NewDelivery {
@@ -553,7 +558,7 @@ async fn send_confirmation(
         ok: error_code.is_none(),
         error_code,
     };
-    state.log_email(&delivery).await;
+    state.log_email(reservation, &delivery).await;
 }
 
 /// The subscriber a link names, checked against its purpose. 400

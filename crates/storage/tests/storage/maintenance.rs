@@ -99,6 +99,45 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
         .unwrap();
     assert!(!moved.start_notified);
 
+    // Ending early keeps the start, and whether it was announced.
+    let ended = store
+        .update_maintenance(
+            acme,
+            created.id,
+            &window("Upgrade v2", BASE + HOUR, BASE + HOUR + 1, &[a]),
+            ts(BASE + HOUR + 1),
+        )
+        .await
+        .unwrap();
+    assert!(!ended.start_notified, "still to be announced");
+    // Moved wholly into the past, or entered there, it is a record.
+    let moved_back = store
+        .update_maintenance(
+            acme,
+            created.id,
+            &window("Upgrade v2", BASE - 2 * HOUR, BASE - HOUR, &[a]),
+            ts(BASE + 2 * HOUR),
+        )
+        .await
+        .unwrap();
+    assert!(moved_back.start_notified);
+    let history = store
+        .create_maintenance(
+            acme,
+            &window("Last week", BASE - HOUR, BASE, &[a]),
+            ts(BASE),
+        )
+        .await
+        .unwrap();
+    assert!(history.start_notified);
+    let running = store
+        .create_maintenance(acme, &window("Now", BASE - HOUR, BASE + 1, &[a]), ts(BASE))
+        .await
+        .unwrap();
+    assert!(!running.start_notified);
+    store.delete_maintenance(acme, history.id).await.unwrap();
+    store.delete_maintenance(acme, running.id).await.unwrap();
+
     for bad in [
         window("", BASE, BASE + HOUR, &[]),
         window("x", BASE, BASE, &[]),

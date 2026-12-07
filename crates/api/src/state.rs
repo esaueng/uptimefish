@@ -1,16 +1,16 @@
 //! The shared state every handler receives.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use uptimeworker_core::Timestamp;
 use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
-use uptimeworker_storage::{AccountId, EMAIL_KIND, NewDelivery, Storage};
+use uptimeworker_storage::Storage;
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
 use crate::config::ApiConfig;
+use crate::email_quota::{EmailBook, EmailPauses};
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 
@@ -36,8 +36,8 @@ struct Inner {
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
-    /// Emails each account has under way and not yet logged.
-    pending_emails: Arc<tokio::sync::Mutex<HashMap<AccountId, u32>>>,
+    email_book: Arc<tokio::sync::Mutex<EmailBook>>,
+    email_pauses: EmailPauses,
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
@@ -53,7 +53,8 @@ impl ApiState {
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
-                pending_emails: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                email_book: Arc::default(),
+                email_pauses: EmailPauses::default(),
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
@@ -62,6 +63,20 @@ impl ApiState {
     /// Replaces the clock, for tests.
     pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
         self.map(|inner| inner.clock = clock)
+    }
+
+    /// Pauses the confirmation email path where told, for tests.
+    #[doc(hidden)]
+    pub fn with_email_pauses(self, pauses: EmailPauses) -> Self {
+        self.map(|inner| inner.email_pauses = pauses)
+    }
+
+    pub(crate) fn email_book(&self) -> &Arc<tokio::sync::Mutex<EmailBook>> {
+        &self.inner.email_book
+    }
+
+    pub(crate) fn email_pauses(&self) -> &EmailPauses {
+        &self.inner.email_pauses
     }
 
     /// Connects the check engine.
@@ -127,61 +142,6 @@ impl ApiState {
     /// write's own transaction, across processes.
     pub(crate) async fn lock_user_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.user_changes.lock().await
-    }
-
-    /// Takes one of the account's monthly emails as of `now`, counting the
-    /// ones logged and the ones this process has under way, so two sends
-    /// cannot both take the last one. `false` at the limit. Then call
-    /// [`log_email`](Self::log_email), or
-    /// [`release_email`](Self::release_email) if nothing was sent.
-    pub(crate) async fn reserve_email(&self, account: AccountId, now: Timestamp) -> bool {
-        let limits = &self.config().limits;
-        if limits.monthly_alert_emails.is_none() {
-            return true;
-        }
-        let mut pending = self.inner.pending_emails.lock().await;
-        let sent = match self
-            .storage()
-            .count_monthly_deliveries(account, EMAIL_KIND, now)
-            .await
-        {
-            Ok(sent) => sent,
-            Err(error) => {
-                tracing::warn!(%error, "could not count this month's emails; sending anyway");
-                0
-            }
-        };
-        let held = pending.get(&account).copied().unwrap_or(0);
-        if !limits.allow_alert_email(sent.saturating_add(held)) {
-            return false;
-        }
-        *pending.entry(account).or_default() += 1;
-        true
-    }
-
-    /// Gives back an email [`reserve_email`](Self::reserve_email) took.
-    pub(crate) async fn release_email(&self, account: AccountId) {
-        let mut pending = self.inner.pending_emails.lock().await;
-        Self::release(&mut pending, account);
-    }
-
-    /// Logs a reserved email and gives back its reservation together, so
-    /// no count sees it both logged and under way.
-    pub(crate) async fn log_email(&self, delivery: &NewDelivery) {
-        let mut pending = self.inner.pending_emails.lock().await;
-        if let Err(error) = self.storage().record_delivery(delivery).await {
-            tracing::warn!(%error, event = %delivery.event, "could not log an email");
-        }
-        Self::release(&mut pending, delivery.account);
-    }
-
-    fn release(pending: &mut HashMap<AccountId, u32>, account: AccountId) {
-        if let Some(held) = pending.get_mut(&account) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                pending.remove(&account);
-            }
-        }
     }
 }
 

@@ -75,10 +75,51 @@ async fn subscribe_confirm_and_leave(store: Arc<dyn Storage>) {
         matches!(&again, Subscription::Pending(s) if s.id == created.id && s.token_nonce == b"nonce-1")
     );
 
+    // One claim wins until `since` passes it; a failed send gives it back
+    // only if no later claim replaced it.
+    assert!(
+        store
+            .claim_confirmation(created.id, ts(3), ts(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_confirmation(created.id, ts(3), ts(0))
+            .await
+            .unwrap()
+    );
     store
-        .mark_confirmation_sent(created.id, Some(ts(3)))
+        .unclaim_confirmation(created.id, ts(2), None)
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .subscriber(created.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .confirmation_sent_at,
+        Some(ts(3)),
+        "another claim's time stays"
+    );
+    store
+        .unclaim_confirmation(created.id, ts(3), None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_confirmation(created.id, ts(3), ts(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_confirmation(created.id, ts(3), ts(3))
+            .await
+            .unwrap(),
+        "a claim at or before `since` is old enough"
+    );
     let confirmed = store.confirm_subscriber(created.id, ts(4)).await.unwrap();
     assert_eq!(confirmed.confirmation_sent_at, Some(ts(3)));
     assert_eq!(confirmed.confirmed_at, Some(ts(4)));
@@ -311,10 +352,12 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
         .unwrap()
         .subscriber()
         .id;
-    store
-        .mark_confirmation_sent(resent, Some(ts(60)))
-        .await
-        .unwrap();
+    assert!(
+        store
+            .claim_confirmation(resent, ts(60), ts(0))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         store.prune_unconfirmed_subscribers(ts(50)).await.unwrap(),
         1
@@ -323,8 +366,14 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
     assert!(store.subscriber(kept).await.unwrap().is_some());
     assert!(store.subscriber(new).await.unwrap().is_some());
     assert!(store.subscriber(resent).await.unwrap().is_some());
-    // Gone subscribers are not marked, so no link is sent to them.
-    not_found(store.mark_confirmation_sent(old, Some(ts(70))).await);
+    // Gone or confirmed subscribers cannot be claimed, so no link is sent.
+    assert!(!store.claim_confirmation(old, ts(70), ts(70)).await.unwrap());
+    assert!(
+        !store
+            .claim_confirmation(kept, ts(70), ts(70))
+            .await
+            .unwrap()
+    );
 }
 
 async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {

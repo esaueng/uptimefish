@@ -2344,22 +2344,29 @@ async fn a_start_a_reload_passed_over_is_still_announced() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_window_entered_after_it_ended_is_not_announced() {
+async fn a_window_ended_before_its_start_was_seen_is_announced() {
     let h = Harness::new();
     h.add(http_monitor(1, 20, 1));
     h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 10_000), ts(T0 + 60_000), &[1]);
     let engine = h.start();
-    h.sleep_past(ts(T0 + 600_000)).await;
 
-    // Recorded five minutes after it ended.
-    h.window(1, ts(T0 + 200_000), ts(T0 + 300_000), &[1]);
+    // Ended early through the API at its first millisecond, before the
+    // reload at its start: the end and the change share one instant.
+    h.sleep_past(ts(T0 + 9_000)).await;
     h.store.with(|s| {
         let window = s.windows.last_mut().unwrap();
-        window.created_at = ts(T0 + 600_000);
-        window.updated_at = ts(T0 + 600_000);
+        window.ends_at = ts(T0 + 10_001);
+        window.updated_at = ts(T0 + 10_001);
     });
-    engine.handle.maintenance_changed();
-    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
-    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    h.sleep_past(ts(T0 + 11_000)).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
     engine.stop().await;
 }

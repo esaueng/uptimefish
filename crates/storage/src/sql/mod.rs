@@ -978,8 +978,22 @@ impl Storage for Store {
         Ok(subscription)
     }
 
-    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Option<Timestamp>) -> Result<()> {
-        subscribers::mark_confirmation_sent(&self.pool, id, at).await
+    async fn claim_confirmation(
+        &self,
+        id: SubscriberId,
+        at: Timestamp,
+        since: Timestamp,
+    ) -> Result<bool> {
+        subscribers::claim_confirmation(&self.pool, id, at, since).await
+    }
+
+    async fn unclaim_confirmation(
+        &self,
+        id: SubscriberId,
+        claimed_at: Timestamp,
+        previous: Option<Timestamp>,
+    ) -> Result<()> {
+        subscribers::unclaim_confirmation(&self.pool, id, claimed_at, previous).await
     }
 
     async fn subscriber(&self, id: SubscriberId) -> Result<Option<Subscriber>> {

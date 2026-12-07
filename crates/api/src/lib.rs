@@ -60,6 +60,7 @@ pub mod actions;
 pub mod auth;
 mod clock;
 mod config;
+mod email_quota;
 mod error;
 mod events;
 mod extract;
@@ -68,6 +69,7 @@ mod state;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::ApiConfig;
+pub use email_quota::EmailPauses;
 pub use error::ApiError;
 pub use events::{MonitorEvents, NoopMonitorEvents};
 pub use routes::router;
