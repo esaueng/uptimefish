@@ -46,7 +46,7 @@ use crate::monitor::MonitorRecord;
 use crate::results::{Bucket, DayUptime, Page, TimeRange, Uptime};
 use crate::secret::TokenHash;
 use crate::status_page::{
-    SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
 };
 use crate::subscriber::{Subscriber, SubscriberTarget, Subscription};
 
@@ -445,6 +445,18 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<StatusPage>;
 
+    /// Replaces the page's settings and what it shows in one transaction,
+    /// so on any error nothing changes. Fails as `update_status_page` and
+    /// `set_status_page_monitors` or `set_status_page_sections` do.
+    async fn replace_status_page(
+        &self,
+        account: AccountId,
+        id: StatusPageId,
+        page: &StatusPageInput,
+        layout: &PageLayout,
+        now: Timestamp,
+    ) -> Result<StatusPage>;
+
     async fn delete_status_page(&self, account: AccountId, id: StatusPageId) -> Result<()>;
 
     /// For public requests. Returns unpublished pages too.
@@ -727,7 +739,9 @@ pub trait Storage: Send + Sync + 'static {
     /// list a monitor the window covers, once per page, for the engine.
     async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>>;
 
-    /// Deletes subscribers never confirmed and created before `before`.
+    /// Deletes subscribers never confirmed whose last confirmation email,
+    /// or else their subscription, came before `before`, so a link just
+    /// sent stays usable.
     async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
 
     // Server secrets.

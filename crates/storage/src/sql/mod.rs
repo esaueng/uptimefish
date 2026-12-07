@@ -37,8 +37,8 @@ use crate::id::{
 use crate::{
     Account, ApiToken, Bucket, Channel, ChannelInput, DayUptime, Delivery, IncidentNote,
     IncidentRecord, MaintenanceFilter, MaintenanceInput, MaintenanceWindow, MonitorGroup,
-    MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page, RollupBucket,
-    SearchHit, SectionInput, Session, StatusPage, StatusPageInput, StatusPageMonitor,
+    MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page, PageLayout,
+    RollupBucket, SearchHit, SectionInput, Session, StatusPage, StatusPageInput, StatusPageMonitor,
     StatusPageSection, Storage, Subscriber, SubscriberTarget, Subscription, Tag, TimeRange,
     TokenHash, Uptime, User, UserUpdate,
 };
@@ -637,7 +637,31 @@ impl Storage for Store {
         page: &StatusPageInput,
         now: Timestamp,
     ) -> Result<StatusPage> {
-        pages::update(&self.pool, account, id, page, now).await
+        let mut conn = self.pool.acquire().await?;
+        pages::update(&mut conn, account, id, page, now).await
+    }
+
+    async fn replace_status_page(
+        &self,
+        account: AccountId,
+        id: StatusPageId,
+        page: &StatusPageInput,
+        layout: &PageLayout,
+        now: Timestamp,
+    ) -> Result<StatusPage> {
+        layout.check()?;
+        let mut tx = self.begin_write().await?;
+        let updated = pages::update(&mut tx, account, id, page, now).await?;
+        match layout {
+            PageLayout::Monitors(monitors) => {
+                pages::set_monitors(&mut tx, account, id, monitors).await?;
+            }
+            PageLayout::Sections(sections) => {
+                pages::set_sections(&mut tx, account, id, sections).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn delete_status_page(&self, account: AccountId, id: StatusPageId) -> Result<()> {

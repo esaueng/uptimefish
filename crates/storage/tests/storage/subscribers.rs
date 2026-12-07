@@ -304,6 +304,14 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
         .unwrap()
         .subscriber()
         .id;
+    // Made long ago, but just sent a new link.
+    let resent = store
+        .subscribe(acme, page.id, "resent@example.com", b"n", ts(1))
+        .await
+        .unwrap()
+        .subscriber()
+        .id;
+    store.mark_confirmation_sent(resent, ts(60)).await.unwrap();
     assert_eq!(
         store.prune_unconfirmed_subscribers(ts(50)).await.unwrap(),
         1
@@ -311,6 +319,7 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
     assert_eq!(store.subscriber(old).await.unwrap(), None);
     assert!(store.subscriber(kept).await.unwrap().is_some());
     assert!(store.subscriber(new).await.unwrap().is_some());
+    assert!(store.subscriber(resent).await.unwrap().is_some());
 }
 
 async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {

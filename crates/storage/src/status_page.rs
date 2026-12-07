@@ -114,6 +114,50 @@ pub struct SectionInput {
     pub monitors: Vec<StatusPageMonitor>,
 }
 
+/// What a page shows, for
+/// [`replace_status_page`](crate::Storage::replace_status_page).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageLayout {
+    /// One section, named like the page's first section was.
+    Monitors(Vec<StatusPageMonitor>),
+    Sections(Vec<SectionInput>),
+}
+
+impl PageLayout {
+    /// Checks the layout without the database: `Invalid` for too many
+    /// sections or monitors, a monitor listed twice, or a name too long.
+    pub fn check(&self) -> Result<(), StorageError> {
+        match self {
+            Self::Monitors(monitors) => check_sections(&[SectionInput {
+                name: String::new(),
+                monitors: monitors.clone(),
+            }]),
+            Self::Sections(sections) => check_sections(sections),
+        }
+    }
+}
+
+fn check_sections(sections: &[SectionInput]) -> Result<(), StorageError> {
+    if sections.len() > MAX_PAGE_SECTIONS {
+        return Err(StorageError::Invalid("too many sections on one page"));
+    }
+    let total: usize = sections.iter().map(|s| s.monitors.len()).sum();
+    if total > MAX_PAGE_MONITORS {
+        return Err(StorageError::Invalid("too many monitors on one page"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for section in sections {
+        check_section_name(&section.name)?;
+        for entry in &section.monitors {
+            if !seen.insert(entry.monitor) {
+                return Err(StorageError::Invalid("a monitor is listed twice"));
+            }
+            check_display_name(entry.display_name.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 /// A monitor shown on a status page. Order is the order of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusPageMonitor {

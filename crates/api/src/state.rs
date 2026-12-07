@@ -35,6 +35,7 @@ struct Inner {
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
+    email_sends: Arc<tokio::sync::Mutex<()>>,
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
@@ -50,6 +51,7 @@ impl ApiState {
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
+                email_sends: Arc::new(tokio::sync::Mutex::new(())),
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
@@ -123,6 +125,13 @@ impl ApiState {
     /// write's own transaction, across processes.
     pub(crate) async fn lock_user_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.user_changes.lock().await
+    }
+
+    /// Held from counting this month's emails until a send is logged, so
+    /// two sends in this process cannot both take the last one under the
+    /// monthly limit.
+    pub(crate) async fn lock_email_sends(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.email_sends.lock().await
     }
 }
 

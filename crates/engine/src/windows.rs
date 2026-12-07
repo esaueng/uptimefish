@@ -4,25 +4,36 @@
 //! can ask whether its monitor is in maintenance without a storage call.
 //! The list is reloaded every [`EngineConfig::maintenance_refresh`] and
 //! whenever the API reports a change. Windows are kept from before they
-//! start, so a window begins and ends on time between reloads.
+//! start, so a window begins and ends on time between reloads, and for
+//! [`KEEP_ENDED`] after they end, so a check that started in a window and
+//! finished after it still counts as in it.
 //!
 //! Each reload also looks for windows that have started and whose
 //! subscribers have not been told; the first engine to claim one sends the
-//! emails.
+//! emails. Besides the regular reloads, one runs as each window starts, so
+//! a window shorter than the refresh interval is still announced.
 //!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use uptimeworker_core::monitor::MAX_TIMEOUT;
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::MaintenanceWindow;
 
+use crate::clock::instant_at;
 use crate::engine::Shared;
 
-/// The windows that have not ended, as of the last reload.
+/// How long an ended window is kept: longer than any check can take, since
+/// a check counts as in maintenance by when it started.
+pub(crate) const KEEP_ENDED: Duration = MAX_TIMEOUT.saturating_mul(10);
+
+/// The windows that have not ended, or ended within [`KEEP_ENDED`], as of
+/// the last reload.
 #[derive(Debug, Default)]
 pub(crate) struct Windows {
     windows: RwLock<Vec<MaintenanceWindow>>,
@@ -36,6 +47,16 @@ impl Windows {
         self.read()
             .iter()
             .any(|w| w.is_active(at) && w.monitors.binary_search(&monitor).is_ok())
+    }
+
+    /// The soonest start after `now` that subscribers have not been told
+    /// of.
+    fn next_start(&self, now: Timestamp) -> Option<Timestamp> {
+        self.read()
+            .iter()
+            .filter(|w| !w.start_notified && w.starts_at > now)
+            .map(|w| w.starts_at)
+            .min()
     }
 
     /// Asks for a reload as soon as possible.
@@ -62,19 +83,26 @@ impl Windows {
     }
 }
 
-/// Reloads the windows every `maintenance_refresh`, or sooner
-/// when told of a change, and tells subscribers about windows that started.
+/// Reloads the windows every `maintenance_refresh`, as a window starts, or
+/// sooner when told of a change, and tells subscribers about windows that
+/// started.
 pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     // Startup has just loaded them.
     let every = shared.config.maintenance_refresh;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
+        // Just after the start, so the window is active when reloaded.
+        let start = shared
+            .windows
+            .next_start(shared.clock.now())
+            .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1));
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
             _ = ticker.tick() => {}
             () = shared.windows.changed.notified() => {}
+            () = sleep_until(start) => {}
         }
         reload(&shared).await;
     }
@@ -83,7 +111,9 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
 /// Loads the windows once and starts any notices due.
 pub(crate) async fn reload(shared: &Arc<Shared>) {
     let now = shared.clock.now();
-    let windows = match shared.store.current_maintenance(now).await {
+    let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
+    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep));
+    let windows = match shared.store.current_maintenance(since).await {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
@@ -104,6 +134,13 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
                 tracing::warn!(%error, window = %window.id, "could not claim a maintenance start; will retry");
             }
         }
+    }
+}
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

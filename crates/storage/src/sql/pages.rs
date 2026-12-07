@@ -1,18 +1,15 @@
 //! Status pages and the monitors shown on them.
 
-use std::collections::HashSet;
-
 use sqlx::{Executor, FromRow};
 use uptimeworker_core::{MonitorId, Timestamp};
 
 use super::{Conn, Db, LOCK_PAGE, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, SectionId, StatusPageId};
-use crate::status_page::{
-    MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, check_display_name, check_section_name, is_valid_slug,
-    normalize_hostname,
+use crate::status_page::{is_valid_slug, normalize_hostname};
+use crate::{
+    PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
 };
-use crate::{SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection};
 
 macro_rules! columns {
     () => {
@@ -123,7 +120,7 @@ pub(super) async fn list(pool: &Pool, account: AccountId) -> Result<Vec<StatusPa
 }
 
 pub(super) async fn update(
-    pool: &Pool,
+    conn: &mut Conn,
     account: AccountId,
     id: StatusPageId,
     page: &StatusPageInput,
@@ -146,7 +143,7 @@ pub(super) async fn update(
     .bind(sql_id(account.get()))
     .bind(page.bar_window.as_str())
     .bind(page.subscriptions_enabled)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     row.try_into()
 }
@@ -192,32 +189,12 @@ pub(super) async fn by_hostname(pool: &Pool, hostname: &str) -> Result<Option<St
 
 /// Checks a page's sections before touching the database.
 pub(super) fn check_sections(sections: &[SectionInput]) -> Result<()> {
-    if sections.len() > MAX_PAGE_SECTIONS {
-        return Err(StorageError::Invalid("too many sections on one page"));
-    }
-    let total: usize = sections.iter().map(|s| s.monitors.len()).sum();
-    if total > MAX_PAGE_MONITORS {
-        return Err(StorageError::Invalid("too many monitors on one page"));
-    }
-    let mut seen = HashSet::new();
-    for section in sections {
-        check_section_name(&section.name)?;
-        for entry in &section.monitors {
-            if !seen.insert(entry.monitor) {
-                return Err(StorageError::Invalid("a monitor is listed twice"));
-            }
-            check_display_name(entry.display_name.as_deref())?;
-        }
-    }
-    Ok(())
+    PageLayout::Sections(sections.to_vec()).check()
 }
 
 /// Checks a page's flat monitor list before touching the database.
 pub(super) fn check_monitors(monitors: &[StatusPageMonitor]) -> Result<()> {
-    check_sections(&[SectionInput {
-        name: String::new(),
-        monitors: monitors.to_vec(),
-    }])
+    PageLayout::Monitors(monitors.to_vec()).check()
 }
 
 /// Replaces the page's sections and monitors. The caller has checked the

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use uptimeworker_core::MonitorId;
 use uptimeworker_storage::{
-    BarWindow, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError,
+    BarWindow, PageLayout, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError,
 };
 
 use crate::harness::{account, monitor, suite, ts};
@@ -14,7 +14,8 @@ suite!(
     new_pages_get_one_section,
     sections_round_trip,
     page_settings_round_trip,
-    sections_stay_in_their_account
+    sections_stay_in_their_account,
+    replace_changes_all_or_nothing
 );
 
 pub fn page(slug: &str) -> StatusPageInput {
@@ -218,4 +219,89 @@ async fn sections_stay_in_their_account(store: Arc<dyn Storage>) {
         store.status_page_monitors(acme, mine.id).await.unwrap(),
         vec![listed(ours[0], None)]
     );
+}
+
+async fn replace_changes_all_or_nothing(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let other = account(&*store, "Other").await.id;
+    let ours = monitors(&*store, acme).await;
+    let theirs = monitors(&*store, other).await;
+    let private = StatusPageInput {
+        published: false,
+        ..page("acme")
+    };
+    let made = store
+        .create_status_page(acme, &private, ts(1))
+        .await
+        .unwrap();
+    store
+        .set_status_page_monitors(acme, made.id, &[listed(ours[0], None)])
+        .await
+        .unwrap();
+    let public = StatusPageInput {
+        title: "Public".into(),
+        ..page("acme")
+    };
+    let sections = |monitor, name: &str| {
+        PageLayout::Sections(vec![SectionInput {
+            name: name.into(),
+            monitors: vec![listed(monitor, None)],
+        }])
+    };
+
+    // Another account's monitor, a name too long, or another account's
+    // page: nothing changes.
+    not_found(
+        store
+            .replace_status_page(acme, made.id, &public, &sections(theirs[0], "x"), ts(2))
+            .await,
+    );
+    assert!(matches!(
+        store
+            .replace_status_page(
+                acme,
+                made.id,
+                &public,
+                &sections(ours[1], &"x".repeat(201)),
+                ts(2)
+            )
+            .await,
+        Err(StorageError::Invalid(_))
+    ));
+    not_found(
+        store
+            .replace_status_page(other, made.id, &public, &sections(theirs[0], "x"), ts(2))
+            .await,
+    );
+    assert_eq!(store.status_page(acme, made.id).await.unwrap(), made);
+    assert_eq!(
+        store.status_page_monitors(acme, made.id).await.unwrap(),
+        vec![listed(ours[0], None)]
+    );
+
+    let replaced = store
+        .replace_status_page(acme, made.id, &public, &sections(ours[1], "Sites"), ts(3))
+        .await
+        .unwrap();
+    assert!(replaced.published);
+    assert_eq!(replaced.title, "Public");
+    let shown = store.status_page_sections(acme, made.id).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].name, "Sites");
+    assert_eq!(shown[0].monitors, vec![listed(ours[1], None)]);
+
+    // A flat list keeps the first section's name.
+    store
+        .replace_status_page(
+            acme,
+            made.id,
+            &public,
+            &PageLayout::Monitors(vec![listed(ours[0], None)]),
+            ts(4),
+        )
+        .await
+        .unwrap();
+    let shown = store.status_page_sections(acme, made.id).await.unwrap();
+    assert_eq!(shown[0].name, "Sites");
+    assert_eq!(shown[0].monitors, vec![listed(ours[0], None)]);
 }

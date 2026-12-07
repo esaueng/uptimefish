@@ -14,9 +14,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
-    BarWindow, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, Role, SectionId, SectionInput, StatusPage,
-    StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection, Subscriber, SubscriberId,
-    is_valid_slug,
+    BarWindow, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId, SectionInput,
+    StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection, Subscriber,
+    SubscriberId, is_valid_slug,
 };
 
 use super::{List, Paging};
@@ -139,13 +139,6 @@ impl PageView {
     }
 }
 
-/// How a page's monitors are to be stored.
-enum Layout {
-    /// One section, keeping the current section's name.
-    Flat(Vec<StatusPageMonitor>),
-    Sections(Vec<SectionInput>),
-}
-
 fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
     monitors
         .into_iter()
@@ -165,7 +158,7 @@ async fn checked(
     current: &CurrentUser,
     input: PageInput,
     existing: Option<&StatusPage>,
-) -> Result<(StatusPageInput, Layout), ApiError> {
+) -> Result<(StatusPageInput, PageLayout), ApiError> {
     if !is_valid_slug(&input.slug) {
         return Err(ApiError::invalid(
             "the slug must be 1-63 lowercase letters, digits or inner hyphens",
@@ -237,7 +230,7 @@ async fn checked(
             .unwrap_or(false),
     };
     let layout = match input.sections {
-        Some(sections) => Layout::Sections(
+        Some(sections) => PageLayout::Sections(
             sections
                 .into_iter()
                 .map(|s| SectionInput {
@@ -246,8 +239,11 @@ async fn checked(
                 })
                 .collect(),
         ),
-        None => Layout::Flat(stored(input.monitors)),
+        None => PageLayout::Monitors(stored(input.monitors)),
     };
+    // Before anything is stored, so a new page is never made with a layout
+    // that cannot be.
+    layout.check()?;
     Ok((page, layout))
 }
 
@@ -255,16 +251,16 @@ async fn store_layout(
     state: &ApiState,
     current: &CurrentUser,
     page: StatusPageId,
-    layout: &Layout,
+    layout: &PageLayout,
 ) -> Result<(), ApiError> {
     let storage = state.storage();
     match layout {
-        Layout::Flat(monitors) => {
+        PageLayout::Monitors(monitors) => {
             storage
                 .set_status_page_monitors(current.account(), page, monitors)
                 .await?;
         }
-        Layout::Sections(sections) => {
+        PageLayout::Sections(sections) => {
             storage
                 .set_status_page_sections(current.account(), page, sections)
                 .await?;
@@ -370,11 +366,12 @@ pub async fn update_status_page(
     // 404 before 422 for another account's page.
     let existing = state.storage().status_page(account, id).await?;
     let (input, layout) = checked(state, current, input, Some(&existing)).await?;
+    // Together, so a rejected layout cannot leave new settings, such as
+    // `published`, behind.
     let page = state
         .storage()
-        .update_status_page(account, id, &input, state.now())
+        .replace_status_page(account, id, &input, &layout, state.now())
         .await?;
-    store_layout(state, current, id, &layout).await?;
     Ok(page)
 }
 

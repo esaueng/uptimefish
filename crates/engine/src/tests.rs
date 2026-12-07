@@ -2268,3 +2268,56 @@ async fn a_started_window_emails_its_subscribers_once() {
     );
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_check_started_in_a_window_counts_in_it_after_it_ends() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    h.probe
+        .delays
+        .lock()
+        .unwrap()
+        .insert(MonitorId(1), Duration::from_secs(30));
+    let slot = h.first_slot(1, 20);
+    let end = ts(slot.as_unix_millis() + 5_000);
+    h.window(1, ts(T0), end, &[1]);
+    let engine = h.start();
+
+    // The check starts in the window; the window ends and is reloaded
+    // away while it runs.
+    h.sleep_past(ts(slot.as_unix_millis() + 10_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(slot.as_unix_millis() + 30_000)).await;
+    settle().await;
+    assert_eq!(h.store.with(|s| s.maintenance_results.len()), 1);
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.sent("hook").is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_shorter_than_the_refresh_is_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let start = ts(T0 + 10_000);
+    h.window(1, start, ts(T0 + 30_000), &[1]);
+    assert!(h.config.maintenance_refresh > Duration::from_secs(30));
+    let engine = h.start();
+
+    h.sleep_past(ts(T0 + 11_000)).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    engine.stop().await;
+}

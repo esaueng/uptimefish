@@ -505,8 +505,13 @@ async fn send_confirmation(
 ) {
     let storage = state.storage();
     let account = subscriber.account;
-    let now = state.now();
     let limits = &state.config().limits;
+    // Until the send is logged below. Sends are rare and time out.
+    let _sending = match limits.monthly_alert_emails {
+        Some(_) => Some(state.lock_email_sends().await),
+        None => None,
+    };
+    let now = state.now();
     if limits.monthly_alert_emails.is_some() {
         match storage
             .count_monthly_deliveries(account, EMAIL_KIND, now)

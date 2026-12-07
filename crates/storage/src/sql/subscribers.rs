@@ -259,7 +259,7 @@ pub(super) async fn for_maintenance(
 
 pub(super) async fn prune_unconfirmed(pool: &Pool, before: Timestamp) -> Result<u64> {
     let done = sqlx::query(
-        "DELETE FROM status_page_subscribers WHERE confirmed_at IS NULL AND created_at < $1",
+        "DELETE FROM status_page_subscribers WHERE confirmed_at IS NULL          AND COALESCE(confirmation_sent_at, created_at) < $1",
     )
     .bind(ms(before))
     .execute(pool)

@@ -47,7 +47,8 @@ results_days = 90
 rollups_days = 400
 # Days to keep the alert delivery log.
 deliveries_days = 400
-# Days to keep status-page subscribers who never confirmed their address.
+# Days to keep status-page subscribers who never confirmed their address,
+# counted from the last confirmation email sent.
 unconfirmed_subscribers_days = 7
 
 # Outgoing email for alerts, account mail and status-page subscribers.

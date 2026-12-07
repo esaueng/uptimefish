@@ -85,8 +85,8 @@ pub use secret::{PasswordHash, TokenHash};
 pub use setting::{MAX_KEY_BYTES, MAX_VALUE_BYTES};
 pub use sqlite::SqliteStore;
 pub use status_page::{
-    BarWindow, MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, SectionInput,
-    StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, is_valid_slug,
+    BarWindow, MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout,
+    SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, is_valid_slug,
     normalize_hostname,
 };
 pub use store::Storage;

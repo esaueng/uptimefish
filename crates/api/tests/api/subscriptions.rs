@@ -130,6 +130,58 @@ async fn sections_and_settings_round_trip() {
 }
 
 #[tokio::test]
+async fn a_rejected_layout_changes_nothing() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let web = app.monitor(&owner, "web").await;
+    let long = "x".repeat(201);
+    let bad = |published: bool| {
+        json!({
+            "slug": "acme",
+            "title": "Acme",
+            "published": published,
+            "sections": [{ "name": long, "monitors": [{ "monitor": web }] }]
+        })
+    };
+
+    // Creating: no page is left behind.
+    app.post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(bad(true))
+        .send()
+        .await
+        .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    let listed = app.get("/api/v1/status-pages").auth(&owner).send().await;
+    assert_eq!(listed.body["items"], json!([]));
+
+    // Updating: the page stays private.
+    let created = app
+        .post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(json!({ "slug": "acme", "title": "Acme", "monitors": [{ "monitor": web }] }))
+        .send()
+        .await;
+    let id = created.body["id"].as_u64().unwrap();
+    app.put(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .json(bad(true))
+        .send()
+        .await
+        .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    let shown = app
+        .get(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(shown.body["published"], false);
+    app.get("/api/v1/public/status-pages/acme")
+        .no_csrf()
+        .send()
+        .await
+        .expect(StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
 async fn public_page_shows_only_what_it_lists() {
     let app = app().await;
     let owner = app.setup_owner().await;
@@ -513,4 +565,19 @@ async fn subscribers_are_admin_only_and_stay_in_the_account() {
         .send()
         .await;
     assert_eq!(listed.body["items"], json!([]));
+}
+
+#[tokio::test]
+async fn concurrent_confirmations_stay_within_the_monthly_limit() {
+    let (app, mail) = app_with_mail(|config| config.limits.monthly_alert_emails = Some(1)).await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    let (a, b) = tokio::join!(
+        subscribe(&app, "a@example.com", "198.51.100.1"),
+        subscribe(&app, "b@example.com", "198.51.100.2"),
+    );
+    a.expect(StatusCode::ACCEPTED, "");
+    b.expect(StatusCode::ACCEPTED, "");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mail.messages().len(), 1);
 }
