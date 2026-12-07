@@ -73,8 +73,10 @@ TOML file (`--config` or `UPTIMEWORKER_CONFIG`) and
 the effective settings with secrets hidden. `GET /healthz` answers while the
 process runs, and `GET /readyz` also checks the database and the engine.
 
-Release tags (`v1.2.3`) publish multi-arch images to
-`ghcr.io/esaueng/uptimeworker`.
+Each release on the [releases page](https://github.com/esaueng/uptimeworker/releases)
+has Linux binaries for x86_64 and aarch64, and the same version is published
+as a multi-arch image at `ghcr.io/esaueng/uptimeworker`. Changes are listed
+in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
 
@@ -85,6 +87,8 @@ Release tags (`v1.2.3`) publish multi-arch images to
 | [crates/api/API.md](crates/api/API.md) | The REST API, authentication and CSRF rules |
 | [crates/notify/README.md](crates/notify/README.md) | Webhook payloads and signatures |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Building, testing and sending changes |
+| [CHANGELOG.md](CHANGELOG.md) | Changes in each release |
+| [RELEASING.md](RELEASING.md) | How a release is cut |
 | [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
 
 ## Repository layout
