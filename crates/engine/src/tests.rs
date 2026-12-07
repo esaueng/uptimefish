@@ -2577,13 +2577,56 @@ async fn a_window_starting_during_another_windows_claim_is_announced() {
     h.subscriber(7, "a@example.com", &[1]);
     h.subscriber(8, "b@example.com", &[2]);
     h.window(1, ts(T0 + 10_000), ts(T0 + 60_000), &[1]);
-    // Starts while the first window's claim waits, from 10 s to 12 s, and
-    // has half a second left when it returns, under the first retry.
-    h.window(2, ts(T0 + 11_000), ts(T0 + 12_500), &[2]);
-    h.store.with(|s| s.slow_claim = 2 * SEC);
+    // Reads take a second: the first window's start is read at 11 s and
+    // its claim waits until 13 s. The second starts meanwhile and has half
+    // a second left, under the first retry and under another read.
+    h.window(2, ts(T0 + 12_000), ts(T0 + 13_500), &[2]);
+    h.store.with(|s| {
+        s.maintenance_delay = SEC;
+        s.slow_claim = 2 * SEC;
+    });
     let engine = h.start();
 
-    h.sleep_past(ts(T0 + 15_000)).await;
+    h.sleep_past(ts(T0 + 16_000)).await;
+    let mut emails = h.notifier.emails();
+    emails.sort();
+    assert_eq!(
+        emails,
+        vec![
+            (
+                "a@example.com".to_owned(),
+                "[Acme] Maintenance started: window 1".to_owned()
+            ),
+            (
+                "b@example.com".to_owned(),
+                "[Acme] Maintenance started: window 2".to_owned()
+            ),
+        ]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_a_refused_claim_does_not_delay_its_retry() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(2, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.subscriber(8, "b@example.com", &[2]);
+    // The first window's claim waits from 10 s to 12 s, and the second
+    // starts meanwhile. The database's clock lags, refusing the first two
+    // claims. The first window's retry is due a second after its claim, at
+    // 13 s, before it ends at 13.5 s; another try in between must not
+    // push it later.
+    h.window(1, ts(T0 + 10_000), ts(T0 + 13_500), &[1]);
+    h.window(2, ts(T0 + 11_000), ts(T0 + 60_000), &[2]);
+    h.store.with(|s| {
+        s.slow_claim = 2 * SEC;
+        s.refuse_claims = 2;
+    });
+    let engine = h.start();
+
+    h.sleep_past(ts(T0 + 16_000)).await;
     let mut emails = h.notifier.emails();
     emails.sort();
     assert_eq!(
