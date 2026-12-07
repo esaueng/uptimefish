@@ -260,13 +260,16 @@ struct Sample {
 /// What a dispatched check task reports.
 enum Event {
     Ran(Sample),
-    /// The task first ran after the window closed, so it did not check.
-    Late,
+    /// The task for the slot due then first ran after the window closed, so
+    /// it did not check.
+    Late(Timestamp),
 }
 
 struct Totals {
     up: u64,
     late: u64,
+    /// The earliest slot a [`Event::Late`] task was due at.
+    first_late: Option<Timestamp>,
     failures: BTreeMap<String, u64>,
     lag: Samples,
     latency: Samples,
@@ -278,6 +281,7 @@ impl Totals {
         Self {
             up: 0,
             late: 0,
+            first_late: None,
             failures: BTreeMap::new(),
             lag: Samples::default(),
             latency: Samples::default(),
@@ -288,8 +292,9 @@ impl Totals {
     fn add(&mut self, event: Event) {
         let sample = match event {
             Event::Ran(sample) => sample,
-            Event::Late => {
+            Event::Late(due) => {
                 self.late += 1;
+                keep_earliest(&mut self.first_late, due);
                 return;
             }
         };
@@ -319,6 +324,25 @@ fn millis(d: Duration) -> u64 {
 }
 
 async fn run(args: RunArgs) -> Result<Value, String> {
+    run_traced(args).await.map(|(report, _)| report)
+}
+
+/// What a run's report leaves out: where in the window its slots were skipped.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only tests read the trace"))]
+struct Trace {
+    /// When the window began.
+    start: Timestamp,
+    /// The earliest due time of a skipped slot, if any was skipped.
+    first_skipped: Option<Timestamp>,
+}
+
+fn keep_earliest(earliest: &mut Option<Timestamp>, ts: Timestamp) {
+    *earliest = Some(earliest.map_or(ts, |e| e.min(ts)));
+}
+
+/// [`run`], also returning its [`Trace`].
+async fn run_traced(args: RunArgs) -> Result<(Value, Trace), String> {
     let (target, target_label) = match (&args.target, &args.target_template) {
         (Some(_), Some(template)) => (args.target.clone().unwrap(), template.clone()),
         (Some(url), None) => (url.clone(), url.to_string()),
@@ -390,6 +414,7 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         .sum();
     let permits = Arc::new(Semaphore::new(args.concurrency));
     let mut skipped_slots = 0u64;
+    let mut first_skipped = None;
     while let Some(Reverse((due, i))) = queue.pop() {
         if due >= end {
             break;
@@ -403,18 +428,21 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         if clock.now() >= end {
             // Too late to start inside the window: this slot and every queued
             // one before the end were missed.
-            skipped_slots += slots_before(due, end, step)
-                + queue
-                    .drain()
-                    .map(|Reverse((due, _))| slots_before(due, end, step))
-                    .sum::<u64>();
+            keep_earliest(&mut first_skipped, due);
+            skipped_slots += slots_before(due, end, step);
+            for Reverse((due, _)) in queue.drain() {
+                if due < end {
+                    keep_earliest(&mut first_skipped, due);
+                    skipped_slots += slots_before(due, end, step);
+                }
+            }
             break;
         }
         let (checker, all, tx) = (checker.clone(), monitors.clone(), tx.clone());
         tokio::spawn(async move {
             let Some(lag) = admit(clock, due, end) else {
                 drop(permit);
-                let _ = tx.send(Event::Late);
+                let _ = tx.send(Event::Late(due));
                 return;
             };
             // When it started, from the same clock read as `lag`.
@@ -424,11 +452,12 @@ async fn run(args: RunArgs) -> Result<Value, String> {
             let _ = tx.send(Event::Ran(Sample { at, lag, result }));
         });
         let next = next_due(monitors[i].id, args.interval, due, clock.now());
-        skipped_slots += slots_before(
-            due.saturating_add(args.interval.duration()),
-            next.min(end),
-            step,
-        );
+        let missed_from = due.saturating_add(args.interval.duration());
+        let missed = slots_before(missed_from, next.min(end), step);
+        if missed > 0 {
+            keep_earliest(&mut first_skipped, missed_from);
+        }
+        skipped_slots += missed;
         queue.push(Reverse((next, i)));
     }
     // Rates are per second of the window, so idle time at its end counts.
@@ -442,9 +471,12 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     let completed = totals.up + totals.failures.values().sum::<u64>();
     let started = completed;
     let skipped_slots = skipped_slots + totals.late;
+    if let Some(due) = totals.first_late {
+        keep_earliest(&mut first_skipped, due);
+    }
     let round = |x: f64| (x * 100.0).round() / 100.0;
 
-    Ok(json!({
+    let report = json!({
         "config": {
             "monitors": args.monitors,
             "interval_s": args.interval.as_secs(),
@@ -474,7 +506,12 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         "cpu_s": cpu.map(round),
         "cpu_percent_of_one_core": cpu.map(|c| round(c / wall * 100.0)),
         "peak_rss_mib": proc::peak_rss_mib().map(round),
-    }))
+    });
+    let trace = Trace {
+        start: clock.start,
+        first_skipped,
+    };
+    Ok((report, trace))
 }
 
 /// Decides, when a dispatched check task first runs, whether it may still
@@ -671,11 +708,16 @@ mod tests {
         assert!(parse_run(&strings(&["--bogus", "1"])).is_err());
     }
 
+    /// The last stretch of a window, in which a slot can miss the window's
+    /// end only because the scheduler's timer woke late. Windows wakes timers
+    /// on a 15.6 ms tick, and a loaded CI runner can be later still.
+    const EDGE: Duration = Duration::from_millis(50);
+
     #[tokio::test(flavor = "multi_thread")]
     async fn short_run_against_the_mock() {
         // 400 monitors on a 20 s grid: about 20 fall due per second.
         for kind in [Kind::Http, Kind::Json, Kind::Tcp] {
-            let report = run(RunArgs {
+            let args = RunArgs {
                 monitors: 400,
                 interval: Interval::from_secs(20).unwrap(),
                 duration: Duration::from_secs(2),
@@ -685,15 +727,29 @@ mod tests {
                 target: None,
                 target_template: None,
                 ca_cert: None,
-            })
-            .await
-            .unwrap();
+            };
+            let (report, trace) = run_traced(args.clone()).await.unwrap();
             let checks = &report["checks"];
-            assert!(checks["started"].as_u64().unwrap() > 5, "{report:#}");
-            assert_eq!(checks["scheduled"], checks["started"], "{report:#}");
-            assert_eq!(checks["started"], checks["completed"], "{report:#}");
-            assert_eq!(checks["started"], checks["up"], "{report:#}");
-            assert_eq!(checks["skipped_slots"], 0, "{report:#}");
+            let n = |key: &str| checks[key].as_u64().unwrap();
+            assert!(n("started") > 5, "{report:#}");
+            assert_eq!(
+                n("scheduled"),
+                n("started") + n("skipped_slots"),
+                "{report:#}"
+            );
+            assert_eq!(n("started"), n("completed"), "{report:#}");
+            assert_eq!(n("started"), n("up"), "{report:#}");
+            // With capacity to spare, every slot starts, except that one due
+            // in the window's last moments can wake after it closes. The bench
+            // counts that slot as skipped, as it should; the test lets it go.
+            let end = trace.start.saturating_add(args.duration);
+            if let Some(first) = trace.first_skipped {
+                assert!(
+                    end.duration_since(first).is_some_and(|d| d <= EDGE),
+                    "skipped a slot {:?} before the end: {report:#}",
+                    end.duration_since(first),
+                );
+            }
         }
     }
 
@@ -743,7 +799,7 @@ mod tests {
     async fn saturation_shows_as_skipped_slots_not_late_checks() {
         // About 20 slots fall due in the 1 s window, but one check at a time
         // taking 350 ms fits only about 3 of them.
-        let report = run(RunArgs {
+        let (report, trace) = run_traced(RunArgs {
             monitors: 400,
             interval: Interval::from_secs(20).unwrap(),
             duration: Duration::from_secs(1),
@@ -765,6 +821,15 @@ mod tests {
         );
         assert!(n("started") <= 4, "{report:#}");
         assert!(n("skipped_slots") > 0, "{report:#}");
+        // The backlog builds well before the window's end, and the trace
+        // says so, which is what lets the short run tell such skips from
+        // those at the window's edge.
+        let end = trace.start.saturating_add(Duration::from_secs(1));
+        let first = trace.first_skipped.expect("a skipped slot");
+        assert!(
+            end.duration_since(first).is_some_and(|d| d > EDGE),
+            "first skip {first:?}, window end {end:?}: {report:#}",
+        );
         // Nothing starts after the window, so the run ends within one check
         // of it.
         assert!(report["wall_s"].as_f64().unwrap() < 1.5, "{report:#}");
