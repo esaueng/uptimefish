@@ -54,7 +54,9 @@ tag; it never moves `latest` or `X.Y`.
 
 ## If a release fails
 
-A failure before the `publish` job leaves no GitHub release. If the image was
+A failure before the `publish` job leaves no GitHub release. A failure inside
+it can leave an unpublished draft; delete that draft on the releases page
+before re-running, or the run stops. If the image was
 already pushed, the next attempt overwrites its tags. Fix the problem on
 `main`, then move the tag and push it again:
 

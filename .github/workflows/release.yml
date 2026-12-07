@@ -223,28 +223,19 @@ jobs:
           python3 -I .github/scripts/release.py notes "$VERSION" > notes.md
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
-          drop_draft() {
-            ids="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq ".[] | select(.draft and .tag_name == \"$GITHUB_REF_NAME\") | .id")" || return 0
-            for id in $ids; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id" || true
-            done
-          }
-          # A draft is invisible to users. Drafts left by an earlier failed
-          # attempt go first, and a failed upload removes its own.
-          drop_draft
-          if ! gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "UptimeWorker $VERSION" --notes-file notes.md "${flags[@]}"; then
-            drop_draft
+          # A draft is invisible to users. Anything already filed under this
+          # tag, such as a draft left by a failed attempt, stops the run
+          # rather than being deleted or published by it.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release or draft for $GITHUB_REF_NAME already exists. Delete a leftover draft and re-run."
             exit 1
           fi
-          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq "[.[] | select(.draft and .tag_name == \"$GITHUB_REF_NAME\") | .id] | if length == 1 then .[0] else error(\"expected one draft\") end")" || { drop_draft; exit 1; }
-          if ! tag_is_ours; then
-            drop_draft
-            exit 1
-          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "UptimeWorker $VERSION" --notes-file notes.md "${flags[@]}"
+          id="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,isDraft --jq 'if .isDraft then .databaseId else error("not a draft") end')"
+          tag_is_ours
           # One request publishes it, straight after the last tag check.
           if [ "$PRERELEASE" = true ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \

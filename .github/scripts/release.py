@@ -151,9 +151,13 @@ def prepare(version, root=ROOT, run=subprocess.run, today=None, put=write):
         stuck = []
         for path, text in originals:
             try:
-                if read(path) != text:
+                try:
+                    unchanged = read(path) == text
+                except Exception:  # a half-written file may not even decode
+                    unchanged = False
+                if not unchanged:
                     put(path, text)
-            except OSError:
+            except Exception:
                 stuck.append(os.path.basename(path))
         if stuck:
             print(f"error: could not restore {', '.join(stuck)}; check them before retrying", file=sys.stderr)
@@ -240,6 +244,27 @@ def self_test():
             raise AssertionError("prepare hid a changelog write failure")
         for name, text in files.items():
             assert read(os.path.join(root, name)) == text, f"{name} changed after a failed changelog write"
+
+        # A write that dies halfway through a character still lets the other
+        # files be restored, and the original error is the one raised.
+        torn = []
+
+        def tearing_changelog(path, text):
+            if path.endswith("CHANGELOG.md") and not torn:
+                torn.append(path)
+                with open(path, "wb") as stream:
+                    stream.write("\u00e9".encode("utf-8")[:1])
+                raise OSError("disk full")
+            write(path, text)
+
+        try:
+            prepare("0.1.0", root, bumping, "2026-03-04", tearing_changelog)
+        except OSError as error:
+            assert str(error) == "disk full", error
+        else:
+            raise AssertionError("prepare hid a torn changelog write")
+        for name, text in files.items():
+            assert read(os.path.join(root, name)) == text, f"{name} changed after a torn changelog write"
 
         def succeeding(*args, **kwargs):
             write(os.path.join(root, "Cargo.lock"), "lock v1\n")
