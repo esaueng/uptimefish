@@ -46,7 +46,7 @@ use uptimeworker_notify::{
 };
 use uptimeworker_storage::{
     BarStatus, BarWindow, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket, StatusPage,
-    Subscriber, Subscription, Uptime,
+    StorageError, Subscriber, Subscription, Uptime,
 };
 
 use super::dashboard::MonitorStatus;
@@ -496,8 +496,9 @@ pub async fn subscribe(
     Ok(())
 }
 
-/// Sends a confirmation email within the account's email limit, logs it
-/// and records when it went.
+/// Sends a confirmation email within the account's email limit and logs
+/// it. The send time is recorded first: it keeps the subscriber from being
+/// pruned while the link is fresh, and no email goes to one already gone.
 async fn send_confirmation(
     state: &ApiState,
     subscriber: &Subscriber,
@@ -505,29 +506,23 @@ async fn send_confirmation(
 ) {
     let storage = state.storage();
     let account = subscriber.account;
-    let limits = &state.config().limits;
-    // Until the send is logged below. Sends are rare and time out.
-    let _sending = match limits.monthly_alert_emails {
-        Some(_) => Some(state.lock_email_sends().await),
-        None => None,
-    };
+    if !state.reserve_email(account).await {
+        tracing::info!(
+            account = account.0,
+            "monthly email limit reached; confirmation email not sent"
+        );
+        return;
+    }
     let now = state.now();
-    if limits.monthly_alert_emails.is_some() {
-        match storage
-            .count_monthly_deliveries(account, EMAIL_KIND, now)
-            .await
-        {
-            Ok(sent) if !limits.allow_alert_email(sent) => {
-                tracing::info!(
-                    account = account.0,
-                    "monthly email limit reached; confirmation email not sent"
-                );
-                return;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "could not count this month's emails; sending anyway");
-            }
+    match storage.mark_confirmation_sent(subscriber.id, now).await {
+        Ok(()) => {}
+        Err(StorageError::NotFound) => {
+            // Unsubscribed or pruned since: the link would be dead.
+            state.release_email(account).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not record a confirmation email; sending anyway");
         }
     }
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
@@ -552,11 +547,7 @@ async fn send_confirmation(
     if let Err(error) = storage.record_delivery(&delivery).await {
         tracing::warn!(%error, "could not log a confirmation email");
     }
-    if delivery.ok
-        && let Err(error) = storage.mark_confirmation_sent(subscriber.id, now).await
-    {
-        tracing::warn!(%error, "could not record a confirmation email");
-    }
+    state.release_email(account).await;
 }
 
 /// The subscriber a link names, checked against its purpose. 400

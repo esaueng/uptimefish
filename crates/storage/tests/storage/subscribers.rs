@@ -320,6 +320,8 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
     assert!(store.subscriber(kept).await.unwrap().is_some());
     assert!(store.subscriber(new).await.unwrap().is_some());
     assert!(store.subscriber(resent).await.unwrap().is_some());
+    // Gone subscribers are not marked, so no link is sent to them.
+    not_found(store.mark_confirmation_sent(old, ts(70)).await);
 }
 
 async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {

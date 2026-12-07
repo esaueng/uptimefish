@@ -1,11 +1,12 @@
 //! The shared state every handler receives.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use uptimeworker_core::Timestamp;
 use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
-use uptimeworker_storage::Storage;
+use uptimeworker_storage::{AccountId, EMAIL_KIND, Storage};
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
@@ -35,7 +36,8 @@ struct Inner {
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
-    email_sends: Arc<tokio::sync::Mutex<()>>,
+    /// Emails each account has under way and not yet logged.
+    pending_emails: Arc<tokio::sync::Mutex<HashMap<AccountId, u32>>>,
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
@@ -51,7 +53,7 @@ impl ApiState {
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
-                email_sends: Arc::new(tokio::sync::Mutex::new(())),
+                pending_emails: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
@@ -127,11 +129,44 @@ impl ApiState {
         self.inner.user_changes.lock().await
     }
 
-    /// Held from counting this month's emails until a send is logged, so
-    /// two sends in this process cannot both take the last one under the
-    /// monthly limit.
-    pub(crate) async fn lock_email_sends(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.inner.email_sends.lock().await
+    /// Takes one of the account's monthly emails, counting the ones logged
+    /// and the ones this process has under way, so two sends cannot both
+    /// take the last one. `false` at the limit. Call
+    /// [`release_email`](Self::release_email) once the send is logged.
+    pub(crate) async fn reserve_email(&self, account: AccountId) -> bool {
+        let limits = &self.config().limits;
+        if limits.monthly_alert_emails.is_none() {
+            return true;
+        }
+        let mut pending = self.inner.pending_emails.lock().await;
+        let sent = match self
+            .storage()
+            .count_monthly_deliveries(account, EMAIL_KIND, self.now())
+            .await
+        {
+            Ok(sent) => sent,
+            Err(error) => {
+                tracing::warn!(%error, "could not count this month's emails; sending anyway");
+                0
+            }
+        };
+        let held = pending.get(&account).copied().unwrap_or(0);
+        if !limits.allow_alert_email(sent.saturating_add(held)) {
+            return false;
+        }
+        *pending.entry(account).or_default() += 1;
+        true
+    }
+
+    /// Gives back an email [`reserve_email`](Self::reserve_email) took.
+    pub(crate) async fn release_email(&self, account: AccountId) {
+        let mut pending = self.inner.pending_emails.lock().await;
+        if let Some(held) = pending.get_mut(&account) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                pending.remove(&account);
+            }
+        }
     }
 }
 

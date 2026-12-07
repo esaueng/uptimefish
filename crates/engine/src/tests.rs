@@ -2321,3 +2321,24 @@ async fn a_window_shorter_than_the_refresh_is_announced() {
     assert_eq!(h.notifier.emails().len(), 1);
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_a_reload_passed_over_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Over by the time the reload at its start runs.
+    h.window(1, ts(T0 + 10_000), ts(T0 + 10_001), &[1]);
+    let engine = h.start();
+
+    h.sleep_past(ts(T0 + 11_000)).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}

@@ -581,3 +581,42 @@ async fn concurrent_confirmations_stay_within_the_monthly_limit() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(mail.messages().len(), 1);
 }
+
+#[tokio::test]
+async fn one_accounts_limit_does_not_hold_back_another() {
+    let (app, mail) = app_with_mail(|config| config.limits.monthly_alert_emails = Some(1)).await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    app.other_account("other@example.com").await;
+    let theirs = app.session("other@example.com").await;
+    let monitor = app.monitor(&theirs, "theirs").await;
+    app.post("/api/v1/status-pages")
+        .auth(&theirs)
+        .json(json!({
+            "slug": "other",
+            "title": "Other",
+            "published": true,
+            "subscriptions_enabled": true,
+            "monitors": [{ "monitor": monitor }]
+        }))
+        .send()
+        .await
+        .expect(StatusCode::CREATED, "");
+    let other = app
+        .post("/api/v1/public/status-pages/other/subscribe")
+        .no_csrf()
+        .client_ip("198.51.100.3")
+        .json(json!({ "email": "c@example.com" }));
+    let (a, b, c) = tokio::join!(
+        subscribe(&app, "a@example.com", "198.51.100.1"),
+        subscribe(&app, "b@example.com", "198.51.100.2"),
+        other.send(),
+    );
+    for response in [a, b, c] {
+        response.expect(StatusCode::ACCEPTED, "");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 2, "one for each account");
+    assert!(messages.iter().any(|m| m.contains("c@example.com")));
+}

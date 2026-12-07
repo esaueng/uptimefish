@@ -11,7 +11,9 @@
 //! Each reload also looks for windows that have started and whose
 //! subscribers have not been told; the first engine to claim one sends the
 //! emails. Besides the regular reloads, one runs as each window starts, so
-//! a window shorter than the refresh interval is still announced.
+//! a window shorter than the refresh interval is still announced on time.
+//! A start a reload passes over, as when the window started while it ran,
+//! is announced by the next one, even if the window has ended by then.
 //!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
@@ -122,7 +124,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
     };
     let started: Vec<MaintenanceWindow> = windows
         .iter()
-        .filter(|w| w.is_active(now) && !w.start_notified)
+        .filter(|w| w.starts_at <= now && !w.start_notified)
         .cloned()
         .collect();
     shared.windows.replace(windows);
