@@ -225,16 +225,27 @@ jobs:
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           # A draft is invisible to users. Anything already filed under this
           # tag, such as a draft left by a failed attempt, stops the run
-          # rather than being deleted or published by it.
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # rather than being deleted or published by it. The listing pages
+          # through every release, and an API error stops the run too.
+          releases_for_tag() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | \"\(.id) \(.draft)\""
+          }
+          existing="$(releases_for_tag)"
+          if [ -n "$existing" ]; then
             echo "::error::A release or draft for $GITHUB_REF_NAME already exists. Delete a leftover draft and re-run."
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "UptimeWorker $VERSION" --notes-file notes.md "${flags[@]}"
-          id="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --json databaseId,isDraft --jq 'if .isDraft then .databaseId else error("not a draft") end')"
+          # The only release for this tag must be the draft just created.
+          created="$(releases_for_tag)"
+          if [ "$(printf '%s\n' "$created" | wc -l)" -ne 1 ] || [ "${created#* }" != true ]; then
+            echo "::error::Expected exactly one draft for $GITHUB_REF_NAME, found: $created"
+            exit 1
+          fi
+          id="${created%% *}"
           tag_is_ours
           # One request publishes it, straight after the last tag check.
           if [ "$PRERELEASE" = true ]; then
