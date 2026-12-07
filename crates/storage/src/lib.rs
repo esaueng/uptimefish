@@ -47,6 +47,7 @@ mod calendar;
 mod channel;
 mod claim;
 pub mod dashboard;
+mod email_book;
 mod error;
 mod group;
 mod id;
@@ -72,6 +73,7 @@ pub use claim::ClaimClock;
 pub use dashboard::{
     BarStatus, CheckStatus, MonitorSummary, RecentCheck, RollupBucket, SearchHit, SearchKind,
 };
+pub use email_book::EmailBook;
 pub use error::{ConflictKind, Result, StorageError};
 pub use group::{MAX_LABELS, MonitorGroup, Tag};
 pub use id::{

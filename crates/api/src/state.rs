@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use uptimeworker_core::Timestamp;
 use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
-use uptimeworker_storage::Storage;
+use uptimeworker_storage::{EmailBook, Storage};
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
 use crate::config::ApiConfig;
-use crate::email_quota::{EmailBook, EmailPauses};
+use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 
