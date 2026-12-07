@@ -917,6 +917,50 @@ async fn a_failed_give_back_is_retried() {
 }
 
 #[tokio::test]
+async fn a_failed_send_holds_no_email_while_it_gives_back_its_claim() {
+    // One email a month. Both tasks are held after their claims; the first
+    // send fails and every try to give its claim back fails, which takes
+    // over a second.
+    let after_claim = Pause::closed();
+    let finished = Pause::open();
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(3));
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(1),
+        EmailPauses {
+            after_claim: Some(after_claim.clone()),
+            finished: Some(finished.clone()),
+            fail_give_backs: Some(fail.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    mail.fail_call(0);
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+
+    // The first sends, fails, and starts giving back its claim.
+    after_claim.release(1);
+    while fail.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Meanwhile the second reserves the account's last email.
+    after_claim.release(1);
+    finished.arrivals(2).await;
+    assert_eq!(fail.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 1, "the failed send held the last email");
+    assert!(messages[0].contains("b@example.com"));
+}
+
+#[tokio::test]
 async fn a_claim_is_timed_when_it_is_made() {
     // A send held up before its claim stores the time of the claim, not of
     // the request.

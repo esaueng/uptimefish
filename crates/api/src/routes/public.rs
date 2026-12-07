@@ -547,8 +547,8 @@ async fn send_confirmation(
     };
     if let Some(code) = &error_code {
         tracing::warn!(code, "confirmation email failed");
-        give_back().await;
     }
+    let failed = error_code.is_some();
     let delivery = NewDelivery {
         account,
         channel: None,
@@ -559,7 +559,13 @@ async fn send_confirmation(
         ok: error_code.is_none(),
         error_code,
     };
+    // Logged, which gives back the reservation, before the claim is given
+    // back: a failed send holds none of the account's emails while the
+    // give-back is retried.
     state.log_email(reservation, &delivery).await;
+    if failed {
+        give_back().await;
+    }
 }
 
 /// Waits before each try to give back an unsent confirmation's claim.
