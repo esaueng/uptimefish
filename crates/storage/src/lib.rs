@@ -90,4 +90,4 @@ pub use status_page::{
     normalize_hostname,
 };
 pub use store::Storage;
-pub use subscriber::{Subscriber, SubscriberTarget, Subscription};
+pub use subscriber::{ClaimClock, Subscriber, SubscriberTarget, Subscription};

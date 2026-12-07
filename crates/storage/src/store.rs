@@ -48,7 +48,7 @@ use crate::secret::TokenHash;
 use crate::status_page::{
     PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
 };
-use crate::subscriber::{Subscriber, SubscriberTarget, Subscription};
+use crate::subscriber::{ClaimClock, Subscriber, SubscriberTarget, Subscription};
 
 /// Everything the API, web UI and engine store. Object safe: share it as
 /// `Arc<dyn Storage>`.
@@ -711,20 +711,25 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Subscription>;
 
-    /// Claims the next confirmation email for an unconfirmed subscriber at
-    /// `at`, unless one was sent after `since`: records `at` as the send
-    /// time and returns `true`, or `false`, changing nothing, if the
-    /// subscriber is gone, confirmed or was sent one after `since`. Of
-    /// several concurrent claims, only one wins.
+    /// Claims the next confirmation email for an unconfirmed subscriber,
+    /// unless one was sent less than `cooldown` before the claim's time:
+    /// records that time as the send time and returns it, or `None`,
+    /// changing nothing, if the subscriber is gone, confirmed or was sent
+    /// one within `cooldown`. Of several concurrent claims, only one wins.
+    ///
+    /// With [`ClaimClock::Database`], the time is the database's clock once
+    /// the claim holds the subscriber's row, after any wait for it, and the
+    /// cooldown is compared with that same reading, so a wait cannot
+    /// shorten the cooldown.
     async fn claim_confirmation(
         &self,
         id: SubscriberId,
-        at: Timestamp,
-        since: Timestamp,
-    ) -> Result<bool>;
+        clock: ClaimClock,
+        cooldown: Duration,
+    ) -> Result<Option<Timestamp>>;
 
-    /// Undoes a claim made at `claimed_at` whose email failed, putting
-    /// `previous` back, unless another claim has replaced it since.
+    /// Undoes a claim that stored `claimed_at` and whose email failed,
+    /// putting `previous` back, unless another claim has replaced it since.
     async fn unclaim_confirmation(
         &self,
         id: SubscriberId,

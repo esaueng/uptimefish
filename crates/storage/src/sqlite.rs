@@ -22,6 +22,17 @@ const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1";
 const LOCK_USERS: &str = "SELECT 1";
+const LOCK_SUBSCRIBER: &str = "SELECT 1 FROM status_page_subscribers WHERE id = $1";
+// Run in a `BEGIN IMMEDIATE` transaction, which first waits (up to the busy
+// timeout) for the one write lock, so `'now'` is read after any wait. SQLite
+// reads `'now'` once per statement step. Rounded, as `unixepoch('subsec')`
+// is a float of seconds.
+const CLAIM_CONFIRMATION: &str = "UPDATE status_page_subscribers \
+     SET confirmation_sent_at = c.at \
+     FROM (SELECT COALESCE($2, CAST(round(unixepoch('subsec') * 1000) AS INTEGER)) AS at) AS c \
+     WHERE status_page_subscribers.id = $1 AND confirmed_at IS NULL \
+     AND (confirmation_sent_at IS NULL OR confirmation_sent_at <= c.at - $3) \
+     RETURNING confirmation_sent_at";
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

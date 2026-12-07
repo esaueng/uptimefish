@@ -23,6 +23,21 @@ const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1 FOR NO KEY UPD
 // with itself, so two first-run setups cannot both see an empty table and
 // two owner-keeping changes cannot both count an owner the other removes.
 const LOCK_USERS: &str = "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE";
+const LOCK_SUBSCRIBER: &str =
+    "SELECT 1 FROM status_page_subscribers WHERE id = $1 FOR NO KEY UPDATE";
+// Run after `LOCK_SUBSCRIBER`, so `clock_timestamp()` (the time now, unlike
+// `now()`, the time the transaction began) is read once the row is held.
+// A lone `UPDATE` would not do: after waiting for a lock that is released
+// without a change (a rollback, or a lock taken only to read), Postgres
+// updates the row with the values it worked out before the wait. Read in
+// one place, so the comparison and the stored time are the same reading.
+const CLAIM_CONFIRMATION: &str = "UPDATE status_page_subscribers \
+     SET confirmation_sent_at = c.at \
+     FROM (SELECT COALESCE($2, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) \
+           AS at) AS c \
+     WHERE status_page_subscribers.id = $1 AND confirmed_at IS NULL \
+     AND (confirmation_sent_at IS NULL OR confirmation_sent_at <= c.at - $3) \
+     RETURNING confirmation_sent_at";
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

@@ -20,6 +20,18 @@ use uptimeworker_core::Timestamp;
 
 use crate::id::{AccountId, StatusPageId, SubscriberId};
 
+/// Where a confirmation claim takes its time from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimClock {
+    /// The database's clock, read once the claim holds the subscriber's
+    /// row, after any wait for a lock on it.
+    Database,
+    /// This time, for tests that run on a manual clock. Production always
+    /// claims with [`Database`](Self::Database).
+    #[doc(hidden)]
+    Fixed(Timestamp),
+}
+
 /// A subscriber. `Debug` leaves out the address and nonce.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Subscriber {

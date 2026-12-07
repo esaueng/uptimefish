@@ -1,14 +1,15 @@
 //! Status-page subscribers and server secrets.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimeworker_core::MonitorId;
+use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
-    AccountId, MaintenanceInput, Page, StatusPage, StatusPageMonitor, Storage, StorageError,
-    SubscriberId, Subscription,
+    AccountId, ClaimClock, MaintenanceInput, Page, StatusPage, StatusPageMonitor, Storage,
+    StorageError, SubscriberId, Subscription,
 };
 
-use crate::harness::{BASE, HOUR, account, monitor, suite, ts};
+use crate::harness::{BASE, Backend, HOUR, account, backend_suite, monitor, suite, ts};
 use crate::labels::not_found;
 use crate::sections::page;
 
@@ -19,6 +20,20 @@ suite!(
     unconfirmed_subscribers_are_pruned,
     server_secrets_keep_the_first_value
 );
+
+backend_suite!(
+    a_claim_on_the_database_clock_keeps_its_cooldown,
+    a_lock_wait_does_not_shorten_the_cooldown
+);
+
+fn ms(n: i64) -> Duration {
+    Duration::from_millis(u64::try_from(n).unwrap())
+}
+
+fn wall_clock() -> Timestamp {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    ts(i64::try_from(since.as_millis()).unwrap())
+}
 
 async fn setup(store: &dyn Storage, name: &str) -> (AccountId, MonitorId, StatusPage) {
     let account = account(store, name).await.id;
@@ -75,20 +90,13 @@ async fn subscribe_confirm_and_leave(store: Arc<dyn Storage>) {
         matches!(&again, Subscription::Pending(s) if s.id == created.id && s.token_nonce == b"nonce-1")
     );
 
-    // One claim wins until `since` passes it; a failed send gives it back
-    // only if no later claim replaced it.
-    assert!(
-        store
-            .claim_confirmation(created.id, ts(3), ts(0))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .claim_confirmation(created.id, ts(3), ts(0))
-            .await
-            .unwrap()
-    );
+    // One claim wins until its cooldown has passed, and stores its time; a
+    // failed send gives it back only if no later claim replaced it.
+    let claim = |at: i64, cooldown: i64| {
+        store.claim_confirmation(created.id, ClaimClock::Fixed(ts(at)), ms(cooldown))
+    };
+    assert_eq!(claim(3, 3).await.unwrap(), Some(ts(3)));
+    assert_eq!(claim(3, 3).await.unwrap(), None);
     store
         .unclaim_confirmation(created.id, ts(2), None)
         .await
@@ -107,18 +115,11 @@ async fn subscribe_confirm_and_leave(store: Arc<dyn Storage>) {
         .unclaim_confirmation(created.id, ts(3), None)
         .await
         .unwrap();
-    assert!(
-        store
-            .claim_confirmation(created.id, ts(3), ts(0))
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .claim_confirmation(created.id, ts(3), ts(3))
-            .await
-            .unwrap(),
-        "a claim at or before `since` is old enough"
+    assert_eq!(claim(3, 3).await.unwrap(), Some(ts(3)));
+    assert_eq!(
+        claim(3, 0).await.unwrap(),
+        Some(ts(3)),
+        "a send a whole cooldown ago is old enough"
     );
     let confirmed = store.confirm_subscriber(created.id, ts(4)).await.unwrap();
     assert_eq!(confirmed.confirmation_sent_at, Some(ts(3)));
@@ -354,9 +355,10 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
         .id;
     assert!(
         store
-            .claim_confirmation(resent, ts(60), ts(0))
+            .claim_confirmation(resent, ClaimClock::Fixed(ts(60)), ms(60))
             .await
             .unwrap()
+            .is_some()
     );
     assert_eq!(
         store.prune_unconfirmed_subscribers(ts(50)).await.unwrap(),
@@ -367,13 +369,13 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
     assert!(store.subscriber(new).await.unwrap().is_some());
     assert!(store.subscriber(resent).await.unwrap().is_some());
     // Gone or confirmed subscribers cannot be claimed, so no link is sent.
-    assert!(!store.claim_confirmation(old, ts(70), ts(70)).await.unwrap());
-    assert!(
-        !store
-            .claim_confirmation(kept, ts(70), ts(70))
+    for gone_or_confirmed in [old, kept] {
+        let claimed = store
+            .claim_confirmation(gone_or_confirmed, ClaimClock::Fixed(ts(70)), ms(0))
             .await
-            .unwrap()
-    );
+            .unwrap();
+        assert_eq!(claimed, None);
+    }
 }
 
 async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {
@@ -385,4 +387,83 @@ async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {
     );
     assert_eq!(store.server_secret("other", b"x").await.unwrap(), b"x");
     assert!(store.server_secret("", b"x").await.is_err());
+}
+
+async fn a_claim_on_the_database_clock_keeps_its_cooldown(backend: &Backend) {
+    let store = &*backend.store;
+    let (acme, _, page) = setup(store, "acme").await;
+    let id = store
+        .subscribe(acme, page.id, "ann@example.com", b"n", ts(1))
+        .await
+        .unwrap()
+        .subscriber()
+        .id;
+    let cooldown = Duration::from_secs(600);
+    // The database runs on this machine's clock (Postgres in CI too), so its
+    // reading falls between these, give or take a second.
+    let before = wall_clock();
+    let at = store
+        .claim_confirmation(id, ClaimClock::Database, cooldown)
+        .await
+        .unwrap()
+        .expect("the first claim wins");
+    let after = wall_clock();
+    assert!(
+        at.as_unix_millis() >= before.as_unix_millis() - 1_000
+            && at.as_unix_millis() <= after.as_unix_millis() + 1_000,
+        "{at:?} not between {before:?} and {after:?}"
+    );
+    let stored = store.subscriber(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.confirmation_sent_at,
+        Some(at),
+        "returns what it stored"
+    );
+    assert_eq!(
+        store
+            .claim_confirmation(id, ClaimClock::Database, cooldown)
+            .await
+            .unwrap(),
+        None,
+        "within the cooldown"
+    );
+    let again = store
+        .claim_confirmation(id, ClaimClock::Database, Duration::ZERO)
+        .await
+        .unwrap()
+        .expect("no cooldown left");
+    assert!(again >= at);
+}
+
+async fn a_lock_wait_does_not_shorten_the_cooldown(backend: &Backend) {
+    let store = backend.store.clone();
+    let (acme, _, page) = setup(&*store, "acme").await;
+    let id = store
+        .subscribe(acme, page.id, "ann@example.com", b"n", ts(1))
+        .await
+        .unwrap()
+        .subscriber()
+        .id;
+
+    // Another connection holds the row (in SQLite, the write lock) while
+    // the claim waits for it.
+    let holder = backend.hold_subscriber(id.0).await;
+    let claim = tokio::spawn(async move {
+        store
+            .claim_confirmation(id, ClaimClock::Database, Duration::ZERO)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!claim.is_finished(), "the claim waits for the lock");
+    let released = holder.release().await;
+
+    // The claim's time is read after the wait, so the next cooldown runs
+    // from when the claim took effect, not from before it waited.
+    let at = claim.await.unwrap().unwrap().expect("the claim wins");
+    assert!(
+        at >= released,
+        "claimed at {at:?}, before the lock was released at {released:?}"
+    );
+    let stored = backend.store.subscriber(id).await.unwrap().unwrap();
+    assert_eq!(stored.confirmation_sent_at, Some(at));
 }

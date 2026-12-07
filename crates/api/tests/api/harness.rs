@@ -194,6 +194,7 @@ async fn build(
     let events = Arc::new(Recorder::default());
     let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)
         .with_clock(clock.clone())
+        .with_claims_on_clock()
         .with_events(events.clone())
         .with_email_pauses(pauses);
     App {
@@ -216,6 +217,7 @@ impl App {
             self.state.config().clone(),
         )
         .with_clock(self.clock.clone())
+        .with_claims_on_clock()
         .with_events(self.events.clone());
         App {
             router: router(state.clone()),

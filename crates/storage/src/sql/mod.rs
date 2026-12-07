@@ -28,19 +28,22 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
-use super::{BEGIN_WRITE, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_USERS, SHARE_MONITOR};
+use super::{
+    BEGIN_WRITE, CLAIM_CONFIRMATION, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS,
+    SHARE_MONITOR,
+};
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
     AccountId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId, NoteId, SessionId,
     StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::{
-    Account, ApiToken, Bucket, Channel, ChannelInput, DayUptime, Delivery, IncidentNote,
-    IncidentRecord, MaintenanceFilter, MaintenanceInput, MaintenanceWindow, MonitorGroup,
-    MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page, PageLayout,
-    RollupBucket, SearchHit, SectionInput, Session, StatusPage, StatusPageInput, StatusPageMonitor,
-    StatusPageSection, Storage, Subscriber, SubscriberTarget, Subscription, Tag, TimeRange,
-    TokenHash, Uptime, User, UserUpdate,
+    Account, ApiToken, Bucket, Channel, ChannelInput, ClaimClock, DayUptime, Delivery,
+    IncidentNote, IncidentRecord, MaintenanceFilter, MaintenanceInput, MaintenanceWindow,
+    MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page,
+    PageLayout, RollupBucket, SearchHit, SectionInput, Session, StatusPage, StatusPageInput,
+    StatusPageMonitor, StatusPageSection, Storage, Subscriber, SubscriberTarget, Subscription, Tag,
+    TimeRange, TokenHash, Uptime, User, UserUpdate,
 };
 
 type Pool = sqlx::Pool<Db>;
@@ -986,10 +989,19 @@ impl Storage for Store {
     async fn claim_confirmation(
         &self,
         id: SubscriberId,
-        at: Timestamp,
-        since: Timestamp,
-    ) -> Result<bool> {
-        subscribers::claim_confirmation(&self.pool, id, at, since).await
+        clock: ClaimClock,
+        cooldown: Duration,
+    ) -> Result<Option<Timestamp>> {
+        // Hold the row (in SQLite, the write lock) first, so the database's
+        // clock is read after any wait for it.
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_SUBSCRIBER)
+            .bind(sql_id(id.get()))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let at = subscribers::claim_confirmation(&mut tx, id, clock, cooldown).await?;
+        tx.commit().await?;
+        Ok(at)
     }
 
     async fn unclaim_confirmation(

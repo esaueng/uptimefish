@@ -523,16 +523,17 @@ async fn send_confirmation(
         return;
     };
     Pause::pass(pauses.before_claim.as_ref()).await;
-    // Read again, as waiting for the quota may have taken a while: the
-    // claim compares this reading with the cooldown and stores it as the
-    // send time, so the two cannot drift apart. The engine's clock, not the
-    // database's, so tests can set it and both backends agree.
-    let at = state.now();
-    let resend = i64::try_from(RESEND_INTERVAL.as_millis()).unwrap_or(i64::MAX);
-    let since = Timestamp::from_unix_millis(at.as_unix_millis().saturating_sub(resend));
-    match storage.claim_confirmation(subscriber.id, at, since).await {
-        Ok(true) => {}
-        Ok(false) => {
+    // The claim reads the database's clock once it holds the subscriber's
+    // row, after any wait for the quota or a lock, and both compares that
+    // reading with the cooldown and stores it as the send time. The rest of
+    // the API, including the early cooldown check above, uses its own
+    // clock; the claim is the one that counts.
+    let at = match storage
+        .claim_confirmation(subscriber.id, state.claim_clock(), RESEND_INTERVAL)
+        .await
+    {
+        Ok(Some(at)) => at,
+        Ok(None) => {
             // Sent by another request, confirmed or gone meanwhile.
             reservation.release().await;
             return;
@@ -542,7 +543,7 @@ async fn send_confirmation(
             reservation.release().await;
             return;
         }
-    }
+    };
     Pause::pass(pauses.after_claim.as_ref()).await;
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
     let error_code = match &result {

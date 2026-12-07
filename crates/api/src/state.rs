@@ -38,6 +38,8 @@ struct Inner {
     user_changes: Arc<tokio::sync::Mutex<()>>,
     email_book: Arc<tokio::sync::Mutex<EmailBook>>,
     email_pauses: EmailPauses,
+    /// Claim confirmation emails on `clock` rather than the database's.
+    claims_on_clock: bool,
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
@@ -55,6 +57,7 @@ impl ApiState {
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
                 email_book: Arc::default(),
                 email_pauses: EmailPauses::default(),
+                claims_on_clock: false,
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
@@ -69,6 +72,24 @@ impl ApiState {
     #[doc(hidden)]
     pub fn with_email_pauses(self, pauses: EmailPauses) -> Self {
         self.map(|inner| inner.email_pauses = pauses)
+    }
+
+    /// Claims confirmation emails at this state's clock rather than the
+    /// database's, for tests on a manual clock. Production never sets it.
+    #[doc(hidden)]
+    pub fn with_claims_on_clock(self) -> Self {
+        self.map(|inner| inner.claims_on_clock = true)
+    }
+
+    /// The clock a confirmation claim reads: the database's, which the
+    /// claim reads once it holds the row, so waiting for a lock cannot
+    /// shorten the resend cooldown. Everything else uses [`now`](Self::now).
+    pub(crate) fn claim_clock(&self) -> uptimeworker_storage::ClaimClock {
+        if self.inner.claims_on_clock {
+            uptimeworker_storage::ClaimClock::Fixed(self.now())
+        } else {
+            uptimeworker_storage::ClaimClock::Database
+        }
     }
 
     pub(crate) fn email_book(&self) -> &Arc<tokio::sync::Mutex<EmailBook>> {

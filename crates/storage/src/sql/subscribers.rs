@@ -1,13 +1,15 @@
 //! Status-page email subscribers and server secrets.
 
+use std::time::Duration;
+
 use sqlx::FromRow;
 use uptimeworker_core::{MonitorId, Timestamp};
 
-use super::{Conn, Pool, id_from, ms, one, sql_id, time};
+use super::{CLAIM_CONFIRMATION, Conn, Pool, id_from, ms, one, sql_id, time};
 use crate::account::email_key;
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, MaintenanceId, StatusPageId, SubscriberId};
-use crate::{Page, Subscriber, SubscriberTarget, Subscription};
+use crate::{ClaimClock, Page, Subscriber, SubscriberTarget, Subscription};
 
 /// Longest nonce accepted.
 const MAX_NONCE_BYTES: usize = 64;
@@ -128,24 +130,27 @@ pub(super) async fn subscribe(
     })
 }
 
+/// Run in a write transaction holding the subscriber's row. One statement,
+/// so concurrent claims cannot both see the old time, and the time is read
+/// once, for both the comparison and the stored value.
 pub(super) async fn claim_confirmation(
-    pool: &Pool,
+    conn: &mut Conn,
     id: SubscriberId,
-    at: Timestamp,
-    since: Timestamp,
-) -> Result<bool> {
-    // One statement, so concurrent claims cannot both see the old time.
-    let done = sqlx::query(
-        "UPDATE status_page_subscribers SET confirmation_sent_at = $1 \
-         WHERE id = $2 AND confirmed_at IS NULL \
-         AND (confirmation_sent_at IS NULL OR confirmation_sent_at <= $3)",
-    )
-    .bind(ms(at))
-    .bind(sql_id(id.get()))
-    .bind(ms(since))
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() == 1)
+    clock: ClaimClock,
+    cooldown: Duration,
+) -> Result<Option<Timestamp>> {
+    let fixed = match clock {
+        ClaimClock::Database => None,
+        ClaimClock::Fixed(at) => Some(ms(at)),
+    };
+    let cooldown = i64::try_from(cooldown.as_millis()).unwrap_or(i64::MAX);
+    let at: Option<i64> = sqlx::query_scalar(CLAIM_CONFIRMATION)
+        .bind(sql_id(id.get()))
+        .bind(fixed)
+        .bind(cooldown)
+        .fetch_optional(conn)
+        .await?;
+    Ok(at.map(time))
 }
 
 pub(super) async fn unclaim_confirmation(
