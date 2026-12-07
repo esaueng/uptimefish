@@ -5,17 +5,22 @@ use std::sync::Arc;
 use serde_json::json;
 use uptimeworker_core::{Failure, Incident, MonitorState};
 use uptimeworker_storage::{
-    ChannelConfig, ChannelInput, EMAIL_KIND, NewDelivery, Page, Storage, StorageError, month_bounds,
+    ChannelConfig, ChannelInput, ConflictKind, DeliveryKey, EMAIL_KIND, NewDelivery, Page, Storage,
+    StorageError, month_bounds,
 };
 
-use crate::harness::{BASE, account, monitor, now, suite, ts};
+use crate::harness::{BASE, Backend, account, backend_suite, monitor, now, suite, ts};
 
 suite!(
     channels_round_trip,
     monitor_links_replace_atomically,
     deliveries_are_logged,
+    a_delivery_key_is_logged_once,
+    concurrent_writes_of_one_key_store_one_entry,
     monthly_email_count_respects_month_boundaries,
 );
+
+backend_suite!(a_retry_finds_a_write_that_commits_during_its_checks);
 
 fn email(name: &str) -> ChannelInput {
     ChannelInput {
@@ -156,7 +161,222 @@ fn delivery(
         at: ts(at),
         ok,
         error_code: (!ok).then(|| "http_500".into()),
+        key: None,
     }
+}
+
+fn key(byte: u8) -> Option<DeliveryKey> {
+    Some(DeliveryKey::from_bytes([byte; 16]))
+}
+
+async fn email_count(store: &dyn Storage, account: uptimeworker_storage::AccountId) -> u32 {
+    store
+        .count_monthly_deliveries(account, EMAIL_KIND, ts(BASE))
+        .await
+        .unwrap()
+}
+
+async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let mail = store
+        .create_channel(acme.id, &email("Mail"), now())
+        .await
+        .unwrap();
+    let sent = NewDelivery {
+        channel: Some(mail.id),
+        key: key(1),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    // A retry after a lost reply writes the same key again.
+    let first = store.record_delivery(&sent).await.unwrap();
+    let again = store.record_delivery(&sent).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(first.key, key(1));
+    assert_eq!(
+        store.deliveries(acme.id, Page::first(10)).await.unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(email_count(&*store, acme.id).await, 1);
+
+    // The same key on a send to another channel, or for another incident,
+    // is another delivery.
+    let pager = store
+        .create_channel(acme.id, &email("Pager"), now())
+        .await
+        .unwrap();
+    let id = store
+        .create_monitor(acme.id, &monitor("api"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let incident = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: now(),
+                resolved_at: None,
+                cause: Failure::Dns,
+            },
+            &MonitorState::new(),
+        )
+        .await
+        .unwrap();
+    for other in [
+        NewDelivery {
+            channel: Some(pager.id),
+            ..sent.clone()
+        },
+        NewDelivery {
+            channel: None,
+            ..sent.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.record_delivery(&other).await,
+            Err(StorageError::Conflict(ConflictKind::Other))
+        ));
+    }
+    let for_incident = NewDelivery {
+        incident: Some(incident.id),
+        key: key(4),
+        ..sent.clone()
+    };
+    store.record_delivery(&for_incident).await.unwrap();
+    assert!(matches!(
+        store
+            .record_delivery(&NewDelivery {
+                incident: None,
+                ..for_incident
+            })
+            .await,
+        Err(StorageError::Conflict(ConflictKind::Other))
+    ));
+    assert_eq!(email_count(&*store, acme.id).await, 2);
+
+    // Found by its key even after its channel is gone.
+    store.delete_channel(acme.id, mail.id).await.unwrap();
+    let after_delete = store.record_delivery(&sent).await.unwrap();
+    assert_eq!(after_delete.id, first.id);
+    assert_eq!(after_delete.channel, None);
+
+    // A key reused for another delivery is refused and stores nothing.
+    for other in [
+        NewDelivery {
+            event: "recovered".into(),
+            ..sent.clone()
+        },
+        NewDelivery {
+            channel: None,
+            ..delivery(acme.id, EMAIL_KIND, BASE, false)
+        },
+    ] {
+        assert!(matches!(
+            store
+                .record_delivery(&NewDelivery {
+                    key: key(1),
+                    ..other
+                })
+                .await,
+            Err(StorageError::Conflict(ConflictKind::Other))
+        ));
+    }
+    let other = account(&*store, "Other").await;
+    assert!(matches!(
+        store
+            .record_delivery(&NewDelivery {
+                key: key(1),
+                ..delivery(other.id, EMAIL_KIND, BASE, true)
+            })
+            .await,
+        Err(StorageError::Conflict(ConflictKind::Other))
+    ));
+
+    // Entries without a key never conflict, and other keys are separate.
+    let keyless = delivery(acme.id, EMAIL_KIND, BASE + 1, true);
+    store.record_delivery(&keyless).await.unwrap();
+    store.record_delivery(&keyless).await.unwrap();
+    store
+        .record_delivery(&NewDelivery {
+            key: key(2),
+            ..delivery(acme.id, EMAIL_KIND, BASE + 2, true)
+        })
+        .await
+        .unwrap();
+    let log = store.deliveries(acme.id, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 5);
+    assert_eq!(
+        log.iter().map(|d| d.key).collect::<Vec<_>>(),
+        [key(2), None, None, key(4), key(1)]
+    );
+    assert_eq!(email_count(&*store, acme.id).await, 5);
+    assert!(
+        store
+            .deliveries(other.id, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn a_retry_finds_a_write_that_commits_during_its_checks(backend: &Backend) {
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await;
+    let mail = store
+        .create_channel(acme.id, &email("Mail"), now())
+        .await
+        .unwrap();
+    let sent = NewDelivery {
+        channel: Some(mail.id),
+        key: key(5),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    // The first write, still committing, and an admin deleting its channel.
+    // In Postgres the retry misses the uncommitted entry, then waits to
+    // check the channel and finds it gone; SQLite runs it after the commit.
+    let holder = backend
+        .hold_table(
+            "channels",
+            &format!(
+                "INSERT INTO deliveries                  (account_id, channel_id, channel_kind, event, at, ok, delivery_key)                  VALUES ({}, {}, 'email', 'down', {BASE}, TRUE, '{}');                  DELETE FROM channels WHERE id = {};",
+                acme.id.get(),
+                mail.id.get(),
+                DeliveryKey::from_bytes([5; 16]),
+                mail.id.get(),
+            ),
+        )
+        .await;
+    let retry = tokio::spawn({
+        let store = store.clone();
+        async move { store.record_delivery(&sent).await }
+    });
+    let mut holder = holder;
+    holder.wait_for_waiter().await;
+    holder.release().await;
+    let logged = retry.await.unwrap().unwrap();
+    assert_eq!(logged.key, key(5));
+    assert_eq!(logged.channel, None);
+    assert_eq!(email_count(&*store, acme.id).await, 1);
+}
+
+async fn concurrent_writes_of_one_key_store_one_entry(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let sent = NewDelivery {
+        key: key(3),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    let writes = (0..4).map(|_| {
+        let store = store.clone();
+        let sent = sent.clone();
+        tokio::spawn(async move { store.record_delivery(&sent).await.unwrap() })
+    });
+    let mut ids = Vec::new();
+    for write in writes.collect::<Vec<_>>() {
+        ids.push(write.await.unwrap().id);
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "every write returns the one entry");
+    assert_eq!(email_count(&*store, acme.id).await, 1);
 }
 
 async fn deliveries_are_logged(store: Arc<dyn Storage>) {

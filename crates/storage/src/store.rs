@@ -403,7 +403,10 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<Vec<Channel>>;
 
     /// Logs a delivery. `NotFound` if its channel or incident is not in its
-    /// account.
+    /// account. Idempotent on [`NewDelivery::key`]: when an entry with the
+    /// key is already logged, stores nothing and returns that entry, or
+    /// `Conflict` if it records a different delivery. Retry a failed write
+    /// with [`record_delivery_with_retries`](crate::record_delivery_with_retries).
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<Delivery>;
 
     /// The account's delivery log, newest first.

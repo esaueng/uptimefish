@@ -45,8 +45,8 @@ use uptimeworker_notify::{
     LinkError, LinkPurpose, LinkToken, MAX_LINK_TOKEN_BYTES, confirm_url, confirmation_email,
 };
 use uptimeworker_storage::{
-    BarStatus, BarWindow, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket, StatusPage,
-    Subscriber, Subscription, Uptime,
+    BarStatus, BarWindow, DeliveryKey, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket,
+    StatusPage, Subscriber, Subscription, Uptime,
 };
 
 use super::dashboard::MonitorStatus;
@@ -565,6 +565,7 @@ async fn send_confirmation(
         at: now,
         ok: error_code.is_none(),
         error_code,
+        key: DeliveryKey::random(),
     };
     match reservation {
         Some(reservation) => state.log_email(reservation, &delivery).await,

@@ -7,8 +7,11 @@
 //! attempt goes in the delivery log, which also gives the monthly email
 //! count for [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
 //! An [`EmailBook`] adds the emails under way or not logged, and an email
-//! counts once, whether logged or under way. Other processes keep their own
-//! books, so across processes the limit is approximate.
+//! counts once, whether logged or under way. Each delivery carries a random
+//! key and a failed log write is retried with it, so a write whose reply was
+//! lost is stored once and its email counts once (see
+//! [`record_delivery_with_retries`]). Other processes keep their own books,
+//! so across processes the limit is approximate.
 //!
 //! # Subscriber notices
 //!
@@ -37,8 +40,8 @@ use uptimeworker_notify::{
     Notice, OutgoingEmail, SUBSCRIBER_LINK_SECRET, notice_email, one_click_url, unsubscribe_url,
 };
 use uptimeworker_storage::{
-    AccountId, Channel, ChannelId, EMAIL_KIND, EmailBook, IncidentId, MaintenanceId,
-    MaintenanceWindow, MonitorRecord, NewDelivery, SubscriberTarget,
+    AccountId, Channel, ChannelId, DeliveryKey, EMAIL_KIND, EmailBook, IncidentId, MaintenanceId,
+    MaintenanceWindow, MonitorRecord, NewDelivery, SubscriberTarget, record_delivery_with_retries,
 };
 use url::Url;
 
@@ -428,20 +431,24 @@ impl Alerts {
         }
     }
 
-    /// Logs a delivery. A sent email that holds a reservation is logged and
-    /// its reservation given back under one lock, so no count sees it both
-    /// logged and under way; one that could not be logged stays counted for
-    /// its month.
+    /// Logs a delivery, retrying a failed write with the delivery's key, so
+    /// a write whose reply was lost is stored once. A sent email that holds
+    /// a reservation is logged and its reservation given back under one
+    /// lock, so no count sees it both logged and under way; one that could
+    /// not be logged after every retry stays counted for its month. Those
+    /// retries hold the lock, so other accounts' reservations wait for them,
+    /// about half a second plus the tries.
     async fn record(
         &self,
         delivery: &NewDelivery,
         reserved: Reserved,
     ) -> uptimeworker_storage::Result<()> {
+        let write = || self.store.record_delivery(delivery);
         if !(delivery.ok && reserved == Reserved::Email) {
-            return self.store.record_delivery(delivery).await;
+            return record_delivery_with_retries(delivery, write).await;
         }
         let mut book = self.email_book.lock().await;
-        let result = self.store.record_delivery(delivery).await;
+        let result = record_delivery_with_retries(delivery, write).await;
         if result.is_err() {
             book.keep_unlogged(delivery.account, delivery.at);
         }
@@ -466,6 +473,7 @@ impl Alerts {
             at: self.clock.now(),
             ok,
             error_code: code.map(str::to_owned),
+            key: DeliveryKey::random(),
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the delivery");
@@ -703,6 +711,7 @@ impl Alerts {
             at: self.clock.now(),
             ok,
             error_code: code.map(str::to_owned),
+            key: DeliveryKey::random(),
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the subscriber notice");

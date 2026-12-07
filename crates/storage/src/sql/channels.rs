@@ -11,9 +11,9 @@ use super::{Conn, LOCK_MONITOR, Pool, count, id_from, lock_row, ms, one, sql_id,
 use crate::account::check_name;
 use crate::calendar::month_bounds;
 use crate::channel::check_code;
-use crate::error::{Result, StorageError};
+use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId};
-use crate::{Channel, ChannelConfig, ChannelInput, Delivery, NewDelivery, Page};
+use crate::{Channel, ChannelConfig, ChannelInput, Delivery, DeliveryKey, NewDelivery, Page};
 
 macro_rules! columns {
     () => {
@@ -196,11 +196,20 @@ struct DeliveryRow {
     at: i64,
     ok: bool,
     error_code: Option<String>,
+    delivery_key: Option<String>,
 }
 
-impl From<DeliveryRow> for Delivery {
-    fn from(row: DeliveryRow) -> Self {
-        Delivery {
+impl TryFrom<DeliveryRow> for Delivery {
+    type Error = StorageError;
+
+    fn try_from(row: DeliveryRow) -> Result<Self> {
+        let key = match row.delivery_key {
+            Some(text) => Some(DeliveryKey::parse(&text).ok_or_else(|| {
+                StorageError::corrupt(std::io::Error::other("a delivery key is not 32 hex digits"))
+            })?),
+            None => None,
+        };
+        Ok(Delivery {
             id: DeliveryId(id_from(row.id)),
             account: AccountId(id_from(row.account_id)),
             channel: row.channel_id.map(|id| ChannelId(id_from(id))),
@@ -210,46 +219,48 @@ impl From<DeliveryRow> for Delivery {
             at: time(row.at),
             ok: row.ok,
             error_code: row.error_code,
-        }
+            key,
+        })
     }
 }
 
 macro_rules! delivery_columns {
     () => {
-        "id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code"
+        "id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code,          delivery_key"
     };
 }
 
 /// Logs a delivery after checking its channel and incident are in its
-/// account. Runs in a transaction.
+/// account. Runs in a transaction. A delivery whose key is already logged
+/// stores nothing and returns the logged entry, even if its channel or
+/// incident was deleted since.
 pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> Result<Delivery> {
     check_code(&delivery.channel_kind, "the channel kind is not valid")?;
     check_code(&delivery.event, "the event is not valid")?;
     if let Some(code) = &delivery.error_code {
         check_code(code, "the error code is not valid")?;
     }
+    if let Some(key) = delivery.key
+        && let Some(logged) = by_key(&mut *conn, key).await?
+    {
+        return same_delivery(logged, delivery);
+    }
     let account = sql_id(delivery.account.get());
-    if let Some(channel) = delivery.channel {
-        sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")
-            .bind(sql_id(channel.get()))
-            .bind(account)
-            .fetch_one(&mut *conn)
-            .await?;
+    if let Err(error) = check_links(&mut *conn, delivery).await {
+        // A Postgres retry can miss the first write while that still
+        // commits, and then find its channel or incident deleted. Look
+        // again: the first write may have landed meanwhile.
+        if let (StorageError::NotFound, Some(key)) = (&error, delivery.key)
+            && let Some(logged) = by_key(&mut *conn, key).await?
+        {
+            return same_delivery(logged, delivery);
+        }
+        return Err(error);
     }
-    if let Some(incident) = delivery.incident {
-        sqlx::query(
-            "SELECT 1 FROM incidents i JOIN monitors m ON m.id = i.monitor_id \
-             WHERE i.id = $1 AND m.account_id = $2",
-        )
-        .bind(sql_id(incident.get()))
-        .bind(account)
-        .fetch_one(&mut *conn)
-        .await?;
-    }
-    let row: DeliveryRow = sqlx::query_as(concat!(
-        "INSERT INTO deliveries \
-         (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+    // Two writes of one key racing past the lookup: the second stores
+    // nothing and reads the first's entry below.
+    let row: Option<DeliveryRow> = sqlx::query_as(concat!(
+        "INSERT INTO deliveries          (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code,          delivery_key)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)          ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING RETURNING ",
         delivery_columns!()
     ))
     .bind(account)
@@ -260,9 +271,77 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     .bind(ms(delivery.at))
     .bind(delivery.ok)
     .bind(delivery.error_code.as_deref())
-    .fetch_one(conn)
+    .bind(delivery.key.map(|key| key.to_string()))
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.into())
+    match (row, delivery.key) {
+        (Some(row), _) => row.try_into(),
+        (None, Some(key)) => {
+            let logged = by_key(conn, key).await?.ok_or(StorageError::NotFound)?;
+            same_delivery(logged, delivery)
+        }
+        // Without a key nothing can conflict, so the insert returns a row.
+        (None, None) => Err(StorageError::corrupt(std::io::Error::other(
+            "logging a delivery returned no entry",
+        ))),
+    }
+}
+
+/// `NotFound` unless the delivery's channel and incident are in its account.
+async fn check_links(conn: &mut Conn, delivery: &NewDelivery) -> Result<()> {
+    let account = sql_id(delivery.account.get());
+    if let Some(channel) = delivery.channel {
+        sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")
+            .bind(sql_id(channel.get()))
+            .bind(account)
+            .fetch_one(&mut *conn)
+            .await?;
+    }
+    if let Some(incident) = delivery.incident {
+        sqlx::query(
+            "SELECT 1 FROM incidents i JOIN monitors m ON m.id = i.monitor_id              WHERE i.id = $1 AND m.account_id = $2",
+        )
+        .bind(sql_id(incident.get()))
+        .bind(account)
+        .fetch_one(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn by_key(conn: &mut Conn, key: DeliveryKey) -> Result<Option<Delivery>> {
+    let row: Option<DeliveryRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        delivery_columns!(),
+        " FROM deliveries WHERE delivery_key = $1"
+    ))
+    .bind(key.to_string())
+    .fetch_optional(conn)
+    .await?;
+    row.map(Delivery::try_from).transpose()
+}
+
+/// The entry logged under `delivery`'s key, if it records the same
+/// delivery. Keys are random, so another delivery under the same key means
+/// a sender reused one: `Conflict`. A logged channel or incident must match;
+/// one the log no longer has may have been deleted, which clears it there,
+/// so it matches any.
+fn same_delivery(logged: Delivery, delivery: &NewDelivery) -> Result<Delivery> {
+    let same = logged.account == delivery.account
+        && logged.channel.is_none_or(|id| delivery.channel == Some(id))
+        && logged
+            .incident
+            .is_none_or(|id| delivery.incident == Some(id))
+        && logged.channel_kind == delivery.channel_kind
+        && logged.event == delivery.event
+        && logged.at == delivery.at
+        && logged.ok == delivery.ok
+        && logged.error_code == delivery.error_code;
+    if same {
+        Ok(logged)
+    } else {
+        Err(StorageError::Conflict(ConflictKind::Other))
+    }
 }
 
 pub(super) async fn deliveries(
@@ -281,7 +360,7 @@ pub(super) async fn deliveries(
     .bind(offset)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(Delivery::from).collect())
+    rows.into_iter().map(Delivery::try_from).collect()
 }
 
 /// Successful deliveries in the UTC calendar month containing `at`. Failed
