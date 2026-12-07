@@ -102,17 +102,28 @@ runs its migrations and starts.
 
 ### Binary and systemd
 
-Build the binary, or take it from the image:
+Download the binary from a
+[release](https://github.com/esaueng/uptimeworker/releases), build it, or take
+it from the image:
 
 ```sh
+# A release: pick the version and x86_64 or aarch64.
+version=1.2.3 target=x86_64-unknown-linux-gnu
+curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/uptimeworker-$version-$target.tar.gz"
+curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf "uptimeworker-$version-$target.tar.gz"
+# or build it
 cargo build --release --locked -p uptimeworker-server
-# or
+# or copy it out of the image
 id=$(docker create ghcr.io/esaueng/uptimeworker:latest)
 docker cp "$id":/usr/local/bin/uptimeworker ./uptimeworker
 docker rm "$id"
 ```
 
-The binary needs only glibc at run time. Install it with the unit:
+The binary needs only glibc at run time (2.35 or later for the release
+binaries). Install it with the unit, changing the first path to wherever
+your binary is:
 
 ```sh
 sudo install -m 0755 target/release/uptimeworker /usr/local/bin/uptimeworker

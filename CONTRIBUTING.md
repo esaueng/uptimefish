@@ -73,6 +73,9 @@ docker buildx build -f deploy/Dockerfile -t uptimeworker .
 - Update the documentation the change affects: `README.md`,
   `deploy/README.md`, `deploy/config.example.toml`, `crates/api/API.md` or
   `crates/notify/README.md`.
+- Add a line under **Unreleased** in `CHANGELOG.md` for every user-visible
+  change, under **Breaking** when existing configurations, API clients or
+  databases need changes.
 - Database changes need a migration in both
   `crates/storage/migrations/sqlite` and `crates/storage/migrations/postgres`.
   Never edit a migration that has been merged.
