@@ -1,58 +1,20 @@
 //! The monthly email limit for emails the API sends itself, such as
 //! subscription confirmations.
 //!
-//! Storage counts the emails logged this month. On top of that, this
-//! process counts the ones it has under way, so two sends cannot both take
-//! the last one, and the ones that went out but could not be logged, so a
-//! failed log does not hand the email back. Other processes (the engine,
-//! other nodes) keep their own counts, so across processes the limit is
-//! approximate, as it is for alerts.
+//! Storage counts the emails logged this month, and this process's
+//! [`EmailBook`] the ones it has under way or could not log; see there for
+//! how an email counts once. Other processes (the engine, other nodes) keep
+//! their own books, so across processes the limit is approximate, as it is
+//! for alerts.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::{Mutex, Semaphore};
 use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{AccountId, month_bounds};
+use uptimeworker_storage::{AccountId, EmailBook, month_bounds};
 
 use crate::state::ApiState;
-
-/// This process's emails, per account.
-#[derive(Debug, Default)]
-pub(crate) struct EmailBook {
-    /// Reserved and not yet logged or given back.
-    pending: HashMap<AccountId, u32>,
-    /// Sent but not logged, by account and the start of the month they
-    /// count in.
-    unlogged: HashMap<(AccountId, Timestamp), u32>,
-}
-
-impl EmailBook {
-    /// The emails `account` has taken in `month` beyond the logged ones.
-    /// Forgets unlogged emails of months before `month`, which no longer
-    /// count against anything.
-    fn held(&mut self, account: AccountId, month: Timestamp) -> u32 {
-        self.unlogged.retain(|(_, of), _| *of >= month);
-        let pending = self.pending.get(&account).copied().unwrap_or(0);
-        let unlogged = self.unlogged.get(&(account, month)).copied().unwrap_or(0);
-        pending.saturating_add(unlogged)
-    }
-
-    fn release(&mut self, account: AccountId) {
-        if let Some(held) = self.pending.get_mut(&account) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                self.pending.remove(&account);
-            }
-        }
-    }
-
-    fn keep_unlogged(&mut self, account: AccountId, month: Timestamp) {
-        let count = self.unlogged.entry((account, month)).or_default();
-        *count = count.saturating_add(1);
-    }
-}
 
 /// A place in the confirmation email path that tests can watch and hold,
 /// to force an interleaving.
@@ -217,7 +179,7 @@ impl ApiState {
         if !limits.allow_alert_email(sent.saturating_add(held)) {
             return None;
         }
-        *guard.pending.entry(account).or_default() += 1;
+        guard.reserve(account);
         drop(guard);
         Some(Reservation {
             book: Some(book.clone()),
@@ -261,48 +223,15 @@ mod tests {
     use super::*;
 
     const ACME: AccountId = AccountId(1);
-    const OTHER: AccountId = AccountId(2);
 
     fn month(ms: i64) -> Timestamp {
         month_bounds(Timestamp::from_unix_millis(ms)).0
     }
 
-    #[test]
-    fn an_unlogged_email_counts_until_its_month_ends() {
-        let june = month(1_780_000_000_000);
-        let july = month(1_783_000_000_000);
-        assert_ne!(june, july);
-        let mut book = EmailBook::default();
-        book.pending.insert(ACME, 1);
-        book.keep_unlogged(ACME, june);
-        book.release(ACME);
-        assert_eq!(book.held(ACME, june), 1, "kept after its reservation");
-        assert_eq!(book.held(ACME, july), 0);
-        assert!(book.unlogged.is_empty(), "forgotten once its month is over");
-    }
-
-    #[test]
-    fn unlogged_emails_of_adjacent_months_stay_apart() {
-        let june = month(1_780_000_000_000);
-        let july = month(1_783_000_000_000);
-        let mut book = EmailBook::default();
-        book.keep_unlogged(ACME, july);
-        book.keep_unlogged(ACME, july);
-        // A send reserved in June finishes in July.
-        book.keep_unlogged(ACME, june);
-        book.keep_unlogged(OTHER, july);
-        assert_eq!(book.held(ACME, july), 2, "June's does not touch July's");
-        assert_eq!(book.held(OTHER, july), 1);
-        // A reservation still made as of June sees June's, and keeps July's.
-        book.keep_unlogged(ACME, june);
-        assert_eq!(book.held(ACME, june), 1);
-        assert_eq!(book.held(ACME, july), 2);
-    }
-
     #[tokio::test]
     async fn a_reservation_dropped_by_a_panic_is_given_back() {
         let book = Arc::new(Mutex::new(EmailBook::default()));
-        book.lock().await.pending.insert(ACME, 1);
+        book.lock().await.reserve(ACME);
         let reservation = Reservation {
             book: Some(book.clone()),
             account: ACME,

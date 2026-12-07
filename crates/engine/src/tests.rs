@@ -77,6 +77,11 @@ struct StoreInner {
     append_delay: Duration,
     /// Emails sent this month before the test started.
     prior_emails: u32,
+    /// How long the next `record_delivery` of a sent email takes, after the
+    /// email is already in the log.
+    slow_email_log: Option<Duration>,
+    /// Upcoming `record_delivery` calls to fail with a backend error.
+    fail_deliveries: u32,
     pruned: Vec<(&'static str, Timestamp)>,
     /// Results stored as maintenance.
     maintenance_results: Vec<CheckResult>,
@@ -290,7 +295,22 @@ impl Store for FakeStore {
     }
 
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<()> {
-        self.with(|s| s.deliveries.push(delivery.clone()));
+        let slow = self.with(|s| {
+            if s.fail_deliveries > 0 {
+                s.fail_deliveries -= 1;
+                return Err(backend());
+            }
+            s.deliveries.push(delivery.clone());
+            let sent_email = delivery.ok && delivery.channel_kind == "email";
+            Ok(if sent_email {
+                s.slow_email_log.take()
+            } else {
+                None
+            })
+        })?;
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         Ok(())
     }
 
@@ -1353,6 +1373,72 @@ async fn the_monthly_email_limit_skips_emails_but_not_other_channels() {
         .filter(|(_, _, ok, code)| !ok && code.as_deref() == Some("email_limit"))
         .collect();
     assert_eq!(skipped.len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_email_being_logged_counts_once_toward_the_limit() {
+    let mut h = Harness::new();
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(2),
+        ..Limits::UNLIMITED
+    });
+    let (first, second) = (h.first_slot(1, 20), h.first_slot(2, 20));
+    assert!(first < second, "monitor 1 goes down first");
+    // The first email is in the log while its log write is still running
+    // when the second alert takes the account's last email.
+    let slow = second.duration_since(first).unwrap() + 5 * SEC;
+    h.store.with(|s| s.slow_email_log = Some(slow));
+    for id in [1, 2] {
+        h.add(http_monitor(id, 20, 1));
+        h.link(id, id * 10, "email", &format!("ops{id}@example.com"));
+        h.probe.set(id, down());
+    }
+    let engine = h.start();
+    h.sleep_past(second.saturating_add(slow)).await;
+    settle().await;
+
+    assert_eq!(h.notifier.events("ops1@example.com"), vec!["down"]);
+    assert_eq!(
+        h.notifier.events("ops2@example.com"),
+        vec!["down"],
+        "the last email of the month is sent"
+    );
+    assert!(
+        h.store
+            .deliveries()
+            .iter()
+            .all(|(_, _, ok, code)| *ok && code.is_none()),
+        "{:?}",
+        h.store.deliveries()
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_email_that_could_not_be_logged_still_counts() {
+    let mut h = Harness::new();
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(1),
+        ..Limits::UNLIMITED
+    });
+    assert!(h.first_slot(1, 20) < h.first_slot(2, 20));
+    h.store.with(|s| s.fail_deliveries = 1);
+    for id in [1, 2] {
+        h.add(http_monitor(id, 20, 1));
+        h.link(id, id * 10, "email", &format!("ops{id}@example.com"));
+        h.probe.set(id, down());
+    }
+    let engine = h.start();
+    h.sleep_past(h.first_slot(2, 20)).await;
+    settle().await;
+
+    assert_eq!(h.notifier.events("ops1@example.com"), vec!["down"]);
+    assert!(h.notifier.sent("ops2@example.com").is_empty());
+    assert_eq!(
+        h.store.deliveries(),
+        vec![(20, "down".into(), false, Some("email_limit".into()))]
+    );
     engine.stop().await;
 }
 

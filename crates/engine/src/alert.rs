@@ -6,6 +6,9 @@
 //! gets "recovered" only after it. Every
 //! attempt goes in the delivery log, which also gives the monthly email
 //! count for [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
+//! An [`EmailBook`] adds the emails under way or not logged, and an email
+//! counts once, whether logged or under way. Other processes keep their own
+//! books, so across processes the limit is approximate.
 //!
 //! # Subscriber notices
 //!
@@ -21,7 +24,6 @@
 //! notices go out in order, one subscriber at a time, in their own lane,
 //! so they never hold up channel alerts.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -35,8 +37,8 @@ use uptimeworker_notify::{
     Notice, OutgoingEmail, SUBSCRIBER_LINK_SECRET, notice_email, one_click_url, unsubscribe_url,
 };
 use uptimeworker_storage::{
-    AccountId, Channel, ChannelId, EMAIL_KIND, IncidentId, MaintenanceId, MaintenanceWindow,
-    MonitorRecord, NewDelivery, SubscriberTarget,
+    AccountId, Channel, ChannelId, EMAIL_KIND, EmailBook, IncidentId, MaintenanceId,
+    MaintenanceWindow, MonitorRecord, NewDelivery, SubscriberTarget,
 };
 use url::Url;
 
@@ -155,9 +157,9 @@ pub(crate) struct Alerts {
     tasks: TaskTracker,
     /// Cancelled when shutdown gives up on pending deliveries.
     abandon: CancellationToken,
-    /// Email deliveries started but not yet in the log, per account, so
-    /// concurrent alerts cannot all pass the limit check.
-    pending_emails: Mutex<HashMap<AccountId, u32>>,
+    /// Emails under way or not logged, so concurrent alerts cannot all pass
+    /// the limit check and a failed log does not hand an email back.
+    email_book: Mutex<EmailBook>,
     /// Orders each monitor's alerts while their channels are looked up.
     monitor_lanes: Arc<Lanes<MonitorId>>,
     /// Orders deliveries to each channel of each monitor.
@@ -184,7 +186,7 @@ impl Alerts {
             counters,
             tasks: TaskTracker::new(),
             abandon: CancellationToken::new(),
-            pending_emails: Mutex::new(HashMap::new()),
+            email_book: Mutex::new(EmailBook::default()),
             monitor_lanes: Arc::new(Lanes::new()),
             channel_lanes: Arc::new(Lanes::new()),
             notice_lanes: Arc::new(Lanes::new()),
@@ -321,18 +323,32 @@ impl Alerts {
             Err(_) => {
                 // The parse error could quote the settings, so it is not logged.
                 tracing::warn!("channel settings are invalid; skipping");
-                self.log(channel, alert, false, Some(INVALID_CONFIG)).await;
+                self.log(
+                    channel,
+                    alert,
+                    false,
+                    Some(INVALID_CONFIG),
+                    Reserved::Nothing,
+                )
+                .await;
                 Counters::add(&self.counters.notification_failures, 1);
                 return;
             }
         };
-        let email = matches!(config, ChannelConfig::Email { .. });
-        if email && !self.reserve_email(alert.account).await {
-            tracing::warn!("monthly alert email limit reached; skipping");
-            self.log(channel, alert, false, Some(EMAIL_LIMIT)).await;
-            Counters::add(&self.counters.notification_failures, 1);
-            return;
-        }
+        let reserved = if matches!(config, ChannelConfig::Email { .. }) {
+            match self.reserve_email(alert.account).await {
+                Some(reserved) => reserved,
+                None => {
+                    tracing::warn!("monthly alert email limit reached; skipping");
+                    self.log(channel, alert, false, Some(EMAIL_LIMIT), Reserved::Nothing)
+                        .await;
+                    Counters::add(&self.counters.notification_failures, 1);
+                    return;
+                }
+            }
+        } else {
+            Reserved::Nothing
+        };
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
@@ -347,6 +363,7 @@ impl Alerts {
                 alert,
                 result.is_ok(),
                 result.err().map(|e| e.code()),
+                reserved,
             )
             .await;
             let error = match result {
@@ -371,24 +388,24 @@ impl Alerts {
                 None => {
                     tracing::warn!(attempt, code = error.code(), "delivery failed; giving up");
                     Counters::add(&self.counters.notification_failures, 1);
+                    self.release_email(alert.account, reserved).await;
                     break;
                 }
             }
         }
-        if email {
-            self.release_email(alert.account).await;
-        }
     }
 
-    /// Whether another alert email may go out for `account`. When it may and
-    /// the account has a limit, holds a place until [`Self::release_email`].
-    async fn reserve_email(&self, account: AccountId) -> bool {
+    /// Takes one of `account`'s monthly emails, or `None` at the limit.
+    /// A [`Reserved::Email`] is given back when the email is logged as sent
+    /// (see [`Self::record`]) or by [`Self::release_email`].
+    async fn reserve_email(&self, account: AccountId) -> Option<Reserved> {
         let limits = self.config.limits.limits(account).await;
         if limits.monthly_alert_emails.is_none() {
-            return true;
+            return Some(Reserved::Nothing);
         }
-        let mut pending = self.pending_emails.lock().await;
-        let sent = match self.store.monthly_emails(account, self.clock.now()).await {
+        let mut book = self.email_book.lock().await;
+        let now = self.clock.now();
+        let sent = match self.store.monthly_emails(account, now).await {
             Ok(sent) => sent,
             Err(error) => {
                 // An alert matters more than a quota; send it and say so.
@@ -396,25 +413,50 @@ impl Alerts {
                 0
             }
         };
-        let held = pending.get(&account).copied().unwrap_or(0);
+        let held = book.held(account, now);
         if !limits.allow_alert_email(sent.saturating_add(held)) {
-            return false;
+            return None;
         }
-        *pending.entry(account).or_default() += 1;
-        true
+        book.reserve(account);
+        Some(Reserved::Email)
     }
 
-    async fn release_email(&self, account: AccountId) {
-        let mut pending = self.pending_emails.lock().await;
-        if let Some(held) = pending.get_mut(&account) {
-            *held -= 1;
-            if *held == 0 {
-                pending.remove(&account);
-            }
+    /// Gives back an email that was not sent.
+    async fn release_email(&self, account: AccountId, reserved: Reserved) {
+        if reserved == Reserved::Email {
+            self.email_book.lock().await.release(account);
         }
     }
 
-    async fn log(&self, channel: &Channel, alert: &Alert, ok: bool, code: Option<&str>) {
+    /// Logs a delivery. A sent email that holds a reservation is logged and
+    /// its reservation given back under one lock, so no count sees it both
+    /// logged and under way; one that could not be logged stays counted for
+    /// its month.
+    async fn record(
+        &self,
+        delivery: &NewDelivery,
+        reserved: Reserved,
+    ) -> uptimeworker_storage::Result<()> {
+        if !(delivery.ok && reserved == Reserved::Email) {
+            return self.store.record_delivery(delivery).await;
+        }
+        let mut book = self.email_book.lock().await;
+        let result = self.store.record_delivery(delivery).await;
+        if result.is_err() {
+            book.keep_unlogged(delivery.account, delivery.at);
+        }
+        book.release(delivery.account);
+        result
+    }
+
+    async fn log(
+        &self,
+        channel: &Channel,
+        alert: &Alert,
+        ok: bool,
+        code: Option<&str>,
+        reserved: Reserved,
+    ) {
         let delivery = NewDelivery {
             account: alert.account,
             channel: Some(channel.id),
@@ -425,10 +467,19 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
         };
-        if let Err(error) = self.store.record_delivery(&delivery).await {
+        if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the delivery");
         }
     }
+}
+
+/// What [`Alerts::reserve_email`] took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reserved {
+    /// Nothing to give back: not an email, or no limit applies.
+    Nothing,
+    /// One of the account's monthly emails.
+    Email,
 }
 
 /// What one notice run sends.
@@ -587,12 +638,13 @@ impl Alerts {
     /// Sends one notice within the account's email limit, retrying as the
     /// policy allows, and logs each attempt.
     async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
-        if !self.reserve_email(run.account).await {
+        let Some(reserved) = self.reserve_email(run.account).await else {
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
-            self.log_notice(run, false, Some(EMAIL_LIMIT)).await;
+            self.log_notice(run, false, Some(EMAIL_LIMIT), Reserved::Nothing)
+                .await;
             Counters::add(&self.counters.notification_failures, 1);
             return;
-        }
+        };
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
@@ -602,8 +654,13 @@ impl Alerts {
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
-            self.log_notice(run, result.is_ok(), result.err().map(|e| e.code()))
-                .await;
+            self.log_notice(
+                run,
+                result.is_ok(),
+                result.err().map(|e| e.code()),
+                reserved,
+            )
+            .await;
             let error = match result {
                 Ok(()) => {
                     Counters::add(&self.counters.notifications_sent, 1);
@@ -623,14 +680,20 @@ impl Alerts {
                         "subscriber notice failed; giving up"
                     );
                     Counters::add(&self.counters.notification_failures, 1);
+                    self.release_email(run.account, reserved).await;
                     break;
                 }
             }
         }
-        self.release_email(run.account).await;
     }
 
-    async fn log_notice(&self, run: &NoticeRun<'_>, ok: bool, code: Option<&str>) {
+    async fn log_notice(
+        &self,
+        run: &NoticeRun<'_>,
+        ok: bool,
+        code: Option<&str>,
+        reserved: Reserved,
+    ) {
         let delivery = NewDelivery {
             account: run.account,
             channel: None,
@@ -641,7 +704,7 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
         };
-        if let Err(error) = self.store.record_delivery(&delivery).await {
+        if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the subscriber notice");
         }
     }
