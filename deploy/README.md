@@ -57,6 +57,13 @@ To use a config file, mount it and point `UPTIMEWORKER_CONFIG` at it:
 
 Images are published for `linux/amd64` and `linux/arm64`. Tags follow the
 release: `1.2.3`, `1.2` and `latest`. Pin a version in production.
+Images are published from release tags only. To run an unreleased version,
+or before the first release, build the image from the repository root under
+the same name:
+
+```sh
+docker buildx build -f deploy/Dockerfile -t ghcr.io/esaueng/uptimeworker:latest .
+```
 
 To build the image yourself, from the repository root:
 
