@@ -40,6 +40,13 @@ impl Holder {
             Self::Sqlite(_) => tokio::time::sleep(Duration::from_millis(500)).await,
             Self::Postgres(conn) => {
                 for _ in 0..500 {
+                    // Inside a transaction the activity view is read once
+                    // and cached; read it afresh, so a backend that connects
+                    // after the first poll is seen.
+                    sqlx::query("SELECT pg_stat_clear_snapshot()")
+                        .execute(&mut *conn)
+                        .await
+                        .unwrap();
                     let waiting: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                          WHERE wait_event_type = 'Lock' \
