@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::{Mutex, Semaphore};
 use uptimeworker_core::Timestamp;
@@ -122,9 +123,20 @@ pub struct EmailPauses {
     pub after_log: Option<Arc<Pause>>,
     /// When a confirmation task ends, however it ends. Never holds.
     pub finished: Option<Arc<Pause>>,
+    /// How many upcoming tries to give back a claim fail, as if storage
+    /// were down.
+    pub fail_give_backs: Option<Arc<AtomicU32>>,
 }
 
 impl EmailPauses {
+    /// Whether to fail this try to give back a claim.
+    pub(crate) fn take_give_back_failure(&self) -> bool {
+        self.fail_give_backs.as_ref().is_some_and(|left| {
+            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        })
+    }
+
     /// Arrives at `finished` when dropped.
     pub(crate) fn finished_guard(&self) -> Finished {
         Finished(self.finished.clone())

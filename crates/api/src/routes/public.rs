@@ -525,14 +525,7 @@ async fn send_confirmation(
         }
     };
     Pause::pass(pauses.after_claim.as_ref()).await;
-    let give_back = || async {
-        if let Err(error) = storage
-            .unclaim_confirmation(subscriber.id, at, subscriber.confirmation_sent_at)
-            .await
-        {
-            tracing::warn!(%error, "could not give back a confirmation email");
-        }
-    };
+    let give_back = || give_back(state, subscriber, at);
     // The email counts toward this reading's month and is logged at it.
     let now = state.now();
     let reservation = state.reserve_email(account, now).await;
@@ -567,6 +560,40 @@ async fn send_confirmation(
         error_code,
     };
     state.log_email(reservation, &delivery).await;
+}
+
+/// Waits before each try to give back an unsent confirmation's claim.
+const GIVE_BACK_TRIES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
+
+/// Gives back the claim of a confirmation that was not sent, which stored
+/// `at` as the send time, so the visitor can ask again at once. Tried a few
+/// times over a second or so; if storage is down for longer, the claim
+/// stays and the visitor can ask again once the cooldown expires, within
+/// [`RESEND_INTERVAL`].
+async fn give_back(state: &ApiState, subscriber: &Subscriber, at: Timestamp) {
+    for wait in GIVE_BACK_TRIES {
+        tokio::time::sleep(wait).await;
+        let result = if state.email_pauses().take_give_back_failure() {
+            Err("injected".to_owned())
+        } else {
+            state
+                .storage()
+                .unclaim_confirmation(subscriber.id, at, subscriber.confirmation_sent_at)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        match result {
+            Ok(()) => return,
+            Err(error) => tracing::debug!(%error, "could not give back a confirmation email"),
+        }
+    }
+    tracing::warn!(
+        "could not give back a confirmation email; it can be asked for again once the cooldown ends"
+    );
 }
 
 /// The subscriber a link names, checked against its purpose. 400

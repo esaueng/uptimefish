@@ -2574,3 +2574,71 @@ async fn a_start_during_reload_back_off_is_still_announced() {
     );
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_passed_during_a_failing_reload_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 40_000), ts(T0 + 55_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // Reloads fail at 1, 2, 4, 8 and 16 seconds; the one at 32 takes nine
+    // seconds and fails at 41, after the cached window started at 40.
+    h.store.with(|s| s.fail_maintenance = 6);
+    h.sleep_past(ts(T0 + 1_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 31_000)).await;
+    h.store.with(|s| s.maintenance_delay = 9 * SEC);
+    h.sleep_past(ts(T0 + 33_000)).await;
+    h.store.with(|s| s.maintenance_delay = Duration::ZERO);
+    h.sleep_past(ts(T0 + 41_100)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    // Storage is back; the pending claim is retried a second later.
+    h.sleep_past(ts(T0 + 43_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_failures_do_not_stretch_a_refused_claims_retries() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 5_000), ts(T0 + 30_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // The claim just after the start is refused, then five reloads fail
+    // (6, 7, 9, 13 and 21 s). Read failures alone would retry next at 37,
+    // after the window; a pending claim retries within 8 s.
+    h.store.with(|s| {
+        s.refuse_claims = 1;
+        s.fail_maintenance = 0;
+    });
+    h.sleep_past(ts(T0 + 5_000)).await;
+    settle().await;
+    h.store.with(|s| s.fail_maintenance = 5);
+    h.sleep_past(ts(T0 + 21_500)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    h.sleep_past(ts(T0 + 29_500)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}

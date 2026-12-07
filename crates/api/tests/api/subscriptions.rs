@@ -802,14 +802,14 @@ async fn a_failed_send_gives_back_only_its_own_claim() {
 
 #[tokio::test]
 async fn a_resend_in_its_cooldown_holds_no_email() {
-    // Two emails a month. The first goes out; a resend in its cooldown is
-    // held before its claim while a new address subscribes.
-    let before_claim = Pause::closed();
+    // Two emails a month; the first goes out. Every task is held just after
+    // its reservation is taken or refused.
+    let reserved = Pause::closed();
     let finished = Pause::open();
     let (app, mail) = app_with_pauses(
         |config| config.limits.monthly_alert_emails = Some(2),
         EmailPauses {
-            before_claim: Some(before_claim.clone()),
+            reserved: Some(reserved.clone()),
             finished: Some(finished.clone()),
             ..EmailPauses::default()
         },
@@ -820,20 +820,28 @@ async fn a_resend_in_its_cooldown_holds_no_email() {
     subscribe(&app, "a@example.com", "198.51.100.1")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    before_claim.arrivals(1).await;
-    before_claim.release(1);
+    reserved.arrivals(1).await;
+    reserved.release(1);
     finished.arrivals(1).await;
     assert_eq!(mail.messages().len(), 1);
 
+    // A resend in its cooldown either ends at its claim, holding nothing,
+    // or, had it reserved first, is held with the last email.
     subscribe(&app, "a@example.com", "198.51.100.1")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    before_claim.arrivals(1).await;
+    let held = tokio::select! {
+        () = reserved.arrivals(1) => 1,
+        () = finished.arrivals(1) => 0,
+    };
+    // Meanwhile a new address tries to reserve.
     subscribe(&app, "b@example.com", "198.51.100.2")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    before_claim.release(2);
-    finished.arrivals(2).await;
+    reserved.arrivals(1).await;
+    reserved.release(held + 1);
+    finished.arrivals(u32::try_from(held + 1).unwrap()).await;
+    assert_eq!(held, 0, "the resend held an email through its claim");
     let messages = mail.messages();
     assert_eq!(messages.len(), 2, "the new address got the last email");
     assert!(messages[1].contains("b@example.com"));
@@ -871,6 +879,41 @@ async fn a_send_over_the_limit_gives_back_its_claim() {
         b.confirmation_sent_at, None,
         "not sent, so it can be asked for again"
     );
+}
+
+#[tokio::test]
+async fn a_failed_give_back_is_retried() {
+    let finished = Pause::open();
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2));
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(1),
+        EmailPauses {
+            finished: Some(finished.clone()),
+            fail_give_backs: Some(fail.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    finished.arrivals(1).await;
+    // Over the limit, and the first two tries to give the claim back fail.
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    finished.arrivals(1).await;
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(fail.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let b = app
+        .store
+        .subscriber(SubscriberId(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.confirmation_sent_at, None, "given back on the third try");
 }
 
 #[tokio::test]
