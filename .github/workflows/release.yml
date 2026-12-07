@@ -210,14 +210,24 @@ jobs:
         run: |
           # The tag must still name the commit this run built; a moved tag
           # would pair these binaries with another commit's source archives.
-          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
-          if [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "::error::$GITHUB_REF_NAME moved to $tagged while $GITHUB_SHA was being built."
-            exit 1
-          fi
+          # Check before the draft is made and again just before it is
+          # published, after every upload.
+          tag_is_ours() {
+            tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::$GITHUB_REF_NAME moved to $tagged while $GITHUB_SHA was being built."
+              return 1
+            fi
+          }
+          tag_is_ours
           python3 -I .github/scripts/release.py notes "$VERSION" > notes.md
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "UptimeWorker $VERSION" --notes-file notes.md "${flags[@]}"
+          if ! tag_is_ours; then
+            gh release delete "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --yes
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"

@@ -127,7 +127,7 @@ def write(path, text):
         stream.write(text)
 
 
-def prepare(version, root=ROOT, run=subprocess.run, today=None):
+def prepare(version, root=ROOT, run=subprocess.run, today=None, put=write):
     """Bump the version, refresh Cargo.lock and roll the changelog, or change nothing."""
     version = parse_version(version)
     cargo_path, changelog_path = os.path.join(root, "Cargo.toml"), os.path.join(root, "CHANGELOG.md")
@@ -137,17 +137,18 @@ def prepare(version, root=ROOT, run=subprocess.run, today=None):
     if workspace_version(cargo_toml) == version:
         raise ReleaseError(f"the workspace version is already {version}")
     new_changelog = roll_changelog(changelog, version, today or datetime.date.today().isoformat())
-    write(cargo_path, set_workspace_version(cargo_toml, version))
     try:
+        put(cargo_path, set_workspace_version(cargo_toml, version))
         # Rewrites only the workspace members' versions in the lock file.
         run(["cargo", "update", "--workspace"], cwd=root, check=True)
+        put(changelog_path, new_changelog)
     except BaseException:
         # Put everything back, so the same command can simply be run again.
-        write(cargo_path, cargo_toml)
+        put(cargo_path, cargo_toml)
+        put(changelog_path, changelog)
         if lock is not None:
-            write(lock_path, lock)
+            put(lock_path, lock)
         raise
-    write(changelog_path, new_changelog)
 
 
 def self_test():
@@ -211,6 +212,24 @@ def self_test():
             raise AssertionError("prepare hid a cargo failure")
         for name, text in files.items():
             assert read(os.path.join(root, name)) == text, f"{name} changed after a failed prepare"
+
+        # A changelog that cannot be written undoes the version bump too.
+        def refusing_changelog(path, text):
+            if path.endswith("CHANGELOG.md") and text != files["CHANGELOG.md"]:
+                raise OSError("read-only")
+            write(path, text)
+
+        def bumping(*args, **kwargs):
+            write(os.path.join(root, "Cargo.lock"), "lock v1\n")
+
+        try:
+            prepare("0.1.0", root, bumping, "2026-03-04", refusing_changelog)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("prepare hid a changelog write failure")
+        for name, text in files.items():
+            assert read(os.path.join(root, name)) == text, f"{name} changed after a failed changelog write"
 
         def succeeding(*args, **kwargs):
             write(os.path.join(root, "Cargo.lock"), "lock v1\n")
