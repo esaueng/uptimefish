@@ -319,6 +319,12 @@ fn millis(d: Duration) -> u64 {
 }
 
 async fn run(args: RunArgs) -> Result<Value, String> {
+    run_window(args).await.map(|(report, _)| report)
+}
+
+/// [`run`], also returning when the window began, from which the schedule it
+/// ran can be worked out again.
+async fn run_window(args: RunArgs) -> Result<(Value, Timestamp), String> {
     let (target, target_label) = match (&args.target, &args.target_template) {
         (Some(_), Some(template)) => (args.target.clone().unwrap(), template.clone()),
         (Some(url), None) => (url.clone(), url.to_string()),
@@ -444,7 +450,7 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     let skipped_slots = skipped_slots + totals.late;
     let round = |x: f64| (x * 100.0).round() / 100.0;
 
-    Ok(json!({
+    let report = json!({
         "config": {
             "monitors": args.monitors,
             "interval_s": args.interval.as_secs(),
@@ -474,7 +480,8 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         "cpu_s": cpu.map(round),
         "cpu_percent_of_one_core": cpu.map(|c| round(c / wall * 100.0)),
         "peak_rss_mib": proc::peak_rss_mib().map(round),
-    }))
+    });
+    Ok((report, clock.start))
 }
 
 /// Decides, when a dispatched check task first runs, whether it may still
@@ -671,11 +678,53 @@ mod tests {
         assert!(parse_run(&strings(&["--bogus", "1"])).is_err());
     }
 
+    /// The last stretch of a window, in which a slot can miss the window's
+    /// end only because the scheduler's timer woke late. Windows wakes timers
+    /// on a 15.6 ms tick, and a loaded CI runner can be later still.
+    const EDGE: Duration = Duration::from_millis(50);
+
+    /// How many of the slots an on-time run of `args` from `start` falls due
+    /// in the last `edge` of its window.
+    fn slots_at_the_edge(args: &RunArgs, start: Timestamp, edge: Duration) -> u64 {
+        let end = start.saturating_add(args.duration);
+        let edge_from = Timestamp::from_unix_millis(
+            end.as_unix_millis() - i64::try_from(edge.as_millis()).unwrap(),
+        );
+        let step = i64::from(args.interval.as_secs()) * 1000;
+        (0..args.monitors)
+            .map(|i| {
+                let due = first_due(MonitorId(i), args.interval, start);
+                slots_before(due, end, step) - slots_before(due, edge_from, step)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn counts_slots_at_the_edge_of_a_window() {
+        let args = RunArgs {
+            monitors: 1,
+            interval: Interval::from_secs(20).unwrap(),
+            duration: Duration::from_secs(2),
+            ..RunArgs::default()
+        };
+        // The one monitor's slot, and windows that end just after it.
+        let slot = first_due(MonitorId(0), args.interval, Timestamp::from_unix_millis(0));
+        let ending = |after_slot_ms: i64| {
+            Timestamp::from_unix_millis(slot.as_unix_millis() + after_slot_ms - 2_000)
+        };
+        assert_eq!(slots_at_the_edge(&args, ending(1), EDGE), 1);
+        assert_eq!(slots_at_the_edge(&args, ending(50), EDGE), 1);
+        assert_eq!(slots_at_the_edge(&args, ending(51), EDGE), 0);
+        // A slot at the window's end falls outside it.
+        assert_eq!(slots_at_the_edge(&args, ending(0), EDGE), 0);
+        assert_eq!(slots_at_the_edge(&args, ending(1), Duration::ZERO), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn short_run_against_the_mock() {
         // 400 monitors on a 20 s grid: about 20 fall due per second.
         for kind in [Kind::Http, Kind::Json, Kind::Tcp] {
-            let report = run(RunArgs {
+            let args = RunArgs {
                 monitors: 400,
                 interval: Interval::from_secs(20).unwrap(),
                 duration: Duration::from_secs(2),
@@ -685,15 +734,23 @@ mod tests {
                 target: None,
                 target_template: None,
                 ca_cert: None,
-            })
-            .await
-            .unwrap();
+            };
+            let (report, start) = run_window(args.clone()).await.unwrap();
             let checks = &report["checks"];
-            assert!(checks["started"].as_u64().unwrap() > 5, "{report:#}");
-            assert_eq!(checks["scheduled"], checks["started"], "{report:#}");
-            assert_eq!(checks["started"], checks["completed"], "{report:#}");
-            assert_eq!(checks["started"], checks["up"], "{report:#}");
-            assert_eq!(checks["skipped_slots"], 0, "{report:#}");
+            let n = |key: &str| checks[key].as_u64().unwrap();
+            assert!(n("started") > 5, "{report:#}");
+            assert_eq!(
+                n("scheduled"),
+                n("started") + n("skipped_slots"),
+                "{report:#}"
+            );
+            assert_eq!(n("started"), n("completed"), "{report:#}");
+            assert_eq!(n("started"), n("up"), "{report:#}");
+            // With capacity to spare, every slot starts, except that one due
+            // in the window's last moments can wake after it closes. The bench
+            // counts that slot as skipped, as it should; the test lets it go.
+            let edge = slots_at_the_edge(&args, start, EDGE);
+            assert!(n("skipped_slots") <= edge, "edge slots {edge}: {report:#}");
         }
     }
 
