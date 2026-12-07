@@ -48,8 +48,9 @@ tag; it never moves `latest` or `X.Y`.
    ```
 
 5. Watch the **Release** workflow. It refuses a tag that does not match
-   `Cargo.toml`, has no changelog section or is not on `main`, and publishes
-   nothing until the binaries and the image have built.
+   `Cargo.toml`, has no changelog section or is not on `main`. It pushes the
+   image only after both binaries have built, and creates the GitHub release
+   last.
 
 ## If a release fails
 

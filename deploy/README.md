@@ -111,8 +111,8 @@ it from the image:
 version=1.2.3 target=x86_64-unknown-linux-gnu
 curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/uptimeworker-$version-$target.tar.gz"
 curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf "uptimeworker-$version-$target.tar.gz"
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf "uptimeworker-$version-$target.tar.gz"
 # or build it
 cargo build --release --locked -p uptimeworker-server
 # or copy it out of the image

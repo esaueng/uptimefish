@@ -127,17 +127,27 @@ def write(path, text):
         stream.write(text)
 
 
-def prepare(version):
+def prepare(version, root=ROOT, run=subprocess.run, today=None):
+    """Bump the version, refresh Cargo.lock and roll the changelog, or change nothing."""
     version = parse_version(version)
-    cargo_toml, changelog = read(CARGO_TOML), read(CHANGELOG)
+    cargo_path, changelog_path = os.path.join(root, "Cargo.toml"), os.path.join(root, "CHANGELOG.md")
+    lock_path = os.path.join(root, "Cargo.lock")
+    cargo_toml, changelog = read(cargo_path), read(changelog_path)
+    lock = read(lock_path) if os.path.exists(lock_path) else None
     if workspace_version(cargo_toml) == version:
         raise ReleaseError(f"the workspace version is already {version}")
-    new_changelog = roll_changelog(changelog, version, datetime.date.today().isoformat())
-    write(CARGO_TOML, set_workspace_version(cargo_toml, version))
-    write(CHANGELOG, new_changelog)
-    # Rewrites only the workspace members' versions in the lock file.
-    subprocess.run(["cargo", "update", "--workspace"], cwd=ROOT, check=True)
-    print(f"Prepared {version}. Review the diff, then open a pull request (see RELEASING.md).")
+    new_changelog = roll_changelog(changelog, version, today or datetime.date.today().isoformat())
+    write(cargo_path, set_workspace_version(cargo_toml, version))
+    try:
+        # Rewrites only the workspace members' versions in the lock file.
+        run(["cargo", "update", "--workspace"], cwd=root, check=True)
+    except BaseException:
+        # Put everything back, so the same command can simply be run again.
+        write(cargo_path, cargo_toml)
+        if lock is not None:
+            write(lock_path, lock)
+        raise
+    write(changelog_path, new_changelog)
 
 
 def self_test():
@@ -181,6 +191,35 @@ def self_test():
         else:
             raise AssertionError("rolled a changelog that should be refused")
 
+    # prepare changes all three files or, when cargo fails, none of them.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as root:
+        files = {"Cargo.toml": toml, "CHANGELOG.md": log.replace("0.1.0", "0.0.9"), "Cargo.lock": "lock v0\n"}
+        for name, text in files.items():
+            write(os.path.join(root, name), text)
+
+        def failing(*args, **kwargs):
+            write(os.path.join(root, "Cargo.lock"), "half written\n")
+            raise subprocess.CalledProcessError(101, args[0])
+
+        try:
+            prepare("0.1.0", root, failing, "2026-03-04")
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("prepare hid a cargo failure")
+        for name, text in files.items():
+            assert read(os.path.join(root, name)) == text, f"{name} changed after a failed prepare"
+
+        def succeeding(*args, **kwargs):
+            write(os.path.join(root, "Cargo.lock"), "lock v1\n")
+
+        prepare("0.1.0", root, succeeding, "2026-03-04")
+        assert workspace_version(read(os.path.join(root, "Cargo.toml"))) == "0.1.0"
+        assert read(os.path.join(root, "Cargo.lock")) == "lock v1\n"
+        assert "## 0.1.0 - 2026-03-04" in read(os.path.join(root, "CHANGELOG.md"))
+
     released = set_workspace_version(toml, "0.2.0")
     assert check("v0.2.0", released, rolled) == "0.2.0"
     for tag in ("0.2.0", "v0.3.0", "v0.2", "v0.2.0+x"):
@@ -216,6 +255,7 @@ def main(argv):
             print(f"prerelease={'true' if is_prerelease(version) else 'false'}")
         elif command == "prepare":
             prepare(arg)
+            print(f"Prepared {arg}. Review the diff, then open a pull request (see RELEASING.md).")
         elif command == "check":
             version = check(arg, read(CARGO_TOML), read(CHANGELOG))
             print(f"version={version}")
