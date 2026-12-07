@@ -196,6 +196,62 @@ async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
     );
     assert_eq!(email_count(&*store, acme.id).await, 1);
 
+    // The same key on a send to another channel, or for another incident,
+    // is another delivery.
+    let pager = store
+        .create_channel(acme.id, &email("Pager"), now())
+        .await
+        .unwrap();
+    let id = store
+        .create_monitor(acme.id, &monitor("api"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let incident = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: now(),
+                resolved_at: None,
+                cause: Failure::Dns,
+            },
+            &MonitorState::new(),
+        )
+        .await
+        .unwrap();
+    for other in [
+        NewDelivery {
+            channel: Some(pager.id),
+            ..sent.clone()
+        },
+        NewDelivery {
+            channel: None,
+            ..sent.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.record_delivery(&other).await,
+            Err(StorageError::Conflict(ConflictKind::Other))
+        ));
+    }
+    let for_incident = NewDelivery {
+        incident: Some(incident.id),
+        key: key(4),
+        ..sent.clone()
+    };
+    store.record_delivery(&for_incident).await.unwrap();
+    assert!(matches!(
+        store
+            .record_delivery(&NewDelivery {
+                incident: None,
+                ..for_incident
+            })
+            .await,
+        Err(StorageError::Conflict(ConflictKind::Other))
+    ));
+    assert_eq!(email_count(&*store, acme.id).await, 2);
+
     // Found by its key even after its channel is gone.
     store.delete_channel(acme.id, mail.id).await.unwrap();
     let after_delete = store.record_delivery(&sent).await.unwrap();
@@ -246,12 +302,12 @@ async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
         .await
         .unwrap();
     let log = store.deliveries(acme.id, Page::first(10)).await.unwrap();
-    assert_eq!(log.len(), 4);
+    assert_eq!(log.len(), 5);
     assert_eq!(
         log.iter().map(|d| d.key).collect::<Vec<_>>(),
-        [key(2), None, None, key(1)]
+        [key(2), None, None, key(4), key(1)]
     );
-    assert_eq!(email_count(&*store, acme.id).await, 4);
+    assert_eq!(email_count(&*store, acme.id).await, 5);
     assert!(
         store
             .deliveries(other.id, Page::first(10))

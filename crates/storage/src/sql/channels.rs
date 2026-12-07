@@ -232,8 +232,8 @@ macro_rules! delivery_columns {
 
 /// Logs a delivery after checking its channel and incident are in its
 /// account. Runs in a transaction. A delivery whose key is already logged
-/// stores nothing and returns the logged entry, before the checks, so a
-/// retry still succeeds after its channel is deleted.
+/// stores nothing and returns the logged entry, even if its channel or
+/// incident was deleted since.
 pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> Result<Delivery> {
     check_code(&delivery.channel_kind, "the channel kind is not valid")?;
     check_code(&delivery.event, "the event is not valid")?;
@@ -246,21 +246,16 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
         return same_delivery(logged, delivery);
     }
     let account = sql_id(delivery.account.get());
-    if let Some(channel) = delivery.channel {
-        sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")
-            .bind(sql_id(channel.get()))
-            .bind(account)
-            .fetch_one(&mut *conn)
-            .await?;
-    }
-    if let Some(incident) = delivery.incident {
-        sqlx::query(
-            "SELECT 1 FROM incidents i JOIN monitors m ON m.id = i.monitor_id              WHERE i.id = $1 AND m.account_id = $2",
-        )
-        .bind(sql_id(incident.get()))
-        .bind(account)
-        .fetch_one(&mut *conn)
-        .await?;
+    if let Err(error) = check_links(&mut *conn, delivery).await {
+        // A Postgres retry can miss the first write while that still
+        // commits, and then find its channel or incident deleted. Look
+        // again: the first write may have landed meanwhile.
+        if let (StorageError::NotFound, Some(key)) = (&error, delivery.key)
+            && let Some(logged) = by_key(&mut *conn, key).await?
+        {
+            return same_delivery(logged, delivery);
+        }
+        return Err(error);
     }
     // Two writes of one key racing past the lookup: the second stores
     // nothing and reads the first's entry below.
@@ -292,6 +287,28 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     }
 }
 
+/// `NotFound` unless the delivery's channel and incident are in its account.
+async fn check_links(conn: &mut Conn, delivery: &NewDelivery) -> Result<()> {
+    let account = sql_id(delivery.account.get());
+    if let Some(channel) = delivery.channel {
+        sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")
+            .bind(sql_id(channel.get()))
+            .bind(account)
+            .fetch_one(&mut *conn)
+            .await?;
+    }
+    if let Some(incident) = delivery.incident {
+        sqlx::query(
+            "SELECT 1 FROM incidents i JOIN monitors m ON m.id = i.monitor_id              WHERE i.id = $1 AND m.account_id = $2",
+        )
+        .bind(sql_id(incident.get()))
+        .bind(account)
+        .fetch_one(conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn by_key(conn: &mut Conn, key: DeliveryKey) -> Result<Option<Delivery>> {
     let row: Option<DeliveryRow> = sqlx::query_as(concat!(
         "SELECT ",
@@ -306,10 +323,15 @@ async fn by_key(conn: &mut Conn, key: DeliveryKey) -> Result<Option<Delivery>> {
 
 /// The entry logged under `delivery`'s key, if it records the same
 /// delivery. Keys are random, so another delivery under the same key means
-/// a sender reused one: `Conflict`. The channel and incident are not
-/// compared, as deleting them clears them in the log.
+/// a sender reused one: `Conflict`. A logged channel or incident must match;
+/// one the log no longer has may have been deleted, which clears it there,
+/// so it matches any.
 fn same_delivery(logged: Delivery, delivery: &NewDelivery) -> Result<Delivery> {
     let same = logged.account == delivery.account
+        && logged.channel.is_none_or(|id| delivery.channel == Some(id))
+        && logged
+            .incident
+            .is_none_or(|id| delivery.incident == Some(id))
         && logged.channel_kind == delivery.channel_kind
         && logged.event == delivery.event
         && logged.at == delivery.at
