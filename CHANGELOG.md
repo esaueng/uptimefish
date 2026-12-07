@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-07
+
 The first public release.
 
 ### Added
