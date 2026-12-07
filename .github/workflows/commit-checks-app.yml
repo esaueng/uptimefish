@@ -12,6 +12,7 @@ name: Commit checks (App)
 # A pull request from a fork gets no verdict until a maintainer reviews its
 # head and runs this workflow from main with audit_pr (the PR number) and
 # audit_head (the full head SHA they reviewed). A new push needs a new run.
+# Dispatches sent by a bot, App or workflow token are refused.
 
 on:
   pull_request_target:

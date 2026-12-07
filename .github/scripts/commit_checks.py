@@ -211,6 +211,11 @@ def approved_pull_request(event_name, event, read):
             raise CheckError("A pull request from a fork needs a maintainer to review its head and "
                              "dispatch this workflow with audit_pr and audit_head.")
     elif event_name == "workflow_dispatch":
+        # Approval is a person's act: a token held by automation (a bot, an App or
+        # another workflow with actions: write) must not approve a head.
+        sender = event.get("sender") or {}
+        if sender.get("type") != "User" or str(sender.get("login", "")).endswith("[bot]"):
+            raise CheckError("Only a maintainer's own dispatch can approve a pull request head.")
         inputs = event.get("inputs") or {}
         number, head = str(inputs.get("audit_pr", "")), str(inputs.get("audit_head", ""))
         if not PR_NUMBER.fullmatch(number) or not SHA.fullmatch(head):
@@ -453,8 +458,10 @@ def _self_test_publish(commit, signed):
         assert _refused(lambda: approved_pull_request(name, target(pull()), no_read))
 
     # A maintainer approves a fork's exact head by dispatch.
-    def dispatch(number, head):
-        return {"inputs": {"audit_pr": number, "audit_head": head}, "repository": repository}
+    def dispatch(number, head, sender=None):
+        if sender is None:
+            sender = {"login": "maintainer", "type": "User"}
+        return {"inputs": {"audit_pr": number, "audit_head": head}, "repository": repository, "sender": sender}
 
     def reads(pr):
         def read(path):
@@ -470,6 +477,13 @@ def _self_test_publish(commit, signed):
     for number, head in (("", "b" * 40), ("05", "b" * 40), ("5/../x", "b" * 40), ("5", "b" * 12), ("5", "B" * 40), ("5", "")):
         assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch(number, head), no_read))
     assert _refused(lambda: approved_pull_request("workflow_dispatch", {"repository": repository}, no_read))
+    # Automation cannot approve, even with a matching head.
+    for sender in ({"login": "github-actions[bot]", "type": "Bot"}, {"login": "some-app[bot]", "type": "Bot"},
+                   {"login": "x[bot]", "type": "User"}, {"login": "org", "type": "Organization"}, {}):
+        assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch("5", "b" * 40, sender), reads(fork)))
+    no_sender = dispatch("5", "b" * 40)
+    del no_sender["sender"]
+    assert _refused(lambda: approved_pull_request("workflow_dispatch", no_sender, reads(fork)))
 
     # Publishing posts both required contexts on the PR head, never another SHA.
     def run(commits, fail_write=None):
