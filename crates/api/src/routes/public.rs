@@ -545,10 +545,17 @@ async fn send_confirmation(
         Ok(Err(error)) => Some(error.code().to_owned()),
         Err(_) => Some("timeout".to_owned()),
     };
-    if let Some(code) = &error_code {
-        tracing::warn!(code, "confirmation email failed");
-    }
-    let failed = error_code.is_some();
+    // Not sent: the email goes back to the account and the claim to the
+    // visitor, neither held up by the other or by the log. The email waits
+    // only for the book, which a new reservation needs anyway.
+    let reservation = match &error_code {
+        Some(code) => {
+            tracing::warn!(code, "confirmation email failed");
+            tokio::join!(reservation.release(), give_back());
+            None
+        }
+        None => Some(reservation),
+    };
     let delivery = NewDelivery {
         account,
         channel: None,
@@ -559,12 +566,9 @@ async fn send_confirmation(
         ok: error_code.is_none(),
         error_code,
     };
-    // Logged, which gives back the reservation, before the claim is given
-    // back: a failed send holds none of the account's emails while the
-    // give-back is retried.
-    state.log_email(reservation, &delivery).await;
-    if failed {
-        give_back().await;
+    match reservation {
+        Some(reservation) => state.log_email(reservation, &delivery).await,
+        None => state.log_unsent_email(&delivery).await,
     }
 }
 

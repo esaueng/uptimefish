@@ -126,6 +126,16 @@ pub(crate) struct Reservation {
     month: Timestamp,
 }
 
+impl Reservation {
+    /// Gives back an email that was not sent, at once. A failed send is not
+    /// counted against the limit, so it needs no log first.
+    pub(crate) async fn release(mut self) {
+        if let Some(book) = self.book.take() {
+            book.lock().await.release(self.account);
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         let Some(book) = self.book.take() else {
@@ -214,6 +224,14 @@ impl ApiState {
                 guard.keep_unlogged(reservation.account, reservation.month);
             }
             guard.release(reservation.account);
+        }
+    }
+
+    /// Logs an email that was not sent, whose reservation was already
+    /// [released](Reservation::release).
+    pub(crate) async fn log_unsent_email(&self, delivery: &uptimeworker_storage::NewDelivery) {
+        if let Err(error) = self.storage().record_delivery(delivery).await {
+            tracing::warn!(%error, event = %delivery.event, "could not log an email");
         }
     }
 }

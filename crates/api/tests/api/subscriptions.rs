@@ -961,6 +961,35 @@ async fn a_failed_send_holds_no_email_while_it_gives_back_its_claim() {
 }
 
 #[tokio::test]
+async fn a_failed_send_gives_back_its_claim_before_it_is_logged() {
+    // Logging is held, as when the delivery log is locked.
+    let after_log = Pause::closed();
+    let finished = Pause::open();
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(1),
+        EmailPauses {
+            after_log: Some(after_log.clone()),
+            finished: Some(finished.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    mail.fail_call(0);
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    let logged_first = tokio::select! {
+        () = after_log.arrivals(1) => true,
+        () = finished.arrivals(1) => false,
+    };
+    assert!(!logged_first, "the give-back waited for the log");
+    assert_eq!(sent_at(&app).await, None, "so the visitor can ask again");
+    assert_eq!(mail.calls(), 1);
+}
+
+#[tokio::test]
 async fn a_claim_is_timed_when_it_is_made() {
     // A send held up before its claim stores the time of the claim, not of
     // the request.
