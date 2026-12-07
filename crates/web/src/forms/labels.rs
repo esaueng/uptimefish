@@ -26,6 +26,12 @@ pub(crate) struct Labels {
     pub tags: Option<Vec<String>>,
 }
 
+/// A Tags field as a browser sends it back: text inputs drop line breaks,
+/// which an API-made tag name may have.
+fn as_shown(tags: &str) -> String {
+    tags.replace(['\r', '\n'], "").trim().to_owned()
+}
+
 /// Whether two label names are the same one: storage keys them by their
 /// lowercase form.
 fn same(a: &str, b: &str) -> bool {
@@ -46,7 +52,7 @@ impl Labels {
         if group.len() > MAX_NAME_BYTES {
             errors.add("group", "The group name is too long.");
         }
-        if current.is_some_and(|current| current.trim() == tags.trim()) {
+        if current.is_some_and(|current| as_shown(current) == as_shown(tags)) {
             if !errors.is_empty() {
                 return Err(errors);
             }
@@ -146,14 +152,14 @@ impl Labels {
         Ok((group, tags.join(", ")))
     }
 
-    /// Puts the monitor in its group and gives it its tags, creating any
-    /// group or tag that does not exist yet. The caller must be an admin.
-    pub(crate) async fn apply(
+    /// Creates any group or tag that does not exist yet, before the monitor
+    /// is saved: if the account fills up meanwhile, this fails with nothing
+    /// saved but a label. The caller must be an admin.
+    pub(crate) async fn resolve(
         &self,
         state: &WebState,
         user: &CurrentUser,
-        monitor: MonitorId,
-    ) -> Result<(), WebError> {
+    ) -> Result<Resolved, WebError> {
         user.require(uptimeworker_storage::Role::Admin)?;
         let storage = state.api().storage();
         let account = user.account();
@@ -176,11 +182,8 @@ impl Labels {
                 })
             }
         };
-        storage
-            .set_monitors_group(account, &[monitor], group, now)
-            .await?;
         let Some(names) = &self.tags else {
-            return Ok(());
+            return Ok(Resolved { group, tags: None });
         };
         let mut all = storage.tags(account).await?;
         let mut ids = Vec::with_capacity(names.len());
@@ -196,7 +199,35 @@ impl Labels {
             };
             ids.push(id);
         }
-        storage.set_monitor_tags(account, monitor, &ids).await?;
+        Ok(Resolved {
+            group,
+            tags: Some(ids),
+        })
+    }
+}
+
+/// A monitor's group and tags, all existing.
+pub(crate) struct Resolved {
+    group: Option<MonitorGroupId>,
+    /// `None` keeps the monitor's tags.
+    tags: Option<Vec<TagId>>,
+}
+
+impl Resolved {
+    /// Puts the monitor in its group and gives it its tags.
+    pub(crate) async fn assign(
+        &self,
+        state: &WebState,
+        account: AccountId,
+        monitor: MonitorId,
+    ) -> Result<(), WebError> {
+        let storage = state.api().storage();
+        storage
+            .set_monitors_group(account, &[monitor], self.group, state.api().now())
+            .await?;
+        if let Some(ids) = &self.tags {
+            storage.set_monitor_tags(account, monitor, ids).await?;
+        }
         Ok(())
     }
 }
@@ -236,6 +267,9 @@ mod tests {
     fn unchanged_tags_are_kept_as_they_are() {
         // "East, West" is one tag; sent back unchanged it is not split.
         let kept = Labels::parse("", " East, West ", Some("East, West")).unwrap();
+        assert_eq!(kept.tags, None);
+        // Browsers drop line breaks from a text input's value.
+        let kept = Labels::parse("", "East,West", Some("East,\nWest")).unwrap();
         assert_eq!(kept.tags, None);
         let changed = Labels::parse("", "East, West, North", Some("East, West")).unwrap();
         assert_eq!(changed.tags.unwrap(), vec!["East", "West", "North"]);

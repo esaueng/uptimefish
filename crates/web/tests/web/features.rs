@@ -754,6 +754,20 @@ async fn unknown_monitors_on_a_form_change_nothing() {
     let long = "x".repeat(201);
     let listed_theirs = format!("listed_{theirs_id}");
     let path = format!("/status-pages/{}", page.id.get());
+    // A layout button saves nothing, but says the monitor is dropped.
+    let shown = app
+        .post(&path)
+        .cookie(&owner)
+        .form(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            (listed_theirs.as_str(), "on"),
+            ("op", "add"),
+        ])
+        .send()
+        .await;
+    shown.ok();
+    assert!(shown.text.contains("no longer exists"));
     for fields in [
         vec![
             ("slug", "acme"),

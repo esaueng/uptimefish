@@ -361,3 +361,20 @@ async fn dashboard_scripts_find_their_elements() {
         }
     }
 }
+
+/// Filtering replaces the whole monitor list, so the scripts working on
+/// it must look its elements up when used, never keep them from load.
+#[test]
+fn list_scripts_keep_no_elements() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
+    for script in ["bulk.js", "groups.js"] {
+        let source = std::fs::read_to_string(dir.join(script)).unwrap();
+        for line in source.lines() {
+            assert!(
+                !((line.starts_with("const ") || line.starts_with("let "))
+                    && (line.contains("getElementById(") || line.contains("querySelector("))),
+                "{script} keeps an element from load: {line}"
+            );
+        }
+    }
+}

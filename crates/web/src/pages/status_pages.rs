@@ -275,6 +275,19 @@ impl PageForm {
         op
     }
 
+    /// Errors to show with a layout change, which saves nothing: a listed
+    /// monitor that is gone, so it is not dropped unnoticed.
+    fn layout_errors(&self) -> FieldErrors {
+        let mut errors = FieldErrors::default();
+        if self.unknown {
+            errors.add(
+                "monitors",
+                "A listed monitor no longer exists, so it is not listed any more.",
+            );
+        }
+        errors
+    }
+
     /// Applies a layout change.
     fn apply(&mut self, op: Op) {
         let count = self.sections.len();
@@ -453,7 +466,8 @@ pub(crate) async fn create(
     };
     if let Some(op) = form.read(fields) {
         form.apply(op);
-        return html(&page(form, FieldErrors::default()));
+        let errors = form.layout_errors();
+        return html(&page(form, errors));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::create_status_page(state.api(), &user, input).await)?,
@@ -525,7 +539,8 @@ pub(crate) async fn update(
     };
     if let Some(op) = form.read(fields) {
         form.apply(op);
-        return html(&shown(form, FieldErrors::default()));
+        let errors = form.layout_errors();
+        return html(&shown(form, errors));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::update_status_page(state.api(), &user, id, input).await)?,
