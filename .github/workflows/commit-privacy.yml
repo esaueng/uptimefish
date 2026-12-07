@@ -1,5 +1,9 @@
 name: Commit privacy
 
+# Actions-posted `commit-privacy`. The `main` ruleset requires this context
+# until it is pinned to the App-posted check from commit-checks-app.yml; after
+# that switch this job only gives early feedback, including on branch pushes.
+
 on:
   # pull_request_target runs the base branch's copy of this check, so a pull
   # request cannot change the check that judges it. Nothing from the pull

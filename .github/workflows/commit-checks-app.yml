@@ -1,0 +1,81 @@
+name: Commit checks (App)
+
+# Posts the `dco` and `commit-privacy` verdicts as check runs from the org's
+# history-privacy GitHub App, so the `main` ruleset can require them from that
+# App alone; a check run with the same name from any other source, such as an
+# Actions job, cannot satisfy them.
+#
+# pull_request_target runs the base branch's copy of this workflow and script,
+# so a pull request cannot change the check that judges it. Nothing from the
+# pull request is checked out or run; commit metadata comes from the API.
+#
+# A pull request from a fork gets no verdict until a maintainer reviews its
+# head and runs this workflow from main with audit_pr (the PR number) and
+# audit_head (the full head SHA they reviewed). A new push needs a new run.
+
+on:
+  pull_request_target:
+    branches: [main]
+    # edited covers a retarget to main, which changes the commits checked.
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      audit_pr:
+        description: Pull request number (for example a fork whose head you reviewed)
+        required: true
+        type: string
+      audit_head:
+        description: Full SHA of the exact head commit you reviewed
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  # Title and description edits skip the job and must not cancel a real run.
+  group: >-
+    commit-checks-app-${{ github.event_name }}-${{
+    ((github.event.action != 'edited' || github.event.changes.base != null) && github.event.pull_request.number)
+    || inputs.audit_pr || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  publish:
+    # Not named dco or commit-privacy: this job's own Actions check run must not
+    # look like a required context.
+    name: app-commit-checks
+    # Dormant until an admin sets the repository variable (after creating the
+    # environment and its secret). Fork heads need the dispatch above.
+    if: >-
+      vars.HISTORY_PRIVACY_APP_CLIENT_ID != '' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'pull_request_target' &&
+        (github.event.action != 'edited' || github.event.changes.base != null) &&
+        github.event.pull_request.head.repo.id == github.event.repository.id) ||
+       github.event_name == 'workflow_dispatch')
+    # Holds the App's private key; its deployment branch policy allows only main.
+    environment: commit-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The immutable commit of this trusted workflow on main, never the PR.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: python3 -I .github/scripts/commit_checks.py --self-test
+      - name: Create a checks-only App token for this repository
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HISTORY_PRIVACY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HISTORY_PRIVACY_APP_PRIVATE_KEY }}
+          permission-checks: write
+      - name: Check commits and publish dco and commit-privacy on the PR head
+        run: python3 -I .github/scripts/commit_checks.py publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_READ_TOKEN: ${{ github.token }}

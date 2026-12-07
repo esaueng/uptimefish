@@ -3,13 +3,22 @@
 
     commit_checks.py privacy     protected accounts commit only with a public identity
     commit_checks.py dco         every commit carries a matching Signed-off-by line
+    commit_checks.py publish     run both checks on a pull request and post them as
+                                 the `dco` and `commit-privacy` check runs on its head
     commit_checks.py --self-test run the built-in tests and exit
 
 Commit metadata comes from the GitHub REST API. Nothing from the change under test
 is checked out or run. Output names commits by short SHA only and never echoes
 names, email addresses or commit messages.
+
+`publish` reads with GH_READ_TOKEN and writes check runs with GH_TOKEN, a GitHub
+App token limited to checks: write. It accepts a pull_request_target event for a
+pull request from this repository, or a workflow_dispatch naming a pull request
+and the exact head commit a maintainer reviewed (for forks).
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -27,6 +36,7 @@ PROTECTED = {"petertoday": {"Peter"}}
 NOREPLY = re.compile(r"(?:\d+\+)?([A-Za-z0-9-]+(?:\[bot\])?)@users\.noreply\.github\.com", re.IGNORECASE)
 SIGNOFF = re.compile(r"^Signed-off-by:[ \t]*(.*?)[ \t]*<([^<>\s]+)>[ \t]*$", re.MULTILINE)
 SHA = re.compile(r"[0-9a-f]{40}")
+PR_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
 ZERO = "0" * 40
 WEB_FLOW = ("GitHub", "noreply@github.com")
 
@@ -121,6 +131,8 @@ def dco_problems(commit, actor=""):
 
 
 CHECKS = {"privacy": privacy_problems, "dco": dco_problems}
+# Check run name -> check. The names are the required contexts on `main`.
+APP_CHECKS = {"dco": "dco", "commit-privacy": "privacy"}
 
 
 def event_actor(event_name, event):
@@ -183,22 +195,102 @@ def collect(base, head, api):
     return commits
 
 
+def approved_pull_request(event_name, event, read):
+    """The pull request whose head the App may judge, or CheckError.
+
+    A pull_request_target event qualifies only for a branch of this repository
+    into the default branch. Any other head (a fork) needs a maintainer to review
+    it and dispatch the workflow with the PR number and that exact head SHA; the
+    dispatch is refused once the head moves on.
+    """
+    repository = event["repository"]
+    if event_name == "pull_request_target":
+        pr = event["pull_request"]
+        head_repo = pr["head"].get("repo") or {}
+        if head_repo.get("id") != repository["id"]:
+            raise CheckError("A pull request from a fork needs a maintainer to review its head and "
+                             "dispatch this workflow with audit_pr and audit_head.")
+    elif event_name == "workflow_dispatch":
+        inputs = event.get("inputs") or {}
+        number, head = str(inputs.get("audit_pr", "")), str(inputs.get("audit_head", ""))
+        if not PR_NUMBER.fullmatch(number) or not SHA.fullmatch(head):
+            raise CheckError("Dispatch needs audit_pr (a PR number) and audit_head (a full commit SHA).")
+        pr = read("/pulls/" + number)
+        if pr["state"] != "open" or pr["head"]["sha"] != head:
+            raise CheckError("The pull request is closed or its head is not the approved commit.")
+    else:
+        raise CheckError("Unsupported event; check runs are not published.")
+    if pr["base"]["ref"] != repository["default_branch"]:
+        raise CheckError("Only pull requests into the default branch are checked.")
+    if not SHA.fullmatch(pr["head"]["sha"]) or not SHA.fullmatch(pr["base"]["sha"]):
+        raise CheckError("Invalid commit range.")
+    return pr
+
+
+def publish(pr, read, write, details_url):
+    """Post each App check on the PR head; success only when it found no problems."""
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    actor = (pr.get("user") or {}).get("login") or ""
+    runs = {}
+    results = {}
+    try:
+        for name in APP_CHECKS:
+            runs[name] = write("POST", "/check-runs", {
+                "name": name, "head_sha": head, "status": "in_progress", "details_url": details_url,
+            })["id"]
+        commits = collect(base, head, read)
+        for name, check in APP_CHECKS.items():
+            results[name] = [f"Commit {c['sha'][:12]} {p}." for c in commits for p in CHECKS[check](c, actor)]
+            for line in results[name]:
+                print(f"::error::{name}: {line}")
+        print(f"Checked {len(commits)} commits at {head[:12]}.")
+    finally:
+        failed_update = False
+        for name, run_id in runs.items():
+            problems = results.get(name)
+            if problems is None:
+                title, summary = "Not checked", "The check could not finish; re-run it. See the workflow log."
+            elif problems:
+                title, summary = f"{len(problems)} problems", "\n".join(f"- {p}" for p in problems)
+            else:
+                title, summary = "Passed", f"Checked the pull request's commits up to {head[:12]}."
+            try:
+                write("PATCH", f"/check-runs/{run_id}", {
+                    "status": "completed",
+                    "conclusion": "success" if problems == [] else "failure",
+                    "output": {"title": title, "summary": summary[:60000]},
+                })
+            except CheckError:
+                failed_update = True
+        if failed_update:
+            raise CheckError("A check run could not be completed; re-run the workflow.")
+    return 1 if any(results.values()) else 0
+
+
 def github_api(token, base_url, repository):
+    """read(path) for GETs; read.send(method, path, payload) for writes."""
     def request(path):
+        return send("GET", path, None)
+
+    def send(method, path, payload):
         req = urllib.request.Request(
             f"{base_url.rstrip('/')}/repos/{repository}{path}",
+            method=method,
+            data=None if payload is None else json.dumps(payload).encode("utf-8"),
             headers={
                 "Authorization": "Bearer " + token,
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
             },
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as response:
                 return json.load(response)
         except (urllib.error.URLError, ValueError):
-            raise CheckError("GitHub did not return commit metadata; re-run the check.") from None
+            raise CheckError(f"GitHub API {method} failed; re-run the check.") from None
 
+    request.send = send
     return request
 
 
@@ -324,13 +416,156 @@ def self_test():
     else:
         raise AssertionError("invalid range accepted")
 
+    _self_test_publish(commit, signed)
+
+
+def _refused(call):
+    try:
+        call()
+    except CheckError:
+        return True
+    return False
+
+
+def _self_test_publish(commit, signed):
+    repository = {"id": 7, "default_branch": "main"}
+
+    def pull(head_repo_id=7, base_ref="main", head="b" * 40, state="open"):
+        return {
+            "number": 5, "state": state, "user": {"login": "contributor"},
+            "base": {"ref": base_ref, "sha": "a" * 40},
+            "head": {"sha": head, "repo": None if head_repo_id is None else {"id": head_repo_id}},
+        }
+
+    def target(pr):
+        return {"pull_request": pr, "repository": repository}
+
+    def no_read(path):
+        raise AssertionError("unexpected read " + path)
+
+    # Same-repository pull requests into the default branch qualify directly.
+    assert approved_pull_request("pull_request_target", target(pull()), no_read)["head"]["sha"] == "b" * 40
+    # Forks (or a deleted fork) never get a verdict from the event alone.
+    assert _refused(lambda: approved_pull_request("pull_request_target", target(pull(head_repo_id=8)), no_read))
+    assert _refused(lambda: approved_pull_request("pull_request_target", target(pull(head_repo_id=None)), no_read))
+    assert _refused(lambda: approved_pull_request("pull_request_target", target(pull(base_ref="topic")), no_read))
+    for name in ("pull_request", "push", "workflow_run", "merge_group", "schedule"):
+        assert _refused(lambda: approved_pull_request(name, target(pull()), no_read))
+
+    # A maintainer approves a fork's exact head by dispatch.
+    def dispatch(number, head):
+        return {"inputs": {"audit_pr": number, "audit_head": head}, "repository": repository}
+
+    def reads(pr):
+        def read(path):
+            assert path == "/pulls/5", path
+            return pr
+        return read
+
+    fork = pull(head_repo_id=8)
+    assert approved_pull_request("workflow_dispatch", dispatch("5", "b" * 40), reads(fork)) is fork
+    assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch("5", "c" * 40), reads(fork)))
+    assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch("5", "b" * 40), reads(pull(head_repo_id=8, state="closed"))))
+    assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch("5", "b" * 40), reads(pull(base_ref="topic"))))
+    for number, head in (("", "b" * 40), ("05", "b" * 40), ("5/../x", "b" * 40), ("5", "b" * 12), ("5", "B" * 40), ("5", "")):
+        assert _refused(lambda: approved_pull_request("workflow_dispatch", dispatch(number, head), no_read))
+    assert _refused(lambda: approved_pull_request("workflow_dispatch", {"repository": repository}, no_read))
+
+    # Publishing posts both required contexts on the PR head, never another SHA.
+    def run(commits, fail_write=None):
+        posted = []
+
+        def read(path):
+            assert path.startswith("/compare/" + "a" * 40 + "..." + "b" * 40), path
+            if isinstance(commits, Exception):
+                raise commits
+            return {"total_commits": len(commits), "commits": commits}
+
+        def write(method, path, payload):
+            posted.append((method, path, payload))
+            if fail_write == (method, len(posted)):
+                raise CheckError("synthetic write failure")
+            return {"id": len(posted)}
+
+        # Keep synthetic ::error:: lines out of the real job's annotations.
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                code = publish(pull(), read, write, "https://example.invalid/run")
+            except CheckError:
+                code = "error"
+        return code, posted
+
+    def conclusions(posted):
+        created = {i + 1: p["name"] for i, (m, _, p) in enumerate(posted) if m == "POST"}
+        return {created[int(path.rsplit("/", 1)[1])]: p["conclusion"] for m, path, p in posted if m == "PATCH"}
+
+    good = commit("Example Dev", "dev@example.invalid", message=signed)
+    code, posted = run([good])
+    assert code == 0
+    creates = [p for m, _, p in posted if m == "POST"]
+    assert [c["name"] for c in creates] == ["dco", "commit-privacy"]
+    assert all(c["head_sha"] == "b" * 40 and c["status"] == "in_progress" for c in creates)
+    assert conclusions(posted) == {"dco": "success", "commit-privacy": "success"}
+
+    unsigned = commit("Example Dev", "dev@example.invalid", message="Fix")
+    code, posted = run([unsigned])
+    assert code == 1 and conclusions(posted) == {"dco": "failure", "commit-privacy": "success"}
+    summary = next(p["output"]["summary"] for m, _, p in posted if m == "PATCH" and p["conclusion"] == "failure")
+    assert "dev@example.invalid" not in summary and "a" * 12 in summary
+
+    # An API failure part-way leaves no check pending or passing.
+    code, posted = run(CheckError("synthetic read failure"))
+    assert code == "error" and conclusions(posted) == {"dco": "failure", "commit-privacy": "failure"}
+    code, posted = run([good], fail_write=("POST", 2))
+    assert code == "error" and conclusions(posted) == {"dco": "failure"}
+    code, posted = run([unsigned], fail_write=("PATCH", 3))
+    assert code == "error" and conclusions(posted)["commit-privacy"] == "success"
+
+    # The HTTP adapter sends reads and writes with their own tokens and methods.
+    sent = []
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def urlopen(req, timeout):
+        sent.append((req.get_method(), req.full_url, req.get_header("Authorization"), req.data))
+        return Response(b'{"id": 9}')
+
+    real_urlopen, urllib.request.urlopen = urllib.request.urlopen, urlopen
+    try:
+        read = github_api("read-token", "https://api.example.invalid/", "o/r")
+        write = github_api("app-token", "https://api.example.invalid", "o/r").send
+        assert read("/pulls/5") == {"id": 9}
+        assert write("POST", "/check-runs", {"name": "dco"}) == {"id": 9}
+    finally:
+        urllib.request.urlopen = real_urlopen
+    assert sent == [
+        ("GET", "https://api.example.invalid/repos/o/r/pulls/5", "Bearer read-token", None),
+        ("POST", "https://api.example.invalid/repos/o/r/check-runs", "Bearer app-token", b'{"name": "dco"}'),
+    ]
+
+
+def main_publish(event_name, event):
+    base_url, repository = os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"]
+    read = github_api(os.environ["GH_READ_TOKEN"], base_url, repository)
+    write = github_api(os.environ["GH_TOKEN"], base_url, repository).send
+    pr = approved_pull_request(event_name, event, read)
+    details = f"{os.environ['GITHUB_SERVER_URL']}/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    return publish(pr, read, write, details)
+
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in CHECKS:
+    if len(argv) != 2 or argv[1] not in (*CHECKS, "publish"):
         print(__doc__)
         return 2
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
         event = json.load(stream)
+    if argv[1] == "publish":
+        return main_publish(os.environ["GITHUB_EVENT_NAME"], event)
     api = github_api(os.environ["GH_TOKEN"], os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"])
     selected = commit_range(os.environ["GITHUB_EVENT_NAME"], event, api)
     if selected is None:
