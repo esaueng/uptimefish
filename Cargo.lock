@@ -3029,7 +3029,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "uptimeworker-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -3064,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-checker"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "hickory-resolver",
  "hyper",
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rustls-pki-types",
  "serde",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-notify"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "httpdate",
  "lettre",
@@ -3136,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-storage"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "uptimeworker-web"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "askama",
  "axum",
