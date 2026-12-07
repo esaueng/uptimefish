@@ -11,6 +11,13 @@ cut.
 
 ## Unreleased
 
+### Fixed
+
+- An email whose delivery-log write was stored but whose reply was lost no
+  longer counts twice toward the monthly email limit. Each delivery now has a
+  unique key, and a failed log write is retried with it. The database gains a
+  `deliveries.delivery_key` column through an automatic migration.
+
 ## 0.1.0 - 2026-12-07
 
 The first public release.
