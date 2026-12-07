@@ -1,24 +1,39 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
+{% import "strip.html" as s %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a></nav>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ name }}</span></nav>
 <div class="page-head">
   <div>
-    <h1>{{ name }}</h1>
-    <p class="subtitle">{% call m::status(status) %}{% endcall %} <span class="kind">{{ kind }}</span> <span class="target">{{ target }}</span>{% if let Some(since) = since %} <span class="meta">since {{ since }}</span>{% endif %}</p>
+    <h1 class="detail-title"><span class="dot dot-{{ status.class }}" aria-hidden="true"></span>{{ name }}</h1>
+    <p class="subtitle">
+      <span class="status status-{{ status.class }}">{{ status.label }}</span>{% if let Some(since) = since %}<span>for <time datetime="{{ since.iso }}" title="since {{ since.exact }}">{{ since.span }}</time></span>{% endif %}
+      <span aria-hidden="true">·</span><span class="kind">{{ kind }}</span><span class="target">{{ target }}</span>
+      {% if let Some(group) = group %}<span aria-hidden="true">·</span><span class="meta-group">{% call i::icon("folder") %}{% endcall %}<span class="visually-hidden">Group: </span>{{ group }}</span>{% endif %}
+      {% for tag in tags %}<span class="tag">{{ tag }}</span>{% endfor %}
+    </p>
   </div>
   {% if layout.can_edit() %}
   <div class="actions">
-    <a class="button" href="/monitors/{{ id }}/edit">Edit</a>
+    <a class="button" href="/monitors/{{ id }}/edit">{% call i::icon("edit") %}{% endcall %}Edit</a>
     {% if paused %}
-    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button">Resume</button></form>
+    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button">{% call i::icon("play") %}{% endcall %}Resume</button></form>
     {% else %}
-    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button">Pause</button></form>
+    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button">{% call i::icon("pause") %}{% endcall %}Pause</button></form>
     {% endif %}
-    <a class="button danger-outline" href="/monitors/{{ id }}/delete">Delete</a>
+    <a class="button danger-outline" href="/monitors/{{ id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete</a>
   </div>
   {% endif %}
 </div>
+
+{% if let Some(note) = maintenance %}
+<div class="notice maint" role="status">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} <a href="/maintenance/{{ note.id }}/edit">{{ note.title }}</a></p></div>
+{% endif %}
+
+{% if labels_failed %}
+<div class="notice warn" role="alert"><p><strong>Saved, but its group or tags could not be applied.</strong> Edit the monitor to try again.</p></div>
+{% endif %}
 
 {% if let Some(ping) = ping %}
 <section class="card" aria-labelledby="ping-heading">
@@ -39,18 +54,25 @@
 </section>
 {% endif %}
 
-<section class="grid-figures" aria-label="Uptime">
+<section class="stats" aria-label="Figures">
   {% for figure in uptimes %}
-  <div class="figure card"><span class="figure-label">Uptime, {{ figure.label }}</span><span class="figure-value">{{ figure.value }}</span></div>
+  <div class="stat"><span class="micro">Uptime {{ figure.label }}</span><span class="v">{{ figure.value }}</span></div>
   {% endfor %}
+  {% if let Some(avg) = avg %}<div class="stat"><span class="micro">Avg response</span><span class="v">{{ avg }}</span></div>{% endif %}
   {% if let Some(days) = tls_days %}
-  <div class="figure card"><span class="figure-label">Certificate expires in</span><span class="figure-value">{{ days }} days</span></div>
+  <div class="stat"><span class="micro">Certificate expires</span><span class="v">{{ days }} <small>days</small></span></div>
   {% endif %}
 </section>
 
+<section class="card strip-card" aria-labelledby="strip-heading">
+  <div class="card-head"><h2 id="strip-heading">Recent checks</h2><span class="meta">{{ strip.label }}</span></div>
+  {% call s::strip(strip) %}{% endcall %}
+  {% if !strip.empty %}<div class="strip-axis" aria-hidden="true"><span>older</span><span>now</span></div>{% endif %}
+</section>
+
 <section class="card" aria-labelledby="chart-heading">
-  <div class="section-head">
-    <h2 id="chart-heading">Response time, last {{ range_label }}</h2>
+  <div class="card-head">
+    <h2 id="chart-heading">Response time <span class="meta">· last {{ range_label }}</span></h2>
     <nav class="segmented" aria-label="Chart range">
       {% for link in ranges %}<a href="{{ link.href }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>{% endfor %}
     </nav>
@@ -61,10 +83,29 @@
 </section>
 
 <div class="columns">
-<section class="card" aria-labelledby="checks-heading">
-  <h2 id="checks-heading">Recent checks</h2>
+<section class="card flush" aria-labelledby="incidents-heading">
+  <div class="card-head"><h2 id="incidents-heading">Incidents</h2><a href="/incidents" class="meta">All incidents</a></div>
+  {% if incidents.is_empty() %}
+  <p class="menu-empty">No incidents. </p>
+  {% else %}
+  <ul class="list">
+    {% for incident in incidents %}
+    <li>
+      <span class="dot dot-sm {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>
+      <div class="grow">
+        <a href="/incidents/{{ incident.id }}" class="title">{{ incident.cause }}</a>
+        <div class="sub">{% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge">Resolved</span>{% endif %}<span>{{ incident.started }}</span><span>· {{ incident.duration }}</span></div>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<section class="card flush" aria-labelledby="checks-heading">
+  <div class="card-head"><h2 id="checks-heading">Latest results</h2></div>
   {% if checks.is_empty() %}
-  <p class="meta">No checks yet.</p>
+  <p class="menu-empty">No checks yet.</p>
   {% else %}
   <div class="table-wrap">
   <table class="compact">
@@ -72,8 +113,8 @@
     <tbody>
     {% for check in checks %}
     <tr>
-      <td>{{ check.at }}</td>
-      <td><span class="result {% if check.up %}result-up{% else %}result-down{% endif %}"><span aria-hidden="true">{% if check.up %}▲{% else %}▼{% endif %}</span> {{ check.outcome }}</span></td>
+      <td class="nowrap">{{ check.at }}</td>
+      <td><span class="result"><span class="dot dot-sm {% if check.up %}dot-up{% else %}dot-down{% endif %}" aria-hidden="true"></span>{{ check.outcome }}</span></td>
       <td class="num">{{ check.elapsed }}</td>
       {% if tls_days.is_some() %}<td class="num">{% if let Some(days) = check.tls_days %}{{ days }}{% else %}–{% endif %}</td>{% endif %}
     </tr>
@@ -81,23 +122,6 @@
     </tbody>
   </table>
   </div>
-  {% endif %}
-</section>
-
-<section class="card" aria-labelledby="incidents-heading">
-  <h2 id="incidents-heading">Incidents</h2>
-  {% if incidents.is_empty() %}
-  <p class="meta">No incidents. </p>
-  {% else %}
-  <ul class="incident-list">
-    {% for incident in incidents %}
-    <li>
-      <a href="/incidents/{{ incident.id }}">{{ incident.cause }}</a>
-      {% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge">Resolved</span>{% endif %}
-      <span class="meta">{{ incident.started }} · {{ incident.duration }}</span>
-    </li>
-    {% endfor %}
-  </ul>
   {% endif %}
 </section>
 </div>

@@ -1,6 +1,8 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
-<section class="empty-state">
+<section class="message-page">
+  <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>
   <h1>{{ heading }}</h1>
   <p>{{ message }}</p>
   <p><a class="button" href="/">Go to the dashboard</a></p>

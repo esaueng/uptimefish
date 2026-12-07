@@ -8,13 +8,16 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use uptimeworker_api::actions::{self, PingSecret};
 use uptimeworker_core::{Check, MonitorId, Timestamp};
-use uptimeworker_storage::{ChannelId, MonitorRecord, Page, TimeRange};
+use uptimeworker_storage::{
+    ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
+};
 
+use super::dashboard::When;
 use super::incidents::{IncidentRow, incident_rows};
 use super::{Confirm, StatusView, html, html_with, states, status_of};
 use crate::auth::{SignedIn, see_other};
@@ -22,12 +25,14 @@ use crate::error::{WebError, sentence};
 use crate::format;
 use crate::forms::FieldErrors;
 use crate::forms::channel::kind_label as channel_kind_label;
+use crate::forms::labels::{self, Labels};
 use crate::forms::monitor::{MonitorForm, kind_label, target};
 use crate::layout::Layout;
 use crate::state::WebState;
+use crate::strip::{self, CheckKind, Strip, StripCheck};
 
-/// Recent checks shown on a monitor's page.
-const RECENT_CHECKS: u32 = 20;
+/// Recent checks listed on a monitor's page; the strip shows more.
+const RECENT_CHECKS: usize = 15;
 /// Incidents shown on a monitor's page.
 const RECENT_INCIDENTS: u32 = 10;
 
@@ -91,6 +96,8 @@ impl ChartRange {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RangeQuery {
     range: Option<String>,
+    /// `failed` after a save whose group or tags could not be applied.
+    labels: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -148,8 +155,10 @@ struct MonitorPage {
     kind: &'static str,
     target: String,
     status: StatusView,
-    since: Option<String>,
+    since: Option<When>,
     paused: bool,
+    strip: Strip,
+    avg: Option<String>,
     ranges: Vec<RangeLink>,
     range_label: &'static str,
     series_url: String,
@@ -160,6 +169,34 @@ struct MonitorPage {
     tls_days: Option<u32>,
     ping: Option<PingView>,
     channels: Vec<ChannelLink>,
+    group: Option<String>,
+    tags: Vec<String>,
+    /// The maintenance window it is in, or the next one planned.
+    maintenance: Option<MaintenanceNote>,
+    /// The last save could not apply the requested group or tags.
+    labels_failed: bool,
+}
+
+/// A newly issued ping URL on its own, for when the monitor's page cannot
+/// be loaded right after issuing it. The URL is shown only once, so it must
+/// reach the person even then.
+#[derive(Template)]
+#[template(path = "ping_issued.html")]
+struct PingIssued {
+    layout: Layout,
+    id: u64,
+    url: String,
+    labels_failed: bool,
+}
+
+/// A maintenance window, as the monitor's page mentions it.
+struct MaintenanceNote {
+    id: u64,
+    title: String,
+    /// In the window now; otherwise it is planned.
+    active: bool,
+    /// When it ends if active, otherwise when it starts.
+    at: String,
 }
 
 #[derive(Template)]
@@ -171,6 +208,9 @@ struct FormPage {
     action: String,
     cancel: String,
     editing: bool,
+    /// Existing group and tag names, suggested by the fields.
+    groups: Vec<String>,
+    tag_names: Vec<String>,
 }
 
 /// The type-specific fields alone, swapped in when the type changes.
@@ -195,7 +235,8 @@ pub(crate) async fn show(
 ) -> Result<Response, WebError> {
     let id = MonitorId(path_id(&id)?);
     let record = state.api().storage().monitor(user.account(), id).await?;
-    let page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
+    let mut page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
+    page.labels_failed = query.labels.as_deref() == Some("failed");
     html(&page)
 }
 
@@ -220,7 +261,7 @@ async fn monitor_page(
     for figure in RANGES {
         let uptime = storage.uptime(account, id, figure.ending(now)).await?;
         uptimes.push(Figure {
-            label: figure.label,
+            label: figure.key,
             value: format::uptime(uptime),
         });
     }
@@ -230,15 +271,49 @@ async fn monitor_page(
             account,
             id,
             RANGES[3].ending(now),
-            Page::first(RECENT_CHECKS),
+            Page::first(strip::STRIP_CHECKS as u32),
         )
         .await?;
+    let windows: Vec<MaintenanceWindow> = storage
+        .maintenance_windows(account, MaintenanceFilter::All, Page::first(200))
+        .await?
+        .into_iter()
+        .filter(|window| window.monitors.contains(&id))
+        .collect();
+    let in_window = |at: Timestamp| windows.iter().any(|window| window.is_active(at));
+    let strip_checks: Vec<StripCheck> = recent
+        .iter()
+        .rev()
+        .map(|result| StripCheck {
+            at: result.started_at,
+            kind: if in_window(result.started_at) {
+                CheckKind::Maintenance
+            } else if result.outcome.is_up() {
+                CheckKind::Up
+            } else {
+                CheckKind::Down
+            },
+            latency: result.elapsed,
+            detail: result
+                .outcome
+                .failure()
+                .map(|failure| sentence(&failure.to_string())),
+        })
+        .collect();
+    let up_latencies: Vec<Duration> = strip_checks
+        .iter()
+        .filter(|check| check.kind == CheckKind::Up)
+        .map(|check| check.latency)
+        .collect();
+    let avg = (monitor.check.is_active() && !up_latencies.is_empty())
+        .then(|| format::millis(up_latencies.iter().sum::<Duration>() / up_latencies.len() as u32));
     let tls_days = match monitor.check {
         Check::Tls(_) => recent.iter().find_map(|result| result.tls_days_remaining),
         _ => None,
     };
     let checks = recent
         .into_iter()
+        .take(RECENT_CHECKS)
         .map(|result| CheckRow {
             at: format::time(result.started_at),
             up: result.outcome.is_up(),
@@ -319,18 +394,48 @@ async fn monitor_page(
         },
     });
 
+    let maintenance = windows
+        .iter()
+        .filter(|window| window.is_active(now) || window.is_upcoming(now))
+        .min_by_key(|window| (!window.is_active(now), window.starts_at))
+        .map(|window| MaintenanceNote {
+            id: window.id.get(),
+            title: window.title.clone(),
+            active: window.is_active(now),
+            at: format::time(if window.is_active(now) {
+                window.ends_at
+            } else {
+                window.starts_at
+            }),
+        });
+    let status = if !monitor.paused && maintenance.as_ref().is_some_and(|note| note.active) {
+        StatusView::MAINTENANCE
+    } else {
+        StatusView::of(status_of(record, monitor_state))
+    };
+    let (group, tags) = Labels::of(state, account, id, record.group).await?;
     Ok(MonitorPage {
+        group: (!group.is_empty()).then_some(group),
+        tags: tags
+            .split(", ")
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        maintenance,
+        labels_failed: false,
         layout: Layout::signed_in(monitor.name.clone(), "monitors", user),
         id: id.get(),
         name: monitor.name.clone(),
         kind: kind_label(&monitor.check),
         target: target(&monitor.check),
-        status: StatusView::of(status_of(record, monitor_state)),
+        status,
         since: monitor_state
             .and_then(|state| state.since)
             .filter(|_| !monitor.paused)
-            .map(format::time),
+            .map(|at| When::of(now, at)),
         paused: monitor.paused,
+        strip: strip::strip(&strip_checks, status.class),
+        avg,
         ranges: RANGES
             .into_iter()
             .map(|link| RangeLink {
@@ -379,10 +484,12 @@ pub(crate) async fn series(
 
 /// `GET /monitors/new?type=`.
 pub(crate) async fn new_form(
+    State(state): State<WebState>,
     user: SignedIn,
     Query(query): Query<TypeQuery>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in("New monitor", "monitors", &user),
         form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
@@ -390,6 +497,8 @@ pub(crate) async fn new_form(
         action: "/monitors".to_owned(),
         cancel: "/".to_owned(),
         editing: false,
+        groups,
+        tag_names,
     })
 }
 
@@ -413,6 +522,7 @@ pub(crate) async fn create(
     Form(form): Form<MonitorForm>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -423,13 +533,19 @@ pub(crate) async fn create(
                 action: "/monitors".to_owned(),
                 cancel: "/".to_owned(),
                 editing: false,
+                groups: groups.clone(),
+                tag_names: tag_names.clone(),
             },
         )
     };
-    let monitor = match form.to_monitor(MonitorId(0), false, None) {
-        Ok(monitor) => monitor,
+    let (monitor, labels) = match checked(&form, MonitorId(0), false, None, None) {
+        Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
+    let full = labels.limits(&state, user.account()).await?;
+    if !full.is_empty() {
+        return invalid(form, full);
+    }
     let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
         Ok(created) => created,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -437,29 +553,149 @@ pub(crate) async fn create(
         }
         Err(error) => return Err(error.into()),
     };
-    let location = format!("/monitors/{}", record.monitor.id.get());
+    let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
+    let id = record.monitor.id;
     match ping {
         // Shown once, so render it now rather than redirecting.
-        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
-        None => Ok(see_other(&headers, &location)),
+        Some(secret) => {
+            Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
+        }
+        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
+    }
+}
+
+/// The form's monitor and labels, or every field error in both.
+fn checked(
+    form: &MonitorForm,
+    id: MonitorId,
+    paused: bool,
+    existing: Option<&uptimeworker_core::Monitor>,
+    current_tags: Option<&str>,
+) -> Result<(uptimeworker_core::Monitor, Labels), FieldErrors> {
+    let monitor = form.to_monitor(id, paused, existing);
+    let labels = Labels::parse(&form.group, &form.tags, current_tags);
+    match (monitor, labels) {
+        (Ok(monitor), Ok(labels)) => Ok((monitor, labels)),
+        (Err(mut errors), Err(more)) => {
+            errors.extend(more);
+            Err(errors)
+        }
+        (Err(errors), _) | (_, Err(errors)) => Err(errors),
+    }
+}
+
+/// `text` with HTML's special characters escaped.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where a saved monitor's page is, flagging a group or tags that could
+/// not be applied so the page can say so.
+fn saved_location(id: MonitorId, labels_failed: bool) -> String {
+    if labels_failed {
+        format!("/monitors/{}?labels=failed", id.get())
+    } else {
+        format!("/monitors/{}", id.get())
     }
 }
 
 /// The monitor's page showing a newly issued ping URL, at the monitor's
-/// own address.
+/// own address. The URL is shown only once, so this never fails: if the
+/// page cannot be loaded or rendered, the URL is shown on its own.
 async fn with_fresh_ping(
     state: &WebState,
     user: &SignedIn,
-    record: &MonitorRecord,
+    record: Result<MonitorRecord, WebError>,
+    id: MonitorId,
     secret: &PingSecret,
-    location: &str,
-) -> Result<Response, WebError> {
-    let page = monitor_page(state, user, record, None, Some(secret)).await?;
-    let mut response = html(&page)?;
-    if let Ok(value) = HeaderValue::from_str(location) {
+    labels_failed: bool,
+) -> Response {
+    let page = match still_heartbeat(record) {
+        Ok(record) => monitor_page(state, user, &record, None, Some(secret)).await,
+        Err(error) => Err(error),
+    };
+    let page = page.map(|mut page| {
+        page.labels_failed = labels_failed;
+        page
+    });
+    fresh_ping_response(
+        page,
+        Layout::signed_in("Ping URL", "monitors", user),
+        id,
+        secret.ping_url(),
+        labels_failed,
+    )
+}
+
+/// The record, if it is still a heartbeat monitor. An edit can turn the
+/// monitor into another type between issuing its token and reading it
+/// back; its page would then have no ping section, and the URL would be
+/// lost.
+fn still_heartbeat(record: Result<MonitorRecord, WebError>) -> Result<MonitorRecord, WebError> {
+    match record {
+        Ok(record) if matches!(record.monitor.check, Check::Heartbeat(_)) => Ok(record),
+        Ok(_) => Err(WebError::bad_request(
+            "the monitor is no longer a heartbeat monitor",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Renders `page` when it shows the new URL, or the URL alone otherwise.
+fn fresh_ping_response(
+    page: Result<MonitorPage, WebError>,
+    fallback: Layout,
+    id: MonitorId,
+    url: &str,
+    labels_failed: bool,
+) -> Response {
+    let shown = page.and_then(|page| {
+        if page.ping.as_ref().is_some_and(|ping| ping.fresh) {
+            html(&page)
+        } else {
+            Err(WebError::bad_request("the page has no new ping URL"))
+        }
+    });
+    let mut response = match shown {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                monitor = id.get(),
+                "could not load the page for a new ping URL; showing the URL alone"
+            );
+            let alone = PingIssued {
+                layout: fallback,
+                id: id.get(),
+                url: url.to_owned(),
+                labels_failed,
+            };
+            html(&alone).unwrap_or_else(|error| {
+                tracing::error!(%error, "could not render the ping URL page");
+                // Escaped HTML, not plain text: htmx may swap it into the page.
+                Html(format!(
+                    "<p>Monitor saved. Copy this ping URL now; it is shown only once:</p>                     <pre>{}</pre>",
+                    escape_html(url)
+                ))
+                .into_response()
+            })
+        }
+    };
+    if let Ok(value) = HeaderValue::from_str(&format!("/monitors/{}", id.get())) {
         response.headers_mut().insert("hx-push-url", value);
     }
-    Ok(response)
+    response
 }
 
 /// `GET /monitors/{id}/edit`.
@@ -475,13 +711,19 @@ pub(crate) async fn edit_form(
         .storage()
         .monitor(user.account(), MonitorId(id))
         .await?;
+    let mut form = MonitorForm::from_monitor(&record.monitor);
+    (form.group, form.tags) =
+        Labels::of(&state, user.account(), record.monitor.id, record.group).await?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in(format!("Edit {}", record.monitor.name), "monitors", &user),
-        form: MonitorForm::from_monitor(&record.monitor),
+        form,
         errors: FieldErrors::default(),
         action: format!("/monitors/{id}"),
         cancel: format!("/monitors/{id}"),
         editing: true,
+        groups,
+        tag_names,
     })
 }
 
@@ -500,6 +742,7 @@ pub(crate) async fn update(
         .storage()
         .monitor(user.account(), MonitorId(id))
         .await?;
+    let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -514,17 +757,27 @@ pub(crate) async fn update(
                 action: format!("/monitors/{id}"),
                 cancel: format!("/monitors/{id}"),
                 editing: true,
+                groups: groups.clone(),
+                tag_names: tag_names.clone(),
             },
         )
     };
-    let monitor = match form.to_monitor(
+    let (_, current_tags) =
+        Labels::of(&state, user.account(), existing.monitor.id, existing.group).await?;
+    let (monitor, labels) = match checked(
+        &form,
         MonitorId(id),
         existing.monitor.paused,
         Some(&existing.monitor),
+        Some(&current_tags),
     ) {
-        Ok(monitor) => monitor,
+        Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
+    let full = labels.limits(&state, user.account()).await?;
+    if !full.is_empty() {
+        return invalid(form, full);
+    }
     let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
         Ok(updated) => updated,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -532,10 +785,13 @@ pub(crate) async fn update(
         }
         Err(error) => return Err(error.into()),
     };
-    let location = format!("/monitors/{id}");
+    let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
+    let id = record.monitor.id;
     match ping {
-        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
-        None => Ok(see_other(&headers, &location)),
+        Some(secret) => {
+            Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
+        }
+        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
     }
 }
 
@@ -621,9 +877,14 @@ pub(crate) async fn new_ping_token(
 ) -> Result<Response, WebError> {
     let id = MonitorId(path_id(&id)?);
     let secret = actions::new_monitor_ping_token(state.api(), &user, id).await?;
-    let record = state.api().storage().monitor(user.account(), id).await?;
-    let location = format!("/monitors/{}", id.get());
-    with_fresh_ping(&state, &user, &record, &secret, &location).await
+    // The token is issued: from here on, nothing may stop the URL showing.
+    let record = state
+        .api()
+        .storage()
+        .monitor(user.account(), id)
+        .await
+        .map_err(WebError::from);
+    Ok(with_fresh_ping(&state, &user, record, id, &secret, false).await)
 }
 
 /// `POST /monitors/{id}/channels`: the channels that alert for the
@@ -644,4 +905,107 @@ pub(crate) async fn set_channels(
     }
     actions::set_monitor_channels(state.api(), &user, MonitorId(id), ids).await?;
     Ok(see_other(&headers, &format!("/monitors/{id}#alerts")))
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    async fn body(response: Response) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// The ping URL is shown only once, so a monitor page that fails to
+    /// load right after issuing it must not swallow it.
+    #[tokio::test]
+    async fn a_page_that_fails_to_load_still_shows_the_new_ping_url() {
+        let url = "https://uptime.example/ping/uw_fresh_token";
+        let response = fresh_ping_response(
+            Err(WebError::not_found()),
+            Layout::bare("Ping URL"),
+            MonitorId(7),
+            url,
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("hx-push-url").unwrap(),
+            "/monitors/7"
+        );
+        let text = body(response).await;
+        assert!(text.contains(url), "{text}");
+        assert!(text.contains("href=\"/monitors/7\""), "{text}");
+        assert!(!text.contains("could not be applied"), "{text}");
+    }
+
+    /// A group or tags that could not be applied are reported to the
+    /// person who saved, not only logged.
+    #[tokio::test]
+    async fn the_ping_url_page_warns_when_labels_were_not_applied() {
+        let response = fresh_ping_response(
+            Err(WebError::not_found()),
+            Layout::bare("Ping URL"),
+            MonitorId(7),
+            "https://uptime.example/ping/uw_fresh_token",
+            true,
+        );
+        let text = body(response).await;
+        assert!(text.contains("could not be applied"), "{text}");
+    }
+
+    fn record(check: Check) -> MonitorRecord {
+        MonitorRecord {
+            account: uptimeworker_storage::AccountId(1),
+            monitor: uptimeworker_core::Monitor {
+                id: MonitorId(7),
+                name: "Job".to_owned(),
+                check,
+                interval: uptimeworker_core::Interval::from_secs(60).unwrap(),
+                timeout: Duration::from_secs(10),
+                failure_threshold: std::num::NonZeroU32::new(1).unwrap(),
+                paused: false,
+            },
+            group: None,
+            created_at: Timestamp::from_unix_millis(0),
+            updated_at: Timestamp::from_unix_millis(0),
+            has_ping_token: true,
+            last_ping_at: None,
+        }
+    }
+
+    /// An edit can turn the monitor into another type between issuing
+    /// its token and reading it back. Its page would show no ping URL, so
+    /// the URL must be shown on its own instead.
+    #[test]
+    fn a_monitor_no_longer_a_heartbeat_gets_the_url_alone() {
+        let heartbeat = Check::Heartbeat(uptimeworker_core::HeartbeatCheck {
+            grace: Duration::from_secs(60),
+        });
+        assert!(still_heartbeat(Ok(record(heartbeat))).is_ok());
+        let http = Check::Http(uptimeworker_core::HttpCheck::get(
+            url::Url::parse("https://shop.example/").unwrap(),
+        ));
+        assert!(still_heartbeat(Ok(record(http))).is_err());
+        assert!(still_heartbeat(Err(WebError::not_found())).is_err());
+    }
+
+    #[test]
+    fn the_last_resort_page_escapes_the_url() {
+        assert_eq!(
+            escape_html("https://x.example/a&amp;b/<p>\"'"),
+            "https://x.example/a&amp;amp;b/&lt;p&gt;&quot;&#39;"
+        );
+    }
+
+    #[test]
+    fn a_failed_label_save_is_flagged_in_the_redirect() {
+        assert_eq!(saved_location(MonitorId(3), false), "/monitors/3");
+        assert_eq!(
+            saved_location(MonitorId(3), true),
+            "/monitors/3?labels=failed"
+        );
+    }
 }

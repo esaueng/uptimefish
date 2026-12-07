@@ -1,0 +1,30 @@
+{% import "icons.html" as i -%}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>{{ title }}</title>
+<link rel="icon" href="{{ asset("favicon.svg") }}" type="image/svg+xml">
+<link rel="stylesheet" href="{{ asset("app.css") }}">
+<script src="{{ asset("theme-init.js") }}"></script>
+<script type="module" src="{{ asset("public.js") }}"></script>
+</head>
+<body class="public">
+<main id="main" class="auth-wrap">
+  <section class="card narrow sub-card">
+    <span class="empty-icon">{% call i::icon("mail") %}{% endcall %}</span>
+    <h1>{{ title }}</h1>
+    <p class="meta">{{ message }}</p>
+    {% if let Some(button) = button %}
+    <form method="post" class="form-actions">
+      <button type="submit" class="button primary">{{ button }}</button>
+    </form>
+    {% endif %}
+    {% if let Some((href, name)) = back %}<p><a href="{{ href }}">Back to {{ name }}</a></p>{% endif %}
+  </section>
+</main>
+</body>
+</html>

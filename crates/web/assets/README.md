@@ -1,7 +1,7 @@
 # assets
 
 Front-end files served from inside the binary: htmx for interactivity and
-uPlot for charts, plus the dashboard's own stylesheet and chart script.
+uPlot for charts, plus our own stylesheet and small scripts.
 There is no npm, Vite or other front-end build step.
 
 `src/assets.rs` embeds every file with `include_bytes!` and serves it at
@@ -12,8 +12,22 @@ There is no npm, Vite or other front-end build step.
 
 | File | Purpose |
 | --- | --- |
-| `app.css` | Hand-written styles: CSS variables, light and dark themes. |
-| `app.js` | Draws response-time charts with uPlot from `data-series` URLs. The CSP allows no inline scripts, so this is a static file. |
+| `app.css` | Hand-written styles: design tokens as CSS variables, dark and light themes, system fonts. |
+| `favicon.svg` | The logo mark. |
+| `theme-init.js` | A classic script that applies the `uw_theme` cookie before the first paint, for cached public pages. |
+| `js/app.js` | The dashboard's entry module; imports the modules below. |
+| `js/theme.js` | Theme toggle and menu choice, saved in the `uw_theme` cookie. |
+| `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
+| `js/time.js` | Keeps `<time data-relative>` text such as "5 minutes ago" current. |
+| `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
+| `js/groups.js` | Collapsible monitor groups, remembered in the `uw_collapsed` cookie. |
+| `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
+| `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs. |
+| `js/public.js` | The public status pages' entry module: theme toggle and relative times. |
+
+Every script is a static file because the CSP allows no inline scripts.
+Modules import each other by relative path, which resolves inside the same
+hashed `/assets/{version}/` directory.
 
 ## Vendored files
 

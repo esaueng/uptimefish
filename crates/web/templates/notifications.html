@@ -1,0 +1,10 @@
+{% if incidents.is_empty() %}
+<p class="menu-empty">No incidents yet.</p>
+{% else %}
+<ul class="notif-list">
+  {% for incident in incidents %}
+  <li><a href="/incidents/{{ incident.id }}"><span class="dot dot-sm {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span><span>{{ incident.monitor }}: {{ incident.cause }}</span><span class="meta">{% if incident.open %}Ongoing for {{ incident.duration }}{% else %}Resolved · {{ incident.started }}{% endif %}</span></a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+<span id="notif-indicator" hx-swap-oob="true"{% if open == 0 %} hidden{% else %} class="indicator"{% endif %}>{% if open > 0 %}<span class="visually-hidden">{{ open }} ongoing</span>{% endif %}</span>

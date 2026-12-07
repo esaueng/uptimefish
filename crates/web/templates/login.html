@@ -1,14 +1,19 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% block content %}
-<section class="card narrow auth-card">
+<div class="auth-wrap">
+<section class="card auth-card">
+  <div class="auth-logo">{% call i::logo() %}{% endcall %}Uptime Worker</div>
   <h1>Log in</h1>
+  <p class="meta">Sign in to see your monitors.</p>
   {% call m::form_error(errors) %}{% endcall %}
-  <form method="post" action="/login" hx-boost="true" hx-push-url="false">
+  <form class="form" method="post" action="/login" hx-boost="true" hx-push-url="false">
     <input type="hidden" name="next" value="{{ next }}">
     {% call m::input("email", "Email", email, "email", "", errors) %}{% endcall %}
     {% call m::input("password", "Password", "", "password", "", errors) %}{% endcall %}
     <button type="submit" class="button primary">Log in</button>
   </form>
 </section>
+</div>
 {% endblock %}

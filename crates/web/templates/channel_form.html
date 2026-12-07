@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/channels">Notification channels</a></nav>
-<h1>{{ layout.title }}</h1>
+
+<div class="page-head"><h2>{{ layout.title }}</h2></div>
 {% call m::form_error(errors) %}{% endcall %}
 <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
   {% call m::input("name", "Name", form.name, "text", "Such as On-call or #alerts.", errors) %}{% endcall %}
@@ -16,7 +16,7 @@
     {% include "channel_fields.html" %}
   </div>
   {% call m::checkbox("enabled", "Enabled", form.is_enabled(), "Disabled channels send nothing.") %}{% endcall %}
-  <div class="actions">
+  <div class="form-actions">
     <button type="submit" class="button primary">Save channel</button>
     <a class="button subtle" href="/channels">Cancel</a>
   </div>

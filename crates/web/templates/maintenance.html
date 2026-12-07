@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% import "icons.html" as i %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Maintenance</h1>
+    <p class="summary">Planned work on your monitors. During a window, checks still run and are shown, but they do not count towards uptime, change status or send alerts. Times are in UTC.</p>
+  </div>
+  {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
+</div>
+{% if current.is_empty() && past.is_empty() %}
+<section class="empty-state card"><span class="empty-icon">{% call i::icon("wrench") %}{% endcall %}</span><h2>No maintenance planned</h2><p>Schedule a window before planned work so it does not page anyone or dent your uptime.</p></section>
+{% else %}
+<section aria-labelledby="current-heading">
+  <h2 id="current-heading" class="section-title">In progress and scheduled</h2>
+  {% if current.is_empty() %}
+  <p class="meta">Nothing in progress or scheduled.</p>
+  {% else %}
+  {% call windows(current) %}{% endcall %}
+  {% endif %}
+</section>
+{% if !past.is_empty() %}
+<section aria-labelledby="past-heading">
+  <h2 id="past-heading" class="section-title">Past</h2>
+  {% call windows(past) %}{% endcall %}
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}
+
+{% macro windows(rows) %}
+<ul class="card flush list">
+  {% for w in rows %}
+  <li>
+    <span class="dot dot-sm {% if w.state == "past" %}dot-paused{% else %}dot-maint{% endif %}" aria-hidden="true"></span>
+    <div class="grow">
+      <span class="title">{{ w.title }}</span>
+      <div class="sub">
+        <span class="badge{% if w.state == "active" %} badge-maint{% endif %}">{{ w.state_label }}</span>
+        <span>{{ w.starts }} to {{ w.ends }}</span><span>· {{ w.monitors }}</span>
+      </div>
+    </div>
+    {% if layout.can_edit() %}
+    <div class="actions">
+      {% if w.state == "active" %}<form method="post" action="/maintenance/{{ w.id }}/end" hx-boost="true" hx-push-url="false"><button type="submit" class="button small">End now</button></form>{% endif %}
+      <a class="button small" href="/maintenance/{{ w.id }}/edit">Edit</a>
+      <a class="button small danger-outline" href="/maintenance/{{ w.id }}/delete">Delete</a>
+    </div>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}

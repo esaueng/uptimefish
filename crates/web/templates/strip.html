@@ -1,0 +1,9 @@
+{#- A monitor's recent checks as one SVG; see src/strip.rs. -#}
+{% macro strip(strip) -%}
+{% if strip.empty %}<span class="strip-empty">No checks yet</span>{% else -%}
+<svg class="strip" viewBox="0 0 {{ strip.width }} 17" preserveAspectRatio="xMinYMid meet" role="img" aria-label="{{ strip.label }}"><title>{{ strip.label }}</title>
+{%- if !strip.dots.is_empty() %}<path class="s-dots" d="{{ strip.dots }}"/>{% endif %}
+{%- for mark in strip.marks %}<rect class="{{ mark.class }}" x="{{ mark.x }}" y="{{ mark.y }}" width="3" height="{{ mark.height }}" rx="1"><title>{{ mark.title }}</title></rect>{% endfor -%}
+<circle class="s-now-{{ strip.now }}" cx="{{ strip.now_x }}" cy="8.5" r="3.5"/></svg>
+{%- endif %}
+{%- endmacro %}

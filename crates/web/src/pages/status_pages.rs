@@ -9,9 +9,12 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use uptimeworker_api::ApiError;
-use uptimeworker_api::actions::{self, PageInput, PageMonitor};
+use uptimeworker_api::actions::{self, PageInput, PageMonitor, PageSection};
 use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{MonitorRecord, StatusPage, StatusPageId, StatusPageMonitor};
+use uptimeworker_storage::{
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId,
+    StatusPageSection,
+};
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
@@ -36,19 +39,33 @@ pub(crate) struct MonitorChoice {
     pub id: u64,
     pub name: String,
     pub listed: bool,
+    /// The section it is in, counted from 1.
+    pub section: usize,
     pub position: String,
     pub display_name: String,
 }
 
+/// A section in the form. An empty name shows no heading.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SectionChoice {
+    pub name: String,
+}
+
 /// The page form's fields.
-#[derive(Default)]
 pub(crate) struct PageForm {
     pub slug: String,
     pub title: String,
     pub description: String,
     pub published: bool,
     pub custom_hostname: String,
+    /// `24h` or `90d`.
+    pub bar_window: &'static str,
+    pub subscriptions_enabled: bool,
+    pub sections: Vec<SectionChoice>,
     pub monitors: Vec<MonitorChoice>,
+    /// A `listed_{id}` field named a monitor not on the form: deleted
+    /// since, or another account's.
+    pub unknown: bool,
 }
 
 #[derive(Template)]
@@ -65,31 +82,69 @@ struct FormPage {
     form: PageForm,
     errors: FieldErrors,
     action: String,
+    /// Whether the server can send email, which subscriptions need.
+    email: bool,
+}
+
+/// A change to the form's layout that re-shows it instead of saving: a
+/// submit button named `op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    AddSection,
+    Up(usize),
+    Down(usize),
+    Remove(usize),
+}
+
+impl Op {
+    fn parse(value: &str) -> Option<Self> {
+        if value == "add" {
+            return Some(Self::AddSection);
+        }
+        let (op, n) = value.split_once(':')?;
+        let n: usize = n.parse().ok()?;
+        match op {
+            "up" => Some(Self::Up(n)),
+            "down" => Some(Self::Down(n)),
+            "remove" => Some(Self::Remove(n)),
+            _ => None,
+        }
+    }
 }
 
 impl PageForm {
     /// The form for `page` (or a new one), offering every monitor.
     fn new(
         page: Option<&StatusPage>,
-        listed: &[StatusPageMonitor],
+        sections: &[StatusPageSection],
         monitors: &[MonitorRecord],
     ) -> Self {
-        let positions: HashMap<MonitorId, (usize, Option<&str>)> = listed
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| (entry.monitor, (i, entry.display_name.as_deref())))
-            .collect();
+        // Each listed monitor's section, page-wide position and name.
+        let mut entries: HashMap<MonitorId, (usize, usize, Option<&str>)> = HashMap::new();
+        let mut position = 0;
+        for (s, section) in sections.iter().enumerate() {
+            for entry in &section.monitors {
+                position += 1;
+                entries.insert(
+                    entry.monitor,
+                    (s + 1, position, entry.display_name.as_deref()),
+                );
+            }
+        }
         let mut choices: Vec<MonitorChoice> = monitors
             .iter()
             .map(|record| {
-                let entry = positions.get(&record.monitor.id);
+                let entry = entries.get(&record.monitor.id);
                 MonitorChoice {
                     id: record.monitor.id.get(),
                     name: record.monitor.name.clone(),
                     listed: entry.is_some(),
-                    position: entry.map(|(i, _)| (i + 1).to_string()).unwrap_or_default(),
+                    section: entry.map_or(1, |(section, _, _)| *section),
+                    position: entry
+                        .map(|(_, position, _)| position.to_string())
+                        .unwrap_or_default(),
                     display_name: entry
-                        .and_then(|(_, name)| *name)
+                        .and_then(|(_, _, name)| *name)
                         .unwrap_or_default()
                         .to_owned(),
                 }
@@ -97,10 +152,19 @@ impl PageForm {
             .collect();
         // Listed monitors first, in page order.
         choices.sort_by_key(|choice| {
-            positions
+            entries
                 .get(&MonitorId(choice.id))
-                .map_or(usize::MAX, |(i, _)| *i)
+                .map_or(usize::MAX, |(_, position, _)| *position)
         });
+        let mut sections: Vec<SectionChoice> = sections
+            .iter()
+            .map(|section| SectionChoice {
+                name: section.name.clone(),
+            })
+            .collect();
+        if sections.is_empty() {
+            sections.push(SectionChoice::default());
+        }
         match page {
             Some(page) => Self {
                 slug: page.slug.clone(),
@@ -108,27 +172,47 @@ impl PageForm {
                 description: page.description.clone(),
                 published: page.published,
                 custom_hostname: page.custom_hostname.clone().unwrap_or_default(),
+                bar_window: page.bar_window.as_str(),
+                subscriptions_enabled: page.subscriptions_enabled,
+                sections,
                 monitors: choices,
+                unknown: false,
             },
             None => Self {
+                slug: String::new(),
+                title: String::new(),
+                description: String::new(),
+                published: false,
+                custom_hostname: String::new(),
+                bar_window: BarWindow::default().as_str(),
+                subscriptions_enabled: false,
+                sections,
                 monitors: choices,
-                ..Self::default()
+                unknown: false,
             },
         }
     }
 
-    /// Reads posted fields over the choices: `slug`, `title`, `description`,
-    /// `published`, `custom_hostname`, and per monitor `listed_{id}`,
-    /// `position_{id}` and `display_name_{id}`.
-    fn read(&mut self, fields: Vec<(String, String)>) {
+    /// Reads posted fields over the choices: `slug`, `title`,
+    /// `description`, `published`, `custom_hostname`, `bar_window`,
+    /// `subscriptions_enabled`, `section_name_{n}` for each section from 1,
+    /// and per monitor `listed_{id}`, `section_{id}`, `position_{id}` and
+    /// `display_name_{id}`. Returns the `op` button pressed, if any.
+    fn read(&mut self, fields: Vec<(String, String)>) -> Option<Op> {
         self.published = false;
+        self.subscriptions_enabled = false;
+        self.unknown = false;
         for choice in &mut self.monitors {
             choice.listed = false;
         }
-        let mut by_id: HashMap<u64, usize> = HashMap::new();
-        for (i, choice) in self.monitors.iter().enumerate() {
-            by_id.insert(choice.id, i);
-        }
+        let by_id: HashMap<u64, usize> = self
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(i, choice)| (choice.id, i))
+            .collect();
+        let mut names: Vec<(usize, String)> = Vec::new();
+        let mut op = None;
         for (name, value) in fields {
             match name.as_str() {
                 "slug" => self.slug = value.trim().to_owned(),
@@ -136,16 +220,33 @@ impl PageForm {
                 "description" => self.description = value,
                 "published" => self.published = !value.is_empty(),
                 "custom_hostname" => self.custom_hostname = value.trim().to_owned(),
+                "bar_window" => {
+                    self.bar_window = value.parse::<BarWindow>().unwrap_or_default().as_str();
+                }
+                "subscriptions_enabled" => self.subscriptions_enabled = !value.is_empty(),
+                "op" => op = Op::parse(&value),
                 _ => {
+                    if let Some(n) = name.strip_prefix("section_name_") {
+                        if let Ok(n) = n.parse::<usize>()
+                            && (1..=MAX_PAGE_SECTIONS).contains(&n)
+                        {
+                            names.push((n, value));
+                        }
+                        continue;
+                    }
                     let Some((field, id)) = name.rsplit_once('_') else {
                         continue;
                     };
                     let Some(&index) = id.parse::<u64>().ok().and_then(|id| by_id.get(&id)) else {
+                        if field == "listed" && !value.is_empty() {
+                            self.unknown = true;
+                        }
                         continue;
                     };
                     let choice = &mut self.monitors[index];
                     match field {
                         "listed" => choice.listed = !value.is_empty(),
+                        "section" => choice.section = value.parse().unwrap_or(1),
                         "position" => choice.position = value.trim().to_owned(),
                         "display_name" => choice.display_name = value,
                         _ => {}
@@ -153,13 +254,94 @@ impl PageForm {
                 }
             }
         }
+        // Sections are numbered from 1 with no gaps; a form that skips one
+        // keeps the ones it sent, in order.
+        names.sort_by_key(|(n, _)| *n);
+        names.dedup_by_key(|(n, _)| *n);
+        if !names.is_empty() {
+            let renumber: HashMap<usize, usize> = names
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| (*n, i + 1))
+                .collect();
+            self.sections = names
+                .into_iter()
+                .map(|(_, name)| SectionChoice { name })
+                .collect();
+            for choice in &mut self.monitors {
+                choice.section = renumber.get(&choice.section).copied().unwrap_or(1);
+            }
+        }
+        op
     }
 
-    /// The API's input: listed monitors ordered by position, then by their
-    /// order in the form.
+    /// Errors to show with a layout change, which saves nothing: a listed
+    /// monitor that is gone, so it is not dropped unnoticed.
+    fn layout_errors(&self) -> FieldErrors {
+        let mut errors = FieldErrors::default();
+        if self.unknown {
+            errors.add(
+                "monitors",
+                "A listed monitor no longer exists, so it is not listed any more.",
+            );
+        }
+        errors
+    }
+
+    /// Applies a layout change.
+    fn apply(&mut self, op: Op) {
+        let count = self.sections.len();
+        let swap = |form: &mut Self, a: usize, b: usize| {
+            form.sections.swap(a - 1, b - 1);
+            for choice in &mut form.monitors {
+                if choice.section == a {
+                    choice.section = b;
+                } else if choice.section == b {
+                    choice.section = a;
+                }
+            }
+        };
+        match op {
+            Op::AddSection if count < MAX_PAGE_SECTIONS => {
+                self.sections.push(SectionChoice {
+                    name: format!("Section {}", count + 1),
+                });
+            }
+            Op::Up(n) if (2..=count).contains(&n) => swap(self, n - 1, n),
+            Op::Down(n) if (1..count).contains(&n) => swap(self, n, n + 1),
+            Op::Remove(n) if count > 1 && (1..=count).contains(&n) => {
+                self.sections.remove(n - 1);
+                // Its monitors join the section before it (or the new first).
+                for choice in &mut self.monitors {
+                    if choice.section == n {
+                        choice.section = n.saturating_sub(1).max(1);
+                    } else if choice.section > n {
+                        choice.section -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The API's input: each section's listed monitors ordered by
+    /// position, then by their order in the form.
     fn input(&self) -> Result<PageInput, FieldErrors> {
         let mut errors = FieldErrors::default();
-        let mut listed: Vec<(u32, usize, PageMonitor)> = Vec::new();
+        if self.unknown {
+            errors.add(
+                "monitors",
+                "A listed monitor no longer exists. Check the list and save again.",
+            );
+        }
+        if self
+            .sections
+            .iter()
+            .any(|section| section.name.trim().len() > MAX_NAME_BYTES)
+        {
+            errors.add("sections", "A section name is too long.");
+        }
+        let mut listed: Vec<(usize, u32, usize, PageMonitor)> = Vec::new();
         for (i, choice) in self.monitors.iter().enumerate() {
             if !choice.listed {
                 continue;
@@ -176,7 +358,15 @@ impl PageForm {
                 continue;
             };
             let display_name = choice.display_name.trim();
+            if display_name.len() > MAX_NAME_BYTES {
+                errors.add(
+                    "monitors",
+                    format!("The display name of {} is too long.", choice.name),
+                );
+                continue;
+            }
             listed.push((
+                choice.section.clamp(1, self.sections.len().max(1)),
                 position,
                 i,
                 PageMonitor {
@@ -188,17 +378,28 @@ impl PageForm {
         if !errors.is_empty() {
             return Err(errors);
         }
-        listed.sort_by_key(|(position, i, _)| (*position, *i));
+        listed.sort_by_key(|(section, position, i, _)| (*section, *position, *i));
+        let mut sections: Vec<PageSection> = self
+            .sections
+            .iter()
+            .map(|section| PageSection {
+                name: section.name.trim().to_owned(),
+                monitors: Vec::new(),
+            })
+            .collect();
+        for (section, _, _, entry) in listed {
+            sections[section - 1].monitors.push(entry);
+        }
         Ok(PageInput {
             slug: self.slug.clone(),
             title: self.title.clone(),
             description: self.description.clone(),
             published: self.published,
             custom_hostname: Some(self.custom_hostname.clone()),
-            monitors: listed.into_iter().map(|(_, _, entry)| entry).collect(),
-            sections: None,
-            bar_window: None,
-            subscriptions_enabled: None,
+            monitors: Vec::new(),
+            sections: Some(sections),
+            bar_window: self.bar_window.parse().ok(),
+            subscriptions_enabled: Some(self.subscriptions_enabled),
         })
     }
 }
@@ -242,6 +443,7 @@ pub(crate) async fn new_form(
         form: PageForm::new(None, &[], &monitors),
         errors: FieldErrors::default(),
         action: "/status-pages".to_owned(),
+        email: state.api().dispatcher().email_configured(),
     })
 }
 
@@ -255,22 +457,25 @@ pub(crate) async fn create(
     user.require_admin()?;
     let monitors = state.api().storage().monitors(user.account()).await?;
     let mut form = PageForm::new(None, &[], &monitors);
-    form.read(fields);
+    let page = |form, errors| FormPage {
+        layout: Layout::signed_in("New status page", "status-pages", &user),
+        form,
+        errors,
+        action: "/status-pages".to_owned(),
+        email: state.api().dispatcher().email_configured(),
+    };
+    if let Some(op) = form.read(fields) {
+        form.apply(op);
+        let errors = form.layout_errors();
+        return html(&page(form, errors));
+    }
     let saved = match form.input() {
         Ok(input) => outcome(actions::create_status_page(state.api(), &user, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
         Ok(()) => Ok(see_other(&headers, "/status-pages")),
-        Err(errors) => html_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &FormPage {
-                layout: Layout::signed_in("New status page", "status-pages", &user),
-                form,
-                errors,
-                action: "/status-pages".to_owned(),
-            },
-        ),
+        Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &page(form, errors)),
     }
 }
 
@@ -300,13 +505,14 @@ pub(crate) async fn edit_form(
     let id = StatusPageId(path_id(&id)?);
     let storage = state.api().storage();
     let page = storage.status_page(user.account(), id).await?;
-    let listed = storage.status_page_monitors(user.account(), id).await?;
+    let sections = storage.status_page_sections(user.account(), id).await?;
     let monitors = storage.monitors(user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in(format!("Edit {}", page.title), "status-pages", &user),
-        form: PageForm::new(Some(&page), &listed, &monitors),
+        form: PageForm::new(Some(&page), &sections, &monitors),
         errors: FieldErrors::default(),
         action: format!("/status-pages/{}", id.get()),
+        email: state.api().dispatcher().email_configured(),
     })
 }
 
@@ -324,22 +530,25 @@ pub(crate) async fn update(
     let page = storage.status_page(user.account(), id).await?;
     let monitors = storage.monitors(user.account()).await?;
     let mut form = PageForm::new(Some(&page), &[], &monitors);
-    form.read(fields);
+    let shown = |form, errors| FormPage {
+        layout: Layout::signed_in(format!("Edit {}", page.title), "status-pages", &user),
+        form,
+        errors,
+        action: format!("/status-pages/{}", id.get()),
+        email: state.api().dispatcher().email_configured(),
+    };
+    if let Some(op) = form.read(fields) {
+        form.apply(op);
+        let errors = form.layout_errors();
+        return html(&shown(form, errors));
+    }
     let saved = match form.input() {
         Ok(input) => outcome(actions::update_status_page(state.api(), &user, id, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
         Ok(()) => Ok(see_other(&headers, "/status-pages")),
-        Err(errors) => html_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &FormPage {
-                layout: Layout::signed_in(format!("Edit {}", page.title), "status-pages", &user),
-                form,
-                errors,
-                action: format!("/status-pages/{}", id.get()),
-            },
-        ),
+        Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &shown(form, errors)),
     }
 }
 
@@ -394,38 +603,49 @@ mod tests {
             id,
             name: format!("m{id}"),
             listed: false,
+            section: 1,
             position: String::new(),
             display_name: String::new(),
         }
     }
 
+    fn form() -> PageForm {
+        let mut form = PageForm::new(None, &[], &[]);
+        form.monitors = vec![choice(1), choice(2), choice(3)];
+        form
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
     #[test]
     fn reads_an_ordered_monitor_list() {
-        let mut form = PageForm {
-            monitors: vec![choice(1), choice(2), choice(3)],
-            ..PageForm::default()
-        };
-        let fields = [
+        let mut form = form();
+        let op = form.read(fields(&[
             ("slug", "acme"),
             ("title", "Acme"),
             ("published", "on"),
+            ("bar_window", "90d"),
             ("listed_1", "on"),
             ("position_1", "2"),
             ("listed_3", "on"),
             ("position_3", "1"),
             ("display_name_3", " API "),
             ("position_2", "1"),
-            ("listed_99", "on"),
-        ];
-        form.read(
-            fields
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-        );
+            ("section_99", "1"),
+        ]));
+        assert_eq!(op, None);
         let input = form.input().unwrap();
         assert!(input.published);
-        let order: Vec<_> = input
+        assert_eq!(input.bar_window, Some(BarWindow::Days90));
+        assert_eq!(input.subscriptions_enabled, Some(false));
+        let sections = input.sections.unwrap();
+        assert_eq!(sections.len(), 1);
+        let order: Vec<_> = sections[0]
             .monitors
             .iter()
             .map(|m| (m.monitor.get(), m.display_name.clone()))
@@ -434,5 +654,94 @@ mod tests {
 
         form.monitors[0].position = "first".into();
         assert!(form.input().unwrap_err().has("monitors"));
+    }
+
+    #[test]
+    fn unknown_or_oversized_entries_are_field_errors() {
+        let mut unknown = form();
+        unknown.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("listed_99", "on"),
+        ]));
+        assert!(unknown.input().unwrap_err().get("monitors").is_some());
+        let long = "x".repeat(201);
+        let mut form = form();
+        form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("section_name_1", &long),
+            ("listed_1", "on"),
+            ("display_name_1", &long),
+        ]));
+        let errors = form.input().unwrap_err();
+        assert!(errors.get("sections").is_some());
+        assert!(errors.get("monitors").is_some());
+    }
+
+    #[test]
+    fn monitors_go_in_their_sections() {
+        let mut form = form();
+        form.read(fields(&[
+            ("section_name_1", "APIs"),
+            ("section_name_2", " Websites "),
+            ("listed_1", "on"),
+            ("section_1", "2"),
+            ("listed_2", "on"),
+            ("section_2", "1"),
+            ("listed_3", "on"),
+            ("section_3", "7"),
+            ("subscriptions_enabled", "on"),
+        ]));
+        let input = form.input().unwrap();
+        assert_eq!(input.subscriptions_enabled, Some(true));
+        let sections: Vec<(String, Vec<u64>)> = input
+            .sections
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.name, s.monitors.iter().map(|m| m.monitor.get()).collect()))
+            .collect();
+        // An unknown section number puts the monitor in the first section.
+        assert_eq!(
+            sections,
+            vec![
+                ("APIs".to_owned(), vec![2, 3]),
+                ("Websites".to_owned(), vec![1])
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_buttons_move_and_remove_sections() {
+        let mut form = form();
+        let op = form.read(fields(&[
+            ("section_name_1", "A"),
+            ("section_name_2", "B"),
+            ("listed_1", "on"),
+            ("section_1", "1"),
+            ("listed_2", "on"),
+            ("section_2", "2"),
+            ("op", "up:2"),
+        ]));
+        assert_eq!(op, Some(Op::Up(2)));
+        form.apply(op.unwrap());
+        let names: Vec<&str> = form.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["B", "A"]);
+        assert_eq!((form.monitors[0].section, form.monitors[1].section), (2, 1));
+
+        form.apply(Op::Remove(1));
+        assert_eq!(form.sections.len(), 1);
+        assert!(form.monitors.iter().all(|m| m.section == 1));
+        // The last section stays.
+        form.apply(Op::Remove(1));
+        assert_eq!(form.sections.len(), 1);
+        form.apply(Op::AddSection);
+        assert_eq!(form.sections[1].name, "Section 2");
+        // Out of range does nothing.
+        form.apply(Op::Down(2));
+        form.apply(Op::Up(1));
+        assert_eq!(form.sections.len(), 2);
+        assert_eq!(Op::parse("up:x"), None);
+        assert_eq!(Op::parse("sideways:1"), None);
     }
 }

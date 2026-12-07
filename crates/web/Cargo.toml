@@ -23,10 +23,14 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# A task-local holds the request's theme while a page renders.
+tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# A mail transport stub, so tests and the demo can offer email subscriptions.
+lettre.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }

@@ -1,8 +1,7 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% block content %}
-<h1>API tokens</h1>
-<p class="summary">Tokens let scripts use the REST API as you, with your role. Send them as <code>Authorization: Bearer uw_…</code>.</p>
 {% if let Some((name, secret)) = created %}
 <section class="card notice success" role="status" aria-labelledby="created-heading">
   <h2 id="created-heading">Token “{{ name }}” created</h2>
@@ -10,23 +9,25 @@
   <p><code class="secret" tabindex="0">{{ secret }}</code></p>
 </section>
 {% endif %}
-<section class="card">
-  <h2>New token</h2>
+<section class="card form-grid">
+  <header><h2>New token</h2><p>Tokens let scripts use the REST API as you, with your role. Send them as <code>Authorization: Bearer uw_…</code>.</p></header>
+  <div class="fields">
   {% call m::form_error(errors) %}{% endcall %}
-  <form method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
+  <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
     <div class="row">
       {% call m::input("name", "Name", form_name, "text", "What uses it, such as CI deploys.", errors) %}{% endcall %}
       {% call m::input("expires_in_days", "Expires after (days)", form_days, "number", "1 to 3650. Blank never expires.", errors) %}{% endcall %}
     </div>
     {% call m::checkbox("read_only", "Read only", form_read_only, "Can read but not change anything.") %}{% endcall %}
-    <button type="submit" class="button primary">Create token</button>
+    <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Create token</button></div>
   </form>
+  </div>
 </section>
-<section class="card">
-  <h2>Tokens</h2>
-  {% if tokens.is_empty() %}<p class="meta">No tokens yet.</p>{% else %}
+<section class="card flush">
+  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
+  {% if tokens.is_empty() %}<p class="menu-empty">No tokens yet.</p>{% else %}
   <div class="table-wrap">
-  <table class="compact">
+  <table class="stacked">
     <thead><tr><th scope="col">Name</th><th scope="col">User</th><th scope="col">Access</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>
     {% for token in tokens %}
@@ -34,9 +35,9 @@
       <td data-label="Name">{{ token.name }}</td>
       <td data-label="User">{{ token.user }}</td>
       <td data-label="Access">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</td>
-      <td data-label="Created">{{ token.created }}</td>
-      <td data-label="Last used">{{ token.last_used }}</td>
-      <td data-label="Expires">{{ token.expires }}</td>
+      <td data-label="Created" class="meta">{{ token.created }}</td>
+      <td data-label="Last used" class="meta">{{ token.last_used }}</td>
+      <td data-label="Expires" class="meta">{{ token.expires }}</td>
       <td><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete">Delete</a></td>
     </tr>
     {% endfor %}

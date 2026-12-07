@@ -19,10 +19,18 @@
 //! the view structs here. Askama escapes every value for HTML; `|safe` is
 //! never applied to data. Interactivity comes from vendored htmx: forms
 //! submit through it, the dashboard polls a fragment, and monitor and
-//! channel forms swap in the fields for the chosen type. Response-time
-//! charts are drawn by vendored uPlot from a JSON endpoint. There is no
-//! JavaScript build step: `assets/` is embedded with `include_bytes!` and
-//! served under a content-hashed path, see [`assets`].
+//! channel forms swap in the fields for the chosen type. A few small ES
+//! modules in `assets/js/` add the rest (theme toggle, menus, the Ctrl-K
+//! palette, collapsible groups, bulk selection, relative times), and
+//! response-time charts are drawn by vendored uPlot from a JSON endpoint.
+//! There is no JavaScript build step: `assets/` is embedded with
+//! `include_bytes!` and served under a content-hashed path, see [`assets`].
+//!
+//! Pages are dark by default and light when the system prefers it. The
+//! theme toggle stores a choice in the `uw_theme` cookie: signed-in pages
+//! are rendered with it, and public status pages, which may be cached,
+//! apply it before painting with `theme-init.js`. Collapsed dashboard
+//! groups are kept in the `uw_collapsed` cookie the same way.
 //!
 //! # Security
 //!
@@ -37,7 +45,11 @@
 //! - **CSRF**: every POST must pass the API's
 //!   [`check_csrf`](uptimeworker_api::auth::check_csrf). Forms are submitted
 //!   by htmx, which sends `HX-Request: true`, a header no cross-site form can
-//!   send, and the request's origin must be this site.
+//!   send, and the request's origin must be this site. The visitor routes
+//!   for status-page email subscriptions (the sign-up form and the
+//!   confirmation and unsubscribe links) use no session and are exempt,
+//!   like the API's public routes; a link's signed token is its own
+//!   credential, and opening a link only shows a button that posts.
 //! - **Headers**: every response carries a strict Content Security Policy
 //!   with no inline scripts or styles, `X-Content-Type-Options: nosniff` and
 //!   `Referrer-Policy: same-origin`, and signed-in pages are `no-store`. See
@@ -48,8 +60,10 @@
 //! A published status page is public at `/status/{slug}`, and at `/` when
 //! the request's `Host` is the page's custom hostname. It shows the page's
 //! listed monitors by display name only, never their targets or settings,
-//! with 90 days of daily uptime and recent incidents, and may be cached for
-//! 30 seconds. Unpublished pages answer 404.
+//! in the page's sections, with 24 hourly or 90 daily uptime bars, current
+//! and scheduled maintenance for listed monitors, and recent incidents. It
+//! may be cached for 30 seconds. When the page allows it and email is set
+//! up, visitors can subscribe by email. Unpublished pages answer 404.
 
 pub mod assets;
 mod auth;
@@ -60,6 +74,8 @@ mod layout;
 mod pages;
 mod security;
 mod state;
+mod strip;
+mod theme;
 
 pub use security::CONTENT_SECURITY_POLICY;
 pub use state::WebState;
@@ -71,11 +87,15 @@ use axum::routing::{get, post};
 /// see the crate docs.
 pub fn router(state: WebState) -> Router {
     use pages::{account, auth as login, channels, dashboard, incidents, monitors, public};
-    use pages::{status_pages, tokens, users};
+    use pages::{maintenance, shell, status_pages, subscriptions, tokens, users};
 
     Router::new()
         .route("/", get(dashboard::home))
         .route("/fragments/monitors", get(dashboard::rows))
+        .route("/fragments/notifications", get(shell::notifications))
+        .route("/fragments/search", get(shell::search))
+        .route("/settings", get(shell::settings))
+        .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))
         .route("/login", get(login::login_form).post(login::login))
         .route("/logout", post(login::logout))
@@ -119,6 +139,18 @@ pub fn router(state: WebState) -> Router {
             "/status-pages/{id}/delete",
             get(status_pages::confirm_delete).post(status_pages::delete),
         )
+        .route(
+            "/maintenance",
+            get(maintenance::list).post(maintenance::create),
+        )
+        .route("/maintenance/new", get(maintenance::new_form))
+        .route("/maintenance/{id}", post(maintenance::update))
+        .route("/maintenance/{id}/edit", get(maintenance::edit_form))
+        .route("/maintenance/{id}/end", post(maintenance::end))
+        .route(
+            "/maintenance/{id}/delete",
+            get(maintenance::confirm_delete).post(maintenance::delete),
+        )
         .route("/tokens", get(tokens::list).post(tokens::create))
         .route(
             "/tokens/{id}/delete",
@@ -133,12 +165,26 @@ pub fn router(state: WebState) -> Router {
             get(users::confirm_delete).post(users::delete),
         )
         .route("/status/{slug}", get(public::by_slug))
+        .route(
+            "/status/{slug}/subscribe",
+            post(subscriptions::subscribe_by_slug),
+        )
+        .route("/subscribe", post(subscriptions::subscribe_by_hostname))
+        .route(
+            "/subscriptions/confirm/{token}",
+            get(subscriptions::confirm_form).post(subscriptions::confirm),
+        )
+        .route(
+            "/subscriptions/unsubscribe/{token}",
+            get(subscriptions::unsubscribe_form).post(subscriptions::unsubscribe),
+        )
         .route("/assets/{version}/{*path}", get(assets::serve))
         .fallback(error::not_found)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             security::csrf_layer,
         ))
+        .layer(axum::middleware::from_fn(theme::layer))
         .layer(axum::middleware::map_response(security::headers))
         .layer(axum::extract::DefaultBodyLimit::max(
             state.api().config().max_body_bytes,

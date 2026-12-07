@@ -1,66 +1,346 @@
-//! The dashboard: every monitor with its status, 24-hour uptime, last
-//! response time and a sparkline. Its rows refresh by polling a fragment.
+//! The Monitors page: every monitor under its group, with a strip of its
+//! recent checks, 24-hour and 30-day uptime, average response time and
+//! when its status last changed. Filters, search and sorting are query
+//! parameters, so every view has a URL; the table refreshes itself by
+//! polling a fragment with the same parameters.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{MonitorRecord, Page, TimeRange};
+use uptimeworker_api::actions;
+use uptimeworker_core::{MonitorId, MonitorState, Timestamp};
+use uptimeworker_storage::{
+    AccountId, CheckStatus, MaintenanceFilter, MonitorGroupId, MonitorRecord, MonitorSummary, Page,
+    TagId, Uptime,
+};
 
 use super::{StatusView, html, public, states, status_of};
-use crate::auth::SignedIn;
+use crate::auth::{SignedIn, safe_next, see_other};
 use crate::error::WebError;
 use crate::format;
-use crate::forms::monitor::{kind_label, target};
+use crate::forms::monitor::target;
 use crate::layout::Layout;
 use crate::state::WebState;
+use crate::strip::{self, CheckKind, Strip, StripCheck};
+use crate::theme;
 
-const DAY: Duration = Duration::from_secs(86_400);
-/// Sparkline buckets: one per hour of the last day.
-const SPARK_WIDTH: Duration = Duration::from_secs(3_600);
+/// Most monitors one bulk action changes.
+const MAX_BULK: usize = 500;
+
+/// A percentage cell: the text and a class that flags low values.
+pub(crate) struct Pct {
+    pub text: String,
+    /// `""`, `low` (under 99.5%) or `bad` (under 95%).
+    pub class: &'static str,
+}
+
+impl Pct {
+    fn of(uptime: Uptime) -> Self {
+        match uptime.ratio() {
+            None => Self {
+                text: "–".to_owned(),
+                class: "",
+            },
+            Some(ratio) => Self {
+                text: format::short_percent(ratio, 2),
+                class: if ratio < 0.95 {
+                    "bad"
+                } else if ratio < 0.995 {
+                    "low"
+                } else {
+                    ""
+                },
+            },
+        }
+    }
+}
+
+/// A past moment, shown as "3 hours ago" and kept current by `time.js`.
+pub(crate) struct When {
+    pub iso: String,
+    pub words: String,
+    pub exact: String,
+    /// How long since, briefly: `7m`, `5h 20m`.
+    pub span: String,
+}
+
+impl When {
+    pub(crate) fn of(now: Timestamp, at: Timestamp) -> Self {
+        Self {
+            iso: format::iso(at),
+            words: format::ago_words(now, at),
+            exact: format::time(at),
+            span: format::duration(now.duration_since(at).unwrap_or_default()),
+        }
+    }
+}
 
 /// One monitor's row.
-pub(crate) struct MonitorRow {
+pub(crate) struct Row {
     pub id: u64,
     pub name: String,
-    pub kind: &'static str,
-    pub target: String,
     pub status: StatusView,
-    pub uptime: String,
-    pub last_response: String,
-    pub last_checked: String,
-    pub sparkline: Option<String>,
+    /// Whether an enabled channel alerts for it.
+    pub alerts: bool,
+    pub tags: Vec<String>,
+    pub strip: Strip,
+    pub day: Pct,
+    pub month: Pct,
+    pub avg: Option<String>,
+    pub changed: Option<When>,
+    /// For sorting.
+    day_ratio: Option<f64>,
+    changed_at: Option<Timestamp>,
+    day_uptime: Uptime,
+    group: Option<u64>,
+    search: String,
+}
+
+/// A group of rows under a collapsible header.
+pub(crate) struct Group {
+    /// The cookie key that remembers it collapsed: `g{id}`, or `none` for
+    /// ungrouped monitors.
+    pub key: String,
+    pub name: String,
+    /// False when grouping is off or nothing is grouped: no header row.
+    pub header: bool,
+    pub rows: Vec<Row>,
+    pub dot: &'static str,
+    /// "all up", "2 down" and so on.
+    pub state: String,
+    pub state_class: &'static str,
+    pub uptime: Pct,
+    pub collapsed: bool,
+}
+
+/// How many monitors have each status, before filtering.
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    pub all: usize,
+    pub up: usize,
+    pub down: usize,
+    pub paused: usize,
+    pub pending: usize,
+    /// In a maintenance window now.
+    pub maintenance: usize,
+}
+
+/// How the list is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Sort {
+    /// Down first, then pending, up and paused; by name within each.
+    #[default]
+    Status,
+    Name,
+    /// Lowest 24-hour uptime first.
+    Uptime,
+    /// Most recent status change first.
+    Changed,
+}
+
+impl Sort {
+    const ALL: [(Sort, &'static str, &'static str); 4] = [
+        (Sort::Status, "status", "Status"),
+        (Sort::Name, "name", "Name"),
+        (Sort::Uptime, "uptime", "Uptime"),
+        (Sort::Changed, "changed", "Last change"),
+    ];
+
+    fn key(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(sort, _, _)| *sort == self)
+            .map_or("status", |(_, key, _)| key)
+    }
+}
+
+/// The statuses the list can be filtered by.
+const STATUSES: [(&str, &str); 5] = [
+    ("up", "Up"),
+    ("down", "Down"),
+    ("pending", "Pending"),
+    ("paused", "Paused"),
+    ("maint", "Maintenance"),
+];
+
+/// The list's filters, search and sort, from the query string.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ListQuery {
+    pub statuses: Vec<&'static str>,
+    pub q: String,
+    pub tags: Vec<String>,
+    pub sort: Sort,
+    /// Grouping turned off.
+    pub flat: bool,
+}
+
+impl ListQuery {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        let mut query = Self::default();
+        for (key, value) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+            match &*key {
+                "status" => {
+                    if let Some((status, _)) = STATUSES.iter().find(|(s, _)| *s == value)
+                        && !query.statuses.contains(status)
+                    {
+                        query.statuses.push(status);
+                    }
+                }
+                "q" => query.q = value.trim().chars().take(200).collect(),
+                "tag" if !value.is_empty() && query.tags.len() < 50 => {
+                    if !query.tags.iter().any(|tag| *tag == value) {
+                        query.tags.push(value.into_owned());
+                    }
+                }
+                "sort" => {
+                    query.sort = Sort::ALL
+                        .iter()
+                        .find(|(_, key, _)| *key == value)
+                        .map_or(Sort::Status, |(sort, _, _)| *sort);
+                }
+                "flat" => query.flat = value == "1",
+                _ => {}
+            }
+        }
+        query
+    }
+
+    /// The query string, without `?`; empty for the defaults.
+    pub(crate) fn encode(&self) -> String {
+        let mut out = url::form_urlencoded::Serializer::new(String::new());
+        for status in &self.statuses {
+            out.append_pair("status", status);
+        }
+        if !self.q.is_empty() {
+            out.append_pair("q", &self.q);
+        }
+        for tag in &self.tags {
+            out.append_pair("tag", tag);
+        }
+        if self.sort != Sort::Status {
+            out.append_pair("sort", self.sort.key());
+        }
+        if self.flat {
+            out.append_pair("flat", "1");
+        }
+        out.finish()
+    }
+
+    fn href(&self) -> String {
+        match self.encode() {
+            query if query.is_empty() => "/".to_owned(),
+            query => format!("/?{query}"),
+        }
+    }
+
+    /// The link for a status chip: `None` is All.
+    pub(crate) fn chip_href(&self, status: Option<&'static str>) -> String {
+        let mut next = self.clone();
+        next.statuses = status.into_iter().collect();
+        next.href()
+    }
+
+    /// Whether a chip is the current filter.
+    pub(crate) fn chip_current(&self, status: Option<&str>) -> bool {
+        match status {
+            None => self.statuses.is_empty(),
+            Some(status) => self.statuses.len() == 1 && self.statuses[0] == status,
+        }
+    }
+
+    pub(crate) fn sort_href(&self, key: &str) -> String {
+        let mut next = self.clone();
+        next.sort = Sort::ALL
+            .iter()
+            .find(|(_, k, _)| *k == key)
+            .map_or(Sort::Status, |(sort, _, _)| *sort);
+        next.href()
+    }
+
+    pub(crate) fn sorts(&self) -> Vec<(&'static str, &'static str, bool)> {
+        Sort::ALL
+            .iter()
+            .map(|(sort, key, label)| (*key, *label, *sort == self.sort))
+            .collect()
+    }
+
+    pub(crate) fn flat_href(&self) -> String {
+        let mut next = self.clone();
+        next.flat = !self.flat;
+        next.href()
+    }
+
+    pub(crate) fn status_options(&self) -> Vec<(&'static str, &'static str, bool)> {
+        STATUSES
+            .iter()
+            .map(|(key, label)| (*key, *label, self.statuses.contains(key)))
+            .collect()
+    }
+
+    pub(crate) fn sort_key(&self) -> &'static str {
+        self.sort.key()
+    }
+
+    /// The current sort's name, for the Sort menu's button.
+    pub(crate) fn sort_label(&self) -> &'static str {
+        Sort::ALL
+            .iter()
+            .find(|(sort, _, _)| *sort == self.sort)
+            .map_or("Status", |(_, _, label)| *label)
+    }
+
+    pub(crate) fn is_filtered(&self) -> bool {
+        !self.statuses.is_empty() || !self.q.is_empty() || !self.tags.is_empty()
+    }
+}
+
+/// A tag in the Tags filter and the bulk actions.
+pub(crate) struct TagOption {
+    pub id: u64,
+    pub name: String,
+    pub checked: bool,
+}
+
+/// The monitor table, inside the page and alone for polling.
+pub(crate) struct Table {
+    pub groups: Vec<Group>,
+    /// Every group's id and name, in order, for "Move to group".
+    pub group_names: Vec<(u64, String)>,
+    pub grouped: bool,
+    pub query: String,
+    pub can_edit: bool,
+    pub any: bool,
+}
+
+impl Table {
+    /// Whether the filters leave nothing to show.
+    pub(crate) fn no_matches(&self) -> bool {
+        self.groups.iter().all(|group| group.rows.is_empty())
+    }
+}
+
+#[derive(Template)]
+#[template(path = "dashboard_table.html")]
+struct TableFragment {
+    table: Table,
 }
 
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct Dashboard {
     layout: Layout,
-    rows: Vec<MonitorRow>,
     counts: Counts,
-}
-
-#[derive(Template)]
-#[template(path = "dashboard_rows.html")]
-struct Rows {
-    rows: Vec<MonitorRow>,
-}
-
-/// How many monitors have each status.
-#[derive(Debug, Default)]
-pub(crate) struct Counts {
-    pub up: usize,
-    pub down: usize,
-    pub paused: usize,
-    pub pending: usize,
+    filters: ListQuery,
+    tags: Vec<TagOption>,
+    table: Table,
 }
 
 /// `GET /`: a status page when the request's host is a page's custom
-/// hostname, otherwise the dashboard.
+/// hostname, otherwise the Monitors page.
 pub(crate) async fn home(
     State(state): State<WebState>,
     mut parts: Parts,
@@ -81,36 +361,134 @@ pub(crate) async fn home(
             return Ok(redirect);
         }
     };
-    let rows = rows_for(&state, &user).await?;
-    let mut counts = Counts::default();
-    for row in &rows {
-        match row.status.class {
-            "up" => counts.up += 1,
-            "down" => counts.down += 1,
-            "paused" => counts.paused += 1,
-            _ => counts.pending += 1,
-        }
-    }
+    let filters = ListQuery::parse(parts.uri.query());
+    let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
     html(&Dashboard {
         layout: Layout::signed_in("Monitors", "monitors", &user),
-        rows,
         counts,
+        filters,
+        tags,
+        table,
     })
 }
 
-/// `GET /fragments/monitors`: the rows alone, for polling.
+/// `GET /fragments/monitors`: the table alone, for polling.
 pub(crate) async fn rows(
     State(state): State<WebState>,
     user: SignedIn,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, WebError> {
-    html(&Rows {
-        rows: rows_for(&state, &user).await?,
-    })
+    let filters = ListQuery::parse(query.as_deref());
+    let (table, _, _) = table(&state, &user, &filters, &headers).await?;
+    html(&TableFragment { table })
+}
+
+/// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group or
+/// tags the chosen monitors (`id`, repeated), then returns to the list as
+/// it was (`return`). `action` is `pause`, `resume`, `delete`,
+/// `group:{id}`, `group:none`, `tag:{id}` or `untag:{id}`.
+pub(crate) async fn bulk(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let mut ids = Vec::new();
+    let mut action = String::new();
+    let mut back = String::new();
+    for (key, value) in url::form_urlencoded::parse(&body) {
+        match &*key {
+            "id" => {
+                let id = value
+                    .parse::<u64>()
+                    .map_err(|_| WebError::bad_request("an id is not a number"))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            "action" => action = value.into_owned(),
+            "return" => back = value.into_owned(),
+            _ => {}
+        }
+    }
+    if ids.is_empty() {
+        return Err(WebError::bad_request("choose at least one monitor"));
+    }
+    if ids.len() > MAX_BULK {
+        return Err(WebError::bad_request("too many monitors at once"));
+    }
+    // Every id must be one of the account's monitors before anything
+    // changes, so a stale or foreign id changes nothing.
+    let owned: HashSet<u64> = state
+        .api()
+        .storage()
+        .monitors(user.account())
+        .await?
+        .iter()
+        .map(|record| record.monitor.id.get())
+        .collect();
+    if ids.iter().any(|id| !owned.contains(id)) {
+        return Err(WebError::not_found());
+    }
+    let storage = state.api().storage();
+    let account = user.account();
+    let now = state.api().now();
+    let monitors: Vec<MonitorId> = ids.into_iter().map(MonitorId).collect();
+    let label = |prefix: &str| -> Result<Option<u64>, WebError> {
+        match action.strip_prefix(prefix) {
+            None => Ok(None),
+            Some(id) => id
+                .parse()
+                .map(Some)
+                .map_err(|_| WebError::bad_request("unknown action")),
+        }
+    };
+    match action.as_str() {
+        "pause" | "resume" => {
+            for id in &monitors {
+                actions::set_paused(state.api(), &user, *id, action == "pause").await?;
+            }
+        }
+        "delete" => {
+            for id in &monitors {
+                actions::delete_monitor(state.api(), &user, *id).await?;
+            }
+        }
+        "group:none" => {
+            storage
+                .set_monitors_group(account, &monitors, None, now)
+                .await?
+        }
+        _ => {
+            if let Some(group) = label("group:")? {
+                storage
+                    .set_monitors_group(account, &monitors, Some(MonitorGroupId(group)), now)
+                    .await?;
+            } else if let Some(tag) = label("tag:")? {
+                storage.tag_monitors(account, &monitors, TagId(tag)).await?;
+            } else if let Some(tag) = label("untag:")? {
+                storage
+                    .untag_monitors(account, &monitors, TagId(tag))
+                    .await?;
+            } else {
+                return Err(WebError::bad_request("unknown action"));
+            }
+        }
+    }
+    let back = safe_next(Some(&back));
+    let back = if back == "/" || back.starts_with("/?") {
+        back
+    } else {
+        "/"
+    };
+    Ok(see_other(&headers, back))
 }
 
 /// The request's host, lowercased and without a port, when it is not the
 /// service's own host: a candidate custom status-page hostname.
-fn custom_host(state: &WebState, headers: &HeaderMap) -> Option<String> {
+pub(crate) fn custom_host(state: &WebState, headers: &HeaderMap) -> Option<String> {
     let host = headers.get(axum::http::header::HOST)?.to_str().ok()?;
     let host = match host.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -132,79 +510,337 @@ fn custom_host(state: &WebState, headers: &HeaderMap) -> Option<String> {
     possible.then_some(host)
 }
 
-async fn rows_for(state: &WebState, user: &SignedIn) -> Result<Vec<MonitorRow>, WebError> {
+/// The monitors in a maintenance window now.
+pub(crate) async fn in_maintenance(
+    state: &WebState,
+    account: AccountId,
+    now: Timestamp,
+) -> Result<HashSet<MonitorId>, WebError> {
+    let windows = state
+        .api()
+        .storage()
+        .maintenance_windows(account, MaintenanceFilter::Current(now), Page::first(1000))
+        .await?;
+    Ok(windows
+        .iter()
+        .filter(|window| window.is_active(now))
+        .flat_map(|window| window.monitors.iter().copied())
+        .collect())
+}
+
+/// Builds the table, the status counts and the tag filter for a view, with
+/// a fixed number of storage reads however many monitors there are.
+async fn table(
+    state: &WebState,
+    user: &SignedIn,
+    filters: &ListQuery,
+    headers: &HeaderMap,
+) -> Result<(Table, Counts, Vec<TagOption>), WebError> {
     let storage = state.api().storage();
     let account = user.account();
     let now = state.api().now();
-    let monitors = storage.monitors(account).await?;
+    let records = storage.monitors(account).await?;
     let states = states(storage.as_ref(), account).await?;
-    let mut rows = Vec::with_capacity(monitors.len());
-    for record in monitors {
-        rows.push(row(state, user, &record, states.get(&record.monitor.id), now).await?);
-    }
-    Ok(rows)
-}
-
-async fn row(
-    state: &WebState,
-    user: &SignedIn,
-    record: &MonitorRecord,
-    monitor_state: Option<&uptimeworker_core::MonitorState>,
-    now: Timestamp,
-) -> Result<MonitorRow, WebError> {
-    let storage = state.api().storage();
-    let account = user.account();
-    let id = record.monitor.id;
-    let to = now.saturating_add(Duration::from_millis(1));
-    let day = TimeRange::new(
-        Timestamp::from_unix_millis(to.as_unix_millis() - DAY.as_millis() as i64),
-        to,
-    );
-    let uptime = storage.uptime(account, id, day).await?;
-    let last = storage
-        .results(account, id, day, Page::first(1))
+    let mut summaries: HashMap<MonitorId, MonitorSummary> = storage
+        .monitor_summaries(account, strip::STRIP_CHECKS as u32, now)
         .await?
         .into_iter()
-        .next();
-    let series = storage.series(account, id, day, SPARK_WIDTH).await?;
-    let first_bucket = day.from.as_unix_millis().div_euclid(3_600_000);
-    let mut latencies = vec![None; 25];
-    for bucket in series {
-        let slot = bucket.start.as_unix_millis().div_euclid(3_600_000) - first_bucket;
-        if let (Ok(slot), Some(avg)) = (usize::try_from(slot), bucket.latency_avg)
-            && let Some(cell) = latencies.get_mut(slot)
-        {
-            *cell = Some(avg.as_millis() as f64);
+        .map(|summary| (summary.monitor, summary))
+        .collect();
+    let groups: Vec<(u64, String)> = storage
+        .groups(account)
+        .await?
+        .into_iter()
+        .map(|group| (group.id.get(), group.name))
+        .collect();
+    let all_tags = storage.tags(account).await?;
+    let tag_names: HashMap<TagId, &str> = all_tags
+        .iter()
+        .map(|tag| (tag.id, tag.name.as_str()))
+        .collect();
+    let mut tags: HashMap<MonitorId, Vec<String>> = HashMap::new();
+    for (monitor, tag) in storage.monitor_tags(account).await? {
+        if let Some(name) = tag_names.get(&tag) {
+            tags.entry(monitor).or_default().push((*name).to_owned());
         }
     }
-    let heartbeat = !record.monitor.check.is_active();
-    let (last_response, last_checked) = match (&last, heartbeat) {
-        (_, true) => (
-            "–".to_owned(),
-            record.last_ping_at.map_or_else(
-                || "No ping yet".to_owned(),
-                |at| format!("Pinged {}", format::ago(now, at)),
-            ),
-        ),
-        (Some(result), false) => (
-            if result.outcome.is_up() {
-                format::millis(result.elapsed)
-            } else {
-                "–".to_owned()
-            },
-            format::ago(now, result.started_at),
-        ),
-        (None, false) => ("–".to_owned(), "Not checked yet".to_owned()),
+    let maintenance = in_maintenance(state, account, now).await?;
+
+    let mut counts = Counts {
+        all: records.len(),
+        ..Counts::default()
     };
-    Ok(MonitorRow {
-        id: id.get(),
-        name: record.monitor.name.clone(),
-        kind: kind_label(&record.monitor.check),
-        target: target(&record.monitor.check),
-        status: StatusView::of(status_of(record, monitor_state)),
-        uptime: format::uptime(uptime),
-        last_response,
-        last_checked,
-        sparkline: format::sparkline(&latencies),
-    })
+    let mut rows = Vec::with_capacity(records.len());
+    for record in &records {
+        let id = record.monitor.id;
+        let monitor_state = states.get(&id);
+        let in_window = maintenance.contains(&id) && !record.monitor.paused;
+        let status = if in_window {
+            StatusView::MAINTENANCE
+        } else {
+            StatusView::of(status_of(record, monitor_state))
+        };
+        match status.class {
+            "up" => counts.up += 1,
+            "down" => counts.down += 1,
+            "paused" => counts.paused += 1,
+            "maint" => counts.maintenance += 1,
+            _ => counts.pending += 1,
+        }
+        let mut row = row(record, monitor_state, status, summaries.remove(&id), now);
+        row.tags = tags.remove(&id).unwrap_or_default();
+        rows.push(row);
+    }
+
+    let any = !rows.is_empty();
+    let q = filters.q.to_lowercase();
+    rows.retain(|row| {
+        (filters.statuses.is_empty() || filters.statuses.contains(&row.status.class))
+            && (q.is_empty() || row.search.contains(&q))
+            && filters
+                .tags
+                .iter()
+                .all(|tag| row.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+    });
+    sort(&mut rows, filters.sort);
+
+    let collapsed = collapsed_groups(headers);
+    let group_names = groups;
+    let groups = group(rows, &group_names, !filters.flat, &collapsed);
+    let grouped = groups.iter().any(|group| group.header);
+    let tags = all_tags
+        .into_iter()
+        .map(|tag| TagOption {
+            checked: filters
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&tag.name)),
+            id: tag.id.get(),
+            name: tag.name,
+        })
+        .collect();
+    Ok((
+        Table {
+            groups,
+            group_names,
+            grouped,
+            query: filters.encode(),
+            can_edit: crate::layout::can_edit(user),
+            any,
+        },
+        counts,
+        tags,
+    ))
+}
+
+fn row(
+    record: &MonitorRecord,
+    monitor_state: Option<&MonitorState>,
+    status: StatusView,
+    summary: Option<MonitorSummary>,
+    now: Timestamp,
+) -> Row {
+    let monitor = &record.monitor;
+    let (day, month, avg, recent, alerts) = match summary {
+        Some(summary) => (
+            summary.uptime_24h,
+            summary.uptime_30d,
+            summary.latency_avg_24h,
+            summary.recent,
+            summary.alerts_enabled,
+        ),
+        None => Default::default(),
+    };
+    let recent: Vec<StripCheck> = recent
+        .iter()
+        .map(|check| StripCheck {
+            at: check.at,
+            kind: match check.status {
+                CheckStatus::Up => CheckKind::Up,
+                CheckStatus::Down => CheckKind::Down,
+                CheckStatus::Maintenance => CheckKind::Maintenance,
+            },
+            latency: check.latency,
+            detail: None,
+        })
+        .collect();
+    let changed_at = monitor_state
+        .and_then(|state| state.since)
+        .filter(|_| !monitor.paused);
+    let target = target(&monitor.check);
+    Row {
+        id: monitor.id.get(),
+        search: format!("{}\n{}", monitor.name, target).to_lowercase(),
+        name: monitor.name.clone(),
+        status,
+        alerts,
+        tags: Vec::new(),
+        strip: strip::strip(&recent, status.class),
+        day: Pct::of(day),
+        month: Pct::of(month),
+        avg: avg
+            .filter(|_| monitor.check.is_active())
+            .map(format::ms_number),
+        changed: changed_at.map(|at| When::of(now, at)),
+        day_ratio: day.ratio(),
+        changed_at,
+        day_uptime: day,
+        group: record.group.map(|group| group.get()),
+    }
+}
+
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "down" => 0,
+        "pending" => 1,
+        "maint" => 2,
+        "up" => 3,
+        _ => 4,
+    }
+}
+
+fn sort(rows: &mut [Row], sort: Sort) {
+    let by_name = |a: &Row, b: &Row| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    };
+    match sort {
+        Sort::Status => rows.sort_by(|a, b| {
+            status_rank(a.status.class)
+                .cmp(&status_rank(b.status.class))
+                .then_with(|| by_name(a, b))
+        }),
+        Sort::Name => rows.sort_by(by_name),
+        Sort::Uptime => rows.sort_by(|a, b| {
+            let key = |row: &Row| row.day_ratio.unwrap_or(2.0);
+            key(a).total_cmp(&key(b)).then_with(|| by_name(a, b))
+        }),
+        Sort::Changed => {
+            rows.sort_by(|a, b| b.changed_at.cmp(&a.changed_at).then_with(|| by_name(a, b)))
+        }
+    }
+}
+
+/// The groups remembered as collapsed, from the `uw_collapsed` cookie:
+/// keys separated by dots.
+fn collapsed_groups(headers: &HeaderMap) -> HashSet<String> {
+    theme::cookie(headers, theme::COLLAPSED_COOKIE)
+        .unwrap_or("")
+        .split('.')
+        .filter(|key| !key.is_empty() && key.len() <= 24)
+        .take(200)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Splits sorted rows into the account's groups, in the groups' order,
+/// with ungrouped monitors last. Without grouping, or when no monitor is
+/// grouped, everything is one headerless group.
+fn group(
+    rows: Vec<Row>,
+    groups: &[(u64, String)],
+    grouped: bool,
+    collapsed: &HashSet<String>,
+) -> Vec<Group> {
+    let any_grouped = rows.iter().any(|row| row.group.is_some());
+    if !grouped || !any_grouped {
+        return vec![make_group(
+            "all".to_owned(),
+            String::new(),
+            false,
+            rows,
+            false,
+        )];
+    }
+    let mut by_group: HashMap<Option<u64>, Vec<Row>> = HashMap::new();
+    for row in rows {
+        by_group.entry(row.group).or_default().push(row);
+    }
+    let mut out = Vec::new();
+    for (id, name) in groups {
+        if let Some(rows) = by_group.remove(&Some(*id)) {
+            let key = format!("g{id}");
+            let folded = collapsed.contains(&key);
+            out.push(make_group(key, name.clone(), true, rows, folded));
+        }
+    }
+    if let Some(rows) = by_group.remove(&None) {
+        let folded = collapsed.contains("none");
+        out.push(make_group(
+            "none".to_owned(),
+            "Ungrouped".to_owned(),
+            true,
+            rows,
+            folded,
+        ));
+    }
+    out
+}
+
+fn make_group(key: String, name: String, header: bool, rows: Vec<Row>, collapsed: bool) -> Group {
+    let count = |class: &str| rows.iter().filter(|row| row.status.class == class).count();
+    let (down, pending, paused, maint) = (
+        count("down"),
+        count("pending"),
+        count("paused"),
+        count("maint"),
+    );
+    let uptime = rows.iter().fold(Uptime::default(), |sum, row| Uptime {
+        checks: sum.checks + row.day_uptime.checks,
+        up: sum.up + row.day_uptime.up,
+    });
+    let (dot, state, state_class) = if down > 0 {
+        ("down", format!("{down} down"), "t-down")
+    } else if pending > 0 {
+        ("pending", format!("{pending} pending"), "t-pending")
+    } else if maint > 0 {
+        ("maint", format!("{maint} in maintenance"), "t-maint")
+    } else if paused == rows.len() && !rows.is_empty() {
+        ("paused", "paused".to_owned(), "")
+    } else {
+        ("up", "all up".to_owned(), "")
+    };
+    Group {
+        key,
+        name,
+        header,
+        dot,
+        state,
+        state_class,
+        uptime: Pct::of(uptime),
+        collapsed: collapsed && header,
+        rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_round_trip() {
+        let query = ListQuery::parse(Some(
+            "status=down&status=bogus&status=down&q=+api+&tag=prod&tag=prod&sort=uptime&flat=1",
+        ));
+        assert_eq!(query.statuses, vec!["down"]);
+        assert_eq!(query.q, "api");
+        assert_eq!(query.tags, vec!["prod"]);
+        assert_eq!(query.sort, Sort::Uptime);
+        assert!(query.flat);
+        assert_eq!(
+            query.encode(),
+            "status=down&q=api&tag=prod&sort=uptime&flat=1"
+        );
+        assert_eq!(ListQuery::parse(Some(&query.encode())), query);
+        assert_eq!(ListQuery::parse(None).encode(), "");
+        assert_eq!(query.chip_href(None), "/?q=api&tag=prod&sort=uptime&flat=1");
+        assert!(query.chip_current(Some("down")));
+        assert_eq!(
+            ListQuery::default().sort_href("name"),
+            "/?sort=name".to_owned()
+        );
+        assert_eq!(ListQuery::default().sort_href("status"), "/");
+    }
 }

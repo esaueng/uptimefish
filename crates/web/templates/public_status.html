@@ -1,66 +1,113 @@
+{% import "icons.html" as i -%}
+{% macro notice(window) %}
+<article class="sp-notice maint">
+  <h3>{% if window.active %}<span class="badge badge-maint"><span class="dot dot-sm dot-maint" aria-hidden="true"></span>In progress</span>{% else %}<span class="badge">Scheduled</span>{% endif %} {{ window.title }}</h3>
+  <p class="meta">{{ window.starts }} to {{ window.ends }}{% if !window.monitors.is_empty() %} · {{ window.monitors }}{% endif %}</p>
+  {% if !window.description.is_empty() %}<p class="note-body">{{ window.description }}</p>{% endif %}
+</article>
+{% endmacro %}
+{% macro rows(section) %}
+    <ul class="sp-card" aria-label="{% if section.name.is_empty() %}Services{% else %}{{ section.name }}{% endif %}">
+      {% for monitor in section.monitors %}
+      <li class="sp-row">
+        <span class="sp-name"><span class="dot dot-{{ monitor.status.class }}" role="img" aria-label="{{ monitor.status.label }}" title="{{ monitor.status.label }}"></span><span>{{ monitor.name }}</span></span>
+        <span class="sp-uptime"><strong>{{ monitor.uptime }}</strong><small>{{ monitor.up_for }}</small></span>
+        <ul class="squares squares-{{ squares }}" aria-label="{{ monitor.name }}, {% if squares == 24 %}each hour of the last day{% else %}each day of the last 90 days{% endif %}">
+          {% for square in monitor.squares %}<li class="{{ square.class }}" title="{{ square.label }}"><span class="visually-hidden">{{ square.label }}</span></li>{% endfor %}
+        </ul>
+      </li>
+      {% endfor %}
+    </ul>
+    <div class="sp-axis" aria-hidden="true"><span></span><span></span><span><span>{{ axis_start }}</span><span>now</span></span></div>
+{% endmacro %}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <title>{{ title }}</title>
+<link rel="icon" href="{{ asset("favicon.svg") }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ asset("app.css") }}">
+<script src="{{ asset("theme-init.js") }}"></script>
+<script type="module" src="{{ asset("public.js") }}"></script>
 </head>
 <body class="public">
 <a class="skip-link" href="#main">Skip to content</a>
-<main id="main" class="wrap narrow-wrap" tabindex="-1">
-  <header class="public-head">
-    <h1>{{ title }}</h1>
-    {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
+<main id="main" class="wrap" tabindex="-1">
+  <div class="sp-top">
+    <span class="sp-updated"><span class="dot dot-sm dot-up dot-pulse" aria-hidden="true"></span>Updated <time datetime="{{ updated_iso }}" data-relative>{{ updated }}</time></span>
+    <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
+  </div>
+  <header class="sp-head">
+    {% call i::logo() %}{% endcall %}
+    <div>
+      <h1>{{ title }}</h1>
+      {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
+    </div>
   </header>
-  <section class="overall overall-{{ overall.class }}" role="status">
-    <span class="status-icon" aria-hidden="true">{{ overall.icon }}</span> {{ overall.label }}
+
+  <section class="banner banner-{{ overall.class }}" role="status">
+    <span class="banner-icon" aria-hidden="true">{% call i::icon(overall.icon) %}{% endcall %}</span>
+    <span>{{ overall.label }}</span>
   </section>
 
-  {% if !monitors.is_empty() %}
-  <section class="card" aria-labelledby="services-heading">
-    <h2 id="services-heading" class="visually-hidden">Services</h2>
-    <ul class="services">
-      {% for monitor in monitors %}
-      <li class="service">
-        <div class="service-head">
-          <span class="service-name">{{ monitor.name }}</span>
-          <span class="status status-{{ monitor.status.class }}"><span class="status-icon" aria-hidden="true">{{ monitor.status.icon }}</span>{{ monitor.status.label }}</span>
-        </div>
-        <div class="bars" role="img" aria-label="{{ monitor.uptime }} uptime over the last 90 days">
-          {% for bar in monitor.bars %}<span class="bar bar-{{ bar.class }}" title="{{ bar.title }}"></span>{% endfor %}
-        </div>
-        <div class="bars-legend meta"><span>{{ first_day }}</span><span>{{ monitor.uptime }} uptime</span><span>Today</span></div>
-      </li>
-      {% endfor %}
-    </ul>
+  {% if !open.is_empty() %}
+  <section class="sp-block" aria-labelledby="open-heading">
+    <h2 id="open-heading" class="sp-h2">Ongoing incidents</h2>
+    {% for incident in open %}{% include "public_incident.html" %}{% endfor %}
   </section>
   {% endif %}
 
-  <section aria-labelledby="incidents-heading">
-    <h2 id="incidents-heading">Incidents</h2>
-    {% if incidents.is_empty() %}
-    <p class="meta">No incidents in the last 14 days.</p>
-    {% else %}
-    <ul class="public-incidents">
-      {% for incident in incidents %}
-      <li class="card incident incident-{% if incident.open %}open{% else %}resolved{% endif %}">
-        <h3>{{ incident.monitor }}: {{ incident.cause }}</h3>
-        <p class="meta">
-          {% if incident.open %}<span class="badge badge-down"><span aria-hidden="true">▼</span> Ongoing</span> since {{ incident.started }} ({{ incident.duration }}){% else %}<span class="badge badge-up"><span aria-hidden="true">▲</span> Resolved</span> {{ incident.started }}{% if let Some(resolved) = incident.resolved %} to {{ resolved }}{% endif %} ({{ incident.duration }}){% endif %}
-        </p>
-        {% if !incident.notes.is_empty() %}
-        <ol class="notes">
-          {% for (at, body) in incident.notes %}<li class="note"><p class="meta">{{ at }}</p><p class="note-body">{{ body }}</p></li>{% endfor %}
-        </ol>
-        {% endif %}
-      </li>
-      {% endfor %}
-    </ul>
-    {% endif %}
+  {% if has_active_maintenance() %}
+  <section class="sp-block" aria-labelledby="maint-heading">
+    <h2 id="maint-heading" class="sp-h2">Maintenance in progress</h2>
+    {% for window in maintenance %}{% if window.active %}{% call notice(window) %}{% endcall %}{% endif %}{% endfor %}
   </section>
-  <footer class="public-foot meta">Updated {{ updated }} · Powered by UptimeWorker</footer>
+  {% endif %}
+
+  {% for section in sections %}
+  {% if section.name.is_empty() %}
+  <div class="sp-section">
+    {% call rows(section) %}{% endcall %}
+  </div>
+  {% else %}
+  <details class="sp-section" open>
+    <summary>{% call i::icon("chevron-down") %}{% endcall %}<span>{{ section.name }}</span><span class="sp-count">{{ section.up }} up</span></summary>
+    {% call rows(section) %}{% endcall %}
+  </details>
+  {% endif %}
+  {% endfor %}
+
+  {% if has_planned_maintenance() %}
+  <section class="sp-block" aria-labelledby="planned-heading">
+    <h2 id="planned-heading" class="sp-h2">Scheduled maintenance</h2>
+    {% for window in maintenance %}{% if !window.active %}{% call notice(window) %}{% endcall %}{% endif %}{% endfor %}
+  </section>
+  {% endif %}
+
+  {% if !past.is_empty() %}
+  <section class="sp-block" aria-labelledby="past-heading">
+    <h2 id="past-heading" class="sp-h2">Past incidents</h2>
+    {% for incident in past %}{% include "public_incident.html" %}{% endfor %}
+  </section>
+  {% endif %}
+
+  {% if let Some(action) = subscribe %}
+  <section class="subscribe" aria-labelledby="subscribe-heading">
+    <div>
+      <h2 id="subscribe-heading" class="sp-h2">{% call i::icon("mail") %}{% endcall %}Get notified</h2>
+      <p class="meta">Email me when a service here goes down or recovers, and when maintenance starts. Unsubscribe from any email.</p>
+    </div>
+    <form method="post" action="{{ action }}" class="subscribe-form">
+      <label for="subscribe-email" class="visually-hidden">Email address</label>
+      <input id="subscribe-email" type="email" name="email" required autocomplete="email" placeholder="you@example.com" maxlength="254">
+      <button type="submit" class="button primary">Subscribe</button>
+    </form>
+  </section>
+  {% endif %}
+
+  <footer class="sp-foot">Powered by Uptime Worker</footer>
 </main>
 </body>
 </html>

@@ -14,9 +14,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
-    BarWindow, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId, SectionInput,
-    StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection, Subscriber,
-    SubscriberId, is_valid_slug,
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId,
+    SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    Subscriber, SubscriberId, is_valid_slug,
 };
 
 use super::{List, Paging};
@@ -183,6 +183,15 @@ async fn checked(
     {
         return Err(ApiError::invalid("a status page has at most 50 sections"));
     }
+    // Checked here, not only by storage, because the page's settings are
+    // stored before its layout.
+    if let Some(sections) = &input.sections
+        && sections
+            .iter()
+            .any(|s| s.name.trim().len() > MAX_NAME_BYTES)
+    {
+        return Err(ApiError::invalid("a section name is too long"));
+    }
     let listed: Vec<&PageMonitor> = match &input.sections {
         Some(sections) => sections.iter().flat_map(|s| &s.monitors).collect(),
         None => input.monitors.iter().collect(),
@@ -204,6 +213,16 @@ async fn checked(
         if !owned.contains(&entry.monitor) {
             return Err(ApiError::invalid(format!(
                 "monitor {} does not exist",
+                entry.monitor
+            )));
+        }
+        if entry
+            .display_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty() || name.trim().len() > MAX_NAME_BYTES)
+        {
+            return Err(ApiError::invalid(format!(
+                "the display name of monitor {} is empty or too long",
                 entry.monitor
             )));
         }

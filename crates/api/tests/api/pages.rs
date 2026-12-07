@@ -102,3 +102,46 @@ async fn slugs_and_monitors_are_validated() {
         .await
         .expect(StatusCode::CONFLICT, "slug_taken");
 }
+
+/// A bad layout is refused before anything is stored: the page's settings
+/// are saved before its layout, so a late refusal would publish the old
+/// layout.
+#[tokio::test]
+async fn a_bad_layout_changes_nothing() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let a = app.monitor(&owner, "Internal").await;
+    let created = app
+        .post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(json!({ "slug": "acme", "title": "Acme", "monitors": [{ "monitor": a }] }))
+        .send()
+        .await;
+    created.expect(StatusCode::CREATED, "");
+    let id = created.body["id"].as_u64().unwrap();
+    let long = "x".repeat(201);
+    for sections in [
+        json!([{ "name": long, "monitors": [] }]),
+        json!([{ "name": "", "monitors": [{ "monitor": a, "display_name": long }] }]),
+        json!([{ "name": "", "monitors": [{ "monitor": a, "display_name": "  " }] }]),
+    ] {
+        app.put(&format!("/api/v1/status-pages/{id}"))
+            .auth(&owner)
+            .json(
+                json!({ "slug": "acme", "title": "Acme", "published": true, "sections": sections }),
+            )
+            .send()
+            .await
+            .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    }
+    let page = app
+        .get(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(page.body["published"], false);
+    assert_eq!(
+        page.body["monitors"],
+        json!([{ "monitor": a, "display_name": null }])
+    );
+}

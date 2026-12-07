@@ -1,0 +1,15 @@
+{% import "icons.html" as i -%}
+<div class="palette-group micro">Go to</div>
+<ul class="palette-list" id="palette-list" role="listbox" aria-label="Go to">
+  <li><a id="pc-monitors" role="option" href="/">{% call i::icon("activity") %}{% endcall %}Monitors</a></li>
+  {% if layout.can_edit() %}<li><a id="pc-new" role="option" href="/monitors/new">{% call i::icon("plus") %}{% endcall %}New monitor</a></li>{% endif %}
+  <li><a id="pc-incidents" role="option" href="/incidents">{% call i::icon("incident") %}{% endcall %}Incidents</a></li>
+  <li><a id="pc-pages" role="option" href="/status-pages">{% call i::icon("globe") %}{% endcall %}Status pages</a></li>
+  <li><a id="pc-maintenance" role="option" href="/maintenance">{% call i::icon("calendar") %}{% endcall %}Maintenance</a></li>
+  <li><a id="pc-channels" role="option" href="/channels">{% call i::icon("send") %}{% endcall %}Notification channels</a></li>
+  {% if layout.can_edit() %}
+  <li><a id="pc-tokens" role="option" href="/tokens">{% call i::icon("key") %}{% endcall %}API tokens</a></li>
+  <li><a id="pc-users" role="option" href="/users">{% call i::icon("users") %}{% endcall %}Users</a></li>
+  {% endif %}
+  <li><a id="pc-account" role="option" href="/account">{% call i::icon("user") %}{% endcall %}Account and password</a></li>
+</ul>

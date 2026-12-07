@@ -1,52 +1,109 @@
+{% import "icons.html" as i -%}
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if let Some(theme) = layout.theme %} data-theme="{{ theme }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <meta name="referrer" content="same-origin">
 {#- htmx settings: no eval or inline styles (the CSP forbids both), no
     page snapshots in localStorage, and show 4xx pages such as a form with
     errors instead of ignoring them. -#}
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"(400|403|404|409|422|429)","swap":true},{"code":"...","swap":false,"error":true}]}'>
 <title>{{ layout.title }} · UptimeWorker</title>
+<link rel="icon" href="{{ layout.asset("favicon.svg") }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ layout.asset("app.css") }}">
+{#- Runs before first paint so a theme chosen in another tab, or on a
+    cached page, never flashes. -#}
+<script src="{{ layout.asset("theme-init.js") }}"></script>
 {#- Chart assets load on every page: htmx swaps only the body, so a monitor
     page shown after a form post (a new heartbeat's ping URL) needs them
     already loaded. They are cached for a year. -#}
 <link rel="stylesheet" href="{{ layout.asset("uplot.min.css") }}">
 <script src="{{ layout.asset("htmx.min.js") }}" defer></script>
 <script src="{{ layout.asset("uplot.min.js") }}" defer></script>
-<script src="{{ layout.asset("app.js") }}" defer></script>
+<script type="module" src="{{ layout.asset("app.js") }}"></script>
 </head>
-<body>
+<body{% if layout.user.is_none() %} class="bare"{% endif %}>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
   <div class="topbar-inner">
-    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>UptimeWorker</a>
+    <a class="brand" href="/">{% call i::logo() %}{% endcall %}<span class="brand-name">Uptime Worker</span></a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
       <a href="/" aria-current="{{ layout.current("monitors") }}">Monitors</a>
       <a href="/incidents" aria-current="{{ layout.current("incidents") }}">Incidents</a>
-      <a href="/channels" aria-current="{{ layout.current("channels") }}">Channels</a>
-      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">Status pages</a>
-      {% if user.can_edit %}
-      <a href="/tokens" aria-current="{{ layout.current("tokens") }}">API tokens</a>
-      <a href="/users" aria-current="{{ layout.current("users") }}">Users</a>
-      {% endif %}
+      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">Status Pages</a>
+      <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">Maintenance</a>
+      <a href="/settings" aria-current="{{ layout.current("settings") }}">Settings</a>
     </nav>
-    <div class="account-menu">
-      <a href="/account" aria-current="{{ layout.current("account") }}" class="whoami"><span class="email">{{ user.email }}</span> <span class="role">{{ user.role }}</span></a>
-      <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
-        <button type="submit" class="button subtle small">Log out</button>
-      </form>
+    <div class="topbar-tools">
+      <button type="button" class="search-trigger" data-palette-open aria-haspopup="dialog" aria-controls="palette" aria-keyshortcuts="Control+K Meta+K">
+        {% call i::icon("search") %}{% endcall %}<span>Search monitors, pages…</span><kbd data-shortcut>Ctrl K</kbd>
+        <span class="visually-hidden">Search</span>
+      </button>
+      <details class="menu notif-menu" hx-get="/fragments/notifications" hx-trigger="load delay:200ms, toggle" hx-target="find .notif-body" hx-swap="innerHTML">
+        <summary class="icon-button" aria-label="Recent incidents">{% call i::icon("bell") %}{% endcall %}<span id="notif-indicator" hidden></span></summary>
+        <div class="menu-panel">
+          <div class="menu-head micro">Recent incidents</div>
+          <div class="notif-body"><p class="menu-empty">Loading…</p></div>
+          <hr>
+          <a class="menu-item" href="/incidents">All incidents</a>
+        </div>
+      </details>
+      <a class="icon-button settings-link" href="/settings" aria-label="Settings">{% call i::icon("settings") %}{% endcall %}</a>
+      <details class="menu">
+        <summary class="avatar-button" aria-label="Account menu"><span class="avatar" aria-hidden="true">{{ user.initial() }}</span>{% call i::icon("chevron-down") %}{% endcall %}</summary>
+        <div class="menu-panel">
+          <div class="menu-head"><strong>{{ user.email }}</strong><span class="meta">{{ user.role }}</span></div>
+          <hr>
+          <a class="menu-item" href="/account">{% call i::icon("user") %}{% endcall %}Account</a>
+          <a class="menu-item" href="/settings">{% call i::icon("settings") %}{% endcall %}Settings</a>
+          <hr>
+          <div class="menu-label micro" id="theme-label">Theme</div>
+          <div class="theme-switch" role="radiogroup" aria-labelledby="theme-label">
+            <button type="button" class="menu-item" role="radio" data-theme-set="system" aria-checked="{{ layout.theme_is("system") }}" title="System">{% call i::icon("system") %}{% endcall %}<span class="visually-hidden">System</span></button>
+            <button type="button" class="menu-item" role="radio" data-theme-set="dark" aria-checked="{{ layout.theme_is("dark") }}" title="Dark">{% call i::icon("moon") %}{% endcall %}<span class="visually-hidden">Dark</span></button>
+            <button type="button" class="menu-item" role="radio" data-theme-set="light" aria-checked="{{ layout.theme_is("light") }}" title="Light">{% call i::icon("sun") %}{% endcall %}<span class="visually-hidden">Light</span></button>
+          </div>
+          <hr>
+          <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
+            <button type="submit" class="menu-item">{% call i::icon("logout") %}{% endcall %}Log out</button>
+          </form>
+        </div>
+      </details>
+    </div>
+    {% else %}
+    <div class="topbar-tools">
+      <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
     </div>
     {% endif %}
   </div>
 </header>
-<noscript><p class="notice warn wrap">The dashboard needs JavaScript for forms and live updates. Status pages work without it.</p></noscript>
+<noscript><p class="notice warn">The dashboard needs JavaScript for forms and live updates. Status pages work without it.</p></noscript>
 <main id="main" class="wrap" tabindex="-1">
+{% if layout.in_settings() %}
+<div class="page-head"><h1>Settings</h1></div>
+<nav class="subnav" aria-label="Settings">
+  {% for (key, href, label) in layout.settings_tabs() %}<a href="{{ href }}" aria-current="{% if layout.section == key %}page{% else %}false{% endif %}">{{ label }}</a>{% endfor %}
+</nav>
+{% endif %}
 {% block content %}{% endblock %}
 </main>
+{% if layout.user.is_some() %}
+<dialog id="palette" class="palette" aria-label="Search and go to">
+  <div class="palette-input">
+    {% call i::icon("search") %}{% endcall %}
+    <label for="palette-q" class="visually-hidden">Search monitors, pages, incidents and maintenance</label>
+    <input id="palette-q" name="q" type="search" placeholder="Search monitors, pages, incidents…" autocomplete="off" spellcheck="false"
+      role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list"
+      hx-get="/fragments/search" hx-trigger="input changed delay:120ms, search" hx-target="#palette-results" hx-sync="this:replace">
+  </div>
+  <div id="palette-results" class="palette-results">
+    {% include "search_commands.html" %}
+  </div>
+  <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
+</dialog>
+{% endif %}
 </body>
 </html>

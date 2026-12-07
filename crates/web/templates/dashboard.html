@@ -1,42 +1,90 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
+<div id="monitors">
 <div class="page-head">
-  <div>
-    <h1>Monitors</h1>
-    <p class="summary" aria-live="polite">
-      <span class="count count-up">{{ counts.up }} up</span>
-      <span class="count count-down">{{ counts.down }} down</span>
-      <span class="count count-paused">{{ counts.paused }} paused</span>
-      <span class="count count-pending">{{ counts.pending }} pending</span>
-    </p>
-  </div>
-  {% if layout.can_edit() %}<a class="button primary" href="/monitors/new">New monitor</a>{% endif %}
+  <h1>Monitors <span class="count-badge">{{ counts.all }}</span></h1>
+  {% if layout.can_edit() %}<a class="button primary" href="/monitors/new">{% call i::icon("plus") %}{% endcall %}New monitor</a>{% endif %}
 </div>
-{% if rows.is_empty() %}
-<section class="empty-state card">
-  <h2>No monitors yet</h2>
-  {% if layout.can_edit() %}
-  <p>Add a website, API, port, DNS record, certificate or cron job to watch.</p>
-  <p><a class="button primary" href="/monitors/new">Create your first monitor</a></p>
-  {% else %}
-  <p>An owner or admin can add monitors.</p>
-  {% endif %}
-</section>
-{% else %}
-<div class="table-wrap card">
-<table class="monitors">
-  <caption class="visually-hidden">Monitors, refreshed every 30 seconds</caption>
-  <thead>
-    <tr>
-      <th scope="col">Status</th>
-      <th scope="col">Monitor</th>
-      <th scope="col" class="num">Uptime (24h)</th>
-      <th scope="col" class="num">Response</th>
-      <th scope="col" class="spark-col">Last 24h</th>
-    </tr>
-  </thead>
-  {% include "dashboard_rows.html" %}
-</table>
+{% if table.any %}
+<div class="toolbar" hx-boost="true" hx-select="#monitors" hx-target="#monitors" hx-swap="outerHTML">
+  <nav class="chips" aria-label="Filter by status">
+    <a class="chip" href="{{ filters.chip_href(None) }}" aria-current="{{ filters.chip_current(None) }}">All <span class="n">{{ counts.all }}</span></a>
+    <a class="chip" href="{{ filters.chip_href(Some("down")) }}" aria-current="{{ filters.chip_current(Some("down")) }}"><span class="dot dot-sm dot-down" aria-hidden="true"></span>Down <span class="n">{{ counts.down }}</span></a>
+    <a class="chip" href="{{ filters.chip_href(Some("pending")) }}" aria-current="{{ filters.chip_current(Some("pending")) }}"><span class="dot dot-sm dot-pending" aria-hidden="true"></span>Pending <span class="n">{{ counts.pending }}</span></a>
+    <a class="chip" href="{{ filters.chip_href(Some("paused")) }}" aria-current="{{ filters.chip_current(Some("paused")) }}">Paused <span class="n">{{ counts.paused }}</span></a>
+    {% if counts.maintenance > 0 %}<a class="chip" href="{{ filters.chip_href(Some("maint")) }}" aria-current="{{ filters.chip_current(Some("maint")) }}"><span class="dot dot-sm dot-maint" aria-hidden="true"></span>Maintenance <span class="n">{{ counts.maintenance }}</span></a>{% endif %}
+  </nav>
+  <form id="filters" class="toolbar-form" method="get" action="/" role="search" aria-label="Filter monitors"
+    hx-get="/" hx-push-url="true" hx-trigger="change, input changed delay:250ms from:#monitor-search, submit">
+    <div class="toolbar-search">
+      {% call i::icon("search") %}{% endcall %}
+      <label for="monitor-search" class="visually-hidden">Search monitors</label>
+      <input id="monitor-search" type="search" name="q" value="{{ filters.q }}" placeholder="Search…" autocomplete="off" spellcheck="false">
+    </div>
+    {% if layout.can_edit() %}<span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"></span>{% endif %}
+    <details class="dropdown">
+      <summary>Status{% if !filters.statuses.is_empty() %} <span class="n">{{ filters.statuses.len() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
+      <fieldset class="menu-panel left">
+        <legend class="visually-hidden">Show monitors that are</legend>
+        {% for (key, label, checked) in filters.status_options() %}
+        <label class="menu-item"><input type="checkbox" name="status" value="{{ key }}"{% if checked %} checked{% endif %}><span class="dot dot-sm dot-{{ key }}" aria-hidden="true"></span>{{ label }}</label>
+        {% endfor %}
+      </fieldset>
+    </details>
+    {% if !tags.is_empty() %}
+    <details class="dropdown">
+      <summary>Tags{% if !filters.tags.is_empty() %} <span class="n">{{ filters.tags.len() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
+      <fieldset class="menu-panel left">
+        <legend class="visually-hidden">Show monitors with every tag ticked</legend>
+        {% for tag in tags %}
+        <label class="menu-item"><input type="checkbox" name="tag" value="{{ tag.name }}"{% if tag.checked %} checked{% endif %}>{{ tag.name }}</label>
+        {% endfor %}
+      </fieldset>
+    </details>
+    {% endif %}
+    {% if filters.sort_key() != "status" %}<input type="hidden" name="sort" value="{{ filters.sort_key() }}">{% endif %}
+    {% if filters.flat %}<input type="hidden" name="flat" value="1">{% endif %}
+    <noscript><button type="submit" class="button small">Filter</button></noscript>
+  </form>
+  {% if filters.is_filtered() %}<a class="chip" href="/">{% call i::icon("x") %}{% endcall %}Clear</a>{% endif %}
+  <a class="toggle-button" href="{{ filters.flat_href() }}" aria-pressed="{{ !filters.flat }}" title="Group monitors" aria-label="Group monitors">{% call i::icon("folder") %}{% endcall %}</a>
+  <details class="dropdown sort">
+    <summary><span class="micro">Sort</span> {{ filters.sort_label() }} {% call i::icon("chevron-down") %}{% endcall %}</summary>
+    <nav class="menu-panel" aria-label="Sort by">
+      {% for (key, label, current) in filters.sorts() %}<a class="menu-item" href="{{ filters.sort_href(key) }}" aria-current="{{ current }}">{{ label }}</a>{% endfor %}
+    </nav>
+  </details>
 </div>
+{% if layout.can_edit() %}
+<form id="bulk" class="bulkbar" method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hidden>
+  <span class="count" id="bulk-count" aria-live="polite">0 selected</span>
+  <input type="hidden" name="return" value="/{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}">
+  <label class="visually-hidden" for="bulk-action">Action for the selected monitors</label>
+  <select id="bulk-action" name="action">
+    <option value="pause">Pause</option>
+    <option value="resume">Resume</option>
+    {% if !table.group_names.is_empty() %}
+    <optgroup label="Move to group">
+      {% for (id, name) in table.group_names %}<option value="group:{{ id }}">{{ name }}</option>{% endfor %}
+      <option value="group:none">No group</option>
+    </optgroup>
+    {% endif %}
+    {% if !tags.is_empty() %}
+    <optgroup label="Add tag">
+      {% for tag in tags %}<option value="tag:{{ tag.id }}">{{ tag.name }}</option>{% endfor %}
+    </optgroup>
+    <optgroup label="Remove tag">
+      {% for tag in tags %}<option value="untag:{{ tag.id }}">{{ tag.name }}</option>{% endfor %}
+    </optgroup>
+    {% endif %}
+    <option value="delete">Delete</option>
+  </select>
+  <button class="button small" type="submit">Apply</button>
+  <button class="button small subtle" type="button" id="bulk-clear">Clear selection</button>
+</form>
 {% endif %}
+{% endif %}
+{% include "dashboard_table.html" %}
+</div>
 {% endblock %}

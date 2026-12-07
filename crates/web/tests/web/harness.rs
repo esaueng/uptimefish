@@ -1,8 +1,10 @@
 //! An in-process app on an in-memory store, and a small request helper.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -16,7 +18,7 @@ use uptimeworker_core::{
     Check, CheckResult, Failure, HttpCheck, Incident, Interval, LocationId, Monitor, MonitorId,
     MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_notify::{Dispatcher, Network};
+use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimeworker_storage::{
     AccountId, IncidentRecord, NewUser, Role, SqliteStore, StatusPageInput, StatusPageMonitor,
     Storage,
@@ -35,13 +37,82 @@ pub struct App {
     pub router: Router,
     pub store: Arc<dyn Storage>,
     pub clock: Arc<ManualClock>,
+    /// Emails the app sent.
+    pub outbox: Arc<Outbox>,
+}
+
+/// A mail transport that keeps what it is given.
+#[derive(Default)]
+pub struct Outbox(Mutex<Vec<String>>);
+
+impl MailTransport for Outbox {
+    fn send(
+        &self,
+        message: lettre::Message,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + '_>> {
+        let text = String::from_utf8_lossy(&message.formatted()).into_owned();
+        Box::pin(async move {
+            self.0.lock().unwrap().push(text);
+            Ok(())
+        })
+    }
+}
+
+impl Outbox {
+    /// The emails sent so far, with quoted-printable soft line breaks and
+    /// `=3D` undone so links can be found.
+    pub fn sent(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|mail| mail.replace("=\r\n", "").replace("=3D", "="))
+            .collect()
+    }
+
+    /// Waits for the `n`th email, sent in the background.
+    pub async fn wait_for(&self, n: usize) -> String {
+        for _ in 0..200 {
+            if let Some(mail) = self.sent().get(n - 1) {
+                return mail.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no email {n}");
+    }
+}
+
+/// The path of the first link to `{BASE}/{prefix}...` in an email.
+#[track_caller]
+pub fn link(mail: &str, prefix: &str) -> String {
+    let start = mail
+        .find(&format!("{BASE}/{prefix}"))
+        .unwrap_or_else(|| panic!("a {prefix} link in {mail}"))
+        + BASE.len();
+    mail[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+        .collect()
 }
 
 pub async fn app() -> App {
+    app_with(|_| {}).await
+}
+
+/// An app whose API configuration `configure` changes first.
+pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
-    let dispatcher = Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap();
+    configure(&mut config);
+    let outbox = Arc::new(Outbox::default());
+    let dispatcher = Dispatcher::with_mail_transport(
+        config.network,
+        Duration::from_secs(5),
+        "status@example.com",
+        outbox.clone(),
+    )
+    .unwrap();
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
     let state =
         ApiState::new(store.clone(), Arc::new(dispatcher), config).with_clock(clock.clone());
@@ -52,6 +123,7 @@ pub async fn app() -> App {
         router,
         store,
         clock,
+        outbox,
     }
 }
 
@@ -108,6 +180,8 @@ pub struct Call<'a> {
     method: Method,
     path: String,
     cookie: Option<String>,
+    /// Other cookies, such as `uw_theme=light`.
+    cookies: Vec<String>,
     form: Option<String>,
     headers: Vec<(String, String)>,
     htmx: bool,
@@ -116,6 +190,12 @@ pub struct Call<'a> {
 impl Call<'_> {
     pub fn cookie(mut self, session: &str) -> Self {
         self.cookie = Some(session.to_owned());
+        self
+    }
+
+    /// Adds a cookie besides the session's, such as `uw_theme=light`.
+    pub fn with_cookie(mut self, cookie: &str) -> Self {
+        self.cookies.push(cookie.to_owned());
         self
     }
 
@@ -143,8 +223,12 @@ impl Call<'_> {
         let mut request = Request::builder()
             .method(self.method.clone())
             .uri(&self.path);
+        let mut cookies = self.cookies.clone();
         if let Some(cookie) = &self.cookie {
-            request = request.header(header::COOKIE, format!("{COOKIE}={cookie}"));
+            cookies.insert(0, format!("{COOKIE}={cookie}"));
+        }
+        if !cookies.is_empty() {
+            request = request.header(header::COOKIE, cookies.join("; "));
         }
         if self.method == Method::POST && self.htmx {
             request = request
@@ -184,6 +268,7 @@ impl App {
             method,
             path: path.to_owned(),
             cookie: None,
+            cookies: Vec::new(),
             form: None,
             headers: Vec::new(),
             htmx: true,

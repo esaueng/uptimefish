@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card" aria-labelledby="ping-heading">
+  <h1 id="ping-heading">Ping URL</h1>
+  {% if labels_failed %}
+  <div class="notice warn" role="alert"><p><strong>Saved, but its group or tags could not be applied.</strong> Edit the monitor to try again.</p></div>
+  {% endif %}
+  <div class="notice success" role="status"><strong>Copy this URL now.</strong> It is shown only once; only a hash of it is stored. The monitor's page could not be loaded just now.</div>
+  <p><code class="secret" tabindex="0">{{ url }}</code></p>
+  <p><a class="button" href="/monitors/{{ id }}">Open the monitor</a></p>
+</section>
+{% endblock %}
