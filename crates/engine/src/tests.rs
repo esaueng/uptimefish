@@ -2342,3 +2342,24 @@ async fn a_start_a_reload_passed_over_is_still_announced() {
     );
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_window_entered_after_it_ended_is_not_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let engine = h.start();
+    h.sleep_past(ts(T0 + 600_000)).await;
+
+    // Recorded five minutes after it ended.
+    h.window(1, ts(T0 + 200_000), ts(T0 + 300_000), &[1]);
+    h.store.with(|s| {
+        let window = s.windows.last_mut().unwrap();
+        window.created_at = ts(T0 + 600_000);
+        window.updated_at = ts(T0 + 600_000);
+    });
+    engine.handle.maintenance_changed();
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    engine.stop().await;
+}

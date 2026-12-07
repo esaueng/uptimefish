@@ -620,3 +620,40 @@ async fn one_accounts_limit_does_not_hold_back_another() {
     assert_eq!(messages.len(), 2, "one for each account");
     assert!(messages.iter().any(|m| m.contains("c@example.com")));
 }
+
+#[tokio::test]
+async fn a_failed_confirmation_can_be_asked_for_again_at_once() {
+    let (app, mail) = app_with_mail(|_| {}).await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    mail.fail(true);
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mail.messages().is_empty());
+
+    mail.fail(false);
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    assert_eq!(mail.wait_for(1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_full_quota_slot_is_not_counted_twice() {
+    // Two slots: sent one after the other, both go out.
+    let (app, mail) = app_with_mail(|config| config.limits.monthly_alert_emails = Some(2)).await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    for (email, ip) in [
+        ("a@example.com", "198.51.100.1"),
+        ("b@example.com", "198.51.100.2"),
+    ] {
+        subscribe(&app, email, ip)
+            .await
+            .expect(StatusCode::ACCEPTED, "");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mail.messages().len(), 2);
+}

@@ -62,11 +62,17 @@ impl MonitorEvents for Recorder {
     }
 }
 
-/// A mail transport that keeps what it is given, as wire text.
+/// A mail transport that keeps what it is given, as wire text, or fails
+/// while told to.
 #[derive(Debug, Default)]
-pub struct Mailbox(Mutex<Vec<String>>);
+pub struct Mailbox(Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
 
 impl Mailbox {
+    /// Makes every send fail, or work again.
+    pub fn fail(&self, failing: bool) {
+        self.1.store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn messages(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
@@ -91,6 +97,9 @@ impl MailTransport for Mailbox {
         message: lettre::Message,
     ) -> Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + '_>> {
         Box::pin(async move {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DeliveryError::Timeout);
+            }
             let wire = String::from_utf8_lossy(&message.formatted())
                 .replace("=\r\n", "")
                 .replace("=3D", "=");

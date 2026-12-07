@@ -497,8 +497,9 @@ pub async fn subscribe(
 }
 
 /// Sends a confirmation email within the account's email limit and logs
-/// it. The send time is recorded first: it keeps the subscriber from being
-/// pruned while the link is fresh, and no email goes to one already gone.
+/// it. The send time is recorded first, so the subscriber is not pruned
+/// while the link is on its way and nothing goes to one already gone; a
+/// failed send puts the old time back, so the visitor can ask again.
 async fn send_confirmation(
     state: &ApiState,
     subscriber: &Subscriber,
@@ -506,24 +507,25 @@ async fn send_confirmation(
 ) {
     let storage = state.storage();
     let account = subscriber.account;
-    if !state.reserve_email(account).await {
+    let now = state.now();
+    if !state.reserve_email(account, now).await {
         tracing::info!(
             account = account.0,
             "monthly email limit reached; confirmation email not sent"
         );
         return;
     }
-    let now = state.now();
-    match storage.mark_confirmation_sent(subscriber.id, now).await {
-        Ok(()) => {}
-        Err(StorageError::NotFound) => {
-            // Unsubscribed or pruned since: the link would be dead.
-            state.release_email(account).await;
-            return;
+    if let Err(error) = storage
+        .mark_confirmation_sent(subscriber.id, Some(now))
+        .await
+    {
+        // Gone since, or not protected from pruning: either way the link
+        // might be dead on arrival.
+        if !matches!(error, StorageError::NotFound) {
+            tracing::warn!(%error, "could not record a confirmation email; not sending it");
         }
-        Err(error) => {
-            tracing::warn!(%error, "could not record a confirmation email; sending anyway");
-        }
+        state.release_email(account).await;
+        return;
     }
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
     let error_code = match &result {
@@ -533,6 +535,13 @@ async fn send_confirmation(
     };
     if let Some(code) = &error_code {
         tracing::warn!(code, "confirmation email failed");
+        if let Err(error) = storage
+            .mark_confirmation_sent(subscriber.id, subscriber.confirmation_sent_at)
+            .await
+            && !matches!(error, StorageError::NotFound)
+        {
+            tracing::warn!(%error, "could not clear a failed confirmation email");
+        }
     }
     let delivery = NewDelivery {
         account,
@@ -544,10 +553,7 @@ async fn send_confirmation(
         ok: error_code.is_none(),
         error_code,
     };
-    if let Err(error) = storage.record_delivery(&delivery).await {
-        tracing::warn!(%error, "could not log a confirmation email");
-    }
-    state.release_email(account).await;
+    state.log_email(&delivery).await;
 }
 
 /// The subscriber a link names, checked against its purpose. 400

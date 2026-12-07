@@ -76,7 +76,7 @@ async fn subscribe_confirm_and_leave(store: Arc<dyn Storage>) {
     );
 
     store
-        .mark_confirmation_sent(created.id, ts(3))
+        .mark_confirmation_sent(created.id, Some(ts(3)))
         .await
         .unwrap();
     let confirmed = store.confirm_subscriber(created.id, ts(4)).await.unwrap();
@@ -311,7 +311,10 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
         .unwrap()
         .subscriber()
         .id;
-    store.mark_confirmation_sent(resent, ts(60)).await.unwrap();
+    store
+        .mark_confirmation_sent(resent, Some(ts(60)))
+        .await
+        .unwrap();
     assert_eq!(
         store.prune_unconfirmed_subscribers(ts(50)).await.unwrap(),
         1
@@ -321,7 +324,7 @@ async fn unconfirmed_subscribers_are_pruned(store: Arc<dyn Storage>) {
     assert!(store.subscriber(new).await.unwrap().is_some());
     assert!(store.subscriber(resent).await.unwrap().is_some());
     // Gone subscribers are not marked, so no link is sent to them.
-    not_found(store.mark_confirmation_sent(old, ts(70)).await);
+    not_found(store.mark_confirmation_sent(old, Some(ts(70))).await);
 }
 
 async fn server_secrets_keep_the_first_value(store: Arc<dyn Storage>) {

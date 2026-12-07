@@ -978,7 +978,7 @@ impl Storage for Store {
         Ok(subscription)
     }
 
-    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Timestamp) -> Result<()> {
+    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Option<Timestamp>) -> Result<()> {
         subscribers::mark_confirmation_sent(&self.pool, id, at).await
     }
 

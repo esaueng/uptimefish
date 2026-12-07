@@ -703,8 +703,9 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Subscription>;
 
-    /// Records that a confirmation email went out.
-    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Timestamp) -> Result<()>;
+    /// Records when a confirmation email last went out, or `None` for
+    /// never, as when a send failed. `NotFound` if the subscriber is gone.
+    async fn mark_confirmation_sent(&self, id: SubscriberId, at: Option<Timestamp>) -> Result<()>;
 
     /// For signed links: the subscriber with this id, in any account.
     async fn subscriber(&self, id: SubscriberId) -> Result<Option<Subscriber>>;

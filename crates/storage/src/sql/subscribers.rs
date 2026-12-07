@@ -131,11 +131,11 @@ pub(super) async fn subscribe(
 pub(super) async fn mark_confirmation_sent(
     pool: &Pool,
     id: SubscriberId,
-    at: Timestamp,
+    at: Option<Timestamp>,
 ) -> Result<()> {
     let done =
         sqlx::query("UPDATE status_page_subscribers SET confirmation_sent_at = $1 WHERE id = $2")
-            .bind(ms(at))
+            .bind(at.map(ms))
             .bind(sql_id(id.get()))
             .execute(pool)
             .await?;
