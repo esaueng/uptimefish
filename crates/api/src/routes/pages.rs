@@ -15,9 +15,8 @@ use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
     BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId,
-    SectionInput,
-    StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection, Subscriber,
-    SubscriberId, is_valid_slug,
+    SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    Subscriber, SubscriberId, is_valid_slug,
 };
 
 use super::{List, Paging};
