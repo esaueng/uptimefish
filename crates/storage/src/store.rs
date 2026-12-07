@@ -677,9 +677,16 @@ pub trait Storage: Send + Sync + 'static {
     /// engine.
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
 
-    /// Marks that subscribers were told the window started. Returns `true`
-    /// only to the first caller, so only one engine sends the emails.
-    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool>;
+    /// Marks that subscribers were told the window started, if it still
+    /// starts at `starts_at` and ends at `ends_at`. Returns `true` only to
+    /// the first caller, so only one engine sends the emails, and never to
+    /// one that read the window before it was moved.
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool>;
 
     /// Windows that have not ended at `now` and cover a monitor the page
     /// lists, soonest first, each with only the page's monitors.

@@ -73,9 +73,25 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
     assert!(!created.start_notified);
     assert_eq!(store.maintenance(acme, created.id).await.unwrap(), created);
 
-    // Only the first claim wins, and editing the window keeps it.
-    assert!(store.claim_maintenance_start(created.id).await.unwrap());
-    assert!(!store.claim_maintenance_start(created.id).await.unwrap());
+    // A claim made on stale times fails, and only the first claim wins.
+    assert!(
+        !store
+            .claim_maintenance_start(created.id, ts(BASE), ts(BASE + 2 * HOUR))
+            .await
+            .unwrap(),
+        "moved since it was read"
+    );
+    assert!(
+        !store
+            .maintenance(acme, created.id)
+            .await
+            .unwrap()
+            .start_notified
+    );
+    let claim = || store.claim_maintenance_start(created.id, ts(BASE), ts(BASE + HOUR));
+    assert!(claim().await.unwrap());
+    assert!(!claim().await.unwrap());
+    // Editing the window keeps it.
     let same_start = store
         .update_maintenance(
             acme,

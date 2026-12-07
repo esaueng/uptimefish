@@ -264,12 +264,19 @@ pub(super) async fn current(conn: &mut Conn, now: Timestamp) -> Result<Vec<Maint
     with_monitors(conn, rows, None).await
 }
 
-pub(super) async fn claim_start(pool: &Pool, id: MaintenanceId) -> Result<bool> {
+pub(super) async fn claim_start(
+    pool: &Pool,
+    id: MaintenanceId,
+    starts_at: Timestamp,
+    ends_at: Timestamp,
+) -> Result<bool> {
     let done = sqlx::query(
         "UPDATE maintenance_windows SET start_notified = TRUE \
-         WHERE id = $1 AND start_notified = FALSE",
+         WHERE id = $1 AND start_notified = FALSE AND starts_at = $2 AND ends_at = $3",
     )
     .bind(sql_id(id.get()))
+    .bind(ms(starts_at))
+    .bind(ms(ends_at))
     .execute(pool)
     .await?;
     Ok(done.rows_affected() == 1)

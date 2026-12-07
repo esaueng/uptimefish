@@ -40,7 +40,7 @@ pub(crate) const KEEP_ENDED: Duration = MAX_TIMEOUT.saturating_mul(10);
 /// the last reload.
 #[derive(Debug, Default)]
 pub(crate) struct Windows {
-    windows: RwLock<Vec<MaintenanceWindow>>,
+    windows: RwLock<Loaded>,
     /// Wakes the reload loop early.
     changed: Notify,
 }
@@ -49,16 +49,21 @@ impl Windows {
     /// Whether a window covers `monitor` at `at`.
     pub fn covers(&self, monitor: MonitorId, at: Timestamp) -> bool {
         self.read()
+            .windows
             .iter()
             .any(|w| w.is_active(at) && w.monitors.binary_search(&monitor).is_ok())
     }
 
-    /// The soonest start after `now` that subscribers have not been told
-    /// of.
-    fn next_start(&self, now: Timestamp) -> Option<Timestamp> {
-        self.read()
+    /// The soonest start subscribers have not been told of that came after
+    /// the time the last reload judged which windows were running. One
+    /// that has passed since is due at once, so a start that fell while the
+    /// reload ran is still seen.
+    fn next_start(&self) -> Option<Timestamp> {
+        let loaded = self.read();
+        loaded
+            .windows
             .iter()
-            .filter(|w| !w.start_notified && w.starts_at > now)
+            .filter(|w| !w.start_notified && w.starts_at > loaded.at)
             .map(|w| w.starts_at)
             .min()
     }
@@ -68,7 +73,8 @@ impl Windows {
         self.changed.notify_one();
     }
 
-    fn replace(&self, windows: Vec<MaintenanceWindow>) {
+    /// Keeps `windows`, judged running or not as of `at`.
+    fn replace(&self, windows: Vec<MaintenanceWindow>, at: Timestamp) {
         let mut windows = windows;
         for window in &mut windows {
             window.monitors.sort_unstable();
@@ -76,14 +82,31 @@ impl Windows {
         *self
             .windows
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = windows;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Loaded { windows, at };
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<MaintenanceWindow>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Loaded> {
         // A panic while holding the lock leaves the list consistent.
         self.windows
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The windows as of a reload.
+#[derive(Debug)]
+struct Loaded {
+    windows: Vec<MaintenanceWindow>,
+    /// When the reload judged which windows were running.
+    at: Timestamp,
+}
+
+impl Default for Loaded {
+    fn default() -> Self {
+        Self {
+            windows: Vec::new(),
+            at: Timestamp::from_unix_millis(0),
+        }
     }
 }
 
@@ -99,7 +122,7 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         // Just after the start, so the window is active when reloaded.
         let start = shared
             .windows
-            .next_start(shared.clock.now())
+            .next_start()
             .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1));
         tokio::select! {
             biased;
@@ -129,9 +152,15 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
         .filter(|w| !w.start_notified && w.is_active(now))
         .cloned()
         .collect();
-    shared.windows.replace(windows);
+    shared.windows.replace(windows, now);
     for window in started {
-        match shared.store.claim_maintenance_start(window.id).await {
+        // Only as the window was read: if it has been moved since, the
+        // claim fails and the reload that change brings judges it anew.
+        match shared
+            .store
+            .claim_maintenance_start(window.id, window.starts_at, window.ends_at)
+            .await
+        {
             Ok(true) => shared.alerts.maintenance_started(window),
             Ok(false) => {}
             Err(error) => {
@@ -161,18 +190,21 @@ mod tests {
     #[test]
     fn covers_listed_monitors_while_active() {
         let windows = Windows::default();
-        windows.replace(vec![MaintenanceWindow {
-            id: MaintenanceId(1),
-            account: AccountId(1),
-            title: "upgrade".into(),
-            description: String::new(),
-            starts_at: ts(100),
-            ends_at: ts(200),
-            monitors: vec![MonitorId(3), MonitorId(1)],
-            start_notified: false,
-            created_at: ts(0),
-            updated_at: ts(0),
-        }]);
+        windows.replace(
+            vec![MaintenanceWindow {
+                id: MaintenanceId(1),
+                account: AccountId(1),
+                title: "upgrade".into(),
+                description: String::new(),
+                starts_at: ts(100),
+                ends_at: ts(200),
+                monitors: vec![MonitorId(3), MonitorId(1)],
+                start_notified: false,
+                created_at: ts(0),
+                updated_at: ts(0),
+            }],
+            ts(0),
+        );
         assert!(!windows.covers(MonitorId(1), ts(99)));
         assert!(windows.covers(MonitorId(1), ts(100)));
         assert!(windows.covers(MonitorId(3), ts(199)));

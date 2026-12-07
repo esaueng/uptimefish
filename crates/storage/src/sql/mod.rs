@@ -948,8 +948,13 @@ impl Storage for Store {
         maintenance::current(&mut conn, now).await
     }
 
-    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool> {
-        maintenance::claim_start(&self.pool, id).await
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool> {
+        maintenance::claim_start(&self.pool, id, starts_at, ends_at).await
     }
 
     async fn status_page_maintenance(

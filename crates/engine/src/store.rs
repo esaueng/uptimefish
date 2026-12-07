@@ -58,8 +58,14 @@ pub(crate) trait Store: Send + Sync + 'static {
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()>;
     /// Windows, in every account, that have not ended at `now`.
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
-    /// `true` only for the first caller, who tells subscribers it started.
-    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool>;
+    /// `true` only for the first caller, who tells subscribers it started,
+    /// and only while the window still has the times the caller read.
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool>;
     async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>>;
     async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>>;
     async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
@@ -177,8 +183,13 @@ impl Store for StorageStore {
         self.0.current_maintenance(now).await
     }
 
-    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool> {
-        self.0.claim_maintenance_start(id).await
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool> {
+        self.0.claim_maintenance_start(id, starts_at, ends_at).await
     }
 
     async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>> {

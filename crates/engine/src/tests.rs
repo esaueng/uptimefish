@@ -81,6 +81,10 @@ struct StoreInner {
     /// Results stored as maintenance.
     maintenance_results: Vec<CheckResult>,
     windows: Vec<MaintenanceWindow>,
+    /// How long reading the maintenance windows takes.
+    maintenance_delay: Duration,
+    /// A window to move, to these times, right after the next read.
+    move_after_read: Option<(MaintenanceId, Timestamp, Timestamp)>,
     /// Confirmed subscribers and the monitors their pages list.
     subscribers: Vec<(Vec<MonitorId>, SubscriberTarget)>,
     secret: Option<Vec<u8>>,
@@ -320,20 +324,38 @@ impl Store for FakeStore {
     }
 
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
+        let delay = self.with(|s| s.maintenance_delay);
+        tokio::time::sleep(delay).await;
         Ok(self.with(|s| {
-            s.windows
+            let read = s
+                .windows
                 .iter()
                 .filter(|w| w.ends_at > now)
                 .cloned()
-                .collect()
+                .collect();
+            // An admin moves a window just after the engine read it.
+            if let Some((id, starts_at, ends_at)) = s.move_after_read.take()
+                && let Some(w) = s.windows.iter_mut().find(|w| w.id == id)
+            {
+                w.starts_at = starts_at;
+                w.ends_at = ends_at;
+            }
+            read
         }))
     }
 
-    async fn claim_maintenance_start(&self, id: MaintenanceId) -> Result<bool> {
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool> {
         Ok(self.with(|s| {
             let window = s.windows.iter_mut().find(|w| w.id == id);
             match window {
-                Some(w) if !w.start_notified => {
+                Some(w)
+                    if !w.start_notified && w.starts_at == starts_at && w.ends_at == ends_at =>
+                {
                     w.start_notified = true;
                     true
                 }
@@ -2382,5 +2404,58 @@ async fn a_window_ended_before_its_start_was_seen_is_not_announced() {
     });
     tokio::time::sleep(2 * h.config.maintenance_refresh).await;
     assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_a_slow_reload_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // A new window starts while the reload its creation causes is reading.
+    h.sleep_past(ts(T0 + 5_000)).await;
+    h.store.with(|s| s.maintenance_delay = SEC);
+    h.window(1, ts(T0 + 5_500), ts(T0 + 20_000), &[1]);
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 10_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_moved_after_it_was_read_is_announced_when_it_runs() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 - 60_000), ts(T0 + 3_600_000), &[1]);
+    // Moved to tomorrow between the engine's read and its claim.
+    let tomorrow = T0 + 86_400_000;
+    h.store.with(|s| {
+        s.move_after_read = Some((MaintenanceId(1), ts(tomorrow), ts(tomorrow + 3_600_000)));
+    });
+    let engine = h.start();
+    settle().await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    assert!(!h.store.with(|s| s.windows[0].start_notified));
+
+    // The change reaches the engine, and the window runs tomorrow.
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(tomorrow + 1_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
     engine.stop().await;
 }
