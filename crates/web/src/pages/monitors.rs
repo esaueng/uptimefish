@@ -7,9 +7,8 @@ use std::time::Duration;
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
-use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use uptimeworker_api::actions::{self, PingSecret};
@@ -585,6 +584,22 @@ fn checked(
     }
 }
 
+/// `text` with HTML's special characters escaped.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Where a saved monitor's page is, flagging a group or tags that could
 /// not be applied so the page can say so.
 fn saved_location(id: MonitorId, labels_failed: bool) -> String {
@@ -606,7 +621,7 @@ async fn with_fresh_ping(
     secret: &PingSecret,
     labels_failed: bool,
 ) -> Response {
-    let page = match record {
+    let page = match still_heartbeat(record) {
         Ok(record) => monitor_page(state, user, &record, None, Some(secret)).await,
         Err(error) => Err(error),
     };
@@ -623,7 +638,21 @@ async fn with_fresh_ping(
     )
 }
 
-/// Renders `page`, or the ping URL alone when the page failed.
+/// The record, if it is still a heartbeat monitor. An edit can turn the
+/// monitor into another type between issuing its token and reading it
+/// back; its page would then have no ping section, and the URL would be
+/// lost.
+fn still_heartbeat(record: Result<MonitorRecord, WebError>) -> Result<MonitorRecord, WebError> {
+    match record {
+        Ok(record) if matches!(record.monitor.check, Check::Heartbeat(_)) => Ok(record),
+        Ok(_) => Err(WebError::bad_request(
+            "the monitor is no longer a heartbeat monitor",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Renders `page` when it shows the new URL, or the URL alone otherwise.
 fn fresh_ping_response(
     page: Result<MonitorPage, WebError>,
     fallback: Layout,
@@ -631,7 +660,14 @@ fn fresh_ping_response(
     url: &str,
     labels_failed: bool,
 ) -> Response {
-    let mut response = match page.and_then(|page| html(&page)) {
+    let shown = page.and_then(|page| {
+        if page.ping.as_ref().is_some_and(|ping| ping.fresh) {
+            html(&page)
+        } else {
+            Err(WebError::bad_request("the page has no new ping URL"))
+        }
+    });
+    let mut response = match shown {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(
@@ -647,13 +683,12 @@ fn fresh_ping_response(
             };
             html(&alone).unwrap_or_else(|error| {
                 tracing::error!(%error, "could not render the ping URL page");
-                (
-                    [(CONTENT_TYPE, "text/plain; charset=utf-8")],
-                    format!(
-                        "Monitor saved. Copy this ping URL now; it is shown only once:\n{url}\n"
-                    ),
-                )
-                    .into_response()
+                // Escaped HTML, not plain text: htmx may swap it into the page.
+                Html(format!(
+                    "<p>Monitor saved. Copy this ping URL now; it is shown only once:</p>                     <pre>{}</pre>",
+                    escape_html(url)
+                ))
+                .into_response()
             })
         }
     };
@@ -919,6 +954,50 @@ mod tests {
         );
         let text = body(response).await;
         assert!(text.contains("could not be applied"), "{text}");
+    }
+
+    fn record(check: Check) -> MonitorRecord {
+        MonitorRecord {
+            account: uptimeworker_storage::AccountId(1),
+            monitor: uptimeworker_core::Monitor {
+                id: MonitorId(7),
+                name: "Job".to_owned(),
+                check,
+                interval: uptimeworker_core::Interval::from_secs(60).unwrap(),
+                timeout: Duration::from_secs(10),
+                failure_threshold: std::num::NonZeroU32::new(1).unwrap(),
+                paused: false,
+            },
+            group: None,
+            created_at: Timestamp::from_unix_millis(0),
+            updated_at: Timestamp::from_unix_millis(0),
+            has_ping_token: true,
+            last_ping_at: None,
+        }
+    }
+
+    /// An edit can turn the monitor into another type between issuing
+    /// its token and reading it back. Its page would show no ping URL, so
+    /// the URL must be shown on its own instead.
+    #[test]
+    fn a_monitor_no_longer_a_heartbeat_gets_the_url_alone() {
+        let heartbeat = Check::Heartbeat(uptimeworker_core::HeartbeatCheck {
+            grace: Duration::from_secs(60),
+        });
+        assert!(still_heartbeat(Ok(record(heartbeat))).is_ok());
+        let http = Check::Http(uptimeworker_core::HttpCheck::get(
+            url::Url::parse("https://shop.example/").unwrap(),
+        ));
+        assert!(still_heartbeat(Ok(record(http))).is_err());
+        assert!(still_heartbeat(Err(WebError::not_found())).is_err());
+    }
+
+    #[test]
+    fn the_last_resort_page_escapes_the_url() {
+        assert_eq!(
+            escape_html("https://x.example/a&amp;b/<p>\"'"),
+            "https://x.example/a&amp;amp;b/&lt;p&gt;&quot;&#39;"
+        );
     }
 
     #[test]
