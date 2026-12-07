@@ -489,7 +489,9 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
     assert!(subscribers().await[0].is_confirmed());
 
     // Forged or truncated links do nothing.
-    let forged = format!("{}0", &confirm[..confirm.len() - 1]);
+    // Change the last character, whatever it is, so the link always differs.
+    let (head, last) = confirm.split_at(confirm.len() - 1);
+    let forged = format!("{head}{}", if last == "0" { '1' } else { '0' });
     let refused = app.post(&forged).plain().send().await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert!(refused.text.contains("This link does not work"));
