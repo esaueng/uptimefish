@@ -1,5 +1,9 @@
 name: DCO
 
+# Actions-posted `dco`. The `main` ruleset requires this context until it is
+# pinned to the App-posted check from commit-checks-app.yml; after that switch
+# this job only gives early feedback and can be removed.
+
 on:
   # Same base-branch policy as the commit privacy check.
   pull_request_target:

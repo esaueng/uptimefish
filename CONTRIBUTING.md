@@ -102,6 +102,25 @@ Commit with your public GitHub name and your GitHub noreply address
 private. The `commit-privacy` check rejects private identities on protected
 accounts.
 
+## Pull requests from forks
+
+The `dco` and `commit-privacy` checks that `main` requires are posted by the
+org's privacy GitHub App from a workflow on `main`; nothing from your branch is
+run.
+For a pull request from a fork, a maintainer reviews its head commit and runs
+**Commit checks (App)** from `main` with that pull request number and the full
+head SHA:
+
+```sh
+gh workflow run commit-checks-app.yml --ref main -f audit_pr=<number> -f audit_head=<full head SHA>
+```
+
+Each new push to the pull request needs a new run.
+
+No machine user, bot account or user-to-server App token may hold
+`Actions: write` on this repository: a `workflow_dispatch` attributed to a user
+counts as a maintainer's exact-head approval.
+
 ## Licence
 
 By contributing, you agree that your contributions are licensed under the
