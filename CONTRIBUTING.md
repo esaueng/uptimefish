@@ -117,6 +117,10 @@ gh workflow run commit-checks-app.yml --ref main -f audit_pr=<number> -f audit_h
 
 Each new push to the pull request needs a new run.
 
+No machine user, bot account or user-to-server App token may hold
+`Actions: write` on this repository: a `workflow_dispatch` attributed to a user
+counts as a maintainer's exact-head approval.
+
 ## Licence
 
 By contributing, you agree that your contributions are licensed under the

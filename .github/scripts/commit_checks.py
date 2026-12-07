@@ -213,6 +213,9 @@ def approved_pull_request(event_name, event, read):
     elif event_name == "workflow_dispatch":
         # Approval is a person's act: a token held by automation (a bot, an App or
         # another workflow with actions: write) must not approve a head.
+        # No machine user, bot account or user-to-server App token may hold
+        # Actions: write on this repository: a user-attributed dispatch counts as
+        # a maintainer's exact-head approval (see CONTRIBUTING.md).
         sender = event.get("sender") or {}
         if sender.get("type") != "User" or str(sender.get("login", "")).endswith("[bot]"):
             raise CheckError("Only a maintainer's own dispatch can approve a pull request head.")
