@@ -993,6 +993,46 @@ async fn a_failed_send_gives_back_its_claim_before_it_is_logged() {
 }
 
 #[tokio::test]
+async fn an_email_whose_log_reply_was_lost_counts_once() {
+    // Limit 2. The first confirmation's log write is stored but its reply is
+    // lost; counting it as unlogged as well would refuse the second.
+    let finished = Pause::open();
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(2),
+        EmailPauses {
+            finished: Some(finished.clone()),
+            lose_log_replies: Some(lost.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    for (email, ip) in [
+        ("a@example.com", "198.51.100.1"),
+        ("b@example.com", "198.51.100.2"),
+    ] {
+        subscribe(&app, email, ip)
+            .await
+            .expect(StatusCode::ACCEPTED, "");
+        finished.arrivals(1).await;
+    }
+    assert_eq!(lost.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(mail.messages().len(), 2, "the second is within the limit");
+    let deliveries = app
+        .store
+        .deliveries(
+            uptimeworker_storage::AccountId(1),
+            uptimeworker_storage::Page::first(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 2, "the retried write is stored once");
+    assert!(deliveries.iter().all(|d| d.ok && d.key.is_some()));
+}
+
+#[tokio::test]
 async fn a_claim_is_timed_when_it_is_made() {
     // A send held up before its claim stores the time of the claim, not of
     // the request.

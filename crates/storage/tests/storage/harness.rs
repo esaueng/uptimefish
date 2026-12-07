@@ -112,30 +112,8 @@ impl Backend {
     }
 
     pub async fn postgres() -> Option<Self> {
-        let Ok(url) = std::env::var(POSTGRES_URL) else {
-            // CI must not skip Postgres silently.
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "{POSTGRES_URL} must be set in CI"
-            );
-            return None;
-        };
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let schema = format!(
-            "uwtest_{}_{}_{nanos}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        let url = postgres_url()?;
+        let schema = fresh_schema(&url).await;
         let store = postgres_store(&url, &schema).await;
         Some(Self {
             store: Arc::new(store),
@@ -250,26 +228,71 @@ impl Backend {
     pub async fn finish(self) {
         drop(self.store);
         if let Kind::Postgres { url, schema } = self.kind {
-            let admin = sqlx::PgPool::connect(&url).await.unwrap();
-            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                .execute(&admin)
-                .await
-                .unwrap();
-            admin.close().await;
+            drop_schema(&url, &schema).await;
         }
     }
 }
 
-async fn postgres_store(url: &str, schema: &str) -> PostgresStore {
+/// The test database's URL, or `None` to skip Postgres tests, which CI
+/// never does.
+pub fn postgres_url() -> Option<String> {
+    let url = std::env::var(POSTGRES_URL).ok();
+    // CI must not skip Postgres silently.
+    assert!(
+        url.is_some() || std::env::var_os("CI").is_none(),
+        "{POSTGRES_URL} must be set in CI"
+    );
+    url
+}
+
+/// Makes an empty schema with a unique name and returns the name. Drop it
+/// when done, as [`Backend::finish`] does.
+pub async fn fresh_schema(url: &str) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let schema = format!(
+        "uwtest_{}_{}_{nanos}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let admin = sqlx::PgPool::connect(url).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    schema
+}
+
+/// Drops a schema made by [`fresh_schema`].
+pub async fn drop_schema(url: &str, schema: &str) {
+    let admin = sqlx::PgPool::connect(url).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+/// A pool on `schema` with no migrations run.
+pub async fn postgres_pool(url: &str, schema: &str) -> sqlx::PgPool {
     let options = PgConnectOptions::from_str(url)
         .unwrap()
         .options([("search_path", schema)]);
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(4)
         .connect_with(options)
         .await
-        .unwrap();
-    PostgresStore::from_pool(pool).await.unwrap()
+        .unwrap()
+}
+
+pub async fn postgres_store(url: &str, schema: &str) -> PostgresStore {
+    PostgresStore::from_pool(postgres_pool(url, schema).await)
+        .await
+        .unwrap()
 }
 
 /// Defines `sqlite` and `postgres` test modules that each run the listed

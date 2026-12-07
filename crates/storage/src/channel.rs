@@ -9,6 +9,11 @@
 //! Every alert sent, or attempted, goes in the delivery log. The engine counts
 //! an account's email deliveries in the current UTC calendar month to enforce
 //! [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
+//!
+//! A sender gives each delivery a random [`DeliveryKey`] before logging it.
+//! Logging is idempotent on the key, so a write retried after its reply was
+//! lost is stored once and the email counts once (see
+//! [`record_delivery_with_retries`](crate::record_delivery_with_retries)).
 
 use std::fmt;
 
@@ -86,6 +91,8 @@ pub struct Delivery {
     /// A short machine-readable reason for a failure, such as `http_500` or
     /// `timeout`. Never a provider's full error text.
     pub error_code: Option<String>,
+    /// `None` for entries logged before keys existed, or without one.
+    pub key: Option<DeliveryKey>,
 }
 
 /// A delivery to log.
@@ -99,6 +106,66 @@ pub struct NewDelivery {
     pub at: Timestamp,
     pub ok: bool,
     pub error_code: Option<String>,
+    /// Makes logging idempotent: a second write with the same key stores
+    /// nothing and returns the first entry. Pick it with
+    /// [`DeliveryKey::random`] before the first write, and reuse it for
+    /// every retry of that write. Without a key, every write adds an entry,
+    /// so a write must not be retried.
+    pub key: Option<DeliveryKey>,
+}
+
+/// A delivery's idempotency key: 128 random bits, stored as 32 lowercase
+/// hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeliveryKey([u8; 16]);
+
+impl DeliveryKey {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// A fresh random key, or `None` if the system has no randomness to
+    /// give. A delivery without a key is still logged, just not retried.
+    pub fn random() -> Option<Self> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+
+    /// Reads the stored form back. `None` unless it is 32 lowercase hex
+    /// digits.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+            return None;
+        };
+        if pairs.len() != 16 {
+            return None;
+        }
+        let mut bytes = [0; 16];
+        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+            *byte = (hex_digit(*high)? << 4) | hex_digit(*low)?;
+        }
+        Some(Self(bytes))
+    }
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// The stored form: 32 lowercase hex digits.
+impl fmt::Display for DeliveryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
 }
 
 /// Longest kind, event or error code, in bytes.
@@ -121,6 +188,26 @@ pub(crate) fn check_code(code: &str, what: &'static str) -> Result<(), StorageEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_keys_round_trip_as_hex() {
+        let key = DeliveryKey::from_bytes([
+            0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98,
+            0xba, 0xff,
+        ]);
+        let text = key.to_string();
+        assert_eq!(text, "000123456789abcdef1032547698baff");
+        assert_eq!(DeliveryKey::parse(&text), Some(key));
+        assert_eq!(DeliveryKey::parse("000123456789ABCDEF1032547698BAFF"), None);
+        assert_eq!(DeliveryKey::parse("0001"), None);
+        assert_eq!(DeliveryKey::parse(&format!("{}g", &text[..31])), None);
+    }
+
+    #[test]
+    fn random_delivery_keys_differ() {
+        assert_ne!(DeliveryKey::random(), DeliveryKey::random());
+        assert!(DeliveryKey::random().is_some());
+    }
 
     #[test]
     fn config_stays_out_of_debug() {

@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::{Mutex, Semaphore};
 use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{AccountId, EmailBook, month_bounds};
+use uptimeworker_storage::{
+    AccountId, EmailBook, StorageError, month_bounds, record_delivery_with_retries,
+};
 
 use crate::state::ApiState;
 
@@ -89,21 +91,34 @@ pub struct EmailPauses {
     /// How many upcoming tries to give back a claim fail, as if storage
     /// were down.
     pub fail_give_backs: Option<Arc<AtomicU32>>,
+    /// How many upcoming email log writes store the entry and then fail, as
+    /// if the reply were lost.
+    pub lose_log_replies: Option<Arc<AtomicU32>>,
 }
 
 impl EmailPauses {
     /// Whether to fail this try to give back a claim.
     pub(crate) fn take_give_back_failure(&self) -> bool {
-        self.fail_give_backs.as_ref().is_some_and(|left| {
-            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        })
+        take_one(self.fail_give_backs.as_ref())
+    }
+
+    /// Whether to lose the reply of this email log write.
+    fn take_lost_reply(&self) -> bool {
+        take_one(self.lose_log_replies.as_ref())
     }
 
     /// Arrives at `finished` when dropped.
     pub(crate) fn finished_guard(&self) -> Finished {
         Finished(self.finished.clone())
     }
+}
+
+/// Takes one from `left`, if set and above zero.
+fn take_one(left: Option<&Arc<AtomicU32>>) -> bool {
+    left.is_some_and(|left| {
+        left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    })
 }
 
 /// Arrives at [`EmailPauses::finished`] when dropped.
@@ -204,8 +219,10 @@ impl ApiState {
     }
 
     /// Logs a reserved email and gives back its reservation under one
-    /// lock, so no count sees it both logged and under way. One that went
-    /// out but could not be logged stays counted for its month.
+    /// lock, so no count sees it both logged and under way. A failed log
+    /// write is retried with the delivery's key, so a write whose reply was
+    /// lost is stored once and the email counts once. One that went out but
+    /// could not be logged after every retry stays counted for its month.
     pub(crate) async fn log_email(
         &self,
         mut reservation: Reservation,
@@ -216,7 +233,14 @@ impl ApiState {
             Some(book) => Some(book.lock().await),
             None => None,
         };
-        let logged = match self.storage().record_delivery(delivery).await {
+        let write = || async {
+            let result = self.storage().record_delivery(delivery).await;
+            if result.is_ok() && self.email_pauses().take_lost_reply() {
+                return Err(StorageError::Backend("the reply was lost".into()));
+            }
+            result
+        };
+        let logged = match record_delivery_with_retries(delivery, write).await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(%error, event = %delivery.event, "could not log an email");

@@ -47,6 +47,7 @@ mod calendar;
 mod channel;
 mod claim;
 pub mod dashboard;
+mod delivery_log;
 mod email_book;
 mod error;
 mod group;
@@ -68,11 +69,14 @@ pub use account::{
     User, UserUpdate,
 };
 pub use calendar::month_bounds;
-pub use channel::{Channel, ChannelConfig, ChannelInput, Delivery, EMAIL_KIND, NewDelivery};
+pub use channel::{
+    Channel, ChannelConfig, ChannelInput, Delivery, DeliveryKey, EMAIL_KIND, NewDelivery,
+};
 pub use claim::ClaimClock;
 pub use dashboard::{
     BarStatus, CheckStatus, MonitorSummary, RecentCheck, RollupBucket, SearchHit, SearchKind,
 };
+pub use delivery_log::{DELIVERY_LOG_RETRIES, record_delivery_with_retries};
 pub use email_book::EmailBook;
 pub use error::{ConflictKind, Result, StorageError};
 pub use group::{MAX_LABELS, MonitorGroup, Tag};

@@ -3169,6 +3169,7 @@ name = "uptimeworker-storage"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "sha2",

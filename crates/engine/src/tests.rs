@@ -19,9 +19,9 @@ use uptimeworker_core::{
 };
 use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimeworker_storage::{
-    AccountId, Channel, ChannelId, ConflictKind, IncidentId, IncidentRecord, MaintenanceId,
-    MaintenanceWindow, MonitorRecord, NewDelivery, Result, StatusPageId, StorageError, Subscriber,
-    SubscriberId, SubscriberTarget,
+    AccountId, Channel, ChannelId, ConflictKind, DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord,
+    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, Result, StatusPageId,
+    StorageError, Subscriber, SubscriberId, SubscriberTarget,
 };
 use url::Url;
 
@@ -82,6 +82,9 @@ struct StoreInner {
     slow_email_log: Option<Duration>,
     /// Upcoming `record_delivery` calls to fail with a backend error.
     fail_deliveries: u32,
+    /// Upcoming `record_delivery` calls that store the entry and then fail
+    /// with a backend error, as if the reply were lost.
+    lose_delivery_replies: u32,
     pruned: Vec<(&'static str, Timestamp)>,
     /// Results stored as maintenance.
     maintenance_results: Vec<CheckResult>,
@@ -302,7 +305,16 @@ impl Store for FakeStore {
                 s.fail_deliveries -= 1;
                 return Err(backend());
             }
-            s.deliveries.push(delivery.clone());
+            // Idempotent on the key, as storage is.
+            let logged =
+                delivery.key.is_some() && s.deliveries.iter().any(|d| d.key == delivery.key);
+            if !logged {
+                s.deliveries.push(delivery.clone());
+            }
+            if s.lose_delivery_replies > 0 {
+                s.lose_delivery_replies -= 1;
+                return Err(backend());
+            }
             let sent_email = delivery.ok && delivery.channel_kind == "email";
             Ok(if sent_email {
                 s.slow_email_log.take()
@@ -1427,7 +1439,9 @@ async fn an_email_that_could_not_be_logged_still_counts() {
         ..Limits::UNLIMITED
     });
     assert!(h.first_slot(1, 20) < h.first_slot(2, 20));
-    h.store.with(|s| s.fail_deliveries = 1);
+    // The first write and every retry fail.
+    h.store
+        .with(|s| s.fail_deliveries = 1 + DELIVERY_LOG_RETRIES.len() as u32);
     for id in [1, 2] {
         h.add(http_monitor(id, 20, 1));
         h.link(id, id * 10, "email", &format!("ops{id}@example.com"));
@@ -1442,6 +1456,39 @@ async fn an_email_that_could_not_be_logged_still_counts() {
     assert_eq!(
         h.store.deliveries(),
         vec![(20, "down".into(), false, Some("email_limit".into()))]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_email_whose_log_reply_was_lost_counts_once() {
+    // Limit 2. The first email's log write is stored but its reply is lost,
+    // so the write fails; it must not also count as unlogged, which would
+    // refuse the second email.
+    let mut h = Harness::new();
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(2),
+        ..Limits::UNLIMITED
+    });
+    assert!(h.first_slot(1, 20) < h.first_slot(2, 20));
+    h.store.with(|s| s.lose_delivery_replies = 1);
+    for id in [1, 2] {
+        h.add(http_monitor(id, 20, 1));
+        h.link(id, id * 10, "email", &format!("ops{id}@example.com"));
+        h.probe.set(id, down());
+    }
+    let engine = h.start();
+    h.sleep_past(h.first_slot(2, 20)).await;
+    settle().await;
+
+    assert_eq!(h.notifier.events("ops1@example.com"), vec!["down"]);
+    assert_eq!(h.notifier.events("ops2@example.com"), vec!["down"]);
+    assert_eq!(
+        h.store.deliveries(),
+        vec![
+            (10, "down".into(), true, None),
+            (20, "down".into(), true, None)
+        ]
     );
     engine.stop().await;
 }

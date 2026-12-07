@@ -18,7 +18,8 @@ use serde_json::Value;
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, RedactedChannel};
 use uptimeworker_storage::{
-    Channel, ChannelConfig as StoredConfig, ChannelId, ChannelInput, EMAIL_KIND, NewDelivery, Role,
+    Channel, ChannelConfig as StoredConfig, ChannelId, ChannelInput, DeliveryKey, EMAIL_KIND,
+    NewDelivery, Role, record_delivery_with_retries,
 };
 
 use super::List;
@@ -289,19 +290,18 @@ pub async fn test_channel(
         Ok(outcome) => outcome,
         Err(_) => Err(DeliveryError::Timeout),
     };
-    state
-        .storage()
-        .record_delivery(&NewDelivery {
-            account,
-            channel: Some(channel.id),
-            incident: None,
-            channel_kind: channel.kind.clone(),
-            event: "test".into(),
-            at: now,
-            ok: outcome.is_ok(),
-            error_code: outcome.err().map(|error| error.code().to_owned()),
-        })
-        .await?;
+    let delivery = NewDelivery {
+        account,
+        channel: Some(channel.id),
+        incident: None,
+        channel_kind: channel.kind.clone(),
+        event: "test".into(),
+        at: now,
+        ok: outcome.is_ok(),
+        error_code: outcome.as_ref().err().map(|error| error.code().to_owned()),
+        key: DeliveryKey::random(),
+    };
+    record_delivery_with_retries(&delivery, || state.storage().record_delivery(&delivery)).await?;
     outcome.map_err(delivery_error)
 }
 

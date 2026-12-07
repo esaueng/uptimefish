@@ -5,7 +5,8 @@ use std::sync::Arc;
 use serde_json::json;
 use uptimeworker_core::{Failure, Incident, MonitorState};
 use uptimeworker_storage::{
-    ChannelConfig, ChannelInput, EMAIL_KIND, NewDelivery, Page, Storage, StorageError, month_bounds,
+    ChannelConfig, ChannelInput, ConflictKind, DeliveryKey, EMAIL_KIND, NewDelivery, Page, Storage,
+    StorageError, month_bounds,
 };
 
 use crate::harness::{BASE, account, monitor, now, suite, ts};
@@ -14,6 +15,8 @@ suite!(
     channels_round_trip,
     monitor_links_replace_atomically,
     deliveries_are_logged,
+    a_delivery_key_is_logged_once,
+    concurrent_writes_of_one_key_store_one_entry,
     monthly_email_count_respects_month_boundaries,
 );
 
@@ -156,7 +159,126 @@ fn delivery(
         at: ts(at),
         ok,
         error_code: (!ok).then(|| "http_500".into()),
+        key: None,
     }
+}
+
+fn key(byte: u8) -> Option<DeliveryKey> {
+    Some(DeliveryKey::from_bytes([byte; 16]))
+}
+
+async fn email_count(store: &dyn Storage, account: uptimeworker_storage::AccountId) -> u32 {
+    store
+        .count_monthly_deliveries(account, EMAIL_KIND, ts(BASE))
+        .await
+        .unwrap()
+}
+
+async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let mail = store
+        .create_channel(acme.id, &email("Mail"), now())
+        .await
+        .unwrap();
+    let sent = NewDelivery {
+        channel: Some(mail.id),
+        key: key(1),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    // A retry after a lost reply writes the same key again.
+    let first = store.record_delivery(&sent).await.unwrap();
+    let again = store.record_delivery(&sent).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(first.key, key(1));
+    assert_eq!(
+        store.deliveries(acme.id, Page::first(10)).await.unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(email_count(&*store, acme.id).await, 1);
+
+    // Found by its key even after its channel is gone.
+    store.delete_channel(acme.id, mail.id).await.unwrap();
+    let after_delete = store.record_delivery(&sent).await.unwrap();
+    assert_eq!(after_delete.id, first.id);
+    assert_eq!(after_delete.channel, None);
+
+    // A key reused for another delivery is refused and stores nothing.
+    for other in [
+        NewDelivery {
+            event: "recovered".into(),
+            ..sent.clone()
+        },
+        NewDelivery {
+            channel: None,
+            ..delivery(acme.id, EMAIL_KIND, BASE, false)
+        },
+    ] {
+        assert!(matches!(
+            store
+                .record_delivery(&NewDelivery {
+                    key: key(1),
+                    ..other
+                })
+                .await,
+            Err(StorageError::Conflict(ConflictKind::Other))
+        ));
+    }
+    let other = account(&*store, "Other").await;
+    assert!(matches!(
+        store
+            .record_delivery(&NewDelivery {
+                key: key(1),
+                ..delivery(other.id, EMAIL_KIND, BASE, true)
+            })
+            .await,
+        Err(StorageError::Conflict(ConflictKind::Other))
+    ));
+
+    // Entries without a key never conflict, and other keys are separate.
+    let keyless = delivery(acme.id, EMAIL_KIND, BASE + 1, true);
+    store.record_delivery(&keyless).await.unwrap();
+    store.record_delivery(&keyless).await.unwrap();
+    store
+        .record_delivery(&NewDelivery {
+            key: key(2),
+            ..delivery(acme.id, EMAIL_KIND, BASE + 2, true)
+        })
+        .await
+        .unwrap();
+    let log = store.deliveries(acme.id, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(
+        log.iter().map(|d| d.key).collect::<Vec<_>>(),
+        [key(2), None, None, key(1)]
+    );
+    assert_eq!(email_count(&*store, acme.id).await, 4);
+    assert!(
+        store
+            .deliveries(other.id, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn concurrent_writes_of_one_key_store_one_entry(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let sent = NewDelivery {
+        key: key(3),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    let writes = (0..4).map(|_| {
+        let store = store.clone();
+        let sent = sent.clone();
+        tokio::spawn(async move { store.record_delivery(&sent).await.unwrap() })
+    });
+    let mut ids = Vec::new();
+    for write in writes.collect::<Vec<_>>() {
+        ids.push(write.await.unwrap().id);
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "every write returns the one entry");
+    assert_eq!(email_count(&*store, acme.id).await, 1);
 }
 
 async fn deliveries_are_logged(store: Arc<dyn Storage>) {

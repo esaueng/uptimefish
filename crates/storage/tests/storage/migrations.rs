@@ -1,9 +1,18 @@
-//! Opening a database again reruns migrations without harm, and the
-//! in-memory SQLite store works.
+//! Opening a database again reruns migrations without harm, later
+//! migrations keep existing data, and the in-memory SQLite store works.
 
-use uptimeworker_storage::{SqliteStore, Storage};
+use std::path::{Path, PathBuf};
 
-use crate::harness::{Backend, account, monitor, now};
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use uptimeworker_storage::{
+    AccountId, DeliveryKey, EMAIL_KIND, NewDelivery, Page, PostgresStore, SqliteStore, Storage,
+};
+
+use crate::harness::{
+    BASE, Backend, account, drop_schema, fresh_schema, monitor, now, postgres_pool, postgres_url,
+    ts,
+};
 
 async fn reopen(backend: Backend) {
     let acme = account(&*backend.store, "Acme").await;
@@ -41,4 +50,114 @@ async fn sqlite_in_memory() {
     let first = store.ensure_default_account(now()).await.unwrap();
     assert_eq!(store.ensure_default_account(now()).await.unwrap(), first);
     store.close().await;
+}
+
+/// The last migration before delivery keys.
+const BEFORE_DELIVERY_KEYS: i64 = 2;
+
+/// A migrator for `backend`'s migrations up to and including `through`,
+/// copied into `dir`.
+async fn migrator_through(backend: &str, through: i64, dir: &Path) -> Migrator {
+    let source: PathBuf = [env!("CARGO_MANIFEST_DIR"), "migrations", backend]
+        .iter()
+        .collect();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let version: i64 = name.split('_').next().unwrap().parse().unwrap();
+        if version <= through {
+            std::fs::copy(&path, dir.join(name)).unwrap();
+        }
+    }
+    Migrator::new(dir).await.unwrap()
+}
+
+/// Entries logged before delivery keys, written as that schema had them:
+/// two sent emails and a failed one.
+const OLD_DELIVERIES: &str = "    INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
+    INSERT INTO deliveries (account_id, channel_kind, event, at, ok, error_code) VALUES
+        (1, 'email', 'down', 1767225600000, TRUE, NULL),
+        (1, 'email', 'recovered', 1767225600001, TRUE, NULL),
+        (1, 'email', 'down', 1767225600002, FALSE, 'timeout');";
+
+/// After the delivery key migration, entries logged before it read back
+/// without a key and still count, and keyed entries are logged once.
+async fn old_deliveries_survive_the_key_migration(store: &dyn Storage) {
+    let acme = AccountId(1);
+    let log = store.deliveries(acme, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|d| d.key.is_none()));
+    assert_eq!(log[0].error_code.as_deref(), Some("timeout"));
+    let count = || store.count_monthly_deliveries(acme, EMAIL_KIND, ts(BASE));
+    assert_eq!(count().await.unwrap(), 2);
+
+    let sent = NewDelivery {
+        account: acme,
+        channel: None,
+        incident: None,
+        channel_kind: EMAIL_KIND.into(),
+        event: "down".into(),
+        at: ts(BASE + 10),
+        ok: true,
+        error_code: None,
+        key: Some(DeliveryKey::from_bytes([9; 16])),
+    };
+    let first = store.record_delivery(&sent).await.unwrap();
+    assert_eq!(store.record_delivery(&sent).await.unwrap(), first);
+    let keyless = NewDelivery { key: None, ..sent };
+    store.record_delivery(&keyless).await.unwrap();
+    store.record_delivery(&keyless).await.unwrap();
+    assert_eq!(count().await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn sqlite_delivery_keys_migrate_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimeworker.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&file)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrator_through("sqlite", BEFORE_DELIVERY_KEYS, &migrations)
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(OLD_DELIVERIES).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let store = SqliteStore::open(&file).await.unwrap();
+    old_deliveries_survive_the_key_migration(&store).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_delivery_keys_migrate_existing_rows() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_DELIVERY_KEYS, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(OLD_DELIVERIES).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    old_deliveries_survive_the_key_migration(&store).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
 }
