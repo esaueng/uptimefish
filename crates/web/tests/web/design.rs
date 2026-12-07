@@ -337,3 +337,27 @@ async fn strips_describe_every_check_in_words() {
         assert_eq!(page.text.matches("down, HTTP 503, ").count(), why, "{path}");
     }
 }
+
+/// Every element the dashboard's scripts look up by id is on the page
+/// they run on, for an admin with monitors.
+#[tokio::test]
+async fn dashboard_scripts_find_their_elements() {
+    let app = crate::harness::app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(crate::harness::OWNER).await;
+    app.http_monitor(account, "API", "https://api.example/")
+        .await;
+    let page = app.get("/").cookie(&owner).send().await;
+    page.ok();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
+    for script in ["bulk.js", "groups.js", "palette.js", "menus.js", "theme.js"] {
+        let source = std::fs::read_to_string(dir.join(script)).unwrap();
+        for part in source.split("getElementById(\"").skip(1) {
+            let id = &part[..part.find('"').unwrap()];
+            assert!(
+                page.text.contains(&format!("id=\"{id}\"")),
+                "{script} looks up #{id}, which the dashboard lacks"
+            );
+        }
+    }
+}

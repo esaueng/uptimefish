@@ -520,10 +520,14 @@ pub(crate) async fn create(
             },
         )
     };
-    let (monitor, labels) = match checked(&form, MonitorId(0), false, None) {
+    let (monitor, labels) = match checked(&form, MonitorId(0), false, None, None) {
         Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
+    let full = labels.limits(&state, user.account()).await?;
+    if !full.is_empty() {
+        return invalid(form, full);
+    }
     let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
         Ok(created) => created,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -546,9 +550,10 @@ fn checked(
     id: MonitorId,
     paused: bool,
     existing: Option<&uptimeworker_core::Monitor>,
+    current_tags: Option<&str>,
 ) -> Result<(uptimeworker_core::Monitor, Labels), FieldErrors> {
     let monitor = form.to_monitor(id, paused, existing);
-    let labels = Labels::parse(&form.group, &form.tags);
+    let labels = Labels::parse(&form.group, &form.tags, current_tags);
     match (monitor, labels) {
         (Ok(monitor), Ok(labels)) => Ok((monitor, labels)),
         (Err(mut errors), Err(more)) => {
@@ -640,15 +645,22 @@ pub(crate) async fn update(
             },
         )
     };
+    let (_, current_tags) =
+        Labels::of(&state, user.account(), existing.monitor.id, existing.group).await?;
     let (monitor, labels) = match checked(
         &form,
         MonitorId(id),
         existing.monitor.paused,
         Some(&existing.monitor),
+        Some(&current_tags),
     ) {
         Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
+    let full = labels.limits(&state, user.account()).await?;
+    if !full.is_empty() {
+        return invalid(form, full);
+    }
     let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
         Ok(updated) => updated,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {

@@ -12,7 +12,8 @@ use uptimeworker_api::ApiError;
 use uptimeworker_api::actions::{self, PageInput, PageMonitor, PageSection};
 use uptimeworker_core::MonitorId;
 use uptimeworker_storage::{
-    BarWindow, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId, StatusPageSection,
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId,
+    StatusPageSection,
 };
 
 use super::monitors::path_id;
@@ -62,6 +63,9 @@ pub(crate) struct PageForm {
     pub subscriptions_enabled: bool,
     pub sections: Vec<SectionChoice>,
     pub monitors: Vec<MonitorChoice>,
+    /// A `listed_{id}` field named a monitor not on the form: deleted
+    /// since, or another account's.
+    pub unknown: bool,
 }
 
 #[derive(Template)]
@@ -172,6 +176,7 @@ impl PageForm {
                 subscriptions_enabled: page.subscriptions_enabled,
                 sections,
                 monitors: choices,
+                unknown: false,
             },
             None => Self {
                 slug: String::new(),
@@ -183,6 +188,7 @@ impl PageForm {
                 subscriptions_enabled: false,
                 sections,
                 monitors: choices,
+                unknown: false,
             },
         }
     }
@@ -195,6 +201,7 @@ impl PageForm {
     fn read(&mut self, fields: Vec<(String, String)>) -> Option<Op> {
         self.published = false;
         self.subscriptions_enabled = false;
+        self.unknown = false;
         for choice in &mut self.monitors {
             choice.listed = false;
         }
@@ -231,6 +238,9 @@ impl PageForm {
                         continue;
                     };
                     let Some(&index) = id.parse::<u64>().ok().and_then(|id| by_id.get(&id)) else {
+                        if field == "listed" && !value.is_empty() {
+                            self.unknown = true;
+                        }
                         continue;
                     };
                     let choice = &mut self.monitors[index];
@@ -305,6 +315,19 @@ impl PageForm {
     /// position, then by their order in the form.
     fn input(&self) -> Result<PageInput, FieldErrors> {
         let mut errors = FieldErrors::default();
+        if self.unknown {
+            errors.add(
+                "monitors",
+                "A listed monitor no longer exists. Check the list and save again.",
+            );
+        }
+        if self
+            .sections
+            .iter()
+            .any(|section| section.name.trim().len() > MAX_NAME_BYTES)
+        {
+            errors.add("sections", "A section name is too long.");
+        }
         let mut listed: Vec<(usize, u32, usize, PageMonitor)> = Vec::new();
         for (i, choice) in self.monitors.iter().enumerate() {
             if !choice.listed {
@@ -322,6 +345,13 @@ impl PageForm {
                 continue;
             };
             let display_name = choice.display_name.trim();
+            if display_name.len() > MAX_NAME_BYTES {
+                errors.add(
+                    "monitors",
+                    format!("The display name of {} is too long.", choice.name),
+                );
+                continue;
+            }
             listed.push((
                 choice.section.clamp(1, self.sections.len().max(1)),
                 position,
@@ -591,7 +621,7 @@ mod tests {
             ("position_3", "1"),
             ("display_name_3", " API "),
             ("position_2", "1"),
-            ("listed_99", "on"),
+            ("section_99", "1"),
         ]));
         assert_eq!(op, None);
         let input = form.input().unwrap();
@@ -609,6 +639,29 @@ mod tests {
 
         form.monitors[0].position = "first".into();
         assert!(form.input().unwrap_err().has("monitors"));
+    }
+
+    #[test]
+    fn unknown_or_oversized_entries_are_field_errors() {
+        let mut unknown = form();
+        unknown.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("listed_99", "on"),
+        ]));
+        assert!(unknown.input().unwrap_err().get("monitors").is_some());
+        let long = "x".repeat(201);
+        let mut form = form();
+        form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("section_name_1", &long),
+            ("listed_1", "on"),
+            ("display_name_1", &long),
+        ]));
+        let errors = form.input().unwrap_err();
+        assert!(errors.get("sections").is_some());
+        assert!(errors.get("monitors").is_some());
     }
 
     #[test]

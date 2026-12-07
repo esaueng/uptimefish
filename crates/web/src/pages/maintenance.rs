@@ -56,6 +56,9 @@ pub(crate) struct WindowForm {
     pub starts_at: String,
     pub ends_at: String,
     pub monitors: Vec<MonitorChoice>,
+    /// A `monitor` field named a monitor not on the form: deleted since,
+    /// or another account's.
+    pub unknown: bool,
 }
 
 #[derive(Template)]
@@ -96,6 +99,7 @@ impl WindowForm {
                 starts_at: format::datetime_local(window.starts_at),
                 ends_at: format::datetime_local(window.ends_at),
                 monitors: choices,
+                unknown: false,
             },
             None => {
                 // The next whole hour, for an hour.
@@ -115,17 +119,19 @@ impl WindowForm {
     /// and `monitor` (repeated).
     fn read(&mut self, fields: Vec<(String, String)>) {
         let mut chosen = BTreeSet::new();
+        self.unknown = false;
         for (name, value) in fields {
             match name.as_str() {
                 "title" => self.title = value,
                 "description" => self.description = value,
                 "starts_at" => self.starts_at = value,
                 "ends_at" => self.ends_at = value,
-                "monitor" => {
-                    if let Ok(id) = value.parse::<u64>() {
+                "monitor" => match value.parse::<u64>() {
+                    Ok(id) if self.monitors.iter().any(|choice| choice.id == id) => {
                         chosen.insert(id);
                     }
-                }
+                    _ => self.unknown = true,
+                },
                 _ => {}
             }
         }
@@ -159,7 +165,12 @@ impl WindowForm {
             .filter(|choice| choice.checked)
             .map(|choice| MonitorId(choice.id))
             .collect();
-        if monitors.is_empty() {
+        if self.unknown {
+            errors.add(
+                "monitors",
+                "A chosen monitor no longer exists. Check the list and save again.",
+            );
+        } else if monitors.is_empty() {
             errors.add("monitors", "Choose at least one monitor.");
         }
         match (starts, ends) {

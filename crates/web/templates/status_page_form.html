@@ -34,6 +34,7 @@
   <fieldset class="group">
     <legend>Sections</legend>
     <p class="hint">Monitors are shown under these headings, in this order. Leave a name blank to show its monitors without a heading.</p>
+    {% if let Some(message) = errors.get("sections") %}<p class="error">{{ message }}</p>{% endif %}
     <ol class="section-list">
       {% for section in form.sections %}
       {% let n = loop.index %}

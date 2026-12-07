@@ -195,7 +195,6 @@ async fn maintenance_windows_are_scheduled_shown_and_ended() {
             ("starts_at", &local(0)),
             ("ends_at", &local(60)),
             ("monitor", &db.get().to_string()),
-            ("monitor", "999999"),
         ])
         .send()
         .await;
@@ -614,4 +613,179 @@ async fn status_pages_show_their_sections_and_maintenance_only() {
     ] {
         assert!(!public.text.contains(hidden), "{hidden}");
     }
+}
+
+/// The fields of a valid HTTP monitor form, plus `extra`.
+fn monitor_fields<'a>(name: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![
+        ("name", name),
+        ("type", "http"),
+        ("url", "https://shop.example/"),
+        ("method", "GET"),
+        ("interval", "60"),
+        ("timeout", "10"),
+        ("failure_threshold", "1"),
+        ("accepted_status", "200-299"),
+    ];
+    fields.extend_from_slice(extra);
+    fields
+}
+
+#[tokio::test]
+async fn a_full_account_refuses_new_labels_before_saving() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    for n in 0..uptimeworker_storage::MAX_LABELS {
+        app.store
+            .create_tag(account, &format!("tag{n}"), app.now())
+            .await
+            .unwrap();
+    }
+    let refused = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&monitor_fields("Checkout", &[("tags", "brand-new")]))
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused.text.contains("already has 500 tags"),
+        "{}",
+        refused.text
+    );
+    assert!(
+        app.store.monitors(account).await.unwrap().is_empty(),
+        "nothing saved"
+    );
+    // Existing tags still work.
+    let created = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&monitor_fields("Checkout", &[("tags", "TAG7")]))
+        .send()
+        .await;
+    assert!(created.redirect().is_some(), "{}", created.text);
+}
+
+#[tokio::test]
+async fn editing_other_fields_keeps_a_tag_with_a_comma() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let monitor = app
+        .http_monitor(account, "Checkout", "https://shop.example/")
+        .await;
+    let tag = app
+        .store
+        .create_tag(account, "East, West", app.now())
+        .await
+        .unwrap();
+    app.store
+        .set_monitor_tags(account, monitor, &[tag.id])
+        .await
+        .unwrap();
+    let path = format!("/monitors/{}", monitor.get());
+    let edit = app.get(&format!("{path}/edit")).cookie(&owner).send().await;
+    assert!(edit.text.contains("value=\"East, West\""));
+    let saved = app
+        .post(&path)
+        .cookie(&owner)
+        .form(&monitor_fields(
+            "Checkout renamed",
+            &[("tags", "East, West")],
+        ))
+        .send()
+        .await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    assert_eq!(
+        app.store.monitor_tags(account).await.unwrap(),
+        vec![(monitor, tag.id)]
+    );
+    assert_eq!(app.store.tags(account).await.unwrap().len(), 1, "not split");
+}
+
+#[tokio::test]
+async fn unknown_monitors_on_a_form_change_nothing() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mine = app
+        .http_monitor(account, "Mine", "https://mine.example/")
+        .await;
+    let stranger = app.other_account("someone@other.example").await;
+    let theirs = app
+        .http_monitor(stranger, "Theirs", "https://theirs.example/")
+        .await;
+    let (mine_id, theirs_id) = (mine.get().to_string(), theirs.get().to_string());
+
+    let refused = app
+        .post("/maintenance")
+        .cookie(&owner)
+        .form(&[
+            ("title", "Upgrade"),
+            ("starts_at", &local(0)),
+            ("ends_at", &local(60)),
+            ("monitor", &mine_id),
+            ("monitor", &theirs_id),
+        ])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("no longer exists"));
+    assert!(
+        app.store
+            .maintenance_windows(account, MaintenanceFilter::All, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // An unpublished page listing a monitor: a refused save publishes
+    // nothing and keeps the layout.
+    app.page(account, "acme", false, None, &[(mine, None)])
+        .await;
+    let page = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    let long = "x".repeat(201);
+    let listed_theirs = format!("listed_{theirs_id}");
+    let path = format!("/status-pages/{}", page.id.get());
+    for fields in [
+        vec![
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("published", "on"),
+            (listed_theirs.as_str(), "on"),
+        ],
+        vec![
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("published", "on"),
+            ("section_name_1", long.as_str()),
+        ],
+    ] {
+        let refused = app.post(&path).cookie(&owner).form(&fields).send().await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{fields:?}"
+        );
+    }
+    let page = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!page.published);
+    let sections = app
+        .store
+        .status_page_sections(account, page.id)
+        .await
+        .unwrap();
+    assert_eq!(sections[0].monitors[0].monitor, mine);
 }

@@ -1,11 +1,13 @@
 //! A monitor's group and tags as form fields: the group by name, the tags
 //! as a comma-separated list. Names that do not exist yet are created when
-//! the form is saved.
+//! the form is saved. A Tags field sent back as the form showed it keeps
+//! the monitor's tags as they are, so a tag whose name has a comma (the
+//! API allows one) survives an edit of other fields.
 
 use uptimeworker_api::actions;
 use uptimeworker_api::auth::CurrentUser;
 use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{AccountId, MAX_NAME_BYTES, MonitorGroupId, TagId};
+use uptimeworker_storage::{AccountId, MAX_LABELS, MAX_NAME_BYTES, MonitorGroupId, TagId};
 
 use super::FieldErrors;
 use crate::error::WebError;
@@ -19,23 +21,45 @@ const MAX_TAGS: usize = 20;
 pub(crate) struct Labels {
     /// `None` for no group.
     pub group: Option<String>,
-    /// Deduplicated ignoring case, in the order written.
-    pub tags: Vec<String>,
+    /// Deduplicated ignoring case, in the order written; `None` keeps the
+    /// monitor's tags unchanged.
+    pub tags: Option<Vec<String>>,
+}
+
+/// Whether two label names are the same one: storage keys them by their
+/// lowercase form.
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 impl Labels {
-    /// Reads the fields, or says what is wrong with them.
-    pub(crate) fn parse(group: &str, tags: &str) -> Result<Self, FieldErrors> {
+    /// Reads the fields, or says what is wrong with them. `current` is the
+    /// Tags field as the form showed it, when editing a monitor: the same
+    /// text back keeps the monitor's tags.
+    pub(crate) fn parse(
+        group: &str,
+        tags: &str,
+        current: Option<&str>,
+    ) -> Result<Self, FieldErrors> {
         let mut errors = FieldErrors::default();
         let group = group.trim();
         if group.len() > MAX_NAME_BYTES {
             errors.add("group", "The group name is too long.");
         }
+        if current.is_some_and(|current| current.trim() == tags.trim()) {
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            return Ok(Self {
+                group: (!group.is_empty()).then(|| group.to_owned()),
+                tags: None,
+            });
+        }
         let mut names: Vec<String> = Vec::new();
         for name in tags.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             if name.len() > MAX_NAME_BYTES {
                 errors.add("tags", "A tag is too long.");
-            } else if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            } else if !names.iter().any(|n| same(n, name)) {
                 names.push(name.to_owned());
             }
         }
@@ -47,8 +71,44 @@ impl Labels {
         }
         Ok(Self {
             group: (!group.is_empty()).then(|| group.to_owned()),
-            tags: names,
+            tags: Some(names),
         })
+    }
+
+    /// Field errors for groups or tags the account has no room for, checked
+    /// before the monitor is saved so a full account fails cleanly.
+    pub(crate) async fn limits(
+        &self,
+        state: &WebState,
+        account: AccountId,
+    ) -> Result<FieldErrors, WebError> {
+        let storage = state.api().storage();
+        let mut errors = FieldErrors::default();
+        if let Some(name) = &self.group {
+            let groups = storage.groups(account).await?;
+            if !groups.iter().any(|g| same(&g.name, name)) && groups.len() >= MAX_LABELS as usize {
+                errors.add(
+                    "group",
+                    format!(
+                        "This account already has {MAX_LABELS} groups. Choose an existing one."
+                    ),
+                );
+            }
+        }
+        if let Some(names) = &self.tags {
+            let tags = storage.tags(account).await?;
+            let new = names
+                .iter()
+                .filter(|name| !tags.iter().any(|t| same(&t.name, name)))
+                .count();
+            if new > 0 && tags.len() + new > MAX_LABELS as usize {
+                errors.add(
+                    "tags",
+                    format!("This account already has {MAX_LABELS} tags. Use existing ones."),
+                );
+            }
+        }
+        Ok(errors)
     }
 
     /// The monitor's current group and tags, as the form shows them.
@@ -105,7 +165,7 @@ impl Labels {
                     .groups(account)
                     .await?
                     .into_iter()
-                    .find(|g| g.name.eq_ignore_ascii_case(name));
+                    .find(|g| same(&g.name, name));
                 Some(match existing {
                     Some(group) => group.id,
                     None => {
@@ -119,10 +179,13 @@ impl Labels {
         storage
             .set_monitors_group(account, &[monitor], group, now)
             .await?;
+        let Some(names) = &self.tags else {
+            return Ok(());
+        };
         let mut all = storage.tags(account).await?;
-        let mut ids = Vec::with_capacity(self.tags.len());
-        for name in &self.tags {
-            let id = match all.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+        let mut ids = Vec::with_capacity(names.len());
+        for name in names {
+            let id = match all.iter().find(|t| same(&t.name, name)) {
                 Some(tag) => tag.id,
                 None => {
                     let tag = storage.create_tag(account, name, now).await?;
@@ -158,12 +221,23 @@ mod tests {
 
     #[test]
     fn fields_are_trimmed_and_deduplicated() {
-        let labels = Labels::parse("  Core ", "prod, eu,, Prod ,api").unwrap();
+        let labels = Labels::parse("  Core ", "prod, eu,, Prod ,api", None).unwrap();
         assert_eq!(labels.group.as_deref(), Some("Core"));
-        assert_eq!(labels.tags, vec!["prod", "eu", "api"]);
-        assert_eq!(Labels::parse("", "").unwrap().group, None);
-        assert!(Labels::parse(&"x".repeat(201), "").is_err());
+        assert_eq!(labels.tags.unwrap(), vec!["prod", "eu", "api"]);
+        assert_eq!(Labels::parse("", "", None).unwrap().group, None);
+        assert!(Labels::parse(&"x".repeat(201), "", None).is_err());
         let many: Vec<String> = (0..21).map(|n| format!("t{n}")).collect();
-        assert!(Labels::parse("", &many.join(",")).is_err());
+        assert!(Labels::parse("", &many.join(","), None).is_err());
+        let unicode = Labels::parse("", "Ärger, äRGER", None).unwrap();
+        assert_eq!(unicode.tags.unwrap(), vec!["Ärger"]);
+    }
+
+    #[test]
+    fn unchanged_tags_are_kept_as_they_are() {
+        // "East, West" is one tag; sent back unchanged it is not split.
+        let kept = Labels::parse("", " East, West ", Some("East, West")).unwrap();
+        assert_eq!(kept.tags, None);
+        let changed = Labels::parse("", "East, West, North", Some("East, West")).unwrap();
+        assert_eq!(changed.tags.unwrap(), vec!["East", "West", "North"]);
     }
 }

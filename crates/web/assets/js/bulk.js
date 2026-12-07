@@ -15,12 +15,9 @@ function update() {
   }
   const all = boxes();
   const checked = all.filter((box) => box.checked);
-  const bar = document.getElementById("bulkbar");
   const count = document.getElementById("bulk-count");
   const every = document.getElementById("select-all");
-  if (bar) {
-    bar.hidden = checked.length === 0;
-  }
+  form.hidden = checked.length === 0;
   if (count) {
     count.textContent = checked.length === 1 ? "1 selected" : checked.length + " selected";
   }
