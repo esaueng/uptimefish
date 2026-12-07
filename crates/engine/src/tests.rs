@@ -83,6 +83,10 @@ struct StoreInner {
     windows: Vec<MaintenanceWindow>,
     /// How long reading the maintenance windows takes.
     maintenance_delay: Duration,
+    /// Reads of the maintenance windows so far.
+    maintenance_reads: u32,
+    /// Upcoming reads of the maintenance windows to fail.
+    fail_maintenance: u32,
     /// A window to move, to these times, right after the next read.
     move_after_read: Option<(MaintenanceId, Timestamp, Timestamp)>,
     /// Confirmed subscribers and the monitors their pages list.
@@ -326,6 +330,18 @@ impl Store for FakeStore {
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
         let delay = self.with(|s| s.maintenance_delay);
         tokio::time::sleep(delay).await;
+        let failed = self.with(|s| {
+            s.maintenance_reads += 1;
+            if s.fail_maintenance > 0 {
+                s.fail_maintenance -= 1;
+                true
+            } else {
+                false
+            }
+        });
+        if failed {
+            return Err(backend());
+        }
         Ok(self.with(|s| {
             let read = s
                 .windows
@@ -2457,5 +2473,38 @@ async fn a_window_moved_after_it_was_read_is_announced_when_it_runs() {
             "[Acme] Maintenance started: window 1".to_owned()
         )]
     );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_reload_backs_off() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.window(1, ts(T0 + 5_000), ts(T0 + 3_600_000), &[1]);
+    let engine = h.start();
+    settle().await;
+    let reads = || h.store.with(|s| s.maintenance_reads);
+    let before = reads();
+    h.store.with(|s| s.fail_maintenance = u32::MAX);
+
+    // The window's start wakes a reload, which fails.
+    h.sleep_past(ts(T0 + 5_000)).await;
+    for _ in 0..1_000 {
+        if reads() > before {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let failed = reads();
+    assert_eq!(failed, before + 1);
+    // Not retried at once, though the start it was woken for has passed.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(reads(), failed, "retried without waiting");
+
+    // Then after 1, 2 and 4 seconds.
+    h.sleep_past(ts(T0 + 12_500)).await;
+    assert_eq!(reads(), failed + 3);
     engine.stop().await;
 }

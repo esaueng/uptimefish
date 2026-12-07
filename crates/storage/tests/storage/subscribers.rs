@@ -447,13 +447,13 @@ async fn a_lock_wait_does_not_shorten_the_cooldown(backend: &Backend) {
 
     // Another connection holds the row (in SQLite, the write lock) while
     // the claim waits for it.
-    let holder = backend.hold_subscriber(id.0).await;
+    let mut holder = backend.hold_row("status_page_subscribers", id.0).await;
     let claim = tokio::spawn(async move {
         store
             .claim_confirmation(id, ClaimClock::Database, Duration::ZERO)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    holder.wait_for_waiter().await;
     assert!(!claim.is_finished(), "the claim waits for the lock");
     let released = holder.release().await;
 

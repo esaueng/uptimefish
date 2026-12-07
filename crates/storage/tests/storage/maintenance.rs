@@ -1,14 +1,14 @@
 //! Maintenance windows, and how their checks are kept out of uptime.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
 use uptimeworker_storage::{
-    MaintenanceFilter, MaintenanceInput, Page, StatusPageMonitor, Storage, TimeRange,
+    ClaimClock, MaintenanceFilter, MaintenanceInput, Page, StatusPageMonitor, Storage, TimeRange,
 };
 
-use crate::harness::{BASE, HOUR, MINUTE, account, monitor, suite, ts};
+use crate::harness::{BASE, Backend, HOUR, MINUTE, account, backend_suite, monitor, suite, ts};
 use crate::labels::not_found;
 use crate::sections::page;
 
@@ -16,8 +16,11 @@ suite!(
     windows_round_trip,
     windows_by_time,
     maintenance_checks_leave_uptime_alone,
-    windows_stay_in_their_account
+    windows_stay_in_their_account,
+    a_postponed_start_refuses_a_stale_claim
 );
+
+backend_suite!(a_claim_after_a_lock_wait_past_the_end_is_refused);
 
 fn window(title: &str, from: i64, to: i64, monitors: &[MonitorId]) -> MaintenanceInput {
     MaintenanceInput {
@@ -73,14 +76,28 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
     assert!(!created.start_notified);
     assert_eq!(store.maintenance(acme, created.id).await.unwrap(), created);
 
-    // A claim made on stale times fails, and only the first claim wins.
+    // A claim made on stale times fails, as does one made before the start
+    // or at the end, and only the first claim wins.
+    let at = |t: i64| ClaimClock::Fixed(ts(t));
     assert!(
         !store
-            .claim_maintenance_start(created.id, ts(BASE), ts(BASE + 2 * HOUR))
+            .claim_maintenance_start(created.id, ts(BASE), ts(BASE + 2 * HOUR), at(BASE))
             .await
             .unwrap(),
         "moved since it was read"
     );
+    for (when, why) in [
+        (BASE - 1, "before its start"),
+        (BASE + HOUR, "once it has ended"),
+    ] {
+        assert!(
+            !store
+                .claim_maintenance_start(created.id, ts(BASE), ts(BASE + HOUR), at(when))
+                .await
+                .unwrap(),
+            "{why}"
+        );
+    }
     assert!(
         !store
             .maintenance(acme, created.id)
@@ -88,7 +105,7 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
             .unwrap()
             .start_notified
     );
-    let claim = || store.claim_maintenance_start(created.id, ts(BASE), ts(BASE + HOUR));
+    let claim = || store.claim_maintenance_start(created.id, ts(BASE), ts(BASE + HOUR), at(BASE));
     assert!(claim().await.unwrap());
     assert!(!claim().await.unwrap());
     // Editing the window keeps it.
@@ -428,5 +445,123 @@ async fn windows_stay_in_their_account(store: Arc<dyn Storage>) {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+async fn a_postponed_start_refuses_a_stale_claim(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let a = store
+        .create_monitor(acme, &monitor("a"), None, ts(0))
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let created = store
+        .create_maintenance(acme, &window("Upgrade", BASE, BASE + HOUR, &[a]), ts(1))
+        .await
+        .unwrap();
+    // Postponed by half an hour after the engine read it; the end stays.
+    let postponed = BASE + 30 * MINUTE;
+    store
+        .update_maintenance(
+            acme,
+            created.id,
+            &window("Upgrade", postponed, BASE + HOUR, &[a]),
+            ts(2),
+        )
+        .await
+        .unwrap();
+    // Running by its new times, but claimed on the old start.
+    let during = ClaimClock::Fixed(ts(postponed + 10 * MINUTE));
+    assert!(
+        !store
+            .claim_maintenance_start(created.id, ts(BASE), ts(BASE + HOUR), during)
+            .await
+            .unwrap(),
+        "claimed on the start it had before it was postponed"
+    );
+    assert!(
+        !store
+            .maintenance(acme, created.id)
+            .await
+            .unwrap()
+            .start_notified
+    );
+    assert!(
+        store
+            .claim_maintenance_start(created.id, ts(postponed), ts(BASE + HOUR), during)
+            .await
+            .unwrap()
+    );
+}
+
+fn wall_clock() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+async fn a_claim_after_a_lock_wait_past_the_end_is_refused(backend: &Backend) {
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await.id;
+    let a = store
+        .create_monitor(acme, &monitor("a"), None, ts(0))
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let now = wall_clock();
+    // On the database's clock, one window runs for an hour more, and one
+    // for only a second more.
+    let long = store
+        .create_maintenance(acme, &window("Long", now - MINUTE, now + HOUR, &[a]), ts(1))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_maintenance_start(long.id, long.starts_at, long.ends_at, ClaimClock::Database)
+            .await
+            .unwrap(),
+        "running on the database's clock"
+    );
+    let short = store
+        .create_maintenance(
+            acme,
+            &window("Short", now - MINUTE, now + 1_000, &[a]),
+            ts(1),
+        )
+        .await
+        .unwrap();
+
+    // The engine saw it running, but its claim waits behind another
+    // connection's lock until the window has ended.
+    let mut holder = backend
+        .hold_row("maintenance_windows", short.id.get())
+        .await;
+    let claim = tokio::spawn({
+        let store = store.clone();
+        let (starts_at, ends_at) = (short.starts_at, short.ends_at);
+        async move {
+            store
+                .claim_maintenance_start(short.id, starts_at, ends_at, ClaimClock::Database)
+                .await
+        }
+    });
+    holder.wait_for_waiter().await;
+    let left = (now + 1_200 - wall_clock()).max(0);
+    tokio::time::sleep(Duration::from_millis(u64::try_from(left).unwrap())).await;
+    assert!(!claim.is_finished(), "the claim waits for the lock");
+    let released = holder.release().await;
+    assert!(released.as_unix_millis() > now + 1_000, "{released:?}");
+
+    assert!(
+        !claim.await.unwrap().unwrap(),
+        "claimed after the window ended"
+    );
+    assert!(
+        !store
+            .maintenance(acme, short.id)
+            .await
+            .unwrap()
+            .start_notified
     );
 }

@@ -33,6 +33,7 @@ use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState,
 
 use crate::account::{Account, ApiToken, NewApiToken, NewUser, Session, User, UserUpdate};
 use crate::channel::{Channel, ChannelInput, Delivery, NewDelivery};
+use crate::claim::ClaimClock;
 use crate::dashboard::{MonitorSummary, RollupBucket, SearchHit};
 use crate::error::Result;
 use crate::group::{MonitorGroup, Tag};
@@ -48,7 +49,7 @@ use crate::secret::TokenHash;
 use crate::status_page::{
     PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
 };
-use crate::subscriber::{ClaimClock, Subscriber, SubscriberTarget, Subscription};
+use crate::subscriber::{Subscriber, SubscriberTarget, Subscription};
 
 /// Everything the API, web UI and engine store. Object safe: share it as
 /// `Arc<dyn Storage>`.
@@ -678,14 +679,18 @@ pub trait Storage: Send + Sync + 'static {
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
 
     /// Marks that subscribers were told the window started, if it still
-    /// starts at `starts_at` and ends at `ends_at`. Returns `true` only to
-    /// the first caller, so only one engine sends the emails, and never to
-    /// one that read the window before it was moved.
+    /// starts at `starts_at` and ends at `ends_at` and is running when the
+    /// claim takes effect. Returns `true` only to the first caller, so only
+    /// one engine sends the emails, and never to one that read the window
+    /// before it was moved, nor once it has ended. With
+    /// [`ClaimClock::Database`], "running" is judged on the database's
+    /// clock once the claim holds the row, after any wait for it.
     async fn claim_maintenance_start(
         &self,
         id: MaintenanceId,
         starts_at: Timestamp,
         ends_at: Timestamp,
+        clock: ClaimClock,
     ) -> Result<bool>;
 
     /// Windows that have not ended at `now` and cover a monitor the page

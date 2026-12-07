@@ -149,7 +149,8 @@ impl Engine {
         let mut states: HashMap<_, _> = states.into_iter().collect();
         tracing::info!(monitors = monitors.len(), "engine starting");
         // Before any check, so none runs outside a window it is in.
-        windows::reload(&shared).await;
+        // A failure is logged; the windows task retries.
+        let _loaded = windows::reload(&shared).await;
 
         let mut tasks = Tasks::new(shared.clone(), shutdown.clone());
         for record in monitors {

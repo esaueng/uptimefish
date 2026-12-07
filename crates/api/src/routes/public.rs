@@ -466,13 +466,8 @@ pub async fn subscribe(
         Subscription::Confirmed(_) => return Ok(()),
         Subscription::Created(s) | Subscription::Pending(s) => s,
     };
-    let resend = i64::try_from(RESEND_INTERVAL.as_millis()).unwrap_or(i64::MAX);
-    if subscriber
-        .confirmation_sent_at
-        .is_some_and(|at| now.as_unix_millis() < at.as_unix_millis().saturating_add(resend))
-    {
-        return Ok(());
-    }
+    // Whether the cooldown has passed is left to the claim, which judges it
+    // on the database's clock, as it stored the last send time.
     let signer = state.link_signer().await?;
     let ttl =
         i64::try_from(state.config().subscription_confirm_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -526,8 +521,7 @@ async fn send_confirmation(
     // The claim reads the database's clock once it holds the subscriber's
     // row, after any wait for the quota or a lock, and both compares that
     // reading with the cooldown and stores it as the send time. The rest of
-    // the API, including the early cooldown check above, uses its own
-    // clock; the claim is the one that counts.
+    // the API uses its own clock.
     let at = match storage
         .claim_confirmation(subscriber.id, state.claim_clock(), RESEND_INTERVAL)
         .await

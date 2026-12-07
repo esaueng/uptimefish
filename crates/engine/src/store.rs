@@ -59,7 +59,8 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// Windows, in every account, that have not ended at `now`.
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
     /// `true` only for the first caller, who tells subscribers it started,
-    /// and only while the window still has the times the caller read.
+    /// and only while the window still has the times the caller read and
+    /// is running when the claim takes effect.
     async fn claim_maintenance_start(
         &self,
         id: MaintenanceId,
@@ -189,7 +190,15 @@ impl Store for StorageStore {
         starts_at: Timestamp,
         ends_at: Timestamp,
     ) -> Result<bool> {
-        self.0.claim_maintenance_start(id, starts_at, ends_at).await
+        // The database judges the window running once the claim holds it.
+        self.0
+            .claim_maintenance_start(
+                id,
+                starts_at,
+                ends_at,
+                uptimeworker_storage::ClaimClock::Database,
+            )
+            .await
     }
 
     async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>> {

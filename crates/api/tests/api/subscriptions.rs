@@ -440,6 +440,25 @@ async fn confirmation_links_expire_and_resends_are_throttled() {
 }
 
 #[tokio::test]
+async fn a_resend_follows_the_database_clock() {
+    let (app, _, mail, _) = mail_app().await;
+    // The database's clock runs 11 minutes ahead of the API's, so the send
+    // time it stores is in the API's future.
+    app.database_clock.set_skew(Duration::from_secs(11 * 60));
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    assert_eq!(mail.wait_for(1).await.len(), 1);
+
+    // Ten minutes on, the database's clock says the cooldown is over.
+    app.advance(Duration::from_secs(10 * 60));
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    assert_eq!(mail.wait_for(2).await.len(), 2);
+}
+
+#[tokio::test]
 async fn subscribing_is_rate_limited_per_ip_and_page() {
     let (app, ..) = mail_app().await;
     for i in 0..10 {

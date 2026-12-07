@@ -10,7 +10,7 @@ use super::{Conn, Db, Pool, id_from, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, MaintenanceId, StatusPageId};
 use crate::maintenance::MAX_WINDOW_MONITORS;
-use crate::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow, Page};
+use crate::{ClaimClock, MaintenanceFilter, MaintenanceInput, MaintenanceWindow, Page};
 
 macro_rules! columns {
     () => {
@@ -264,21 +264,32 @@ pub(super) async fn current(conn: &mut Conn, now: Timestamp) -> Result<Vec<Maint
     with_monitors(conn, rows, None).await
 }
 
+/// Run in a write transaction holding the window's row. Claims only a
+/// window that still has the times the caller read and is running at the
+/// claim's time, read once, in `c`.
 pub(super) async fn claim_start(
-    pool: &Pool,
+    conn: &mut Conn,
     id: MaintenanceId,
     starts_at: Timestamp,
     ends_at: Timestamp,
+    clock: ClaimClock,
 ) -> Result<bool> {
-    let done = sqlx::query(
+    const CLAIM: &str = concat!(
         "UPDATE maintenance_windows SET start_notified = TRUE \
-         WHERE id = $1 AND start_notified = FALSE AND starts_at = $2 AND ends_at = $3",
-    )
-    .bind(sql_id(id.get()))
-    .bind(ms(starts_at))
-    .bind(ms(ends_at))
-    .execute(pool)
-    .await?;
+         FROM (SELECT COALESCE($4, ",
+        clock_ms!(),
+        ") AS at) AS c \
+         WHERE maintenance_windows.id = $1 AND start_notified = FALSE \
+         AND starts_at = $2 AND ends_at = $3 \
+         AND starts_at <= c.at AND ends_at > c.at"
+    );
+    let done = sqlx::query(CLAIM)
+        .bind(sql_id(id.get()))
+        .bind(ms(starts_at))
+        .bind(ms(ends_at))
+        .bind(clock.fixed_ms())
+        .execute(conn)
+        .await?;
     Ok(done.rows_affected() == 1)
 }
 

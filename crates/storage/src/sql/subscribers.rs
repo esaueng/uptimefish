@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::FromRow;
 use uptimeworker_core::{MonitorId, Timestamp};
 
-use super::{CLAIM_CONFIRMATION, Conn, Pool, id_from, ms, one, sql_id, time};
+use super::{Conn, Pool, id_from, ms, one, sql_id, time};
 use crate::account::email_key;
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, MaintenanceId, StatusPageId, SubscriberId};
@@ -139,14 +139,21 @@ pub(super) async fn claim_confirmation(
     clock: ClaimClock,
     cooldown: Duration,
 ) -> Result<Option<Timestamp>> {
-    let fixed = match clock {
-        ClaimClock::Database => None,
-        ClaimClock::Fixed(at) => Some(ms(at)),
-    };
+    // The time is read once, in `c`, for both the comparison and the
+    // stored value.
+    const CLAIM: &str = concat!(
+        "UPDATE status_page_subscribers SET confirmation_sent_at = c.at \
+         FROM (SELECT COALESCE($2, ",
+        clock_ms!(),
+        ") AS at) AS c \
+         WHERE status_page_subscribers.id = $1 AND confirmed_at IS NULL \
+         AND (confirmation_sent_at IS NULL OR confirmation_sent_at <= c.at - $3) \
+         RETURNING confirmation_sent_at"
+    );
     let cooldown = i64::try_from(cooldown.as_millis()).unwrap_or(i64::MAX);
-    let at: Option<i64> = sqlx::query_scalar(CLAIM_CONFIRMATION)
+    let at: Option<i64> = sqlx::query_scalar(CLAIM)
         .bind(sql_id(id.get()))
-        .bind(fixed)
+        .bind(clock.fixed_ms())
         .bind(cooldown)
         .fetch_optional(conn)
         .await?;

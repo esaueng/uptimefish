@@ -29,7 +29,7 @@ use serde_json::Value;
 use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
 use super::{
-    BEGIN_WRITE, CLAIM_CONFIRMATION, Db, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS,
+    BEGIN_WRITE, Db, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS,
     SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
@@ -956,8 +956,18 @@ impl Storage for Store {
         id: MaintenanceId,
         starts_at: Timestamp,
         ends_at: Timestamp,
+        clock: ClaimClock,
     ) -> Result<bool> {
-        maintenance::claim_start(&self.pool, id, starts_at, ends_at).await
+        // Hold the row (in SQLite, the write lock) first, so the database's
+        // clock is read after any wait for it.
+        let mut tx = self.begin_write().await?;
+        sqlx::query(LOCK_MAINTENANCE)
+            .bind(sql_id(id.get()))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let claimed = maintenance::claim_start(&mut tx, id, starts_at, ends_at, clock).await?;
+        tx.commit().await?;
+        Ok(claimed)
     }
 
     async fn status_page_maintenance(

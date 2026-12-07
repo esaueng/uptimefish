@@ -33,6 +33,31 @@ pub enum Holder {
 }
 
 impl Holder {
+    /// Waits until another connection is waiting for this lock. Postgres
+    /// reports it; SQLite cannot, so there it waits half a second.
+    pub async fn wait_for_waiter(&mut self) {
+        match self {
+            Self::Sqlite(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Self::Postgres(conn) => {
+                for _ in 0..500 {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE wait_event_type = 'Lock' \
+                         AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("nothing waited for the lock within 10 seconds");
+            }
+        }
+    }
+
     /// Reads the database's clock, then lets the lock go, changing nothing.
     /// Returns the reading: anything waiting for the lock runs after it.
     pub async fn release(self) -> Timestamp {
@@ -130,9 +155,9 @@ impl Backend {
         }
     }
 
-    /// Holds subscriber `id`'s row over a separate connection until the
+    /// Holds row `id` of `table` over a separate connection until the
     /// holder is released: in Postgres a row lock, in SQLite the write lock.
-    pub async fn hold_subscriber(&self, id: u64) -> Holder {
+    pub async fn hold_row(&self, table: &str, id: u64) -> Holder {
         let id = i64::try_from(id).unwrap();
         match &self.kind {
             Kind::Sqlite(dir) => {
@@ -143,11 +168,13 @@ impl Backend {
                     .execute(&mut conn)
                     .await
                     .unwrap();
-                sqlx::query("SELECT 1 FROM status_page_subscribers WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(&mut conn)
-                    .await
-                    .unwrap();
+                sqlx::query(AssertSqlSafe(format!(
+                    "SELECT 1 FROM {table} WHERE id = $1"
+                )))
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
                 Holder::Sqlite(conn)
             }
             Kind::Postgres { url, schema } => {
@@ -156,11 +183,13 @@ impl Backend {
                     .options([("search_path", schema)]);
                 let mut conn = PgConnection::connect_with(&options).await.unwrap();
                 sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
-                sqlx::query("SELECT 1 FROM status_page_subscribers WHERE id = $1 FOR UPDATE")
-                    .bind(id)
-                    .fetch_one(&mut conn)
-                    .await
-                    .unwrap();
+                sqlx::query(AssertSqlSafe(format!(
+                    "SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"
+                )))
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
                 Holder::Postgres(conn)
             }
         }

@@ -45,6 +45,7 @@
 mod account;
 mod calendar;
 mod channel;
+mod claim;
 pub mod dashboard;
 mod error;
 mod group;
@@ -67,6 +68,7 @@ pub use account::{
 };
 pub use calendar::month_bounds;
 pub use channel::{Channel, ChannelConfig, ChannelInput, Delivery, EMAIL_KIND, NewDelivery};
+pub use claim::ClaimClock;
 pub use dashboard::{
     BarStatus, CheckStatus, MonitorSummary, RecentCheck, RollupBucket, SearchHit, SearchKind,
 };
@@ -90,4 +92,4 @@ pub use status_page::{
     normalize_hostname,
 };
 pub use store::Storage;
-pub use subscriber::{ClaimClock, Subscriber, SubscriberTarget, Subscription};
+pub use subscriber::{Subscriber, SubscriberTarget, Subscription};

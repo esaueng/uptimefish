@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use uptimeworker_api::{ApiConfig, ApiState, EmailPauses, ManualClock, MonitorEvents, router};
+use uptimeworker_api::{
+    ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router,
+};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimeworker_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
@@ -135,6 +138,7 @@ pub struct App {
     pub state: ApiState,
     pub store: Arc<dyn Storage>,
     pub clock: Arc<ManualClock>,
+    pub database_clock: Arc<DatabaseClock>,
     pub events: Arc<Recorder>,
 }
 
@@ -191,10 +195,14 @@ async fn build(
         None => Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap(),
     };
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
+    let database_clock = Arc::new(DatabaseClock {
+        api: clock.clone(),
+        skew_ms: AtomicI64::new(0),
+    });
     let events = Arc::new(Recorder::default());
     let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)
         .with_clock(clock.clone())
-        .with_claims_on_clock()
+        .with_claim_clock(database_clock.clone())
         .with_events(events.clone())
         .with_email_pauses(pauses);
     App {
@@ -202,7 +210,31 @@ async fn build(
         state,
         store,
         clock,
+        database_clock,
         events,
+    }
+}
+
+/// The clock confirmation claims read, standing in for the database's: the
+/// API's clock, ahead by a skew tests can set.
+pub struct DatabaseClock {
+    api: Arc<ManualClock>,
+    skew_ms: AtomicI64,
+}
+
+impl DatabaseClock {
+    /// Runs the database's clock `skew` ahead of the API's.
+    pub fn set_skew(&self, skew: Duration) {
+        let skew = i64::try_from(skew.as_millis()).unwrap();
+        self.skew_ms
+            .store(skew, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for DatabaseClock {
+    fn now(&self) -> Timestamp {
+        let skew = self.skew_ms.load(std::sync::atomic::Ordering::SeqCst);
+        Timestamp::from_unix_millis(self.api.now().as_unix_millis() + skew)
     }
 }
 
@@ -217,13 +249,14 @@ impl App {
             self.state.config().clone(),
         )
         .with_clock(self.clock.clone())
-        .with_claims_on_clock()
+        .with_claim_clock(self.database_clock.clone())
         .with_events(self.events.clone());
         App {
             router: router(state.clone()),
             state,
             store: self.store.clone(),
             clock: self.clock.clone(),
+            database_clock: self.database_clock.clone(),
             events: self.events.clone(),
         }
     }

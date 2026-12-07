@@ -118,25 +118,46 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     let every = shared.config.maintenance_refresh;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut failures = 0u32;
     loop {
-        // Just after the start, so the window is active when reloaded.
-        let start = shared
-            .windows
-            .next_start()
-            .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1));
+        let wake = if failures > 0 {
+            // The last snapshot's next start may have passed; retrying it at
+            // once would spin while storage is down.
+            Some(tokio::time::Instant::now() + retry_delay(failures, every))
+        } else {
+            // Just after the start, so the window is active when reloaded.
+            shared
+                .windows
+                .next_start()
+                .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1))
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
             _ = ticker.tick() => {}
             () = shared.windows.changed.notified() => {}
-            () = sleep_until(start) => {}
+            () = sleep_until(wake) => {}
         }
-        reload(&shared).await;
+        failures = if reload(&shared).await {
+            0
+        } else {
+            failures.saturating_add(1)
+        };
     }
 }
 
-/// Loads the windows once and starts any notices due.
-pub(crate) async fn reload(shared: &Arc<Shared>) {
+/// How long to wait after `failures` failed reloads in a row: doubling
+/// from a second, up to `cap`.
+fn retry_delay(failures: u32, cap: Duration) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    Duration::from_secs(1)
+        .saturating_mul(1 << doublings)
+        .min(cap)
+}
+
+/// Loads the windows once and starts any notices due. `false` if the
+/// windows could not be loaded, keeping the last ones.
+pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
     let now = shared.clock.now();
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
     let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep));
@@ -144,7 +165,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
-            return;
+            return false;
         }
     };
     let started: Vec<MaintenanceWindow> = windows
@@ -168,6 +189,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
             }
         }
     }
+    true
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {
