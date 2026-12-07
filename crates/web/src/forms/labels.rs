@@ -152,14 +152,30 @@ impl Labels {
         Ok((group, tags.join(", ")))
     }
 
-    /// Creates any group or tag that does not exist yet, before the monitor
-    /// is saved: if the account fills up meanwhile, this fails with nothing
-    /// saved but a label. The caller must be an admin.
-    pub(crate) async fn resolve(
-        &self,
-        state: &WebState,
-        user: &CurrentUser,
-    ) -> Result<Resolved, WebError> {
+    /// Puts a saved monitor in its group and gives it its tags, creating
+    /// any that do not exist yet. Labels come after the monitor, so a
+    /// refused monitor leaves none behind, and their failure is logged
+    /// rather than returned: the monitor is saved, and its page may carry
+    /// a one-time ping URL that must be shown. [`Labels::limits`] checks
+    /// beforehand for room, so this fails only on a race or a database
+    /// error.
+    pub(crate) async fn apply(&self, state: &WebState, user: &CurrentUser, monitor: MonitorId) {
+        let applied = match self.resolve(state, user).await {
+            Ok(resolved) => resolved.assign(state, user.account(), monitor).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = applied {
+            tracing::warn!(
+                %error,
+                monitor = monitor.get(),
+                "could not give a saved monitor its group or tags"
+            );
+        }
+    }
+
+    /// Creates any group or tag that does not exist yet. The caller must
+    /// be an admin.
+    async fn resolve(&self, state: &WebState, user: &CurrentUser) -> Result<Resolved, WebError> {
         user.require(uptimeworker_storage::Role::Admin)?;
         let storage = state.api().storage();
         let account = user.account();
@@ -207,7 +223,7 @@ impl Labels {
 }
 
 /// A monitor's group and tags, all existing.
-pub(crate) struct Resolved {
+struct Resolved {
     group: Option<MonitorGroupId>,
     /// `None` keeps the monitor's tags.
     tags: Option<Vec<TagId>>,
@@ -215,7 +231,7 @@ pub(crate) struct Resolved {
 
 impl Resolved {
     /// Puts the monitor in its group and gives it its tags.
-    pub(crate) async fn assign(
+    async fn assign(
         &self,
         state: &WebState,
         account: AccountId,

@@ -803,3 +803,31 @@ async fn unknown_monitors_on_a_form_change_nothing() {
         .unwrap();
     assert_eq!(sections[0].monitors[0].monitor, mine);
 }
+
+/// Labels are made after the monitor is saved, so a monitor the API
+/// refuses leaves no new group or tag behind.
+#[tokio::test]
+async fn a_refused_monitor_leaves_no_labels() {
+    let app = crate::harness::app_with(|config| config.limits.max_monitors = Some(1)).await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    app.http_monitor(account, "First", "https://first.example/")
+        .await;
+    let refused = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&monitor_fields(
+            "Second",
+            &[("group", "Storefront"), ("tags", "prod")],
+        ))
+        .send()
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.text
+    );
+    assert!(app.store.groups(account).await.unwrap().is_empty());
+    assert!(app.store.tags(account).await.unwrap().is_empty());
+}

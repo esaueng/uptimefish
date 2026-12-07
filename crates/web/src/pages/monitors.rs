@@ -528,7 +528,6 @@ pub(crate) async fn create(
     if !full.is_empty() {
         return invalid(form, full);
     }
-    let labels = labels.resolve(&state, &user).await?;
     let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
         Ok(created) => created,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -536,9 +535,7 @@ pub(crate) async fn create(
         }
         Err(error) => return Err(error.into()),
     };
-    labels
-        .assign(&state, user.account(), record.monitor.id)
-        .await?;
+    labels.apply(&state, &user, record.monitor.id).await;
     let location = format!("/monitors/{}", record.monitor.id.get());
     match ping {
         // Shown once, so render it now rather than redirecting.
@@ -664,7 +661,6 @@ pub(crate) async fn update(
     if !full.is_empty() {
         return invalid(form, full);
     }
-    let labels = labels.resolve(&state, &user).await?;
     let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
         Ok(updated) => updated,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -672,9 +668,7 @@ pub(crate) async fn update(
         }
         Err(error) => return Err(error.into()),
     };
-    labels
-        .assign(&state, user.account(), record.monitor.id)
-        .await?;
+    labels.apply(&state, &user, record.monitor.id).await;
     let location = format!("/monitors/{id}");
     match ping {
         Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,

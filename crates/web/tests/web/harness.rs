@@ -96,9 +96,15 @@ pub fn link(mail: &str, prefix: &str) -> String {
 }
 
 pub async fn app() -> App {
+    app_with(|_| {}).await
+}
+
+/// An app whose API configuration `configure` changes first.
+pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
+    configure(&mut config);
     let outbox = Arc::new(Outbox::default());
     let dispatcher = Dispatcher::with_mail_transport(
         config.network,
