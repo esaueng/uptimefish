@@ -13,12 +13,13 @@ pub(crate) enum Command {
     Changed(MonitorId),
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
+    MaintenanceChanged,
 }
 
 /// Tells a running engine about changes. Cheap to clone. Calls never block;
 /// they queue for the engine and are dropped once it has stopped.
 ///
-/// The three methods match the API's `MonitorEvents` trait, so the server
+/// The methods match the API's `MonitorEvents` trait, so the server
 /// implements it by forwarding.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
@@ -46,6 +47,12 @@ impl EngineHandle {
     /// moves the monitor's deadline and observes it up.
     pub fn heartbeat(&self, id: MonitorId, at: Timestamp) {
         self.send(Command::Heartbeat(id, at));
+    }
+
+    /// A maintenance window was created, changed or deleted. The engine
+    /// reloads the windows.
+    pub fn maintenance_changed(&self) {
+        self.send(Command::MaintenanceChanged);
     }
 
     /// Current counters, for a health endpoint.

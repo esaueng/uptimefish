@@ -4,12 +4,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use uptimeworker_core::Timestamp;
-use uptimeworker_notify::Dispatcher;
+use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
 use uptimeworker_storage::Storage;
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
 use crate::config::ApiConfig;
+use crate::email_quota::{EmailBook, EmailPauses};
+use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 
 /// Everything the API needs. Cheap to clone; clones share one storage
@@ -34,6 +36,11 @@ struct Inner {
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
+    email_book: Arc<tokio::sync::Mutex<EmailBook>>,
+    email_pauses: EmailPauses,
+    /// Claim confirmation emails on this clock rather than the database's.
+    claim_clock: Option<Arc<dyn Clock>>,
+    link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
 }
 
 impl ApiState {
@@ -48,6 +55,10 @@ impl ApiState {
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
+                email_book: Arc::default(),
+                email_pauses: EmailPauses::default(),
+                claim_clock: None,
+                link_signer: Arc::new(tokio::sync::OnceCell::new()),
             }),
         }
     }
@@ -55,6 +66,37 @@ impl ApiState {
     /// Replaces the clock, for tests.
     pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
         self.map(|inner| inner.clock = clock)
+    }
+
+    /// Pauses the confirmation email path where told, for tests.
+    #[doc(hidden)]
+    pub fn with_email_pauses(self, pauses: EmailPauses) -> Self {
+        self.map(|inner| inner.email_pauses = pauses)
+    }
+
+    /// Claims confirmation emails on `clock` rather than the database's,
+    /// for tests on a manual clock. Production never sets it.
+    #[doc(hidden)]
+    pub fn with_claim_clock(self, clock: Arc<dyn Clock>) -> Self {
+        self.map(|inner| inner.claim_clock = Some(clock))
+    }
+
+    /// The clock a confirmation claim reads: the database's, which the
+    /// claim reads once it holds the row, so waiting for a lock cannot
+    /// shorten the resend cooldown. Everything else uses [`now`](Self::now).
+    pub(crate) fn claim_clock(&self) -> uptimeworker_storage::ClaimClock {
+        match &self.inner.claim_clock {
+            Some(clock) => uptimeworker_storage::ClaimClock::Fixed(clock.now()),
+            None => uptimeworker_storage::ClaimClock::Database,
+        }
+    }
+
+    pub(crate) fn email_book(&self) -> &Arc<tokio::sync::Mutex<EmailBook>> {
+        &self.inner.email_book
+    }
+
+    pub(crate) fn email_pauses(&self) -> &EmailPauses {
+        &self.inner.email_pauses
     }
 
     /// Connects the check engine.
@@ -93,6 +135,25 @@ impl ApiState {
 
     pub(crate) fn limiters(&self) -> &Limiters {
         &self.inner.limiters
+    }
+
+    /// Signs and checks subscriber links, with the key every process of
+    /// the deployment shares through storage. Loaded once.
+    pub async fn link_signer(&self) -> Result<Arc<LinkSigner>, ApiError> {
+        self.inner
+            .link_signer
+            .get_or_try_init(|| async {
+                let mut candidate = [0u8; 32];
+                getrandom::fill(&mut candidate)
+                    .map_err(|error| ApiError::log("no randomness for a secret", error))?;
+                let secret = self
+                    .storage()
+                    .server_secret(SUBSCRIBER_LINK_SECRET, &candidate)
+                    .await?;
+                Ok(Arc::new(LinkSigner::new(&secret)))
+            })
+            .await
+            .cloned()
     }
 
     /// Held while changing or deleting a user, so the role checks made on

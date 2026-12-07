@@ -26,8 +26,9 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     }
 }
 
-/// Deletes results, rollups and delivery log entries older than their
-/// retention, and expired sessions. Each step runs even if another fails.
+/// Deletes results, rollups, delivery log entries and unconfirmed
+/// subscribers older than their retention, and expired sessions. Each step
+/// runs even if another fails.
 ///
 /// Deliveries from the current UTC month are always kept, whatever the
 /// retention, because they are the count behind the monthly email limit.
@@ -39,11 +40,15 @@ pub(crate) async fn prune(store: &dyn Store, now: Timestamp, retention: &Retenti
         .prune_deliveries(before(now, retention.deliveries).min(month_start))
         .await;
     let sessions = store.prune_sessions(now).await;
+    let subscribers = store
+        .prune_unconfirmed_subscribers(before(now, retention.unconfirmed_subscribers))
+        .await;
     for (what, outcome) in [
         ("results", results),
         ("rollups", rollups),
         ("deliveries", deliveries),
         ("sessions", sessions),
+        ("unconfirmed subscribers", subscribers),
     ] {
         match outcome {
             Ok(0) => {}

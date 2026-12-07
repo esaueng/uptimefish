@@ -2,11 +2,15 @@
 
 pub(crate) mod auth;
 pub(crate) mod channels;
+pub(crate) mod dashboard;
+pub(crate) mod groups;
 mod incidents;
+pub(crate) mod maintenance;
 pub(crate) mod monitors;
 pub(crate) mod pages;
 mod ping;
-mod results;
+pub(crate) mod public;
+pub(crate) mod results;
 pub(crate) mod tokens;
 pub(crate) mod users;
 
@@ -55,6 +59,24 @@ pub fn router(state: ApiState) -> Router {
         .route("/tokens", get(tokens::list).post(tokens::create))
         .route("/tokens/{id}", axum::routing::delete(tokens::delete))
         .route("/monitors", get(monitors::list).post(monitors::create))
+        .route("/monitors/bulk", post(dashboard::bulk))
+        .route("/dashboard", get(dashboard::dashboard))
+        .route("/search", get(dashboard::search))
+        .route(
+            "/groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
+        .route("/groups/order", put(groups::reorder_groups))
+        .route(
+            "/groups/{id}",
+            axum::routing::patch(groups::rename_group).delete(groups::delete_group),
+        )
+        .route("/tags", get(groups::list_tags).post(groups::create_tag))
+        .route(
+            "/tags/{id}",
+            axum::routing::patch(groups::rename_tag).delete(groups::delete_tag),
+        )
+        .route("/monitors/{id}/tags", put(groups::set_monitor_tags))
         .route(
             "/monitors/{id}",
             get(monitors::get)
@@ -99,6 +121,22 @@ pub fn router(state: ApiState) -> Router {
             "/status-pages/{id}",
             get(pages::get).put(pages::update).delete(pages::delete),
         )
+        .route("/status-pages/{id}/subscribers", get(pages::subscribers))
+        .route(
+            "/maintenance",
+            get(maintenance::list).post(maintenance::create),
+        )
+        .route(
+            "/maintenance/{id}",
+            get(maintenance::get)
+                .put(maintenance::update)
+                .delete(maintenance::delete),
+        )
+        .route("/maintenance/{id}/end", post(maintenance::end))
+        .route(
+            "/status-pages/{id}/subscribers/{subscriber}",
+            axum::routing::delete(pages::remove_subscriber),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(axum::middleware::from_fn_with_state(
@@ -106,6 +144,27 @@ pub fn router(state: ApiState) -> Router {
             csrf_layer,
         ))
         .layer(axum::middleware::map_response(no_store))
+        .layer(DefaultBodyLimit::max(config.max_body_bytes));
+
+    // Unauthenticated and sessionless, so outside the CSRF check.
+    let open = Router::new()
+        .route("/status-pages/{slug}", get(public::page))
+        .route(
+            "/status-pages/{slug}/subscribe",
+            post(public::subscribe_handler),
+        )
+        .route("/subscriptions/confirm", post(public::confirm_handler))
+        .route(
+            "/subscriptions/unsubscribe",
+            post(public::unsubscribe_handler),
+        )
+        .route(
+            "/subscriptions/unsubscribe/{token}",
+            post(public::one_click_handler),
+        )
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::map_response(no_store_unless_set))
         .layer(DefaultBodyLimit::max(config.max_body_bytes));
 
     let public = Router::new()
@@ -116,6 +175,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/healthz", get(healthz));
 
     Router::new()
+        .nest("/api/v1/public", open)
         .nest("/api/v1", api)
         .merge(public)
         .layer(
@@ -159,6 +219,15 @@ async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Public responses are `no-store` unless the handler chose a policy.
+async fn no_store_unless_set(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 

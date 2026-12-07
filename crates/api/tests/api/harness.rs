@@ -1,6 +1,9 @@
 //! An in-process API on an in-memory SQLite store, and a small request DSL.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,9 +14,11 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use uptimeworker_api::{ApiConfig, ApiState, ManualClock, MonitorEvents, router};
+use uptimeworker_api::{
+    ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router,
+};
 use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{Dispatcher, Network};
+use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimeworker_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
 
@@ -30,6 +35,7 @@ pub enum Recorded {
     Changed(MonitorId),
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
+    MaintenanceChanged,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +59,78 @@ impl MonitorEvents for Recorder {
     fn heartbeat(&self, id: MonitorId, at: Timestamp) {
         self.0.lock().unwrap().push(Recorded::Heartbeat(id, at));
     }
+
+    fn maintenance_changed(&self) {
+        self.0.lock().unwrap().push(Recorded::MaintenanceChanged);
+    }
+}
+
+/// A mail transport that keeps what it is given, as wire text, or fails
+/// while told to.
+#[derive(Debug, Default)]
+pub struct Mailbox {
+    messages: Mutex<Vec<String>>,
+    failing: std::sync::atomic::AtomicBool,
+    /// Sends so far, kept or failed.
+    calls: std::sync::atomic::AtomicUsize,
+    /// Sends, by number from 0, that fail.
+    failing_calls: Mutex<Vec<usize>>,
+}
+
+impl Mailbox {
+    /// Makes every send fail, or work again.
+    pub fn fail(&self, failing: bool) {
+        self.failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the send numbered `call`, from 0, fail.
+    pub fn fail_call(&self, call: usize) {
+        self.failing_calls.lock().unwrap().push(call);
+    }
+
+    /// Sends attempted so far.
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn messages(&self) -> Vec<String> {
+        self.messages.lock().unwrap().clone()
+    }
+
+    /// Waits up to two seconds for at least `n` messages, as emails are
+    /// sent in the background.
+    pub async fn wait_for(&self, n: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let messages = self.messages();
+            if messages.len() >= n {
+                return messages;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.messages()
+    }
+}
+
+impl MailTransport for Mailbox {
+    fn send(
+        &self,
+        message: lettre::Message,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + Send + '_>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst)
+                || self.failing_calls.lock().unwrap().contains(&call)
+            {
+                return Err(DeliveryError::Timeout);
+            }
+            let wire = String::from_utf8_lossy(&message.formatted())
+                .replace("=\r\n", "")
+                .replace("=3D", "=");
+            self.messages.lock().unwrap().push(wire);
+            Ok(())
+        })
+    }
 }
 
 pub struct App {
@@ -60,6 +138,7 @@ pub struct App {
     pub state: ApiState,
     pub store: Arc<dyn Storage>,
     pub clock: Arc<ManualClock>,
+    pub database_clock: Arc<DatabaseClock>,
     pub events: Arc<Recorder>,
 }
 
@@ -76,22 +155,86 @@ pub async fn app() -> App {
 }
 
 pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
+    build(configure, None, EmailPauses::default()).await
+}
+
+/// An app whose dispatcher sends email into the returned mailbox.
+pub async fn app_with_mail(configure: impl FnOnce(&mut ApiConfig)) -> (App, Arc<Mailbox>) {
+    app_with_pauses(configure, EmailPauses::default()).await
+}
+
+/// [`app_with_mail`], pausing the confirmation email path where told.
+pub async fn app_with_pauses(
+    configure: impl FnOnce(&mut ApiConfig),
+    pauses: EmailPauses,
+) -> (App, Arc<Mailbox>) {
+    let mailbox = Arc::new(Mailbox::default());
+    (
+        build(configure, Some(mailbox.clone()), pauses).await,
+        mailbox,
+    )
+}
+
+async fn build(
+    configure: impl FnOnce(&mut ApiConfig),
+    mail: Option<Arc<Mailbox>>,
+    pauses: EmailPauses,
+) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
     configure(&mut config);
-    let dispatcher = Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap();
+    let dispatcher = match mail {
+        Some(mail) => Dispatcher::with_mail_transport(
+            config.network,
+            Duration::from_secs(5),
+            "status@uptime.example",
+            mail,
+        )
+        .unwrap(),
+        None => Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap(),
+    };
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
+    let database_clock = Arc::new(DatabaseClock {
+        api: clock.clone(),
+        skew_ms: AtomicI64::new(0),
+    });
     let events = Arc::new(Recorder::default());
     let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)
         .with_clock(clock.clone())
-        .with_events(events.clone());
+        .with_claim_clock(database_clock.clone())
+        .with_events(events.clone())
+        .with_email_pauses(pauses);
     App {
         router: router(state.clone()),
         state,
         store,
         clock,
+        database_clock,
         events,
+    }
+}
+
+/// The clock confirmation claims read, standing in for the database's: the
+/// API's clock, ahead by a skew tests can set.
+pub struct DatabaseClock {
+    api: Arc<ManualClock>,
+    skew_ms: AtomicI64,
+}
+
+impl DatabaseClock {
+    /// Runs the database's clock `skew` ahead of the API's.
+    pub fn set_skew(&self, skew: Duration) {
+        let skew = i64::try_from(skew.as_millis()).unwrap();
+        self.skew_ms
+            .store(skew, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for DatabaseClock {
+    fn now(&self) -> Timestamp {
+        let skew = self.skew_ms.load(std::sync::atomic::Ordering::SeqCst);
+        Timestamp::from_unix_millis(self.api.now().as_unix_millis() + skew)
     }
 }
 
@@ -106,12 +249,14 @@ impl App {
             self.state.config().clone(),
         )
         .with_clock(self.clock.clone())
+        .with_claim_clock(self.database_clock.clone())
         .with_events(self.events.clone());
         App {
             router: router(state.clone()),
             state,
             store: self.store.clone(),
             clock: self.clock.clone(),
+            database_clock: self.database_clock.clone(),
             events: self.events.clone(),
         }
     }

@@ -53,6 +53,7 @@ pub(super) struct RawRetention {
     pub results_days: Option<Num<u32>>,
     pub rollups_days: Option<Num<u32>>,
     pub deliveries_days: Option<Num<u32>>,
+    pub unconfirmed_subscribers_days: Option<Num<u32>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +73,7 @@ pub(super) struct RawAuth {
     pub allow_signup: Option<Flag>,
     pub session_idle_hours: Option<Num<u32>>,
     pub session_absolute_days: Option<Num<u32>>,
+    pub subscription_link_hours: Option<Num<u32>>,
 }
 
 #[derive(Debug, Default, Deserialize)]

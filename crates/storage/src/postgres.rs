@@ -23,6 +23,22 @@ const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1 FOR NO KEY UPD
 // with itself, so two first-run setups cannot both see an empty table and
 // two owner-keeping changes cannot both count an owner the other removes.
 const LOCK_USERS: &str = "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE";
+// Claims lock their row first, then read the clock: a lone `UPDATE` would
+// not do, as after waiting for a lock released without a change (a
+// rollback, or a lock taken only to read), Postgres updates the row with
+// the values it worked out before the wait.
+const LOCK_SUBSCRIBER: &str =
+    "SELECT 1 FROM status_page_subscribers WHERE id = $1 FOR NO KEY UPDATE";
+const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1 FOR NO KEY UPDATE";
+
+/// The database's clock in Unix milliseconds, for claims (see
+/// [`ClaimClock`](crate::ClaimClock)): the time now, unlike `now()`, the
+/// time the transaction began.
+macro_rules! clock_ms {
+    () => {
+        "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+    };
+}
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

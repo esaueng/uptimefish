@@ -191,6 +191,7 @@ uptimeworker check-config
 | `retention.results_days` | `90` | `UPTIMEWORKER_RETENTION_RESULTS_DAYS` |
 | `retention.rollups_days` | `400` | `UPTIMEWORKER_RETENTION_ROLLUPS_DAYS` |
 | `retention.deliveries_days` | `400` | `UPTIMEWORKER_RETENTION_DELIVERIES_DAYS` |
+| `retention.unconfirmed_subscribers_days` | `7` | `UPTIMEWORKER_RETENTION_UNCONFIRMED_SUBSCRIBERS_DAYS` |
 | `smtp.host` | unset, no email | `UPTIMEWORKER_SMTP_HOST` |
 | `smtp.port` | 587, 465 or 25, by `security` | `UPTIMEWORKER_SMTP_PORT` |
 | `smtp.security` | `starttls`; or `tls` or `none` | `UPTIMEWORKER_SMTP_SECURITY` |
@@ -200,6 +201,7 @@ uptimeworker check-config
 | `auth.allow_signup` | `false` | `UPTIMEWORKER_AUTH_ALLOW_SIGNUP` |
 | `auth.session_idle_hours` | `168` | `UPTIMEWORKER_AUTH_SESSION_IDLE_HOURS` |
 | `auth.session_absolute_days` | `30` | `UPTIMEWORKER_AUTH_SESSION_ABSOLUTE_DAYS` |
+| `auth.subscription_link_hours` | `48` | `UPTIMEWORKER_AUTH_SUBSCRIPTION_LINK_HOURS` |
 | `log.level` | `info` | `UPTIMEWORKER_LOG_LEVEL` |
 | `log.format` | `text` | `UPTIMEWORKER_LOG_FORMAT` |
 

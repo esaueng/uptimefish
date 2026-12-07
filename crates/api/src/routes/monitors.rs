@@ -19,13 +19,16 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::time::millis;
 use uptimeworker_core::{Check, Interval, Monitor, MonitorId, MonitorState, Timestamp};
-use uptimeworker_storage::{MonitorRecord, Role, TokenHash};
+use uptimeworker_storage::{MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
 
 use super::List;
+use super::dashboard::{
+    MonitorQuery, MonitorStatus, Row, SortKey, filter_and_sort, in_maintenance, tags_by_monitor,
+};
 use crate::auth::token::random_token;
 use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
-use crate::extract::{Json, Path};
+use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
 /// A monitor's settings in a request.
@@ -43,6 +46,22 @@ pub(super) struct MonitorInput {
     failure_threshold: NonZeroU32,
     /// Create: defaults to `false`. Update: defaults to the current value.
     paused: Option<bool>,
+    /// The group to put it in, or `null` for none. Create: defaults to
+    /// none. Update: left out keeps the current group.
+    #[serde(default, deserialize_with = "present")]
+    group: Option<Option<MonitorGroupId>>,
+    /// Its tags. Create: defaults to none. Update: left out keeps them.
+    #[serde(default)]
+    tags: Option<Vec<TagId>>,
+}
+
+/// Tells a field set to `null` (`Some(None)`) from one left out (`None`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn default_timeout() -> Duration {
@@ -78,6 +97,8 @@ pub(crate) struct MonitorView {
     last_ping_at: Option<Timestamp>,
     /// The up/down state, once the engine has saved one.
     state: Option<MonitorState>,
+    group: Option<MonitorGroupId>,
+    tags: Vec<TagId>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     ping: Option<PingSecret>,
 }
@@ -102,8 +123,10 @@ impl PingSecret {
 }
 
 impl MonitorView {
-    fn new(record: MonitorRecord, state: Option<MonitorState>) -> Self {
+    fn new(record: MonitorRecord, state: Option<MonitorState>, tags: Vec<TagId>) -> Self {
         Self {
+            group: record.group,
+            tags,
             monitor: record.monitor,
             created_at: record.created_at,
             updated_at: record.updated_at,
@@ -144,31 +167,138 @@ async fn view(
     current: &CurrentUser,
     record: MonitorRecord,
 ) -> Result<MonitorView, ApiError> {
-    let monitor_state = state_of(state, current, record.monitor.id).await?;
-    Ok(MonitorView::new(record, monitor_state))
+    let id = record.monitor.id;
+    let monitor_state = state_of(state, current, id).await?;
+    let tags = tags_by_monitor(state, current)
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    Ok(MonitorView::new(record, monitor_state, tags))
 }
 
-/// `GET /monitors`.
+/// `GET /monitors`, filtered and sorted by the query.
 pub(super) async fn list(
     State(state): State<ApiState>,
     current: CurrentUser,
+    Query(query): Query<MonitorQuery>,
 ) -> Result<Response, ApiError> {
+    if query.recent.is_some() {
+        return Err(ApiError::bad_request("recent applies to /dashboard only"));
+    }
     let account = current.account();
+    let now = state.now();
     let records = state.storage().monitors(account).await?;
-    let mut states: HashMap<MonitorId, MonitorState> = state
+    let states: HashMap<MonitorId, MonitorState> = state
         .storage()
         .account_states(account)
         .await?
         .into_iter()
         .collect();
-    let views = records
-        .into_iter()
+    let mut tags = tags_by_monitor(&state, &current).await?;
+    let maintenance = in_maintenance(&state, &current, now).await?;
+    let uptime: HashMap<MonitorId, f64> = if query.sort == Some(SortKey::Uptime) {
+        state
+            .storage()
+            .monitor_summaries(account, 0, now)
+            .await?
+            .into_iter()
+            .filter_map(|s| Some((s.monitor, s.uptime_24h.ratio()?)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut rows: Vec<Row<'_>> = records
+        .iter()
         .map(|record| {
-            let monitor_state = states.remove(&record.monitor.id);
-            MonitorView::new(record, monitor_state)
+            let id = record.monitor.id;
+            let monitor_state = states.get(&id);
+            Row {
+                record,
+                status: MonitorStatus::of(record, monitor_state),
+                in_maintenance: maintenance.contains(&id),
+                tags: tags.get(&id).map_or(&[], Vec::as_slice),
+                last_change_at: monitor_state.and_then(|s| s.since),
+                uptime_24h: uptime.get(&id).copied(),
+            }
+        })
+        .collect();
+    filter_and_sort(&mut rows, &query)?;
+    let selected: Vec<MonitorId> = rows.iter().map(|row| row.record.monitor.id).collect();
+    drop(rows);
+    let mut by_id: HashMap<MonitorId, MonitorRecord> = records
+        .into_iter()
+        .map(|record| (record.monitor.id, record))
+        .collect();
+    let views = selected
+        .into_iter()
+        .filter_map(|id| {
+            let record = by_id.remove(&id)?;
+            let tags = tags.remove(&id).unwrap_or_default();
+            Some(MonitorView::new(record, states.get(&id).copied(), tags))
         })
         .collect();
     Ok(List::all(views).into_response())
+}
+
+/// Checks that a group and tags given for a monitor are the caller's,
+/// before anything is written.
+async fn check_labels(
+    state: &ApiState,
+    current: &CurrentUser,
+    group: Option<Option<MonitorGroupId>>,
+    tags: Option<&[TagId]>,
+) -> Result<(), ApiError> {
+    let account = current.account();
+    if let Some(Some(group)) = group
+        && !state
+            .storage()
+            .groups(account)
+            .await?
+            .iter()
+            .any(|g| g.id == group)
+    {
+        return Err(ApiError::invalid(format!("group {group} does not exist")));
+    }
+    if let Some(tags) = tags
+        && !tags.is_empty()
+    {
+        let owned: Vec<TagId> = state
+            .storage()
+            .tags(account)
+            .await?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        if let Some(missing) = tags.iter().find(|t| !owned.contains(t)) {
+            return Err(ApiError::invalid(format!("tag {missing} does not exist")));
+        }
+    }
+    Ok(())
+}
+
+/// Sets a monitor's group and tags where given.
+async fn apply_labels(
+    state: &ApiState,
+    current: &CurrentUser,
+    record: &mut MonitorRecord,
+    group: Option<Option<MonitorGroupId>>,
+    tags: Option<&[TagId]>,
+) -> Result<(), ApiError> {
+    let account = current.account();
+    let id = record.monitor.id;
+    if let Some(group) = group
+        && group != record.group
+    {
+        state
+            .storage()
+            .set_monitors_group(account, &[id], group, state.now())
+            .await?;
+        record.group = group;
+    }
+    if let Some(tags) = tags {
+        state.storage().set_monitor_tags(account, id, tags).await?;
+    }
+    Ok(())
 }
 
 /// `GET /monitors/{id}`.
@@ -188,11 +318,17 @@ pub(super) async fn get(
 pub(super) async fn create(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
-    Json(input): Json<MonitorInput>,
+    Json(mut input): Json<MonitorInput>,
 ) -> Result<Response, ApiError> {
+    let (group, tags) = (input.group.take(), input.tags.take());
+    check_labels(&state, &current, group, tags.as_deref()).await?;
     let monitor = input.into_monitor(MonitorId(0), false);
-    let (record, ping) = create_monitor(&state, &current, monitor).await?;
-    let mut view = MonitorView::new(record, None);
+    let (mut record, ping) = create_monitor(&state, &current, monitor).await?;
+    apply_labels(&state, &current, &mut record, group, tags.as_deref()).await?;
+    let mut tags = tags.unwrap_or_default();
+    tags.sort();
+    tags.dedup();
+    let mut view = MonitorView::new(record, None, tags);
     view.ping = ping;
     Ok((StatusCode::CREATED, axum::Json(view)).into_response())
 }
@@ -236,11 +372,19 @@ pub(super) async fn update(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
     Path(id): Path<u64>,
-    Json(input): Json<MonitorInput>,
+    Json(mut input): Json<MonitorInput>,
 ) -> Result<Response, ApiError> {
     let paused = input.paused;
+    let (group, tags) = (input.group.take(), input.tags.take());
+    // 404 before 422 for another account's monitor.
+    state
+        .storage()
+        .monitor(current.account(), MonitorId(id))
+        .await?;
+    check_labels(&state, &current, group, tags.as_deref()).await?;
     let monitor = input.into_monitor(MonitorId(id), false);
-    let (record, ping) = update_monitor(&state, &current, monitor, paused).await?;
+    let (mut record, ping) = update_monitor(&state, &current, monitor, paused).await?;
+    apply_labels(&state, &current, &mut record, group, tags.as_deref()).await?;
     let mut view = view(&state, &current, record).await?;
     view.ping = ping;
     Ok(axum::Json(view).into_response())

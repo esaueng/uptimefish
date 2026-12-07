@@ -69,6 +69,21 @@
 //! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
 //! channels count against [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails);
 //! over the limit, the delivery is skipped and logged as `email_limit`.
+//! Status-page subscribers get down and recovery notices by email too, as
+//! described in the `alert` module, counted against the same limit.
+//!
+//! # Maintenance windows
+//!
+//! While a maintenance window covers a monitor, its checks still run and
+//! are stored, flagged as maintenance, but they skip steps 2 to 4: the
+//! state does not move, no incident opens or resolves and nobody is
+//! alerted. Uptime leaves those checks out. After the window, checks count
+//! again: a monitor still failing goes down and alerts as usual, and one
+//! that was down and came back during the window recovers on its first
+//! check after it. The engine keeps the windows in memory, reloading them
+//! every [`EngineConfig::maintenance_refresh`] and on
+//! [`EngineHandle::maintenance_changed`]; when a window starts, the first
+//! engine to notice emails the subscribers of the status pages it affects.
 //!
 //! # Shutdown
 //!
@@ -99,6 +114,7 @@ mod pipeline;
 mod ports;
 mod retry;
 mod store;
+mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
 pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};

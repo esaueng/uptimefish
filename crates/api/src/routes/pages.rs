@@ -1,4 +1,10 @@
-//! Status pages and the monitors they show.
+//! Status pages, their sections and the monitors they show.
+//!
+//! A page lists its monitors in named sections. A page made or replaced
+//! with a flat `monitors` list gets a single section; one given `sections`
+//! gets those. Either way the response carries both: `sections`, and
+//! `monitors` flattened in display order, so clients written before
+//! sections keep working.
 
 use std::collections::HashSet;
 
@@ -8,14 +14,15 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimeworker_core::{MonitorId, Timestamp};
 use uptimeworker_storage::{
-    MAX_PAGE_MONITORS, Role, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor,
-    is_valid_slug,
+    BarWindow, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId, SectionInput,
+    StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection, Subscriber,
+    SubscriberId, is_valid_slug,
 };
 
-use super::List;
+use super::{List, Paging};
 use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
-use crate::extract::{Json, Path};
+use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
 /// A monitor listed on a status page.
@@ -41,7 +48,30 @@ pub struct PageInput {
     /// A blank hostname is none.
     #[serde(default)]
     pub custom_hostname: Option<String>,
-    /// In display order.
+    /// In display order, as one section. Leave empty when giving
+    /// `sections`.
+    #[serde(default)]
+    pub monitors: Vec<PageMonitor>,
+    /// Named sections in display order, instead of `monitors`.
+    #[serde(default)]
+    pub sections: Option<Vec<PageSection>>,
+    /// Which uptime bars the page shows: `24h` (hourly) or `90d` (daily).
+    /// New pages default to `24h`; an update without it keeps the setting.
+    #[serde(default)]
+    pub bar_window: Option<BarWindow>,
+    /// Whether visitors may subscribe to email updates. New pages default
+    /// to off; an update without it keeps the setting.
+    #[serde(default)]
+    pub subscriptions_enabled: Option<bool>,
+}
+
+/// A named group of monitors on a status page.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSection {
+    /// May be blank, for a section shown without a heading.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub monitors: Vec<PageMonitor>,
 }
@@ -54,13 +84,36 @@ struct PageView {
     description: String,
     published: bool,
     custom_hostname: Option<String>,
+    bar_window: BarWindow,
+    subscriptions_enabled: bool,
+    /// Subscriptions are on and the server can send email.
+    subscriptions_available: bool,
     created_at: Timestamp,
     updated_at: Timestamp,
+    sections: Vec<SectionView>,
     monitors: Vec<PageMonitor>,
 }
 
+#[derive(Debug, Serialize)]
+struct SectionView {
+    id: SectionId,
+    name: String,
+    monitors: Vec<PageMonitor>,
+}
+
+fn page_monitor(m: StatusPageMonitor) -> PageMonitor {
+    PageMonitor {
+        monitor: m.monitor,
+        display_name: m.display_name,
+    }
+}
+
 impl PageView {
-    fn new(page: StatusPage, monitors: Vec<StatusPageMonitor>) -> Self {
+    fn new(page: StatusPage, sections: Vec<StatusPageSection>, email: bool) -> Self {
+        let monitors = sections
+            .iter()
+            .flat_map(|s| s.monitors.iter().cloned().map(page_monitor))
+            .collect();
         Self {
             id: page.id,
             slug: page.slug,
@@ -68,26 +121,44 @@ impl PageView {
             description: page.description,
             published: page.published,
             custom_hostname: page.custom_hostname,
+            bar_window: page.bar_window,
+            subscriptions_enabled: page.subscriptions_enabled,
+            subscriptions_available: page.subscriptions_enabled && email,
             created_at: page.created_at,
             updated_at: page.updated_at,
-            monitors: monitors
+            sections: sections
                 .into_iter()
-                .map(|m| PageMonitor {
-                    monitor: m.monitor,
-                    display_name: m.display_name,
+                .map(|s| SectionView {
+                    id: s.id,
+                    name: s.name,
+                    monitors: s.monitors.into_iter().map(page_monitor).collect(),
                 })
                 .collect(),
+            monitors,
         }
     }
 }
 
+fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
+    monitors
+        .into_iter()
+        .map(|m| StatusPageMonitor {
+            monitor: m.monitor,
+            display_name: m.display_name.map(|name| name.trim().to_owned()),
+        })
+        .collect()
+}
+
 /// Checks the input and returns it in storage's form. Every monitor must
 /// be the caller's and appear once, so storing them cannot fail halfway.
+/// Settings the input leaves out come from `existing`, or the defaults
+/// for a new page.
 async fn checked(
     state: &ApiState,
     current: &CurrentUser,
     input: PageInput,
-) -> Result<(StatusPageInput, Vec<StatusPageMonitor>), ApiError> {
+    existing: Option<&StatusPage>,
+) -> Result<(StatusPageInput, PageLayout), ApiError> {
     if !is_valid_slug(&input.slug) {
         return Err(ApiError::invalid(
             "the slug must be 1-63 lowercase letters, digits or inner hyphens",
@@ -102,7 +173,21 @@ async fn checked(
             "the custom hostname is this service's own hostname",
         ));
     }
-    if input.monitors.len() > MAX_PAGE_MONITORS {
+    if input.sections.is_some() && !input.monitors.is_empty() {
+        return Err(ApiError::invalid(
+            "give either monitors or sections, not both",
+        ));
+    }
+    if let Some(sections) = &input.sections
+        && sections.len() > MAX_PAGE_SECTIONS
+    {
+        return Err(ApiError::invalid("a status page has at most 50 sections"));
+    }
+    let listed: Vec<&PageMonitor> = match &input.sections {
+        Some(sections) => sections.iter().flat_map(|s| &s.monitors).collect(),
+        None => input.monitors.iter().collect(),
+    };
+    if listed.len() > MAX_PAGE_MONITORS {
         return Err(ApiError::invalid(
             "a status page shows at most 500 monitors",
         ));
@@ -115,7 +200,7 @@ async fn checked(
         .map(|record| record.monitor.id)
         .collect();
     let mut seen = HashSet::new();
-    for entry in &input.monitors {
+    for entry in listed {
         if !owned.contains(&entry.monitor) {
             return Err(ApiError::invalid(format!(
                 "monitor {} does not exist",
@@ -135,16 +220,53 @@ async fn checked(
         description: input.description,
         published: input.published,
         custom_hostname: input.custom_hostname.filter(|host| !host.trim().is_empty()),
+        bar_window: input
+            .bar_window
+            .or(existing.map(|p| p.bar_window))
+            .unwrap_or_default(),
+        subscriptions_enabled: input
+            .subscriptions_enabled
+            .or(existing.map(|p| p.subscriptions_enabled))
+            .unwrap_or(false),
     };
-    let monitors = input
-        .monitors
-        .into_iter()
-        .map(|m| StatusPageMonitor {
-            monitor: m.monitor,
-            display_name: m.display_name.map(|name| name.trim().to_owned()),
-        })
-        .collect();
-    Ok((page, monitors))
+    let layout = match input.sections {
+        Some(sections) => PageLayout::Sections(
+            sections
+                .into_iter()
+                .map(|s| SectionInput {
+                    name: s.name.trim().to_owned(),
+                    monitors: stored(s.monitors),
+                })
+                .collect(),
+        ),
+        None => PageLayout::Monitors(stored(input.monitors)),
+    };
+    // Before anything is stored, so a new page is never made with a layout
+    // that cannot be.
+    layout.check()?;
+    Ok((page, layout))
+}
+
+async fn store_layout(
+    state: &ApiState,
+    current: &CurrentUser,
+    page: StatusPageId,
+    layout: &PageLayout,
+) -> Result<(), ApiError> {
+    let storage = state.storage();
+    match layout {
+        PageLayout::Monitors(monitors) => {
+            storage
+                .set_status_page_monitors(current.account(), page, monitors)
+                .await?;
+        }
+        PageLayout::Sections(sections) => {
+            storage
+                .set_status_page_sections(current.account(), page, sections)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn view(
@@ -152,11 +274,12 @@ async fn view(
     current: &CurrentUser,
     page: StatusPage,
 ) -> Result<PageView, ApiError> {
-    let monitors = state
+    let sections = state
         .storage()
-        .status_page_monitors(current.account(), page.id)
+        .status_page_sections(current.account(), page.id)
         .await?;
-    Ok(PageView::new(page, monitors))
+    let email = state.dispatcher().email_configured();
+    Ok(PageView::new(page, sections, email))
 }
 
 /// `GET /status-pages`.
@@ -196,7 +319,7 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, axum::Json(view)).into_response())
 }
 
-/// Creates a status page and its monitor list for an owner or admin. Every
+/// Creates a status page and its sections for an owner or admin. Every
 /// monitor must be the caller's and appear once.
 pub async fn create_status_page(
     state: &ApiState,
@@ -205,19 +328,15 @@ pub async fn create_status_page(
 ) -> Result<StatusPage, ApiError> {
     current.require(Role::Admin)?;
     let account = current.account();
-    let (input, monitors) = checked(state, current, input).await?;
+    let (input, layout) = checked(state, current, input, None).await?;
     let page = state
         .storage()
         .create_status_page(account, &input, state.now())
         .await?;
-    if let Err(error) = state
-        .storage()
-        .set_status_page_monitors(account, page.id, &monitors)
-        .await
-    {
+    if let Err(error) = store_layout(state, current, page.id, &layout).await {
         // A monitor was deleted meanwhile: do not leave a half-made page.
         state.storage().delete_status_page(account, page.id).await?;
-        return Err(error.into());
+        return Err(error);
     }
     Ok(page)
 }
@@ -233,7 +352,9 @@ pub(super) async fn update(
     Ok(axum::Json(view(&state, &current, page).await?).into_response())
 }
 
-/// Replaces a status page and its monitor list for an owner or admin.
+/// Replaces a status page and its sections for an owner or admin.
+/// Settings the input leaves out (`bar_window`, `subscriptions_enabled`)
+/// are kept.
 pub async fn update_status_page(
     state: &ApiState,
     current: &CurrentUser,
@@ -243,17 +364,71 @@ pub async fn update_status_page(
     current.require(Role::Admin)?;
     let account = current.account();
     // 404 before 422 for another account's page.
-    state.storage().status_page(account, id).await?;
-    let (input, monitors) = checked(state, current, input).await?;
+    let existing = state.storage().status_page(account, id).await?;
+    let (input, layout) = checked(state, current, input, Some(&existing)).await?;
+    // Together, so a rejected layout cannot leave new settings, such as
+    // `published`, behind.
     let page = state
         .storage()
-        .update_status_page(account, id, &input, state.now())
-        .await?;
-    state
-        .storage()
-        .set_status_page_monitors(account, id, &monitors)
+        .replace_status_page(account, id, &input, &layout, state.now())
         .await?;
     Ok(page)
+}
+
+/// A status page's subscriber, as its admins see it.
+#[derive(Debug, Serialize)]
+struct SubscriberView {
+    id: SubscriberId,
+    email: String,
+    /// Whether they followed the confirmation link; only confirmed
+    /// subscribers get email.
+    confirmed: bool,
+    created_at: Timestamp,
+    confirmed_at: Option<Timestamp>,
+}
+
+impl From<Subscriber> for SubscriberView {
+    fn from(s: Subscriber) -> Self {
+        Self {
+            id: s.id,
+            confirmed: s.is_confirmed(),
+            email: s.email,
+            created_at: s.created_at,
+            confirmed_at: s.confirmed_at,
+        }
+    }
+}
+
+/// `GET /status-pages/{id}/subscribers`, newest first, paged.
+pub(super) async fn subscribers(
+    State(state): State<ApiState>,
+    current: RequireRole<Admin>,
+    Path(id): Path<u64>,
+    Query(paging): Query<Paging>,
+) -> Result<Response, ApiError> {
+    let page = paging.page()?;
+    let items = state
+        .storage()
+        .page_subscribers(current.account(), StatusPageId(id), page)
+        .await?;
+    Ok(List::paged(items.into_iter().map(SubscriberView::from).collect(), page).into_response())
+}
+
+/// `DELETE /status-pages/{id}/subscribers/{subscriber}`.
+pub(super) async fn remove_subscriber(
+    State(state): State<ApiState>,
+    current: RequireRole<Admin>,
+    Path((id, subscriber)): Path<(u64, u64)>,
+) -> Result<Response, ApiError> {
+    state
+        .storage()
+        .remove_page_subscriber(
+            current.account(),
+            StatusPageId(id),
+            SubscriberId(subscriber),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `DELETE /status-pages/{id}`.

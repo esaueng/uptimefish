@@ -6,6 +6,20 @@
 //! gets "recovered" only after it. Every
 //! attempt goes in the delivery log, which also gives the monthly email
 //! count for [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
+//!
+//! # Subscriber notices
+//!
+//! Down and recovery alerts also go to the confirmed email subscribers of
+//! every published status page, with subscriptions on, that lists the
+//! monitor; a maintenance window that starts goes to the subscribers of
+//! pages listing a monitor it covers. These emails use the server's SMTP
+//! settings, carry a signed unsubscribe link and the one-click
+//! `List-Unsubscribe` headers, count toward the monthly email limit like
+//! email channels, and are logged with no channel. They need
+//! [`EngineConfig::public_base_url`] for their links and are skipped
+//! without it, or without SMTP settings. Each monitor's or window's
+//! notices go out in order, one subscriber at a time, in their own lane,
+//! so they never hold up channel alerts.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +30,14 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 use uptimeworker_core::MonitorId;
 use uptimeworker_core::{Check, DnsRecordType, Failure, Timestamp};
-use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, Links, MonitorDetails};
-use uptimeworker_storage::{AccountId, Channel, ChannelId, IncidentId, MonitorRecord, NewDelivery};
+use uptimeworker_notify::{
+    ChannelConfig, DeliveryError, Event, EventKind, LinkPurpose, LinkSigner, Links, MonitorDetails,
+    Notice, OutgoingEmail, SUBSCRIBER_LINK_SECRET, notice_email, one_click_url, unsubscribe_url,
+};
+use uptimeworker_storage::{
+    AccountId, Channel, ChannelId, EMAIL_KIND, IncidentId, MaintenanceId, MaintenanceWindow,
+    MonitorRecord, NewDelivery, SubscriberTarget,
+};
 use url::Url;
 
 use crate::clock::Clock;
@@ -32,6 +52,17 @@ use crate::store::Store;
 pub(crate) const EMAIL_LIMIT: &str = "email_limit";
 /// Delivery log code for a channel whose stored settings do not parse.
 pub(crate) const INVALID_CONFIG: &str = "invalid_config";
+/// Delivery log events for subscriber notices.
+pub(crate) const SUBSCRIBER_DOWN: &str = "subscriber_down";
+pub(crate) const SUBSCRIBER_RECOVERED: &str = "subscriber_recovered";
+pub(crate) const MAINTENANCE_STARTED: &str = "maintenance_started";
+
+/// Which notices run one after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NoticeLane {
+    Monitor(MonitorId),
+    Window(MaintenanceId),
+}
 
 /// An alert for one monitor's channels.
 #[derive(Debug, Clone)]
@@ -131,6 +162,10 @@ pub(crate) struct Alerts {
     monitor_lanes: Arc<Lanes<MonitorId>>,
     /// Orders deliveries to each channel of each monitor.
     channel_lanes: Arc<Lanes<(MonitorId, ChannelId)>>,
+    /// Orders each monitor's and window's subscriber notices.
+    notice_lanes: Arc<Lanes<NoticeLane>>,
+    /// Signs unsubscribe links; loaded on first use.
+    signer: tokio::sync::OnceCell<LinkSigner>,
 }
 
 impl Alerts {
@@ -152,6 +187,8 @@ impl Alerts {
             pending_emails: Mutex::new(HashMap::new()),
             monitor_lanes: Arc::new(Lanes::new()),
             channel_lanes: Arc::new(Lanes::new()),
+            notice_lanes: Arc::new(Lanes::new()),
+            signer: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -165,9 +202,28 @@ impl Alerts {
         );
         let this = self.clone();
         let monitor = alert.monitor.id;
-        let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span));
+        let notice = alert.clone();
+        let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span.clone()));
         self.monitor_lanes
             .push(monitor, job, &self.tasks, &self.abandon);
+        let this = self.clone();
+        let job = Box::pin(async move { this.notify_subscribers(&notice).await }.instrument(span));
+        self.notice_lanes.push(
+            NoticeLane::Monitor(monitor),
+            job,
+            &self.tasks,
+            &self.abandon,
+        );
+    }
+
+    /// Tells subscribers, in the background, that `window` started.
+    pub fn maintenance_started(self: &Arc<Self>, window: MaintenanceWindow) {
+        let span = tracing::info_span!("maintenance", window = %window.id);
+        let this = self.clone();
+        let id = window.id;
+        let job = Box::pin(async move { this.notify_maintenance(&window).await }.instrument(span));
+        self.notice_lanes
+            .push(NoticeLane::Window(id), job, &self.tasks, &self.abandon);
     }
 
     /// Waits for pending deliveries until `deadline`, then drops the rest.
@@ -373,6 +429,231 @@ impl Alerts {
             tracing::warn!(%error, "could not log the delivery");
         }
     }
+}
+
+/// What one notice run sends.
+struct NoticeRun<'a> {
+    account: AccountId,
+    incident: Option<IncidentId>,
+    event: &'static str,
+    notice: Notice,
+    targets: &'a [SubscriberTarget],
+}
+
+impl Alerts {
+    /// Emails a monitor's alert to its status pages' subscribers.
+    async fn notify_subscribers(&self, alert: &Alert) {
+        if !self.can_email_subscribers() {
+            return;
+        }
+        let targets = match self.store.monitor_subscribers(alert.monitor.id).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::warn!(%error, "could not load subscribers; notices dropped");
+                return;
+            }
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let (event, notice) = match alert.kind {
+            AlertKind::Down { .. } => (
+                SUBSCRIBER_DOWN,
+                Notice::Down {
+                    service: String::new(),
+                },
+            ),
+            AlertKind::Recovered { .. } => (
+                SUBSCRIBER_RECOVERED,
+                Notice::Recovered {
+                    service: String::new(),
+                },
+            ),
+        };
+        self.send_notices(NoticeRun {
+            account: alert.account,
+            incident: alert.incident,
+            event,
+            notice,
+            targets: &targets,
+        })
+        .await;
+    }
+
+    /// Emails a started window to its status pages' subscribers.
+    async fn notify_maintenance(&self, window: &MaintenanceWindow) {
+        if !self.can_email_subscribers() {
+            return;
+        }
+        let targets = match self.store.maintenance_subscribers(window.id).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::warn!(%error, "could not load subscribers; notices dropped");
+                return;
+            }
+        };
+        self.send_notices(NoticeRun {
+            account: window.account,
+            incident: None,
+            event: MAINTENANCE_STARTED,
+            notice: Notice::MaintenanceStarted {
+                title: window.title.clone(),
+                description: window.description.clone(),
+                ends_at: window.ends_at,
+            },
+            targets: &targets,
+        })
+        .await;
+    }
+
+    fn can_email_subscribers(&self) -> bool {
+        if !self.notifier.email_configured() {
+            tracing::debug!("no SMTP settings; subscriber notices skipped");
+            return false;
+        }
+        if self.config.public_base_url.is_none() {
+            tracing::warn!("no public base URL for unsubscribe links; subscriber notices skipped");
+            return false;
+        }
+        true
+    }
+
+    async fn signer(&self) -> Option<&LinkSigner> {
+        let loaded = self
+            .signer
+            .get_or_try_init(|| async {
+                let mut candidate = [0u8; 32];
+                getrandom::fill(&mut candidate).map_err(|error| error.to_string())?;
+                let secret = self
+                    .store
+                    .server_secret(SUBSCRIBER_LINK_SECRET, &candidate)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>(LinkSigner::new(&secret))
+            })
+            .await;
+        match loaded {
+            Ok(signer) => Some(signer),
+            Err(error) => {
+                tracing::warn!(%error, "could not load the link secret; subscriber notices dropped");
+                None
+            }
+        }
+    }
+
+    /// Sends one notice to each target, in turn.
+    async fn send_notices(&self, run: NoticeRun<'_>) {
+        let Some(base) = self.config.public_base_url.clone() else {
+            return;
+        };
+        let Some(signer) = self.signer().await else {
+            return;
+        };
+        for target in run.targets {
+            let subscriber = &target.subscriber;
+            let token = signer.sign(
+                LinkPurpose::Unsubscribe,
+                subscriber.id.0,
+                &subscriber.token_nonce,
+                None,
+            );
+            let (Some(unsubscribe), Some(one_click)) =
+                (unsubscribe_url(&base, &token), one_click_url(&base, &token))
+            else {
+                continue;
+            };
+            let page = page_link(&base, &target.page_slug);
+            let notice = match &run.notice {
+                Notice::Down { .. } => Notice::Down {
+                    service: target.monitor_name.clone().unwrap_or_default(),
+                },
+                Notice::Recovered { .. } => Notice::Recovered {
+                    service: target.monitor_name.clone().unwrap_or_default(),
+                },
+                other => other.clone(),
+            };
+            let email = notice_email(
+                &subscriber.email,
+                &target.page_title,
+                &notice,
+                page.as_ref(),
+                &unsubscribe,
+                &one_click,
+            );
+            self.send_notice(&run, &email).await;
+        }
+    }
+
+    /// Sends one notice within the account's email limit, retrying as the
+    /// policy allows, and logs each attempt.
+    async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
+        if !self.reserve_email(run.account).await {
+            tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
+            self.log_notice(run, false, Some(EMAIL_LIMIT)).await;
+            Counters::add(&self.counters.notification_failures, 1);
+            return;
+        }
+        let retry: RetryPolicy = self.config.retry;
+        let mut attempt = 1;
+        loop {
+            let result = tokio::time::timeout(
+                self.config.notification_timeout,
+                self.notifier.send_email(email),
+            )
+            .await
+            .unwrap_or(Err(DeliveryError::Timeout));
+            self.log_notice(run, result.is_ok(), result.err().map(|e| e.code()))
+                .await;
+            let error = match result {
+                Ok(()) => {
+                    Counters::add(&self.counters.notifications_sent, 1);
+                    break;
+                }
+                Err(error) => error,
+            };
+            match retry.delay_after(attempt, error, jitter()) {
+                Some(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                None => {
+                    tracing::warn!(
+                        attempt,
+                        code = error.code(),
+                        "subscriber notice failed; giving up"
+                    );
+                    Counters::add(&self.counters.notification_failures, 1);
+                    break;
+                }
+            }
+        }
+        self.release_email(run.account).await;
+    }
+
+    async fn log_notice(&self, run: &NoticeRun<'_>, ok: bool, code: Option<&str>) {
+        let delivery = NewDelivery {
+            account: run.account,
+            channel: None,
+            incident: run.incident,
+            channel_kind: EMAIL_KIND.to_owned(),
+            event: run.event.to_owned(),
+            at: self.clock.now(),
+            ok,
+            error_code: code.map(str::to_owned),
+        };
+        if let Err(error) = self.store.record_delivery(&delivery).await {
+            tracing::warn!(%error, "could not log the subscriber notice");
+        }
+    }
+}
+
+/// The public status page `{base}/status/{slug}`.
+fn page_link(base: &Url, slug: &str) -> Option<Url> {
+    let mut base = base.clone();
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    base.join(&format!("status/{slug}")).ok()
 }
 
 impl std::fmt::Debug for Alerts {

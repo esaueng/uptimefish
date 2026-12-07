@@ -33,15 +33,23 @@ use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState,
 
 use crate::account::{Account, ApiToken, NewApiToken, NewUser, Session, User, UserUpdate};
 use crate::channel::{Channel, ChannelInput, Delivery, NewDelivery};
+use crate::claim::ClaimClock;
+use crate::dashboard::{MonitorSummary, RollupBucket, SearchHit};
 use crate::error::Result;
+use crate::group::{MonitorGroup, Tag};
 use crate::id::{
-    AccountId, ApiTokenId, ChannelId, IncidentId, NoteId, SessionId, StatusPageId, UserId,
+    AccountId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId, NoteId, SessionId,
+    StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::incident::{IncidentNote, IncidentRecord};
+use crate::maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 use crate::monitor::MonitorRecord;
 use crate::results::{Bucket, DayUptime, Page, TimeRange, Uptime};
 use crate::secret::TokenHash;
-use crate::status_page::{StatusPage, StatusPageInput, StatusPageMonitor};
+use crate::status_page::{
+    PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
+};
+use crate::subscriber::{Subscriber, SubscriberTarget, Subscription};
 
 /// Everything the API, web UI and engine store. Object safe: share it as
 /// `Arc<dyn Storage>`.
@@ -197,8 +205,8 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<MonitorRecord>;
 
-    /// Also deletes its results, rollups, state, incidents, channel links and
-    /// status-page entries.
+    /// Also deletes its results, rollups, state, incidents, channel links,
+    /// tags, maintenance-window entries and status-page entries.
     async fn delete_monitor(&self, account: AccountId, id: MonitorId) -> Result<()>;
 
     /// Sets or clears the hash of the monitor's heartbeat ping token.
@@ -225,6 +233,11 @@ pub trait Storage: Send + Sync + 'static {
     /// Appends results and updates the hourly rollups, in one transaction.
     /// Results for monitors that no longer exist are dropped.
     async fn append_results(&self, results: &[CheckResult]) -> Result<()>;
+
+    /// Like [`append_results`](Self::append_results), for checks run during
+    /// a maintenance window: they are stored flagged, and the rollups count
+    /// them as maintenance checks, so no uptime figure includes them.
+    async fn append_maintenance_results(&self, results: &[CheckResult]) -> Result<()>;
 
     /// Raw results in `range`, newest first.
     async fn results(
@@ -433,6 +446,18 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<StatusPage>;
 
+    /// Replaces the page's settings and what it shows in one transaction,
+    /// so on any error nothing changes. Fails as `update_status_page` and
+    /// `set_status_page_monitors` or `set_status_page_sections` do.
+    async fn replace_status_page(
+        &self,
+        account: AccountId,
+        id: StatusPageId,
+        page: &StatusPageInput,
+        layout: &PageLayout,
+        now: Timestamp,
+    ) -> Result<StatusPage>;
+
     async fn delete_status_page(&self, account: AccountId, id: StatusPageId) -> Result<()>;
 
     /// For public requests. Returns unpublished pages too.
@@ -442,9 +467,10 @@ pub trait Storage: Send + Sync + 'static {
     /// Returns unpublished pages too.
     async fn status_page_by_hostname(&self, hostname: &str) -> Result<Option<StatusPage>>;
 
-    /// Replaces the page's monitors, in order. `NotFound`, changing nothing,
-    /// if the page or any monitor is not in `account`; `Invalid` if a
-    /// monitor is listed twice.
+    /// Replaces the page's monitors, in order, as one section named like
+    /// the page's first section was. `NotFound`, changing nothing, if the
+    /// page or any monitor is not in `account`; `Invalid` if a monitor is
+    /// listed twice.
     async fn set_status_page_monitors(
         &self,
         account: AccountId,
@@ -452,12 +478,313 @@ pub trait Storage: Send + Sync + 'static {
         monitors: &[StatusPageMonitor],
     ) -> Result<()>;
 
-    /// The page's monitors, in order.
+    /// The page's monitors, in order, across its sections.
     async fn status_page_monitors(
         &self,
         account: AccountId,
         page: StatusPageId,
     ) -> Result<Vec<StatusPageMonitor>>;
+
+    /// The page's sections and their monitors, in order.
+    async fn status_page_sections(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+    ) -> Result<Vec<StatusPageSection>>;
+
+    /// Replaces the page's sections and their monitors, in order.
+    /// `NotFound`, changing nothing, if the page or any monitor is not in
+    /// `account`; `Invalid` if a monitor is listed twice, even in different
+    /// sections, or there are too many.
+    async fn set_status_page_sections(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        sections: &[SectionInput],
+    ) -> Result<()>;
+
+    // Monitor groups and tags. See `MonitorGroup`.
+
+    /// Adds a group after the account's others. `Conflict(Name)` if the
+    /// account has a group with this name, ignoring case.
+    async fn create_group(
+        &self,
+        account: AccountId,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<MonitorGroup>;
+
+    /// The account's groups, in display order.
+    async fn groups(&self, account: AccountId) -> Result<Vec<MonitorGroup>>;
+
+    async fn rename_group(
+        &self,
+        account: AccountId,
+        id: MonitorGroupId,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<MonitorGroup>;
+
+    /// Puts the listed groups first, in the order given, and the rest after
+    /// them in their current order. `NotFound`, changing nothing, if any is
+    /// not in `account`.
+    async fn reorder_groups(
+        &self,
+        account: AccountId,
+        order: &[MonitorGroupId],
+        now: Timestamp,
+    ) -> Result<()>;
+
+    /// Its monitors become ungrouped.
+    async fn delete_group(&self, account: AccountId, id: MonitorGroupId) -> Result<()>;
+
+    /// Moves monitors into a group, or out of any with `None`. `NotFound`,
+    /// changing nothing, if the group or any monitor is not in `account`.
+    async fn set_monitors_group(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        group: Option<MonitorGroupId>,
+        now: Timestamp,
+    ) -> Result<()>;
+
+    /// `Conflict(Name)` if the account has a tag with this name, ignoring case.
+    async fn create_tag(&self, account: AccountId, name: &str, now: Timestamp) -> Result<Tag>;
+
+    /// The account's tags, by name.
+    async fn tags(&self, account: AccountId) -> Result<Vec<Tag>>;
+
+    async fn rename_tag(&self, account: AccountId, id: TagId, name: &str) -> Result<Tag>;
+
+    /// Also removes it from every monitor.
+    async fn delete_tag(&self, account: AccountId, id: TagId) -> Result<()>;
+
+    /// Every (monitor, tag) link in the account, by monitor then tag.
+    async fn monitor_tags(&self, account: AccountId) -> Result<Vec<(MonitorId, TagId)>>;
+
+    /// Replaces one monitor's tags. `NotFound`, changing nothing, if the
+    /// monitor or any tag is not in `account`.
+    async fn set_monitor_tags(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        tags: &[TagId],
+    ) -> Result<()>;
+
+    /// Adds a tag to monitors that lack it. `NotFound`, changing nothing, if
+    /// the tag or any monitor is not in `account`.
+    async fn tag_monitors(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        tag: TagId,
+    ) -> Result<()>;
+
+    /// Removes a tag from monitors that have it. `NotFound`, changing
+    /// nothing, if the tag or any monitor is not in `account`.
+    async fn untag_monitors(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        tag: TagId,
+    ) -> Result<()>;
+
+    // Bulk monitor changes.
+
+    /// Pauses or resumes monitors and returns the ones whose flag changed.
+    /// `NotFound`, changing nothing, if any monitor is not in `account`.
+    async fn set_monitors_paused(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        paused: bool,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorId>>;
+
+    /// Deletes monitors as [`delete_monitor`](Self::delete_monitor) does.
+    /// `NotFound`, changing nothing, if any monitor is not in `account`.
+    async fn delete_monitors(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()>;
+
+    // Dashboard and status-page aggregates. See the `dashboard` module.
+
+    /// Figures for every monitor in the account, by monitor id. The recent
+    /// strip holds up to `recent` checks, from the last `recent` intervals.
+    async fn monitor_summaries(
+        &self,
+        account: AccountId,
+        recent: u32,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorSummary>>;
+
+    /// For each listed monitor, `hours` hourly buckets ending with the hour
+    /// containing `now`, oldest first, including empty ones. Monitors not
+    /// in `account` are left out.
+    async fn hourly_buckets(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        hours: u32,
+        now: Timestamp,
+    ) -> Result<Vec<(MonitorId, Vec<RollupBucket>)>>;
+
+    /// Like [`hourly_buckets`](Self::hourly_buckets), per UTC day.
+    async fn daily_buckets(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        days: u32,
+        now: Timestamp,
+    ) -> Result<Vec<(MonitorId, Vec<RollupBucket>)>>;
+
+    /// Monitors, groups, status pages and maintenance windows whose name or
+    /// title contains `query`, ignoring ASCII case, and the latest incidents
+    /// of matching monitors. Up to `limit` of each kind.
+    async fn search(&self, account: AccountId, query: &str, limit: u32) -> Result<Vec<SearchHit>>;
+
+    // Maintenance windows. See the `maintenance` module.
+
+    /// `NotFound`, changing nothing, if any monitor is not in `account`.
+    async fn create_maintenance(
+        &self,
+        account: AccountId,
+        window: &MaintenanceInput,
+        now: Timestamp,
+    ) -> Result<MaintenanceWindow>;
+
+    async fn maintenance(&self, account: AccountId, id: MaintenanceId)
+    -> Result<MaintenanceWindow>;
+
+    async fn maintenance_windows(
+        &self,
+        account: AccountId,
+        filter: MaintenanceFilter,
+        page: Page,
+    ) -> Result<Vec<MaintenanceWindow>>;
+
+    /// Replaces the window's fields and monitors. Whether subscribers were
+    /// told it started is kept, unless the update reopens a window that had
+    /// ended by `now`: then its start can be announced again.
+    async fn update_maintenance(
+        &self,
+        account: AccountId,
+        id: MaintenanceId,
+        window: &MaintenanceInput,
+        now: Timestamp,
+    ) -> Result<MaintenanceWindow>;
+
+    async fn delete_maintenance(&self, account: AccountId, id: MaintenanceId) -> Result<()>;
+
+    /// Every window, across accounts, that has not ended at `now`, for the
+    /// engine.
+    async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
+
+    /// Marks that subscribers were told the window started, if it still
+    /// starts at `starts_at` and ends at `ends_at` and is running when the
+    /// claim takes effect. Returns `true` only to the first caller, so only
+    /// one engine sends the emails, and never to one that read the window
+    /// before it was moved, nor once it has ended. With
+    /// [`ClaimClock::Database`], "running" is judged on the database's
+    /// clock once the claim holds the row, after any wait for it.
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+        clock: ClaimClock,
+    ) -> Result<bool>;
+
+    /// Windows that have not ended at `now` and cover a monitor the page
+    /// lists, soonest first, each with only the page's monitors.
+    async fn status_page_maintenance(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        now: Timestamp,
+    ) -> Result<Vec<MaintenanceWindow>>;
+
+    // Status-page subscribers. See the `subscriber` module.
+
+    /// Adds `email` as a pending subscriber with `nonce`, or reports the
+    /// existing subscription unchanged. `NotFound` if the page is not in
+    /// `account`; `Invalid` if the address is not plausible.
+    async fn subscribe(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        email: &str,
+        nonce: &[u8],
+        now: Timestamp,
+    ) -> Result<Subscription>;
+
+    /// Claims the next confirmation email for an unconfirmed subscriber,
+    /// unless one was sent less than `cooldown` before the claim's time:
+    /// records that time as the send time and returns it, or `None`,
+    /// changing nothing, if the subscriber is gone, confirmed or was sent
+    /// one within `cooldown`. Of several concurrent claims, only one wins.
+    ///
+    /// With [`ClaimClock::Database`], the time is the database's clock once
+    /// the claim holds the subscriber's row, after any wait for it, and the
+    /// cooldown is compared with that same reading, so a wait cannot
+    /// shorten the cooldown.
+    async fn claim_confirmation(
+        &self,
+        id: SubscriberId,
+        clock: ClaimClock,
+        cooldown: Duration,
+    ) -> Result<Option<Timestamp>>;
+
+    /// Undoes a claim that stored `claimed_at` and whose email failed,
+    /// putting `previous` back, unless another claim has replaced it since.
+    async fn unclaim_confirmation(
+        &self,
+        id: SubscriberId,
+        claimed_at: Timestamp,
+        previous: Option<Timestamp>,
+    ) -> Result<()>;
+
+    /// For signed links: the subscriber with this id, in any account.
+    async fn subscriber(&self, id: SubscriberId) -> Result<Option<Subscriber>>;
+
+    /// Confirms a subscriber, keeping the first confirmation time.
+    async fn confirm_subscriber(&self, id: SubscriberId, at: Timestamp) -> Result<Subscriber>;
+
+    /// Unsubscribes. Returns whether a subscriber was deleted.
+    async fn delete_subscriber(&self, id: SubscriberId) -> Result<bool>;
+
+    /// A page's subscribers, newest first.
+    async fn page_subscribers(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        paging: Page,
+    ) -> Result<Vec<Subscriber>>;
+
+    /// Removes one subscriber from a page of the account.
+    async fn remove_page_subscriber(
+        &self,
+        account: AccountId,
+        page: StatusPageId,
+        id: SubscriberId,
+    ) -> Result<()>;
+
+    /// Confirmed subscribers of published pages with subscriptions on that
+    /// list the monitor, for the engine.
+    async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>>;
+
+    /// Confirmed subscribers of published pages with subscriptions on that
+    /// list a monitor the window covers, once per page, for the engine.
+    async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>>;
+
+    /// Deletes subscribers never confirmed whose last confirmation email,
+    /// or else their subscription, came before `before`, so a link just
+    /// sent stays usable.
+    async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
+
+    // Server secrets.
+
+    /// The installation's secret named `name`, storing `candidate` as it if
+    /// there is none yet. Concurrent callers all get the same value.
+    async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>>;
 
     // Settings.
 

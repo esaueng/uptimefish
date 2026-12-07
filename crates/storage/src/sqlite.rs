@@ -22,6 +22,20 @@ const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1";
 const LOCK_USERS: &str = "SELECT 1";
+const LOCK_SUBSCRIBER: &str = "SELECT 1 FROM status_page_subscribers WHERE id = $1";
+const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1";
+
+/// The database's clock in Unix milliseconds, for claims (see
+/// [`ClaimClock`](crate::ClaimClock)). Claims run in a `BEGIN IMMEDIATE`
+/// transaction, which first waits (up to the busy timeout) for the one
+/// write lock, so this is read after any wait; SQLite reads `'now'` once
+/// per statement step. Rounded, as `unixepoch('subsec')` is a float of
+/// seconds.
+macro_rules! clock_ms {
+    () => {
+        "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)"
+    };
+}
 
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]

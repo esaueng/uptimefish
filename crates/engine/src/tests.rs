@@ -17,10 +17,11 @@ use uptimeworker_core::{
     Check, CheckResult, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, Limits, LocationId,
     Monitor, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind};
+use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimeworker_storage::{
-    AccountId, Channel, ChannelId, ConflictKind, IncidentId, IncidentRecord, MonitorRecord,
-    NewDelivery, Result, StorageError,
+    AccountId, Channel, ChannelId, ConflictKind, IncidentId, IncidentRecord, MaintenanceId,
+    MaintenanceWindow, MonitorRecord, NewDelivery, Result, StatusPageId, StorageError, Subscriber,
+    SubscriberId, SubscriberTarget,
 };
 use url::Url;
 
@@ -77,6 +78,22 @@ struct StoreInner {
     /// Emails sent this month before the test started.
     prior_emails: u32,
     pruned: Vec<(&'static str, Timestamp)>,
+    /// Results stored as maintenance.
+    maintenance_results: Vec<CheckResult>,
+    windows: Vec<MaintenanceWindow>,
+    /// How long reading the maintenance windows takes.
+    maintenance_delay: Duration,
+    /// Reads of the maintenance windows so far.
+    maintenance_reads: u32,
+    /// Upcoming reads of the maintenance windows to fail.
+    fail_maintenance: u32,
+    /// Upcoming maintenance start claims to refuse.
+    refuse_claims: u32,
+    /// A window to move, to these times, right after the next read.
+    move_after_read: Option<(MaintenanceId, Timestamp, Timestamp)>,
+    /// Confirmed subscribers and the monitors their pages list.
+    subscribers: Vec<(Vec<MonitorId>, SubscriberTarget)>,
+    secret: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -306,6 +323,104 @@ impl Store for FakeStore {
         self.with(|s| s.pruned.push(("sessions", now)));
         Err(backend())
     }
+
+    async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
+        self.with(|s| s.maintenance_results.push(result.clone()));
+        Ok(())
+    }
+
+    async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
+        let delay = self.with(|s| s.maintenance_delay);
+        tokio::time::sleep(delay).await;
+        let failed = self.with(|s| {
+            s.maintenance_reads += 1;
+            if s.fail_maintenance > 0 {
+                s.fail_maintenance -= 1;
+                true
+            } else {
+                false
+            }
+        });
+        if failed {
+            return Err(backend());
+        }
+        Ok(self.with(|s| {
+            let read = s
+                .windows
+                .iter()
+                .filter(|w| w.ends_at > now)
+                .cloned()
+                .collect();
+            // An admin moves a window just after the engine read it.
+            if let Some((id, starts_at, ends_at)) = s.move_after_read.take()
+                && let Some(w) = s.windows.iter_mut().find(|w| w.id == id)
+            {
+                w.starts_at = starts_at;
+                w.ends_at = ends_at;
+            }
+            read
+        }))
+    }
+
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.with(|s| {
+            if s.refuse_claims > 0 {
+                // As when the database's clock does not see it running yet.
+                s.refuse_claims -= 1;
+                return false;
+            }
+            let window = s.windows.iter_mut().find(|w| w.id == id);
+            match window {
+                Some(w)
+                    if !w.start_notified && w.starts_at == starts_at && w.ends_at == ends_at =>
+                {
+                    w.start_notified = true;
+                    true
+                }
+                _ => false,
+            }
+        }))
+    }
+
+    async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>> {
+        Ok(self.with(|s| {
+            s.subscribers
+                .iter()
+                .filter(|(monitors, _)| monitors.contains(&monitor))
+                .map(|(_, target)| SubscriberTarget {
+                    monitor_name: Some(format!("Service {}", monitor.get())),
+                    ..target.clone()
+                })
+                .collect()
+        }))
+    }
+
+    async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>> {
+        Ok(self.with(|s| {
+            let Some(window) = s.windows.iter().find(|w| w.id == id) else {
+                return vec![];
+            };
+            s.subscribers
+                .iter()
+                .filter(|(monitors, _)| monitors.iter().any(|m| window.monitors.contains(m)))
+                .map(|(_, target)| target.clone())
+                .collect()
+        }))
+    }
+
+    async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64> {
+        self.with(|s| s.pruned.push(("unconfirmed subscribers", before)));
+        Ok(0)
+    }
+
+    async fn server_secret(&self, _name: &str, candidate: &[u8]) -> Result<Vec<u8>> {
+        Ok(self.with(|s| s.secret.get_or_insert_with(|| candidate.to_vec()).clone()))
+    }
 }
 
 /// A checker whose outcomes the test sets.
@@ -404,6 +519,10 @@ struct FakeNotifier {
     script: Mutex<HashMap<String, VecDeque<std::result::Result<(), DeliveryError>>>>,
     delay: Mutex<HashMap<String, Duration>>,
     sent: Mutex<Vec<Sent>>,
+    /// Subscriber emails sent through the server's SMTP settings.
+    emails: Mutex<Vec<OutgoingEmail>>,
+    /// Whether SMTP is unset.
+    no_smtp: std::sync::atomic::AtomicBool,
 }
 
 impl FakeNotifier {
@@ -426,6 +545,16 @@ impl FakeNotifier {
 
     fn events(&self, channel: &str) -> Vec<&'static str> {
         self.sent(channel).iter().map(|s| s.event).collect()
+    }
+
+    /// (to, subject) of every subscriber email.
+    fn emails(&self) -> Vec<(String, String)> {
+        self.emails
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.to.clone(), e.subject.clone()))
+            .collect()
     }
 }
 
@@ -466,6 +595,15 @@ impl Notifier for FakeNotifier {
             .get_mut(&key)
             .and_then(VecDeque::pop_front)
             .unwrap_or(Ok(()))
+    }
+
+    fn email_configured(&self) -> bool {
+        !self.no_smtp.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn send_email(&self, email: &OutgoingEmail) -> std::result::Result<(), DeliveryError> {
+        self.emails.lock().unwrap().push(email.clone());
+        Ok(())
     }
 }
 
@@ -563,6 +701,7 @@ impl Harness {
         let record = MonitorRecord {
             account: ACCOUNT,
             monitor,
+            group: None,
             created_at: ts(T0),
             updated_at: ts(T0),
             has_ping_token: false,
@@ -570,6 +709,45 @@ impl Harness {
         };
         self.store
             .with(|s| s.monitors.insert(record.monitor.id, record));
+    }
+
+    /// Adds a maintenance window covering `monitors` over `[start, end)`.
+    fn window(&self, id: u64, start: Timestamp, end: Timestamp, monitors: &[u64]) {
+        let window = MaintenanceWindow {
+            id: MaintenanceId(id),
+            account: ACCOUNT,
+            title: format!("window {id}"),
+            description: "Planned work".into(),
+            starts_at: start,
+            ends_at: end,
+            monitors: monitors.iter().copied().map(MonitorId).collect(),
+            start_notified: false,
+            created_at: ts(T0),
+            updated_at: ts(T0),
+        };
+        self.store.with(|s| s.windows.push(window));
+    }
+
+    /// Adds a confirmed subscriber of a page listing `monitors`.
+    fn subscriber(&self, id: u64, email: &str, monitors: &[u64]) {
+        let target = SubscriberTarget {
+            subscriber: Subscriber {
+                id: SubscriberId(id),
+                page: StatusPageId(1),
+                account: ACCOUNT,
+                email: email.into(),
+                token_nonce: vec![id as u8; 16],
+                created_at: ts(T0),
+                confirmation_sent_at: Some(ts(T0)),
+                confirmed_at: Some(ts(T0)),
+            },
+            page_title: "Acme".into(),
+            page_slug: "acme".into(),
+            page_hostname: None,
+            monitor_name: None,
+        };
+        let monitors = monitors.iter().copied().map(MonitorId).collect();
+        self.store.with(|s| s.subscribers.push((monitors, target)));
     }
 
     /// Links a channel to the monitor. Webhooks are named by host; emails by
@@ -1268,10 +1446,14 @@ async fn maintenance_prunes_by_retention_at_startup() {
             ("rollups", before(retention.rollups)),
             ("deliveries", before(retention.deliveries)),
             ("sessions", ts(T0)),
+            (
+                "unconfirmed subscribers",
+                before(retention.unconfirmed_subscribers)
+            ),
         ]
     );
     tokio::time::sleep(h.config.maintenance_interval).await;
-    assert_eq!(h.store.with(|s| s.pruned.len()), 8);
+    assert_eq!(h.store.with(|s| s.pruned.len()), 10);
     engine.stop().await;
 }
 
@@ -1899,4 +2081,564 @@ async fn alerts_carry_the_dashboard_link() {
         event.links.dashboard.unwrap().as_str(),
         "https://up.example.com/monitors/4"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance windows and subscriber notices
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_suppresses_alerts_and_they_resume_after() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 2));
+    h.link(1, 10, "webhook", "hook");
+    h.subscriber(7, "sub@example.com", &[1]);
+    h.probe.set(1, down());
+    let end = ts(T0 + 200_000);
+    h.window(1, ts(T0), end, &[1]);
+    let engine = h.start();
+
+    // Failing all through the window: stored as maintenance, nothing else.
+    h.sleep_past(ts(end.as_unix_millis() - 1_000)).await;
+    let during = h.store.with(|s| s.maintenance_results.len());
+    assert!(during >= 9, "{during}");
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    assert!(h.notifier.sent("hook").is_empty());
+    assert!(
+        h.notifier
+            .emails()
+            .iter()
+            .all(|(_, subject)| subject.contains("Maintenance started")),
+        "{:?}",
+        h.notifier.emails()
+    );
+
+    // After it, the failures count again and alert as usual.
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.with(|s| s.maintenance_results.len()), during);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), vec!["down"]);
+    let downs: Vec<_> = h
+        .notifier
+        .emails()
+        .into_iter()
+        .filter(|(_, subject)| subject.contains("is down"))
+        .collect();
+    assert_eq!(
+        downs,
+        vec![(
+            "sub@example.com".to_owned(),
+            "[Acme] Service 1 is down".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_during_maintenance_alerts_after_it() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), vec!["down"]);
+
+    // A window starts, and the monitor comes back during it.
+    let start = h.clock.now();
+    let end = start.saturating_add(120 * SEC);
+    h.window(1, start, end, &[1]);
+    engine.handle.maintenance_changed();
+    settle().await;
+    h.probe.set(1, up());
+    h.sleep_past(ts(end.as_unix_millis() - 1_000)).await;
+    assert_eq!(h.notifier.events("hook"), vec!["down"]);
+    assert!(h.store.incidents()[0].is_open());
+    assert_eq!(h.store.state(1).status, Status::Down);
+
+    // The first check after it recovers the monitor.
+    tokio::time::sleep(30 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), vec!["down", "recovered"]);
+    assert!(!h.store.incidents()[0].is_open());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscribers_get_down_and_recovery_emails_with_unsubscribe_links() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(2, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.subscriber(8, "b@example.com", &[2]);
+    h.probe.script(1, [down()]);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20).saturating_add(20 * SEC))
+        .await;
+    settle().await;
+
+    assert_eq!(
+        h.notifier.emails(),
+        vec![
+            (
+                "a@example.com".to_owned(),
+                "[Acme] Service 1 is down".to_owned()
+            ),
+            (
+                "a@example.com".to_owned(),
+                "[Acme] Service 1 has recovered".to_owned()
+            ),
+        ]
+    );
+    let logged: Vec<_> = h
+        .store
+        .deliveries()
+        .into_iter()
+        .filter(|(channel, ..)| *channel == 0)
+        .collect();
+    assert_eq!(
+        logged,
+        vec![
+            (0, "subscriber_down".into(), true, None),
+            (0, "subscriber_recovered".into(), true, None),
+        ]
+    );
+
+    // The one-click link carries a token the shared secret verifies.
+    let email = h.notifier.emails.lock().unwrap()[0].clone();
+    let one_click = email.unsubscribe.expect("List-Unsubscribe");
+    assert!(
+        one_click
+            .as_str()
+            .starts_with("https://up.example.com/api/v1/public/subscriptions/unsubscribe/u.7.0."),
+        "{one_click}"
+    );
+    assert!(
+        email
+            .text
+            .contains("https://up.example.com/subscriptions/unsubscribe/u.7.0.")
+    );
+    let token = one_click.path_segments().unwrap().next_back().unwrap();
+    let secret = h.store.with(|s| s.secret.clone()).unwrap();
+    let parsed = uptimeworker_notify::LinkToken::parse(token).unwrap();
+    uptimeworker_notify::LinkSigner::new(&secret)
+        .verify(
+            &parsed,
+            uptimeworker_notify::LinkPurpose::Unsubscribe,
+            &[7; 16],
+            ts(T0),
+        )
+        .unwrap();
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscriber_emails_count_toward_the_monthly_limit() {
+    let mut h = Harness::new();
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(1),
+        ..Limits::UNLIMITED
+    });
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.probe.script(1, [down()]);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20).saturating_add(20 * SEC))
+        .await;
+    settle().await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    assert_eq!(
+        h.store.deliveries(),
+        vec![
+            (0, "subscriber_down".into(), true, None),
+            (
+                0,
+                "subscriber_recovered".into(),
+                false,
+                Some("email_limit".into())
+            ),
+        ]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_subscriber_emails_without_smtp_settings() {
+    let h = Harness::new();
+    h.notifier
+        .no_smtp
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.subscriber(7, "a@example.com", &[1]);
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), vec!["down"]);
+    assert!(h.notifier.emails().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_started_window_emails_its_subscribers_once() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(2, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.subscriber(8, "b@example.com", &[2]);
+    let start = ts(T0 + 30_000);
+    h.window(1, start, ts(T0 + 3_600_000), &[1]);
+    let engine = h.start();
+
+    // Not yet started at startup; the next reload sees it started.
+    settle().await;
+    assert!(h.notifier.emails().is_empty());
+    tokio::time::sleep(h.config.maintenance_refresh + SEC).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    // Later reloads and a change report send nothing more.
+    engine.handle.maintenance_changed();
+    tokio::time::sleep(3 * h.config.maintenance_refresh).await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    assert_eq!(
+        h.store.deliveries(),
+        vec![(0, "maintenance_started".into(), true, None)]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_started_in_a_window_counts_in_it_after_it_ends() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    h.probe
+        .delays
+        .lock()
+        .unwrap()
+        .insert(MonitorId(1), Duration::from_secs(30));
+    let slot = h.first_slot(1, 20);
+    let end = ts(slot.as_unix_millis() + 5_000);
+    h.window(1, ts(T0), end, &[1]);
+    let engine = h.start();
+
+    // The check starts in the window; the window ends and is reloaded
+    // away while it runs.
+    h.sleep_past(ts(slot.as_unix_millis() + 10_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(slot.as_unix_millis() + 30_000)).await;
+    settle().await;
+    assert_eq!(h.store.with(|s| s.maintenance_results.len()), 1);
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.sent("hook").is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_shorter_than_the_refresh_is_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let start = ts(T0 + 10_000);
+    h.window(1, start, ts(T0 + 30_000), &[1]);
+    assert!(h.config.maintenance_refresh > Duration::from_secs(30));
+    let engine = h.start();
+
+    h.sleep_past(ts(T0 + 11_000)).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_wholly_in_downtime_is_not_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Over a minute before the engine starts.
+    h.window(1, ts(T0 - 300_000), ts(T0 - 60_000), &[1]);
+    let engine = h.start();
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_over_before_it_was_seen_is_not_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 10_000), ts(T0 + 10_001), &[1]);
+    let engine = h.start();
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_window_is_announced_once_across_restarts() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 - 60_000), ts(T0 + 3_600_000), &[1]);
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    engine.stop().await;
+    let engine = h.start();
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert_eq!(h.notifier.emails().len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_ended_before_its_start_was_seen_is_not_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 10_000), ts(T0 + 60_000), &[1]);
+    let engine = h.start();
+
+    // Ended early through the API at its first millisecond, before the
+    // reload at its start.
+    h.sleep_past(ts(T0 + 9_000)).await;
+    h.store.with(|s| {
+        let window = s.windows.last_mut().unwrap();
+        window.ends_at = ts(T0 + 10_001);
+        window.updated_at = ts(T0 + 10_001);
+    });
+    tokio::time::sleep(2 * h.config.maintenance_refresh).await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_a_slow_reload_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // A new window starts while the reload its creation causes is reading.
+    h.sleep_past(ts(T0 + 5_000)).await;
+    h.store.with(|s| s.maintenance_delay = SEC);
+    h.window(1, ts(T0 + 5_500), ts(T0 + 20_000), &[1]);
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 10_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_moved_after_it_was_read_is_announced_when_it_runs() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 - 60_000), ts(T0 + 3_600_000), &[1]);
+    // Moved to tomorrow between the engine's read and its claim.
+    let tomorrow = T0 + 86_400_000;
+    h.store.with(|s| {
+        s.move_after_read = Some((MaintenanceId(1), ts(tomorrow), ts(tomorrow + 3_600_000)));
+    });
+    let engine = h.start();
+    settle().await;
+    assert!(h.notifier.emails().is_empty(), "{:?}", h.notifier.emails());
+    assert!(!h.store.with(|s| s.windows[0].start_notified));
+
+    // The change reaches the engine, and the window runs tomorrow.
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(tomorrow + 1_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_reload_backs_off() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.window(1, ts(T0 + 5_000), ts(T0 + 3_600_000), &[1]);
+    let engine = h.start();
+    settle().await;
+    let reads = || h.store.with(|s| s.maintenance_reads);
+    let before = reads();
+    h.store.with(|s| s.fail_maintenance = u32::MAX);
+
+    // The window's start wakes a reload, which fails.
+    h.sleep_past(ts(T0 + 5_000)).await;
+    for _ in 0..1_000 {
+        if reads() > before {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let failed = reads();
+    assert_eq!(failed, before + 1);
+    // Not retried at once, though the start it was woken for has passed.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(reads(), failed, "retried without waiting");
+
+    // Then after 1, 2 and 4 seconds.
+    h.sleep_past(ts(T0 + 12_500)).await;
+    assert_eq!(reads(), failed + 3);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_start_claim_is_retried_while_the_window_runs() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Shorter than the refresh.
+    h.window(1, ts(T0 + 5_000), ts(T0 + 35_000), &[1]);
+    let engine = h.start();
+    settle().await;
+    // The database's clock lags: the first claim, just after the start,
+    // does not see the window running yet.
+    h.store.with(|s| s.refuse_claims = 1);
+    h.sleep_past(ts(T0 + 5_000)).await;
+    settle().await;
+    assert!(h.notifier.emails().is_empty());
+
+    // Retried a second later, well before the window ends.
+    h.sleep_past(ts(T0 + 7_000)).await;
+    let sent = vec![(
+        "a@example.com".to_owned(),
+        "[Acme] Maintenance started: window 1".to_owned(),
+    )];
+    assert_eq!(h.notifier.emails(), sent);
+    // And sent once.
+    h.sleep_past(ts(T0 + 100_000)).await;
+    assert_eq!(h.notifier.emails(), sent);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_reload_back_off_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Known before storage fails, and over before the refresh.
+    h.window(1, ts(T0 + 40_000), ts(T0 + 55_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // Reloads fail at 1, 2, 4, 8, 16 and 32 seconds; the next retry would
+    // be at 64, after the window.
+    h.store.with(|s| s.fail_maintenance = 6);
+    h.sleep_past(ts(T0 + 1_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 33_000)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    h.sleep_past(ts(T0 + 41_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_passed_during_a_failing_reload_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 40_000), ts(T0 + 55_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // Reloads fail at 1, 2, 4, 8 and 16 seconds; the one at 32 takes nine
+    // seconds and fails at 41, after the cached window started at 40.
+    h.store.with(|s| s.fail_maintenance = 6);
+    h.sleep_past(ts(T0 + 1_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 31_000)).await;
+    h.store.with(|s| s.maintenance_delay = 9 * SEC);
+    h.sleep_past(ts(T0 + 33_000)).await;
+    h.store.with(|s| s.maintenance_delay = Duration::ZERO);
+    h.sleep_past(ts(T0 + 41_100)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    // Storage is back; the pending claim is retried a second later.
+    h.sleep_past(ts(T0 + 43_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_failures_do_not_stretch_a_refused_claims_retries() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.window(1, ts(T0 + 5_000), ts(T0 + 30_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // The claim just after the start is refused, then five reloads fail
+    // (6, 7, 9, 13 and 21 s). Read failures alone would retry next at 37,
+    // after the window; a pending claim retries within 8 s.
+    h.store.with(|s| {
+        s.refuse_claims = 1;
+        s.fail_maintenance = 0;
+    });
+    h.sleep_past(ts(T0 + 5_000)).await;
+    settle().await;
+    h.store.with(|s| s.fail_maintenance = 5);
+    h.sleep_past(ts(T0 + 21_500)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    h.sleep_past(ts(T0 + 29_500)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
 }

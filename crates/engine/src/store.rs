@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uptimeworker_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
 use uptimeworker_storage::{
-    AccountId, Channel, EMAIL_KIND, IncidentRecord, MonitorRecord, NewDelivery, Result, Storage,
-    StorageError,
+    AccountId, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId, MaintenanceWindow,
+    MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
 };
 
 #[async_trait]
@@ -53,6 +53,24 @@ pub(crate) trait Store: Send + Sync + 'static {
     async fn prune_rollups(&self, before: Timestamp) -> Result<u64>;
     async fn prune_deliveries(&self, before: Timestamp) -> Result<u64>;
     async fn prune_sessions(&self, now: Timestamp) -> Result<u64>;
+    /// Stores a result from a maintenance window, flagged so it never
+    /// counts against uptime.
+    async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()>;
+    /// Windows, in every account, that have not ended at `now`.
+    async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
+    /// `true` only for the first caller, who tells subscribers it started,
+    /// and only while the window still has the times the caller read and
+    /// is running when the claim takes effect.
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool>;
+    async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>>;
+    async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>>;
+    async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
+    async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// The engine's view of the shared [`Storage`].
@@ -154,5 +172,48 @@ impl Store for StorageStore {
 
     async fn prune_sessions(&self, now: Timestamp) -> Result<u64> {
         self.0.prune_sessions(now).await
+    }
+
+    async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
+        self.0
+            .append_maintenance_results(std::slice::from_ref(result))
+            .await
+    }
+
+    async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
+        self.0.current_maintenance(now).await
+    }
+
+    async fn claim_maintenance_start(
+        &self,
+        id: MaintenanceId,
+        starts_at: Timestamp,
+        ends_at: Timestamp,
+    ) -> Result<bool> {
+        // The database judges the window running once the claim holds it.
+        self.0
+            .claim_maintenance_start(
+                id,
+                starts_at,
+                ends_at,
+                uptimeworker_storage::ClaimClock::Database,
+            )
+            .await
+    }
+
+    async fn monitor_subscribers(&self, monitor: MonitorId) -> Result<Vec<SubscriberTarget>> {
+        self.0.monitor_subscribers(monitor).await
+    }
+
+    async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>> {
+        self.0.maintenance_subscribers(id).await
+    }
+
+    async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64> {
+        self.0.prune_unconfirmed_subscribers(before).await
+    }
+
+    async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>> {
+        self.0.server_secret(name, candidate).await
     }
 }

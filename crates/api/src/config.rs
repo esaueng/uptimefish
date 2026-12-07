@@ -43,11 +43,14 @@ pub struct ApiConfig {
     /// this behind a proxy that overwrites the header, or clients can choose
     /// their own rate-limit bucket.
     pub client_ip_header: Option<HeaderName>,
+    /// How long a status-page subscriber's confirmation link works.
+    pub subscription_confirm_ttl: Duration,
 }
 
 impl ApiConfig {
     /// Safe defaults for `base_url`: no limits, public destinations only, no
-    /// open signup, 7-day idle and 30-day absolute sessions.
+    /// open signup, 7-day idle and 30-day absolute sessions, 48-hour
+    /// subscription confirmation links.
     pub fn new(base_url: Url) -> Self {
         Self {
             base_url,
@@ -60,6 +63,7 @@ impl ApiConfig {
             max_body_bytes: 64 * 1024,
             test_notification_timeout: Duration::from_secs(10),
             client_ip_header: None,
+            subscription_confirm_ttl: Duration::from_secs(48 * 3600),
         }
     }
 

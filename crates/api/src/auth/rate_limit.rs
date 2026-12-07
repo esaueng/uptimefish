@@ -1,4 +1,5 @@
-//! In-memory rate limits for logins and heartbeat pings.
+//! In-memory rate limits for logins, heartbeat pings and status-page
+//! subscriptions.
 //!
 //! Each limiter is a set of token buckets keyed by IP address, email or
 //! token hash. A bucket holds up to `capacity` tokens and refills at
@@ -28,6 +29,10 @@ pub(crate) const LOGIN_FAILURES_PER_ACCOUNT: (u32, Duration) = (5, Duration::fro
 pub(crate) const PINGS_PER_IP: (u32, Duration) = (120, Duration::from_secs(60));
 /// Heartbeat pings per ping token.
 pub(crate) const PINGS_PER_TOKEN: (u32, Duration) = (10, Duration::from_secs(60));
+/// Status-page subscription requests per client IP address.
+pub(crate) const SUBSCRIBE_PER_IP: (u32, Duration) = (10, Duration::from_secs(3600));
+/// Status-page subscription requests per page, from everyone.
+pub(crate) const SUBSCRIBE_PER_PAGE: (u32, Duration) = (100, Duration::from_secs(3600));
 /// Most buckets one limiter keeps.
 pub(crate) const MAX_KEYS: usize = 10_000;
 
@@ -38,6 +43,8 @@ pub(crate) struct Limiters {
     pub login_account: RateLimiter<String>,
     pub ping_ip: RateLimiter<IpAddr>,
     pub ping_token: RateLimiter<[u8; 32]>,
+    pub subscribe_ip: RateLimiter<IpAddr>,
+    pub subscribe_page: RateLimiter<u64>,
 }
 
 impl Default for Limiters {
@@ -47,6 +54,8 @@ impl Default for Limiters {
             login_account: RateLimiter::new(LOGIN_FAILURES_PER_ACCOUNT, MAX_KEYS),
             ping_ip: RateLimiter::new(PINGS_PER_IP, MAX_KEYS),
             ping_token: RateLimiter::new(PINGS_PER_TOKEN, MAX_KEYS),
+            subscribe_ip: RateLimiter::new(SUBSCRIBE_PER_IP, MAX_KEYS),
+            subscribe_page: RateLimiter::new(SUBSCRIBE_PER_PAGE, MAX_KEYS),
         }
     }
 }

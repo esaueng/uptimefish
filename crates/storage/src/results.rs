@@ -34,6 +34,10 @@
 //!
 //! Latency figures cover up checks only, so a timeout does not show as a
 //! latency spike.
+//!
+//! Checks run during a maintenance window (see [`crate::maintenance`]) are
+//! stored flagged and counted in a separate rollup column, so none of the
+//! figures above include them; [`crate::dashboard`] reports them apart.
 
 use std::time::Duration;
 

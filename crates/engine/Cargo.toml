@@ -17,6 +17,7 @@ uptimeworker-checker.workspace = true
 uptimeworker-notify.workspace = true
 uptimeworker-storage.workspace = true
 async-trait.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
