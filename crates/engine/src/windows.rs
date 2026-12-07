@@ -55,15 +55,16 @@ impl Windows {
     }
 
     /// The soonest start subscribers have not been told of that came after
-    /// the time the last reload judged which windows were running. One
-    /// that has passed since is due at once, so a start that fell while the
-    /// reload ran is still seen.
-    fn next_start(&self) -> Option<Timestamp> {
+    /// the time the last reload judged which windows were running, and
+    /// after `after` if given. One that has passed since is due at once, so
+    /// a start that fell while the reload ran is still seen.
+    fn next_start(&self, after: Option<Timestamp>) -> Option<Timestamp> {
         let loaded = self.read();
+        let after = after.map_or(loaded.at, |after| after.max(loaded.at));
         loaded
             .windows
             .iter()
-            .filter(|w| !w.start_notified && w.starts_at > loaded.at)
+            .filter(|w| !w.start_notified && w.starts_at > after)
             .map(|w| w.starts_at)
             .min()
     }
@@ -110,26 +111,59 @@ impl Default for Loaded {
     }
 }
 
+/// The longest wait between reloads retrying a running window's start
+/// claim: well within any refresh, so a short window is still running.
+const CLAIM_RETRY_CAP: Duration = Duration::from_secs(8);
+
+/// What a reload did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reloaded {
+    /// Loaded, and every running window's start announced or claimed
+    /// elsewhere.
+    Done,
+    /// Loaded, but a running window's start could not be claimed, as when
+    /// the database's clock is behind and does not see it running yet.
+    Unclaimed,
+    /// Could not load; the last windows are kept.
+    Failed,
+}
+
 /// Reloads the windows every `maintenance_refresh`, as a window starts, or
 /// sooner when told of a change, and tells subscribers about windows that
-/// started.
-pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
-    // Startup has just loaded them.
+/// started. `first` is what the startup reload did.
+pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, first: Reloaded) {
     let every = shared.config.maintenance_refresh;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut failures = 0u32;
+    let (mut failures, mut unclaimed) = (0u32, 0u32);
+    let mut outcome = first;
     loop {
-        let wake = if failures > 0 {
-            // The last snapshot's next start may have passed; retrying it at
-            // once would spin while storage is down.
-            Some(tokio::time::Instant::now() + retry_delay(failures, every))
+        match outcome {
+            Reloaded::Done => (failures, unclaimed) = (0, 0),
+            Reloaded::Unclaimed => (failures, unclaimed) = (0, unclaimed.saturating_add(1)),
+            Reloaded::Failed => failures = failures.saturating_add(1),
+        }
+        let now = tokio::time::Instant::now();
+        let retry = if failures > 0 {
+            Some(now + retry_delay(failures, every))
+        } else if unclaimed > 0 {
+            // Stops once a reload finds the window announced, moved or over.
+            Some(now + retry_delay(unclaimed, CLAIM_RETRY_CAP.min(every)))
         } else {
-            // Just after the start, so the window is active when reloaded.
-            shared
-                .windows
-                .next_start()
-                .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1))
+            None
+        };
+        // Just after the start, so the window is active when reloaded. After
+        // a failed reload, the last snapshot's next start may be the one it
+        // failed on, which the retry covers; waking for it at once would
+        // spin while storage is down, so only later ones count.
+        let after = (failures > 0).then(|| shared.clock.now());
+        let start = shared
+            .windows
+            .next_start(after)
+            .map(|at| instant_at(&*shared.clock, at) + Duration::from_millis(1));
+        let wake = match (start, retry) {
+            (Some(start), Some(retry)) => Some(start.min(retry)),
+            (start, retry) => start.or(retry),
         };
         tokio::select! {
             biased;
@@ -138,11 +172,7 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
             () = shared.windows.changed.notified() => {}
             () = sleep_until(wake) => {}
         }
-        failures = if reload(&shared).await {
-            0
-        } else {
-            failures.saturating_add(1)
-        };
+        outcome = reload(&shared).await;
     }
 }
 
@@ -155,9 +185,8 @@ fn retry_delay(failures: u32, cap: Duration) -> Duration {
         .min(cap)
 }
 
-/// Loads the windows once and starts any notices due. `false` if the
-/// windows could not be loaded, keeping the last ones.
-pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
+/// Loads the windows once and starts any notices due.
+pub(crate) async fn reload(shared: &Arc<Shared>) -> Reloaded {
     let now = shared.clock.now();
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
     let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep));
@@ -165,7 +194,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
-            return false;
+            return Reloaded::Failed;
         }
     };
     let started: Vec<MaintenanceWindow> = windows
@@ -174,6 +203,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
         .cloned()
         .collect();
     shared.windows.replace(windows, now);
+    let mut outcome = Reloaded::Done;
     for window in started {
         // Only as the window was read: if it has been moved since, the
         // claim fails and the reload that change brings judges it anew.
@@ -183,13 +213,16 @@ pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
             .await
         {
             Ok(true) => shared.alerts.maintenance_started(window),
-            Ok(false) => {}
+            // Announced by another engine, moved, or not yet running by the
+            // database's clock: the retry's reload tells which.
+            Ok(false) => outcome = Reloaded::Unclaimed,
             Err(error) => {
                 tracing::warn!(%error, window = %window.id, "could not claim a maintenance start; will retry");
+                outcome = Reloaded::Unclaimed;
             }
         }
     }
-    true
+    outcome
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {

@@ -87,6 +87,8 @@ struct StoreInner {
     maintenance_reads: u32,
     /// Upcoming reads of the maintenance windows to fail.
     fail_maintenance: u32,
+    /// Upcoming maintenance start claims to refuse.
+    refuse_claims: u32,
     /// A window to move, to these times, right after the next read.
     move_after_read: Option<(MaintenanceId, Timestamp, Timestamp)>,
     /// Confirmed subscribers and the monitors their pages list.
@@ -367,6 +369,11 @@ impl Store for FakeStore {
         ends_at: Timestamp,
     ) -> Result<bool> {
         Ok(self.with(|s| {
+            if s.refuse_claims > 0 {
+                // As when the database's clock does not see it running yet.
+                s.refuse_claims -= 1;
+                return false;
+            }
             let window = s.windows.iter_mut().find(|w| w.id == id);
             match window {
                 Some(w)
@@ -2506,5 +2513,64 @@ async fn a_failing_reload_backs_off() {
     // Then after 1, 2 and 4 seconds.
     h.sleep_past(ts(T0 + 12_500)).await;
     assert_eq!(reads(), failed + 3);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_start_claim_is_retried_while_the_window_runs() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Shorter than the refresh.
+    h.window(1, ts(T0 + 5_000), ts(T0 + 35_000), &[1]);
+    let engine = h.start();
+    settle().await;
+    // The database's clock lags: the first claim, just after the start,
+    // does not see the window running yet.
+    h.store.with(|s| s.refuse_claims = 1);
+    h.sleep_past(ts(T0 + 5_000)).await;
+    settle().await;
+    assert!(h.notifier.emails().is_empty());
+
+    // Retried a second later, well before the window ends.
+    h.sleep_past(ts(T0 + 7_000)).await;
+    let sent = vec![(
+        "a@example.com".to_owned(),
+        "[Acme] Maintenance started: window 1".to_owned(),
+    )];
+    assert_eq!(h.notifier.emails(), sent);
+    // And sent once.
+    h.sleep_past(ts(T0 + 100_000)).await;
+    assert_eq!(h.notifier.emails(), sent);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_reload_back_off_is_still_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    // Known before storage fails, and over before the refresh.
+    h.window(1, ts(T0 + 40_000), ts(T0 + 55_000), &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // Reloads fail at 1, 2, 4, 8, 16 and 32 seconds; the next retry would
+    // be at 64, after the window.
+    h.store.with(|s| s.fail_maintenance = 6);
+    h.sleep_past(ts(T0 + 1_000)).await;
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 33_000)).await;
+    assert_eq!(h.store.with(|s| s.fail_maintenance), 0);
+    assert!(h.notifier.emails().is_empty());
+
+    h.sleep_past(ts(T0 + 41_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
     engine.stop().await;
 }

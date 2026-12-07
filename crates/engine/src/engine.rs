@@ -149,8 +149,8 @@ impl Engine {
         let mut states: HashMap<_, _> = states.into_iter().collect();
         tracing::info!(monitors = monitors.len(), "engine starting");
         // Before any check, so none runs outside a window it is in.
-        // A failure is logged; the windows task retries.
-        let _loaded = windows::reload(&shared).await;
+        // The windows task retries what this could not do.
+        let loaded = windows::reload(&shared).await;
 
         let mut tasks = Tasks::new(shared.clone(), shutdown.clone());
         for record in monitors {
@@ -161,7 +161,7 @@ impl Engine {
         let maintenance =
             tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
         let windows =
-            tokio::spawn(windows::run(shared.clone(), shutdown.clone()).in_current_span());
+            tokio::spawn(windows::run(shared.clone(), shutdown.clone(), loaded).in_current_span());
 
         let mut commands_open = true;
         loop {

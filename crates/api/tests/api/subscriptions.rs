@@ -801,9 +801,82 @@ async fn a_failed_send_gives_back_only_its_own_claim() {
 }
 
 #[tokio::test]
+async fn a_resend_in_its_cooldown_holds_no_email() {
+    // Two emails a month. The first goes out; a resend in its cooldown is
+    // held before its claim while a new address subscribes.
+    let before_claim = Pause::closed();
+    let finished = Pause::open();
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(2),
+        EmailPauses {
+            before_claim: Some(before_claim.clone()),
+            finished: Some(finished.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    before_claim.arrivals(1).await;
+    before_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(mail.messages().len(), 1);
+
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    before_claim.arrivals(1).await;
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    before_claim.release(2);
+    finished.arrivals(2).await;
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 2, "the new address got the last email");
+    assert!(messages[1].contains("b@example.com"));
+}
+
+#[tokio::test]
+async fn a_send_over_the_limit_gives_back_its_claim() {
+    let finished = Pause::open();
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.monthly_alert_emails = Some(1),
+        EmailPauses {
+            finished: Some(finished.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    finished.arrivals(1).await;
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    finished.arrivals(1).await;
+    assert_eq!(mail.messages().len(), 1);
+    let b = app
+        .store
+        .subscriber(SubscriberId(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b.confirmation_sent_at, None,
+        "not sent, so it can be asked for again"
+    );
+}
+
+#[tokio::test]
 async fn a_claim_is_timed_when_it_is_made() {
-    // A send held up before its claim, as by a long wait for the quota,
-    // stores the time of the claim, not of the request.
+    // A send held up before its claim stores the time of the claim, not of
+    // the request.
     let before_claim = Pause::closed();
     let finished = Pause::open();
     let (app, mail) = app_with_pauses(

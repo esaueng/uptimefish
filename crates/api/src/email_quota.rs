@@ -116,7 +116,7 @@ pub struct EmailPauses {
     pub reserved: Option<Arc<Pause>>,
     /// Before the send is claimed for the subscriber.
     pub before_claim: Option<Arc<Pause>>,
-    /// After the send is claimed, before the email goes out.
+    /// After the send is claimed, before the email is reserved.
     pub after_claim: Option<Arc<Pause>>,
     /// After the email is logged, before its reservation is given back.
     pub after_log: Option<Arc<Pause>>,
@@ -150,15 +150,6 @@ pub(crate) struct Reservation {
     book: Option<Arc<Mutex<EmailBook>>>,
     account: AccountId,
     month: Timestamp,
-}
-
-impl Reservation {
-    /// Gives the email back now.
-    pub(crate) async fn release(mut self) {
-        if let Some(book) = self.book.take() {
-            book.lock().await.release(self.account);
-        }
-    }
 }
 
 impl Drop for Reservation {

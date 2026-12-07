@@ -506,6 +506,33 @@ async fn send_confirmation(
     let _finished = pauses.finished_guard();
     let storage = state.storage();
     let account = subscriber.account;
+    Pause::pass(pauses.before_claim.as_ref()).await;
+    // Claimed before the email is reserved, so a request refused by the
+    // cooldown never holds one of the account's emails. The claim reads the
+    // database's clock once it holds the subscriber's row, after any wait
+    // for a lock, and both compares that reading with the cooldown and
+    // stores it as the send time. The rest of the API uses its own clock.
+    let at = match storage
+        .claim_confirmation(subscriber.id, state.claim_clock(), RESEND_INTERVAL)
+        .await
+    {
+        Ok(Some(at)) => at,
+        // Sent by another request, confirmed or gone meanwhile.
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not claim a confirmation email; not sending it");
+            return;
+        }
+    };
+    Pause::pass(pauses.after_claim.as_ref()).await;
+    let give_back = || async {
+        if let Err(error) = storage
+            .unclaim_confirmation(subscriber.id, at, subscriber.confirmation_sent_at)
+            .await
+        {
+            tracing::warn!(%error, "could not give back a confirmation email");
+        }
+    };
     // The email counts toward this reading's month and is logged at it.
     let now = state.now();
     let reservation = state.reserve_email(account, now).await;
@@ -515,30 +542,10 @@ async fn send_confirmation(
             account = account.0,
             "monthly email limit reached; confirmation email not sent"
         );
+        // Not sent, so the visitor can ask again.
+        give_back().await;
         return;
     };
-    Pause::pass(pauses.before_claim.as_ref()).await;
-    // The claim reads the database's clock once it holds the subscriber's
-    // row, after any wait for the quota or a lock, and both compares that
-    // reading with the cooldown and stores it as the send time. The rest of
-    // the API uses its own clock.
-    let at = match storage
-        .claim_confirmation(subscriber.id, state.claim_clock(), RESEND_INTERVAL)
-        .await
-    {
-        Ok(Some(at)) => at,
-        Ok(None) => {
-            // Sent by another request, confirmed or gone meanwhile.
-            reservation.release().await;
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(%error, "could not claim a confirmation email; not sending it");
-            reservation.release().await;
-            return;
-        }
-    };
-    Pause::pass(pauses.after_claim.as_ref()).await;
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
     let error_code = match &result {
         Ok(Ok(())) => None,
@@ -547,12 +554,7 @@ async fn send_confirmation(
     };
     if let Some(code) = &error_code {
         tracing::warn!(code, "confirmation email failed");
-        if let Err(error) = storage
-            .unclaim_confirmation(subscriber.id, at, subscriber.confirmation_sent_at)
-            .await
-        {
-            tracing::warn!(%error, "could not give back a failed confirmation email");
-        }
+        give_back().await;
     }
     let delivery = NewDelivery {
         account,
