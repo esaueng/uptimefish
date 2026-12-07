@@ -8,14 +8,14 @@
 //! [`KEEP_ENDED`] after they end, so a check that started in a window and
 //! finished after it still counts as in it.
 //!
-//! Each reload also looks for windows that have started and whose
+//! Each reload also announces windows that are running and whose
 //! subscribers have not been told; the first engine to claim one sends the
-//! emails. Besides the regular reloads, one runs as each window starts, so
-//! a window shorter than the refresh interval is still announced on time.
-//! A start a reload passes over, as when the window started while it ran,
-//! is announced by the next one, even if the window has ended by then, as
-//! when it was ended early. A window entered, or moved, wholly into the
-//! past is a record, not news: storage keeps it from being announced.
+//! emails. A window is announced only while it runs, at most once: besides
+//! the regular reloads, one runs just after each window starts, so a short
+//! window is seen while it runs. A window the engine never sees running,
+//! because it was over within a millisecond, was ended early before that
+//! reload, or fell wholly within engine downtime, is not announced: news of
+//! maintenance that is already over is noise.
 //!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
@@ -126,7 +126,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) {
     };
     let started: Vec<MaintenanceWindow> = windows
         .iter()
-        .filter(|w| !w.start_notified && w.starts_at <= now)
+        .filter(|w| !w.start_notified && w.is_active(now))
         .cloned()
         .collect();
     shared.windows.replace(windows);

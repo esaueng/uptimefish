@@ -73,7 +73,7 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
     assert!(!created.start_notified);
     assert_eq!(store.maintenance(acme, created.id).await.unwrap(), created);
 
-    // Only the first claim wins, and moving the start lets it be told again.
+    // Only the first claim wins, and editing the window keeps it.
     assert!(store.claim_maintenance_start(created.id).await.unwrap());
     assert!(!store.claim_maintenance_start(created.id).await.unwrap());
     let same_start = store
@@ -88,39 +88,43 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
     assert_eq!(same_start.monitors, vec![a]);
     assert_eq!(same_start.title, "Upgrade v2");
     assert!(same_start.start_notified);
+    // Running, moved and extended: still announced.
     let moved = store
         .update_maintenance(
             acme,
             created.id,
-            &window("Upgrade v2", BASE + HOUR, BASE + 2 * HOUR, &[a]),
-            ts(3),
+            &window("Upgrade v2", BASE - 10 * MINUTE, BASE + 3 * HOUR, &[a]),
+            ts(BASE + 30 * MINUTE),
         )
         .await
         .unwrap();
-    assert!(!moved.start_notified);
-
-    // Ending early keeps the start, and whether it was announced.
+    assert!(
+        moved.start_notified,
+        "an announced window is not re-announced"
+    );
+    // Ended early, then reopened: its start can be announced again.
     let ended = store
         .update_maintenance(
             acme,
             created.id,
-            &window("Upgrade v2", BASE + HOUR, BASE + HOUR + 1, &[a]),
-            ts(BASE + HOUR + 1),
+            &window("Upgrade v2", BASE - 10 * MINUTE, BASE + HOUR, &[a]),
+            ts(BASE + HOUR),
         )
         .await
         .unwrap();
-    assert!(!ended.start_notified, "still to be announced");
-    // Moved wholly into the past, or entered there, it is a record.
-    let moved_back = store
+    assert!(ended.start_notified);
+    let reopened = store
         .update_maintenance(
             acme,
             created.id,
-            &window("Upgrade v2", BASE - 2 * HOUR, BASE - HOUR, &[a]),
+            &window("Upgrade v3", BASE - 10 * MINUTE, BASE + 5 * HOUR, &[a]),
             ts(BASE + 2 * HOUR),
         )
         .await
         .unwrap();
-    assert!(moved_back.start_notified);
+    assert!(!reopened.start_notified);
+    // A window entered after it ended is not announced until it reopens:
+    // the engine only announces windows while they run.
     let history = store
         .create_maintenance(
             acme,
@@ -129,14 +133,8 @@ async fn windows_round_trip(store: Arc<dyn Storage>) {
         )
         .await
         .unwrap();
-    assert!(history.start_notified);
-    let running = store
-        .create_maintenance(acme, &window("Now", BASE - HOUR, BASE + 1, &[a]), ts(BASE))
-        .await
-        .unwrap();
-    assert!(!running.start_notified);
+    assert!(!history.start_notified);
     store.delete_maintenance(acme, history.id).await.unwrap();
-    store.delete_maintenance(acme, running.id).await.unwrap();
 
     for bad in [
         window("", BASE, BASE + HOUR, &[]),

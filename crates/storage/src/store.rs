@@ -642,9 +642,7 @@ pub trait Storage: Send + Sync + 'static {
 
     // Maintenance windows. See the `maintenance` module.
 
-    /// `NotFound`, changing nothing, if any monitor is not in `account`. A
-    /// window already over at `now` is made with its start announced: it is
-    /// a record, not news.
+    /// `NotFound`, changing nothing, if any monitor is not in `account`.
     async fn create_maintenance(
         &self,
         account: AccountId,
@@ -662,9 +660,9 @@ pub trait Storage: Send + Sync + 'static {
         page: Page,
     ) -> Result<Vec<MaintenanceWindow>>;
 
-    /// Replaces the window's fields and monitors. Moving the start resets
-    /// whether subscribers were told it started, unless the window is then
-    /// over at `now`; keeping the start, as when ending it early, keeps it.
+    /// Replaces the window's fields and monitors. Whether subscribers were
+    /// told it started is kept, unless the update reopens a window that had
+    /// ended by `now`: then its start can be announced again.
     async fn update_maintenance(
         &self,
         account: AccountId,

@@ -53,7 +53,7 @@ use super::dashboard::MonitorStatus;
 use super::maintenance::WindowState;
 use super::results::UptimeView;
 use crate::auth::client_ip;
-use crate::email_quota::EmailPauses;
+use crate::email_quota::Pause;
 use crate::error::ApiError;
 use crate::extract::{Json, Path};
 use crate::state::ApiState;
@@ -507,20 +507,30 @@ async fn send_confirmation(
     subscriber: &Subscriber,
     message: &uptimeworker_notify::OutgoingEmail,
 ) {
+    let pauses = state.email_pauses();
+    let _finished = pauses.finished_guard();
     let storage = state.storage();
     let account = subscriber.account;
+    // The email counts toward this reading's month and is logged at it.
     let now = state.now();
-    let Some(reservation) = state.reserve_email(account, now).await else {
+    let reservation = state.reserve_email(account, now).await;
+    Pause::pass(pauses.reserved.as_ref()).await;
+    let Some(reservation) = reservation else {
         tracing::info!(
             account = account.0,
             "monthly email limit reached; confirmation email not sent"
         );
         return;
     };
-    EmailPauses::wait(state.email_pauses().before_claim.as_ref()).await;
+    Pause::pass(pauses.before_claim.as_ref()).await;
+    // Read again, as waiting for the quota may have taken a while: the
+    // claim compares this reading with the cooldown and stores it as the
+    // send time, so the two cannot drift apart. The engine's clock, not the
+    // database's, so tests can set it and both backends agree.
+    let at = state.now();
     let resend = i64::try_from(RESEND_INTERVAL.as_millis()).unwrap_or(i64::MAX);
-    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(resend));
-    match storage.claim_confirmation(subscriber.id, now, since).await {
+    let since = Timestamp::from_unix_millis(at.as_unix_millis().saturating_sub(resend));
+    match storage.claim_confirmation(subscriber.id, at, since).await {
         Ok(true) => {}
         Ok(false) => {
             // Sent by another request, confirmed or gone meanwhile.
@@ -533,6 +543,7 @@ async fn send_confirmation(
             return;
         }
     }
+    Pause::pass(pauses.after_claim.as_ref()).await;
     let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
     let error_code = match &result {
         Ok(Ok(())) => None,
@@ -542,7 +553,7 @@ async fn send_confirmation(
     if let Some(code) = &error_code {
         tracing::warn!(code, "confirmation email failed");
         if let Err(error) = storage
-            .unclaim_confirmation(subscriber.id, now, subscriber.confirmation_sent_at)
+            .unclaim_confirmation(subscriber.id, at, subscriber.confirmation_sent_at)
             .await
         {
             tracing::warn!(%error, "could not give back a failed confirmation email");

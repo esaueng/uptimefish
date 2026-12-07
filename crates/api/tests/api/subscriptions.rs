@@ -1,12 +1,12 @@
 //! Status-page sections, the public page and email subscriptions.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use serde_json::json;
-use tokio::sync::Semaphore;
-use uptimeworker_api::EmailPauses;
+use uptimeworker_api::{EmailPauses, Pause};
+use uptimeworker_core::Timestamp;
+use uptimeworker_storage::SubscriberId;
 
 use crate::harness::{App, Auth, Mailbox, START, app, app_with_mail, app_with_pauses};
 
@@ -643,15 +643,31 @@ async fn a_failed_confirmation_can_be_asked_for_again_at_once() {
     assert_eq!(mail.wait_for(1).await.len(), 1);
 }
 
+/// When subscriber 1 was last sent a confirmation.
+async fn sent_at(app: &App) -> Option<Timestamp> {
+    app.store
+        .subscriber(SubscriberId(1))
+        .await
+        .unwrap()
+        .unwrap()
+        .confirmation_sent_at
+}
+
 #[tokio::test]
 async fn a_logged_email_is_not_counted_twice() {
-    // Two slots. The first email pauses after it is logged, before its
-    // reservation is given back, while the second is reserved.
-    let after_log = Arc::new(Semaphore::new(0));
+    // Two slots. The second email is reserved after the first is logged
+    // and before the first's reservation is given back.
+    let reserved = Pause::open();
+    let contended = Pause::open();
+    let after_log = Pause::closed();
+    let finished = Pause::open();
     let (app, mail) = app_with_pauses(
         |config| config.limits.monthly_alert_emails = Some(2),
         EmailPauses {
+            reserved: Some(reserved.clone()),
+            lock_contended: Some(contended.clone()),
             after_log: Some(after_log.clone()),
+            finished: Some(finished.clone()),
             ..EmailPauses::default()
         },
     )
@@ -661,24 +677,32 @@ async fn a_logged_email_is_not_counted_twice() {
     subscribe(&app, "a@example.com", "198.51.100.1")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    assert_eq!(mail.wait_for(1).await.len(), 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    reserved.arrivals(1).await;
+    after_log.arrivals(1).await;
     subscribe(&app, "b@example.com", "198.51.100.2")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    after_log.add_permits(10);
-    assert_eq!(mail.wait_for(2).await.len(), 2);
+    // It must wait for the first to be given back, not count it twice.
+    let waited = tokio::select! {
+        () = contended.arrivals(1) => true,
+        () = reserved.arrivals(1) => false,
+    };
+    after_log.release(2);
+    finished.arrivals(2).await;
+    assert!(waited, "the second reservation did not wait for the first");
+    assert_eq!(mail.messages().len(), 2);
 }
 
 #[tokio::test]
-async fn a_failed_send_keeps_another_requests_cooldown() {
+async fn two_requests_send_one_confirmation() {
     // Both requests get past the cooldown before either send is claimed.
-    let before_claim = Arc::new(Semaphore::new(0));
+    let before_claim = Pause::closed();
+    let finished = Pause::open();
     let (app, mail) = app_with_pauses(
         |_| {},
         EmailPauses {
             before_claim: Some(before_claim.clone()),
+            finished: Some(finished.clone()),
             ..EmailPauses::default()
         },
     )
@@ -691,14 +715,99 @@ async fn a_failed_send_keeps_another_requests_cooldown() {
             .await
             .expect(StatusCode::ACCEPTED, "");
     }
-    before_claim.add_permits(10);
-    assert_eq!(mail.wait_for(1).await.len(), 1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    before_claim.arrivals(2).await;
+    before_claim.release(2);
+    finished.arrivals(2).await;
+    assert_eq!(mail.calls(), 1, "only one request sends");
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(
+        sent_at(&app).await,
+        Some(Timestamp::from_unix_millis(START))
+    );
+}
 
-    // The email that went out still holds the cooldown.
+#[tokio::test]
+async fn a_failed_send_gives_back_only_its_own_claim() {
+    let after_claim = Pause::closed();
+    let finished = Pause::open();
+    let (app, mail) = app_with_pauses(
+        |_| {},
+        EmailPauses {
+            after_claim: Some(after_claim.clone()),
+            finished: Some(finished.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
+    let ask = || subscribe(&app, "a@example.com", "198.51.100.1");
+    let minutes = |n: i64| Some(Timestamp::from_unix_millis(START + n * 60_000));
+
+    // The first link goes out.
+    ask().await.expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+    after_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(0));
+
+    // Past the cooldown, a send fails: the old time is back.
+    app.advance(Duration::from_secs(11 * 60));
+    mail.fail_call(1);
+    ask().await.expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+    after_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(0));
+
+    // A send claimed at 11 minutes is held; past its cooldown another is
+    // claimed at 22. The first then fails: its give-back must not undo the
+    // later claim.
+    mail.fail_call(2);
+    ask().await.expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(11));
+    app.advance(Duration::from_secs(11 * 60));
+    ask().await.expect(StatusCode::ACCEPTED, "");
+    after_claim.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(22));
+    after_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(22));
+    after_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(sent_at(&app).await, minutes(22));
+    assert_eq!(mail.calls(), 4);
+    assert_eq!(mail.messages().len(), 2);
+}
+
+#[tokio::test]
+async fn a_claim_is_timed_when_it_is_made() {
+    // A send held up before its claim, as by a long wait for the quota,
+    // stores the time of the claim, not of the request.
+    let before_claim = Pause::closed();
+    let finished = Pause::open();
+    let (app, mail) = app_with_pauses(
+        |_| {},
+        EmailPauses {
+            before_claim: Some(before_claim.clone()),
+            finished: Some(finished.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    page(&app, &owner).await;
     subscribe(&app, "a@example.com", "198.51.100.1")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(mail.messages().len(), 1, "sends tried: {}", mail.calls());
+    before_claim.arrivals(1).await;
+    app.advance(Duration::from_secs(15 * 60));
+    before_claim.release(1);
+    finished.arrivals(1).await;
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(
+        sent_at(&app).await,
+        Some(Timestamp::from_unix_millis(START + 15 * 60_000))
+    );
 }

@@ -22,22 +22,19 @@ use crate::state::ApiState;
 pub(crate) struct EmailBook {
     /// Reserved and not yet logged or given back.
     pending: HashMap<AccountId, u32>,
-    /// Sent but not logged, by the start of the month they count in.
-    unlogged: HashMap<AccountId, (Timestamp, u32)>,
+    /// Sent but not logged, by account and the start of the month they
+    /// count in.
+    unlogged: HashMap<(AccountId, Timestamp), u32>,
 }
 
 impl EmailBook {
-    /// The emails `account` has taken this month beyond the logged ones.
+    /// The emails `account` has taken in `month` beyond the logged ones.
+    /// Forgets unlogged emails of months before `month`, which no longer
+    /// count against anything.
     fn held(&mut self, account: AccountId, month: Timestamp) -> u32 {
-        if self
-            .unlogged
-            .get(&account)
-            .is_some_and(|(m, _)| *m != month)
-        {
-            self.unlogged.remove(&account);
-        }
+        self.unlogged.retain(|(_, of), _| *of >= month);
         let pending = self.pending.get(&account).copied().unwrap_or(0);
-        let unlogged = self.unlogged.get(&account).map_or(0, |(_, n)| *n);
+        let unlogged = self.unlogged.get(&(account, month)).copied().unwrap_or(0);
         pending.saturating_add(unlogged)
     }
 
@@ -51,31 +48,96 @@ impl EmailBook {
     }
 
     fn keep_unlogged(&mut self, account: AccountId, month: Timestamp) {
-        let entry = self.unlogged.entry(account).or_insert((month, 0));
-        if entry.0 != month {
-            *entry = (month, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
+        let count = self.unlogged.entry((account, month)).or_default();
+        *count = count.saturating_add(1);
     }
 }
 
-/// Places in the confirmation email path that wait for a permit, so tests
-/// can force an interleaving. Unset ones do not wait.
+/// A place in the confirmation email path that tests can watch and hold,
+/// to force an interleaving.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Pause {
+    arrivals: Semaphore,
+    gate: Semaphore,
+}
+
+impl Pause {
+    /// Holds every arrival until [`release`](Self::release)d.
+    pub fn closed() -> Arc<Self> {
+        Arc::new(Self {
+            arrivals: Semaphore::new(0),
+            gate: Semaphore::new(0),
+        })
+    }
+
+    /// Lets every arrival through, only counting them.
+    pub fn open() -> Arc<Self> {
+        Arc::new(Self {
+            arrivals: Semaphore::new(0),
+            gate: Semaphore::new(Semaphore::MAX_PERMITS),
+        })
+    }
+
+    /// Waits until `n` more tasks have arrived.
+    pub async fn arrivals(&self, n: u32) {
+        if let Ok(permits) = self.arrivals.acquire_many(n).await {
+            permits.forget();
+        }
+    }
+
+    /// Lets `n` held tasks through, in the order they arrived.
+    pub fn release(&self, n: usize) {
+        self.gate.add_permits(n);
+    }
+
+    fn arrive(&self) {
+        self.arrivals.add_permits(1);
+    }
+
+    /// Arrives at `pause`, if set, and waits to be let through.
+    pub(crate) async fn pass(pause: Option<&Arc<Self>>) {
+        if let Some(pause) = pause {
+            pause.arrive();
+            if let Ok(permit) = pause.gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+}
+
+/// Where the confirmation email path pauses, for tests. Unset ones do not.
 #[doc(hidden)]
 #[derive(Debug, Default, Clone)]
 pub struct EmailPauses {
+    /// When a reservation has to wait for the book another send holds.
+    pub lock_contended: Option<Arc<Pause>>,
+    /// After a reservation is taken or refused.
+    pub reserved: Option<Arc<Pause>>,
     /// Before the send is claimed for the subscriber.
-    pub before_claim: Option<Arc<Semaphore>>,
+    pub before_claim: Option<Arc<Pause>>,
+    /// After the send is claimed, before the email goes out.
+    pub after_claim: Option<Arc<Pause>>,
     /// After the email is logged, before its reservation is given back.
-    pub after_log: Option<Arc<Semaphore>>,
+    pub after_log: Option<Arc<Pause>>,
+    /// When a confirmation task ends, however it ends. Never holds.
+    pub finished: Option<Arc<Pause>>,
 }
 
 impl EmailPauses {
-    pub(crate) async fn wait(gate: Option<&Arc<Semaphore>>) {
-        if let Some(gate) = gate
-            && let Ok(permit) = gate.acquire().await
-        {
-            permit.forget();
+    /// Arrives at `finished` when dropped.
+    pub(crate) fn finished_guard(&self) -> Finished {
+        Finished(self.finished.clone())
+    }
+}
+
+/// Arrives at [`EmailPauses::finished`] when dropped.
+pub(crate) struct Finished(Option<Arc<Pause>>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        if let Some(pause) = &self.0 {
+            pause.arrive();
         }
     }
 }
@@ -130,7 +192,13 @@ impl ApiState {
             });
         }
         let book = self.email_book();
-        let mut guard = book.lock().await;
+        let mut guard = match book.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                Pause::pass(self.email_pauses().lock_contended.as_ref()).await;
+                book.lock().await
+            }
+        };
         let sent = match self
             .storage()
             .count_monthly_deliveries(account, uptimeworker_storage::EMAIL_KIND, now)
@@ -175,7 +243,7 @@ impl ApiState {
                 false
             }
         };
-        EmailPauses::wait(self.email_pauses().after_log.as_ref()).await;
+        Pause::pass(self.email_pauses().after_log.as_ref()).await;
         if let Some(guard) = guard.as_mut() {
             if !logged && delivery.ok {
                 guard.keep_unlogged(reservation.account, reservation.month);
@@ -190,6 +258,7 @@ mod tests {
     use super::*;
 
     const ACME: AccountId = AccountId(1);
+    const OTHER: AccountId = AccountId(2);
 
     fn month(ms: i64) -> Timestamp {
         month_bounds(Timestamp::from_unix_millis(ms)).0
@@ -206,7 +275,25 @@ mod tests {
         book.release(ACME);
         assert_eq!(book.held(ACME, june), 1, "kept after its reservation");
         assert_eq!(book.held(ACME, july), 0);
-        assert!(book.unlogged.is_empty(), "dropped once the month is over");
+        assert!(book.unlogged.is_empty(), "forgotten once its month is over");
+    }
+
+    #[test]
+    fn unlogged_emails_of_adjacent_months_stay_apart() {
+        let june = month(1_780_000_000_000);
+        let july = month(1_783_000_000_000);
+        let mut book = EmailBook::default();
+        book.keep_unlogged(ACME, july);
+        book.keep_unlogged(ACME, july);
+        // A send reserved in June finishes in July.
+        book.keep_unlogged(ACME, june);
+        book.keep_unlogged(OTHER, july);
+        assert_eq!(book.held(ACME, july), 2, "June's does not touch July's");
+        assert_eq!(book.held(OTHER, july), 1);
+        // A reservation still made as of June sees June's, and keeps July's.
+        book.keep_unlogged(ACME, june);
+        assert_eq!(book.held(ACME, june), 1);
+        assert_eq!(book.held(ACME, july), 2);
     }
 
     #[tokio::test]

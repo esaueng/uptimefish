@@ -128,12 +128,6 @@ async fn link(conn: &mut Conn, window: i64, monitors: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a window given these times at `now` is over already: a record
-/// of past work, whose start there is no point announcing.
-fn is_history(input: &MaintenanceInput, now: Timestamp) -> bool {
-    input.ends_at <= now
-}
-
 /// Run in a transaction.
 pub(super) async fn create(
     conn: &mut Conn,
@@ -144,8 +138,7 @@ pub(super) async fn create(
     let monitors = checked_monitors(&mut *conn, account, input).await?;
     let row: WindowRow = sqlx::query_as(concat!(
         "INSERT INTO maintenance_windows (account_id, title, description, starts_at, \
-         ends_at, start_notified, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7) RETURNING ",
+         ends_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING ",
         columns!()
     ))
     .bind(sql_id(account.get()))
@@ -153,7 +146,6 @@ pub(super) async fn create(
     .bind(&input.description)
     .bind(ms(input.starts_at))
     .bind(ms(input.ends_at))
-    .bind(is_history(input, now))
     .bind(ms(now))
     .fetch_one(&mut *conn)
     .await?;
@@ -228,7 +220,7 @@ pub(super) async fn update(
     let monitors = checked_monitors(&mut *conn, account, input).await?;
     let row: WindowRow = sqlx::query_as(concat!(
         "UPDATE maintenance_windows SET title = $1, description = $2, \
-         start_notified = CASE WHEN starts_at = $3 THEN start_notified ELSE $8 END, \
+         start_notified = CASE WHEN ends_at <= $5 AND $4 > $5 THEN FALSE ELSE start_notified END, \
          starts_at = $3, ends_at = $4, updated_at = $5 \
          WHERE id = $6 AND account_id = $7 RETURNING ",
         columns!()
@@ -240,7 +232,6 @@ pub(super) async fn update(
     .bind(ms(now))
     .bind(sql_id(id.get()))
     .bind(sql_id(account.get()))
-    .bind(is_history(input, now))
     .fetch_one(&mut *conn)
     .await?;
     link(&mut *conn, row.id, &monitors).await?;
