@@ -284,8 +284,10 @@ An incident is `{id, monitor, started_at, resolved_at, cause, open, duration}`.
 | `DELETE /maintenance/{id}` | admin | 204 |
 
 Body: `{title, description?, starts_at, ends_at, monitors?: [ids]}`, times
-in Unix milliseconds, `ends_at` after `starts_at`; every monitor must be the
-account's (422 `invalid`). A window is the body's fields plus `id`,
+in Unix milliseconds, `ends_at` after `starts_at` (422 `invalid`) and at
+least one minute after it (400 `window_too_short`, on create and on every
+edit); every monitor must be the account's (422 `invalid`). Ending a
+running window early may leave it shorter. A window is the body's fields plus `id`,
 `state` (`upcoming`, `active` or `past`), `created_at` and `updated_at`.
 Windows are one-off; recurring windows are not supported yet.
 
@@ -298,7 +300,11 @@ then. When a window starts, the subscribers of status pages listing one of
 its monitors are emailed, once, while it runs. A window the engine never
 sees running (over within a moment, ended early before its start was
 seen, or wholly within engine downtime) emails no one: news of
-maintenance that is already over is noise. Editing a window keeps whether
+maintenance that is already over is noise. The engine is guaranteed to
+see a window's start, and send its start emails, only for windows at
+least a minute long, and only while storage answers it within that
+minute; the emails then follow the usual monthly email limit and
+delivery retries. Editing a window keeps whether
 it was announced, unless the edit reopens one that had ended. Changes
 reach the engine at once.
 

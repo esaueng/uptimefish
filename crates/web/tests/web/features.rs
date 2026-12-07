@@ -185,6 +185,25 @@ async fn maintenance_windows_are_scheduled_shown_and_ended() {
     assert_eq!(backwards.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(backwards.text.contains("must end after it starts"));
 
+    // Under a minute: the API's error is shown on the form.
+    let short = app
+        .post("/maintenance")
+        .cookie(&owner)
+        .form(&[
+            ("title", "Upgrade"),
+            ("starts_at", "2026-01-01T01:00:00"),
+            ("ends_at", "2026-01-01T01:00:30"),
+            ("monitor", &db.get().to_string()),
+        ])
+        .send()
+        .await;
+    assert_eq!(short.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        short.text.contains("must last at least 1 minute"),
+        "{}",
+        short.text
+    );
+
     // Now until an hour from now, covering the database only.
     let saved = app
         .post("/maintenance")

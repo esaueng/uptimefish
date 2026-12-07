@@ -356,10 +356,15 @@ async fn save(
     };
     match saved {
         Ok(()) => Ok(see_other(headers, "/maintenance")),
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => html_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &form_page(user, form, FieldErrors::form(sentence(error.message())), id),
-        ),
+        Err(error)
+            if error.status() == StatusCode::UNPROCESSABLE_ENTITY
+                || error.code() == "window_too_short" =>
+        {
+            html_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &form_page(user, form, FieldErrors::form(sentence(error.message())), id),
+            )
+        }
         Err(error) => Err(error.into()),
     }
 }

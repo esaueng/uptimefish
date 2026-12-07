@@ -14,6 +14,59 @@ fn window(title: &str, from: i64, to: i64, monitors: Value) -> Value {
 }
 
 #[tokio::test]
+async fn windows_last_at_least_a_minute() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let create = |from: i64, to: i64| {
+        app.post("/api/v1/maintenance")
+            .auth(&owner)
+            .json(window("Short", from, to, json!([])))
+    };
+    create(START + HOUR, START + HOUR + 59_000)
+        .send()
+        .await
+        .expect(StatusCode::BAD_REQUEST, "window_too_short");
+    let created = create(START + HOUR, START + HOUR + 60_000).send().await;
+    created.expect(StatusCode::CREATED, "");
+    let id = created.body["id"].as_u64().unwrap();
+
+    // Edits keep the minimum, moving either end.
+    let edit = |from: i64, to: i64| {
+        app.put(&format!("/api/v1/maintenance/{id}"))
+            .auth(&owner)
+            .json(window("Short", from, to, json!([])))
+    };
+    edit(START + HOUR, START + HOUR + 30_000)
+        .send()
+        .await
+        .expect(StatusCode::BAD_REQUEST, "window_too_short");
+    edit(START + HOUR + 1_000, START + HOUR + 60_000)
+        .send()
+        .await
+        .expect(StatusCode::BAD_REQUEST, "window_too_short");
+    let unchanged = app
+        .get(&format!("/api/v1/maintenance/{id}"))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(unchanged.body["ends_at"], START + HOUR + 60_000);
+    edit(START + HOUR, START + 2 * HOUR)
+        .send()
+        .await
+        .expect(StatusCode::OK, "");
+
+    // Ending a running window early may leave it shorter.
+    app.advance(Duration::from_secs(3_610));
+    let ended = app
+        .post(&format!("/api/v1/maintenance/{id}/end"))
+        .auth(&owner)
+        .send()
+        .await;
+    ended.expect(StatusCode::OK, "");
+    assert_eq!(ended.body["ends_at"], START + HOUR + 10_000);
+}
+
+#[tokio::test]
 async fn windows_crud_roles_and_engine_events() {
     let app = app().await;
     let owner = app.setup_owner().await;

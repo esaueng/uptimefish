@@ -17,6 +17,15 @@
 //! reload, or fell wholly within engine downtime, is not announced: news of
 //! maintenance that is already over is noise.
 //!
+//! The start is claimed in time only for windows at least a minute long,
+//! the shortest the API schedules, and only while storage answers the
+//! reads and claims within that minute. A shorter window (one ended early,
+//! or a row written before the minimum) or a longer storage stall can go
+//! unclaimed. Claims refused or failed are retried after a second,
+//! doubling to [`CLAIM_RETRY_CAP`], well within the minute. A claimed
+//! start's emails then follow the usual monthly email limit and delivery
+//! retries, so a claim is not a promise that every subscriber is emailed.
+//!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
 use std::sync::{Arc, RwLock};
@@ -189,44 +198,65 @@ fn retry_delay(attempts: u32, cap: Duration) -> Duration {
 
 /// Loads the windows once and starts any notices due. `false` if the
 /// windows could not be read, keeping the last ones.
+///
+/// Which windows run is judged after the read, and again after each round
+/// of claims, so a window that starts during the read or during another
+/// window's claim gets its claim in this reload, not a retry that may come
+/// after it ends. Each window is tried at most once per reload: a refused
+/// or failed claim waits for the retry.
 pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
-    let now = shared.clock.now();
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
-    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep));
-    let windows = match shared.store.current_maintenance(since).await {
+    let since = shared.clock.now().as_unix_millis().saturating_sub(keep);
+    let windows = match shared
+        .store
+        .current_maintenance(Timestamp::from_unix_millis(since))
+        .await
+    {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
             return false;
         }
     };
-    let started: Vec<MaintenanceWindow> = windows
-        .iter()
-        .filter(|w| !w.start_notified && w.is_active(now))
-        .cloned()
-        .collect();
-    shared.windows.replace(windows);
-    for window in started {
-        // Only as the window was read: if it has been moved since, the
-        // claim fails and the reload that change brings judges it anew.
-        // Refused (announced by another engine, moved, or not yet running
-        // by the database's clock) or failed, it stays pending.
-        match shared
-            .store
-            .claim_maintenance_start(window.id, window.starts_at, window.ends_at)
-            .await
-        {
-            Ok(true) => {
-                shared.windows.announced(window.id);
-                shared.alerts.maintenance_started(window);
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, window = %window.id, "could not claim a maintenance start; will retry");
-            }
+    shared.windows.replace(windows.clone());
+    // Windows started by the last judgement were tried then.
+    let mut judged: Option<Timestamp> = None;
+    loop {
+        let now = shared.clock.now();
+        let started: Vec<&MaintenanceWindow> = windows
+            .iter()
+            .filter(|w| !w.start_notified && w.is_active(now))
+            .filter(|w| judged.is_none_or(|judged| w.starts_at > judged))
+            .collect();
+        if started.is_empty() {
+            return true;
+        }
+        judged = Some(now);
+        for window in started {
+            claim_start(shared, window).await;
         }
     }
-    true
+}
+
+/// Claims and announces `window`'s start, only as it was read: if it has
+/// been moved since, the claim fails and the reload that change brings
+/// judges it anew. Refused (announced by another engine, moved, or not yet
+/// running by the database's clock) or failed, it stays pending.
+async fn claim_start(shared: &Arc<Shared>, window: &MaintenanceWindow) {
+    match shared
+        .store
+        .claim_maintenance_start(window.id, window.starts_at, window.ends_at)
+        .await
+    {
+        Ok(true) => {
+            shared.windows.announced(window.id);
+            shared.alerts.maintenance_started(window.clone());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, window = %window.id, "could not claim a maintenance start; will retry");
+        }
+    }
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {
