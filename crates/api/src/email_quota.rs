@@ -81,7 +81,8 @@ pub struct EmailPauses {
     pub before_claim: Option<Arc<Pause>>,
     /// After the send is claimed, before the email is reserved.
     pub after_claim: Option<Arc<Pause>>,
-    /// After the email is logged, before its reservation is given back.
+    /// After an email is logged: for a sent one, before its reservation is
+    /// given back; for an unsent one, after its claim was given back.
     pub after_log: Option<Arc<Pause>>,
     /// When a confirmation task ends, however it ends. Never holds.
     pub finished: Option<Arc<Pause>>,
@@ -128,10 +129,14 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     /// Gives back an email that was not sent, at once. A failed send is not
-    /// counted against the limit, so it needs no log first.
+    /// counted against the limit, so it needs no log first. Cancelled while
+    /// it waits for the book, the reservation is given back on drop.
     pub(crate) async fn release(mut self) {
-        if let Some(book) = self.book.take() {
-            book.lock().await.release(self.account);
+        if let Some(book) = self.book.clone() {
+            let mut guard = book.lock().await;
+            guard.release(self.account);
+            // Given back; nothing left for the drop to do.
+            self.book = None;
         }
     }
 }
@@ -233,6 +238,7 @@ impl ApiState {
         if let Err(error) = self.storage().record_delivery(delivery).await {
             tracing::warn!(%error, event = %delivery.event, "could not log an email");
         }
+        Pause::pass(self.email_pauses().after_log.as_ref()).await;
     }
 }
 
@@ -260,6 +266,32 @@ mod tests {
             panic!("the mail transport panicked");
         });
         assert!(task.await.is_err());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(book.lock().await.held(ACME, month(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_release_still_gives_back_the_email() {
+        let book = Arc::new(Mutex::new(EmailBook::default()));
+        book.lock().await.reserve(ACME);
+        let reservation = Reservation {
+            book: Some(book.clone()),
+            account: ACME,
+            month: month(0),
+        };
+        // Another send holds the book, so the release waits; then it is
+        // cancelled.
+        let held = book.lock().await;
+        let release = tokio::spawn(reservation.release());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!release.is_finished());
+        release.abort();
+        assert!(release.await.unwrap_err().is_cancelled());
+        drop(held);
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }

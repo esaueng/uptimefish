@@ -17,6 +17,15 @@
 //! reload, or fell wholly within engine downtime, is not announced: news of
 //! maintenance that is already over is noise.
 //!
+//! The start is claimed in time only for windows at least a minute long,
+//! the shortest the API schedules, and only while storage answers the
+//! reads and claims within that minute. A shorter window (one ended early,
+//! or a row written before the minimum) or a longer storage stall can go
+//! unclaimed. Claims refused or failed are retried after a second,
+//! doubling to [`CLAIM_RETRY_CAP`], well within the minute. A claimed
+//! start's emails then follow the usual monthly email limit and delivery
+//! retries, so a claim is not a promise that every subscriber is emailed.
+//!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
 use std::sync::{Arc, RwLock};

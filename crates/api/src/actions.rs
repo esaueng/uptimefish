@@ -13,7 +13,8 @@ pub use crate::routes::channels::{
 };
 pub use crate::routes::groups::create_monitor_group;
 pub use crate::routes::maintenance::{
-    WindowInput, WindowState, create_window, delete_window, end_window, update_window,
+    MIN_WINDOW_LENGTH, WindowInput, WindowState, create_window, delete_window, end_window,
+    update_window,
 };
 pub use crate::routes::monitors::{
     PingSecret, create_monitor, delete_monitor, new_monitor_ping_token, set_paused, update_monitor,

@@ -10,6 +10,7 @@
 //! [`MonitorEvents::maintenance_changed`](crate::MonitorEvents::maintenance_changed).
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -25,6 +26,11 @@ use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
+
+/// The shortest window that can be scheduled or edited to. The engine
+/// guarantees a start notice only for windows at least this long. Ending a
+/// running window early through [`end_window`] may leave it shorter.
+pub const MIN_WINDOW_LENGTH: Duration = Duration::from_secs(60);
 
 /// A window's fields, for create and update. Times are Unix milliseconds.
 #[derive(Debug, Clone, Deserialize)]
@@ -197,13 +203,27 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Checks the input's monitors are the caller's and returns it in
-/// storage's form.
+/// Checks the input is at least [`MIN_WINDOW_LENGTH`] long (400
+/// `window_too_short`) and its monitors are the caller's, and returns it in
+/// storage's form. A window that ends before it starts is left to storage
+/// (422 `invalid`).
 async fn checked(
     state: &ApiState,
     current: &CurrentUser,
     input: WindowInput,
 ) -> Result<MaintenanceInput, ApiError> {
+    let length = input
+        .ends_at
+        .as_unix_millis()
+        .saturating_sub(input.starts_at.as_unix_millis());
+    let min = i64::try_from(MIN_WINDOW_LENGTH.as_millis()).unwrap_or(i64::MAX);
+    if length > 0 && length < min {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "window_too_short",
+            "a maintenance window must last at least 1 minute",
+        ));
+    }
     if !input.monitors.is_empty() {
         let owned: HashSet<MonitorId> = state
             .storage()

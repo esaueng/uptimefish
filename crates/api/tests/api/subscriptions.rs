@@ -962,7 +962,8 @@ async fn a_failed_send_holds_no_email_while_it_gives_back_its_claim() {
 
 #[tokio::test]
 async fn a_failed_send_gives_back_its_claim_before_it_is_logged() {
-    // Logging is held, as when the delivery log is locked.
+    // The failed send is held once logged: by then its claim must already
+    // be back, so a locked delivery log never keeps it in cooldown.
     let after_log = Pause::closed();
     let finished = Pause::open();
     let (app, mail) = app_with_pauses(
@@ -980,12 +981,14 @@ async fn a_failed_send_gives_back_its_claim_before_it_is_logged() {
     subscribe(&app, "a@example.com", "198.51.100.1")
         .await
         .expect(StatusCode::ACCEPTED, "");
-    let logged_first = tokio::select! {
-        () = after_log.arrivals(1) => true,
-        () = finished.arrivals(1) => false,
-    };
-    assert!(!logged_first, "the give-back waited for the log");
-    assert_eq!(sent_at(&app).await, None, "so the visitor can ask again");
+    after_log.arrivals(1).await;
+    assert_eq!(
+        sent_at(&app).await,
+        None,
+        "the claim was not given back before the log"
+    );
+    after_log.release(1);
+    finished.arrivals(1).await;
     assert_eq!(mail.calls(), 1);
 }
 
