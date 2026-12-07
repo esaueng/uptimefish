@@ -144,10 +144,19 @@ def prepare(version, root=ROOT, run=subprocess.run, today=None, put=write):
         put(changelog_path, new_changelog)
     except BaseException:
         # Put everything back, so the same command can simply be run again.
-        put(cargo_path, cargo_toml)
-        put(changelog_path, changelog)
+        # Each file is restored even if another cannot be.
+        originals = [(cargo_path, cargo_toml), (changelog_path, changelog)]
         if lock is not None:
-            put(lock_path, lock)
+            originals.append((lock_path, lock))
+        stuck = []
+        for path, text in originals:
+            try:
+                if read(path) != text:
+                    put(path, text)
+            except OSError:
+                stuck.append(os.path.basename(path))
+        if stuck:
+            print(f"error: could not restore {', '.join(stuck)}; check them before retrying", file=sys.stderr)
         raise
 
 
@@ -213,9 +222,10 @@ def self_test():
         for name, text in files.items():
             assert read(os.path.join(root, name)) == text, f"{name} changed after a failed prepare"
 
-        # A changelog that cannot be written undoes the version bump too.
+        # A changelog that cannot be written at all undoes the version bump
+        # and the lock file too.
         def refusing_changelog(path, text):
-            if path.endswith("CHANGELOG.md") and text != files["CHANGELOG.md"]:
+            if path.endswith("CHANGELOG.md"):
                 raise OSError("read-only")
             write(path, text)
 
