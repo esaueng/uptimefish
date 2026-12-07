@@ -831,3 +831,31 @@ async fn a_refused_monitor_leaves_no_labels() {
     assert!(app.store.groups(account).await.unwrap().is_empty());
     assert!(app.store.tags(account).await.unwrap().is_empty());
 }
+
+/// A save whose group or tags could not be applied lands on the monitor's
+/// page with a visible warning, not only a log line.
+#[tokio::test]
+async fn a_monitor_page_warns_when_its_labels_were_not_applied() {
+    let app = crate::harness::app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Shop", "https://shop.example/")
+        .await;
+    let plain = app
+        .get(&format!("/monitors/{}", id.get()))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(!plain.ok().text.contains("could not be applied"));
+    let flagged = app
+        .get(&format!("/monitors/{}?labels=failed", id.get()))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(
+        flagged.ok().text.contains("could not be applied"),
+        "{}",
+        flagged.text
+    );
+}

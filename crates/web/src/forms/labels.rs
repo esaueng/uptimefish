@@ -158,18 +158,28 @@ impl Labels {
     /// rather than returned: the monitor is saved, and its page may carry
     /// a one-time ping URL that must be shown. [`Labels::limits`] checks
     /// beforehand for room, so this fails only on a race or a database
-    /// error.
-    pub(crate) async fn apply(&self, state: &WebState, user: &CurrentUser, monitor: MonitorId) {
+    /// error. Returns whether it succeeded, so the page can warn the person
+    /// who saved the monitor.
+    pub(crate) async fn apply(
+        &self,
+        state: &WebState,
+        user: &CurrentUser,
+        monitor: MonitorId,
+    ) -> bool {
         let applied = match self.resolve(state, user).await {
             Ok(resolved) => resolved.assign(state, user.account(), monitor).await,
             Err(error) => Err(error),
         };
-        if let Err(error) = applied {
-            tracing::warn!(
-                %error,
-                monitor = monitor.get(),
-                "could not give a saved monitor its group or tags"
-            );
+        match applied {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    monitor = monitor.get(),
+                    "could not give a saved monitor its group or tags"
+                );
+                false
+            }
         }
     }
 

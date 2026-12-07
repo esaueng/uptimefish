@@ -31,6 +31,10 @@
 <div class="notice maint" role="status">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} <a href="/maintenance/{{ note.id }}/edit">{{ note.title }}</a></p></div>
 {% endif %}
 
+{% if labels_failed %}
+<div class="notice warn" role="alert"><p><strong>Saved, but its group or tags could not be applied.</strong> Edit the monitor to try again.</p></div>
+{% endif %}
+
 {% if let Some(ping) = ping %}
 <section class="card" aria-labelledby="ping-heading">
   <h2 id="ping-heading">Ping URL</h2>

@@ -7,6 +7,7 @@ use std::time::Duration;
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -96,6 +97,8 @@ impl ChartRange {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RangeQuery {
     range: Option<String>,
+    /// `failed` after a save whose group or tags could not be applied.
+    labels: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -171,6 +174,20 @@ struct MonitorPage {
     tags: Vec<String>,
     /// The maintenance window it is in, or the next one planned.
     maintenance: Option<MaintenanceNote>,
+    /// The last save could not apply the requested group or tags.
+    labels_failed: bool,
+}
+
+/// A newly issued ping URL on its own, for when the monitor's page cannot
+/// be loaded right after issuing it. The URL is shown only once, so it must
+/// reach the person even then.
+#[derive(Template)]
+#[template(path = "ping_issued.html")]
+struct PingIssued {
+    layout: Layout,
+    id: u64,
+    url: String,
+    labels_failed: bool,
 }
 
 /// A maintenance window, as the monitor's page mentions it.
@@ -219,7 +236,8 @@ pub(crate) async fn show(
 ) -> Result<Response, WebError> {
     let id = MonitorId(path_id(&id)?);
     let record = state.api().storage().monitor(user.account(), id).await?;
-    let page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
+    let mut page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
+    page.labels_failed = query.labels.as_deref() == Some("failed");
     html(&page)
 }
 
@@ -405,6 +423,7 @@ async fn monitor_page(
             .map(str::to_owned)
             .collect(),
         maintenance,
+        labels_failed: false,
         layout: Layout::signed_in(monitor.name.clone(), "monitors", user),
         id: id.get(),
         name: monitor.name.clone(),
@@ -535,12 +554,14 @@ pub(crate) async fn create(
         }
         Err(error) => return Err(error.into()),
     };
-    labels.apply(&state, &user, record.monitor.id).await;
-    let location = format!("/monitors/{}", record.monitor.id.get());
+    let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
+    let id = record.monitor.id;
     match ping {
         // Shown once, so render it now rather than redirecting.
-        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
-        None => Ok(see_other(&headers, &location)),
+        Some(secret) => {
+            Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
+        }
+        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
     }
 }
 
@@ -564,21 +585,82 @@ fn checked(
     }
 }
 
+/// Where a saved monitor's page is, flagging a group or tags that could
+/// not be applied so the page can say so.
+fn saved_location(id: MonitorId, labels_failed: bool) -> String {
+    if labels_failed {
+        format!("/monitors/{}?labels=failed", id.get())
+    } else {
+        format!("/monitors/{}", id.get())
+    }
+}
+
 /// The monitor's page showing a newly issued ping URL, at the monitor's
-/// own address.
+/// own address. The URL is shown only once, so this never fails: if the
+/// page cannot be loaded or rendered, the URL is shown on its own.
 async fn with_fresh_ping(
     state: &WebState,
     user: &SignedIn,
-    record: &MonitorRecord,
+    record: Result<MonitorRecord, WebError>,
+    id: MonitorId,
     secret: &PingSecret,
-    location: &str,
-) -> Result<Response, WebError> {
-    let page = monitor_page(state, user, record, None, Some(secret)).await?;
-    let mut response = html(&page)?;
-    if let Ok(value) = HeaderValue::from_str(location) {
+    labels_failed: bool,
+) -> Response {
+    let page = match record {
+        Ok(record) => monitor_page(state, user, &record, None, Some(secret)).await,
+        Err(error) => Err(error),
+    };
+    let page = page.map(|mut page| {
+        page.labels_failed = labels_failed;
+        page
+    });
+    fresh_ping_response(
+        page,
+        Layout::signed_in("Ping URL", "monitors", user),
+        id,
+        secret.ping_url(),
+        labels_failed,
+    )
+}
+
+/// Renders `page`, or the ping URL alone when the page failed.
+fn fresh_ping_response(
+    page: Result<MonitorPage, WebError>,
+    fallback: Layout,
+    id: MonitorId,
+    url: &str,
+    labels_failed: bool,
+) -> Response {
+    let mut response = match page.and_then(|page| html(&page)) {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                monitor = id.get(),
+                "could not load the page for a new ping URL; showing the URL alone"
+            );
+            let alone = PingIssued {
+                layout: fallback,
+                id: id.get(),
+                url: url.to_owned(),
+                labels_failed,
+            };
+            html(&alone).unwrap_or_else(|error| {
+                tracing::error!(%error, "could not render the ping URL page");
+                (
+                    [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    format!(
+                        "Monitor saved. Copy this ping URL now; it is shown only once:\n{url}\n"
+                    ),
+                )
+                    .into_response()
+            })
+        }
+    };
+    if let Ok(value) = HeaderValue::from_str(&format!("/monitors/{}", id.get())) {
         response.headers_mut().insert("hx-push-url", value);
     }
-    Ok(response)
+    response
 }
 
 /// `GET /monitors/{id}/edit`.
@@ -668,11 +750,13 @@ pub(crate) async fn update(
         }
         Err(error) => return Err(error.into()),
     };
-    labels.apply(&state, &user, record.monitor.id).await;
-    let location = format!("/monitors/{id}");
+    let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
+    let id = record.monitor.id;
     match ping {
-        Some(secret) => with_fresh_ping(&state, &user, &record, &secret, &location).await,
-        None => Ok(see_other(&headers, &location)),
+        Some(secret) => {
+            Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
+        }
+        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
     }
 }
 
@@ -758,9 +842,14 @@ pub(crate) async fn new_ping_token(
 ) -> Result<Response, WebError> {
     let id = MonitorId(path_id(&id)?);
     let secret = actions::new_monitor_ping_token(state.api(), &user, id).await?;
-    let record = state.api().storage().monitor(user.account(), id).await?;
-    let location = format!("/monitors/{}", id.get());
-    with_fresh_ping(&state, &user, &record, &secret, &location).await
+    // The token is issued: from here on, nothing may stop the URL showing.
+    let record = state
+        .api()
+        .storage()
+        .monitor(user.account(), id)
+        .await
+        .map_err(WebError::from);
+    Ok(with_fresh_ping(&state, &user, record, id, &secret, false).await)
 }
 
 /// `POST /monitors/{id}/channels`: the channels that alert for the
@@ -781,4 +870,63 @@ pub(crate) async fn set_channels(
     }
     actions::set_monitor_channels(state.api(), &user, MonitorId(id), ids).await?;
     Ok(see_other(&headers, &format!("/monitors/{id}#alerts")))
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    async fn body(response: Response) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// The ping URL is shown only once, so a monitor page that fails to
+    /// load right after issuing it must not swallow it.
+    #[tokio::test]
+    async fn a_page_that_fails_to_load_still_shows_the_new_ping_url() {
+        let url = "https://uptime.example/ping/uw_fresh_token";
+        let response = fresh_ping_response(
+            Err(WebError::not_found()),
+            Layout::bare("Ping URL"),
+            MonitorId(7),
+            url,
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("hx-push-url").unwrap(),
+            "/monitors/7"
+        );
+        let text = body(response).await;
+        assert!(text.contains(url), "{text}");
+        assert!(text.contains("href=\"/monitors/7\""), "{text}");
+        assert!(!text.contains("could not be applied"), "{text}");
+    }
+
+    /// A group or tags that could not be applied are reported to the
+    /// person who saved, not only logged.
+    #[tokio::test]
+    async fn the_ping_url_page_warns_when_labels_were_not_applied() {
+        let response = fresh_ping_response(
+            Err(WebError::not_found()),
+            Layout::bare("Ping URL"),
+            MonitorId(7),
+            "https://uptime.example/ping/uw_fresh_token",
+            true,
+        );
+        let text = body(response).await;
+        assert!(text.contains("could not be applied"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_label_save_is_flagged_in_the_redirect() {
+        assert_eq!(saved_location(MonitorId(3), false), "/monitors/3");
+        assert_eq!(
+            saved_location(MonitorId(3), true),
+            "/monitors/3?labels=failed"
+        );
+    }
 }
