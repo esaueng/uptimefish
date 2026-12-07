@@ -9,7 +9,7 @@ use uptimeworker_storage::{
     StorageError, month_bounds,
 };
 
-use crate::harness::{BASE, account, monitor, now, suite, ts};
+use crate::harness::{BASE, Backend, account, backend_suite, monitor, now, suite, ts};
 
 suite!(
     channels_round_trip,
@@ -19,6 +19,8 @@ suite!(
     concurrent_writes_of_one_key_store_one_entry,
     monthly_email_count_respects_month_boundaries,
 );
+
+backend_suite!(a_retry_finds_a_write_that_commits_during_its_checks);
 
 fn email(name: &str) -> ChannelInput {
     ChannelInput {
@@ -315,6 +317,46 @@ async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
             .unwrap()
             .is_empty()
     );
+}
+
+async fn a_retry_finds_a_write_that_commits_during_its_checks(backend: &Backend) {
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await;
+    let mail = store
+        .create_channel(acme.id, &email("Mail"), now())
+        .await
+        .unwrap();
+    let sent = NewDelivery {
+        channel: Some(mail.id),
+        key: key(5),
+        ..delivery(acme.id, EMAIL_KIND, BASE, true)
+    };
+    // The first write, still committing, and an admin deleting its channel.
+    // In Postgres the retry misses the uncommitted entry, then waits to
+    // check the channel and finds it gone; SQLite runs it after the commit.
+    let holder = backend
+        .hold_table(
+            "channels",
+            &format!(
+                "INSERT INTO deliveries                  (account_id, channel_id, channel_kind, event, at, ok, delivery_key)                  VALUES ({}, {}, 'email', 'down', {BASE}, TRUE, '{}');                  DELETE FROM channels WHERE id = {};",
+                acme.id.get(),
+                mail.id.get(),
+                DeliveryKey::from_bytes([5; 16]),
+                mail.id.get(),
+            ),
+        )
+        .await;
+    let retry = tokio::spawn({
+        let store = store.clone();
+        async move { store.record_delivery(&sent).await }
+    });
+    let mut holder = holder;
+    holder.wait_for_waiter().await;
+    holder.release().await;
+    let logged = retry.await.unwrap().unwrap();
+    assert_eq!(logged.key, key(5));
+    assert_eq!(logged.channel, None);
+    assert_eq!(email_count(&*store, acme.id).await, 1);
 }
 
 async fn concurrent_writes_of_one_key_store_one_entry(store: Arc<dyn Storage>) {

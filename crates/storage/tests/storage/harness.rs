@@ -173,6 +173,48 @@ impl Backend {
         }
     }
 
+    /// Runs `statements` in a transaction over a separate connection that
+    /// holds `table` until the holder is released, when they commit. In
+    /// Postgres the lock is `ACCESS EXCLUSIVE`, so even reads of `table`
+    /// wait; in SQLite it is the write lock.
+    pub async fn hold_table(&self, table: &str, statements: &str) -> Holder {
+        match &self.kind {
+            Kind::Sqlite(dir) => {
+                let options = SqliteConnectOptions::new()
+                    .filename(dir.path().join("uptimeworker.db"))
+                    .foreign_keys(true);
+                let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+                sqlx::query("BEGIN IMMEDIATE")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                sqlx::raw_sql(AssertSqlSafe(statements.to_owned()))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                Holder::Sqlite(conn)
+            }
+            Kind::Postgres { url, schema } => {
+                let options = PgConnectOptions::from_str(url)
+                    .unwrap()
+                    .options([("search_path", schema)]);
+                let mut conn = PgConnection::connect_with(&options).await.unwrap();
+                sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+                sqlx::query(AssertSqlSafe(format!(
+                    "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+                )))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                sqlx::raw_sql(AssertSqlSafe(statements.to_owned()))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                Holder::Postgres(conn)
+            }
+        }
+    }
+
     /// Makes every later insert or update of `table` fail, with a trigger
     /// added over a separate connection. For tests of what a transaction
     /// leaves behind when one of its writes fails.
