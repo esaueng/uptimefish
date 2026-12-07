@@ -54,7 +54,7 @@ use uptimeworker_core::{
 };
 use url::{Host, Url};
 
-use crate::stats::Samples;
+use crate::stats::{Samples, Timeline};
 
 const USAGE: &str = "usage:
   uptimeworker-bench run [--monitors N] [--interval SECS] [--duration SECS]
@@ -250,8 +250,9 @@ fn spawn_mock() -> Result<SocketAddr, String> {
     rx.recv().map_err(|e| e.to_string())?
 }
 
-/// One finished check and how late it started.
+/// One finished check, when it started into the window and how late.
 struct Sample {
+    at: Duration,
     lag: Duration,
     result: CheckResult,
 }
@@ -263,16 +264,27 @@ enum Event {
     Late,
 }
 
-#[derive(Default)]
 struct Totals {
     up: u64,
     late: u64,
     failures: BTreeMap<String, u64>,
     lag: Samples,
     latency: Samples,
+    timeline: Timeline,
 }
 
 impl Totals {
+    fn new(window: Duration) -> Self {
+        Self {
+            up: 0,
+            late: 0,
+            failures: BTreeMap::new(),
+            lag: Samples::default(),
+            latency: Samples::default(),
+            timeline: Timeline::new(window),
+        }
+    }
+
     fn add(&mut self, event: Event) {
         let sample = match event {
             Event::Ran(sample) => sample,
@@ -283,6 +295,12 @@ impl Totals {
         };
         self.lag.push(sample.lag);
         self.latency.push(sample.result.elapsed);
+        self.timeline.push(
+            sample.at,
+            sample.lag,
+            sample.result.elapsed,
+            sample.result.outcome.failure().is_some(),
+        );
         match sample.result.outcome.failure() {
             None => self.up += 1,
             Some(failure) => {
@@ -344,8 +362,9 @@ async fn run(args: RunArgs) -> Result<Value, String> {
     let checker = Checker::new(config).map_err(|e| e.to_string())?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let span = args.duration;
     let collector = tokio::spawn(async move {
-        let mut totals = Totals::default();
+        let mut totals = Totals::new(span);
         while let Some(event) = rx.recv().await {
             totals.add(event);
         }
@@ -398,9 +417,10 @@ async fn run(args: RunArgs) -> Result<Value, String> {
                 let _ = tx.send(Event::Late);
                 return;
             };
+            let at = clock.origin.elapsed();
             let result = checker.check(&all[i], clock.now()).await;
             drop(permit);
-            let _ = tx.send(Event::Ran(Sample { lag, result }));
+            let _ = tx.send(Event::Ran(Sample { at, lag, result }));
         });
         let next = next_due(monitors[i].id, args.interval, due, clock.now());
         skipped_slots += slots_before(
@@ -449,6 +469,7 @@ async fn run(args: RunArgs) -> Result<Value, String> {
         "started_per_s": round(started as f64 / window),
         "start_lag": totals.lag.summary(),
         "check_latency": totals.latency.summary(),
+        "timeline": totals.timeline.summary(),
         "cpu_s": cpu.map(round),
         "cpu_percent_of_one_core": cpu.map(|c| round(c / wall * 100.0)),
         "peak_rss_mib": proc::peak_rss_mib().map(round),
