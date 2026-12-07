@@ -94,6 +94,8 @@ struct StoreInner {
     fail_maintenance: u32,
     /// Upcoming maintenance start claims to refuse.
     refuse_claims: u32,
+    /// How long the next maintenance start claim takes.
+    slow_claim: Duration,
     /// A window to move, to these times, right after the next read.
     move_after_read: Option<(MaintenanceId, Timestamp, Timestamp)>,
     /// Confirmed subscribers and the monitors their pages list.
@@ -388,6 +390,8 @@ impl Store for FakeStore {
         starts_at: Timestamp,
         ends_at: Timestamp,
     ) -> Result<bool> {
+        let delay = self.with(|s| std::mem::take(&mut s.slow_claim));
+        tokio::time::sleep(delay).await;
         Ok(self.with(|s| {
             if s.refuse_claims > 0 {
                 // As when the database's clock does not see it running yet.
@@ -2536,6 +2540,64 @@ async fn a_start_during_a_slow_reload_is_still_announced() {
             "a@example.com".to_owned(),
             "[Acme] Maintenance started: window 1".to_owned()
         )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_starting_and_ending_during_a_slow_reload_is_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    let engine = h.start();
+    settle().await;
+
+    // The read takes from 5 s to 6 s; the window starts at 5.5 s and has
+    // half a second left when the read returns, under the first retry.
+    h.sleep_past(ts(T0 + 5_000)).await;
+    h.store.with(|s| s.maintenance_delay = SEC);
+    h.window(1, ts(T0 + 5_500), ts(T0 + 6_500), &[1]);
+    engine.handle.maintenance_changed();
+    h.sleep_past(ts(T0 + 10_000)).await;
+    assert_eq!(
+        h.notifier.emails(),
+        vec![(
+            "a@example.com".to_owned(),
+            "[Acme] Maintenance started: window 1".to_owned()
+        )]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_starting_during_another_windows_claim_is_announced() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(2, 20, 1));
+    h.subscriber(7, "a@example.com", &[1]);
+    h.subscriber(8, "b@example.com", &[2]);
+    h.window(1, ts(T0 + 10_000), ts(T0 + 60_000), &[1]);
+    // Starts while the first window's claim waits, from 10 s to 12 s, and
+    // has half a second left when it returns, under the first retry.
+    h.window(2, ts(T0 + 11_000), ts(T0 + 12_500), &[2]);
+    h.store.with(|s| s.slow_claim = 2 * SEC);
+    let engine = h.start();
+
+    h.sleep_past(ts(T0 + 15_000)).await;
+    let mut emails = h.notifier.emails();
+    emails.sort();
+    assert_eq!(
+        emails,
+        vec![
+            (
+                "a@example.com".to_owned(),
+                "[Acme] Maintenance started: window 1".to_owned()
+            ),
+            (
+                "b@example.com".to_owned(),
+                "[Acme] Maintenance started: window 2".to_owned()
+            ),
+        ]
     );
     engine.stop().await;
 }

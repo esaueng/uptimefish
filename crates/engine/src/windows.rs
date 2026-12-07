@@ -53,22 +53,25 @@ impl Windows {
             .any(|w| w.is_active(at) && w.monitors.binary_search(&monitor).is_ok())
     }
 
-    /// The soonest start after `now` that subscribers have not been told of.
-    fn next_start(&self, now: Timestamp) -> Option<Timestamp> {
+    /// The soonest start after `judged` that subscribers have not been told
+    /// of. It may have passed: a start after the last reload judged which
+    /// windows run has had no claim yet.
+    fn next_start(&self, judged: Timestamp) -> Option<Timestamp> {
         self.read()
             .iter()
-            .filter(|w| !w.start_notified && w.starts_at > now)
+            .filter(|w| !w.start_notified && w.starts_at > judged)
             .map(|w| w.starts_at)
             .min()
     }
 
-    /// Whether a window running at `now` has a start claim pending: not
-    /// announced, as far as this engine knows, whether its claim was
-    /// refused, failed, or never tried because a reload failed.
-    fn claim_pending(&self, now: Timestamp) -> bool {
+    /// Whether a window running at `now`, and started by `judged`, has a
+    /// start claim pending: not announced, as far as this engine knows,
+    /// whether its claim was refused, failed, or never tried because a
+    /// reload failed. A later start is [`Self::next_start`]'s.
+    fn claim_pending(&self, judged: Timestamp, now: Timestamp) -> bool {
         self.read()
             .iter()
-            .any(|w| !w.start_notified && w.is_active(now))
+            .any(|w| !w.start_notified && w.starts_at <= judged && w.is_active(now))
     }
 
     /// Asks for a reload as soon as possible.
@@ -118,10 +121,13 @@ const CLAIM_RETRY_CAP: Duration = Duration::from_secs(8);
 ///   row that left one pending (refused, failed, or not tried because the
 ///   reload failed), doubling from a second up to [`CLAIM_RETRY_CAP`],
 ///   whatever the read failures;
-/// - just after `next_start`, the next cached start ahead, so the window is
-///   running when reloaded.
+/// - just after `next_start`, the next cached start since the last reload
+///   judged which windows run, so the window is running when reloaded. A
+///   start that has passed since has had no claim yet, so it is due at
+///   once.
 ///
-/// Every retry is at least a second away, so nothing spins.
+/// Every retry is at least a second away, and each start is due once, so
+/// nothing spins.
 fn next_wake(
     now: tokio::time::Instant,
     refresh: Duration,
@@ -138,24 +144,27 @@ fn next_wake(
 
 /// Reloads the windows every `maintenance_refresh`, at [`next_wake`], or
 /// sooner when told of a change, and tells subscribers about windows that
-/// started. `loaded` is whether the startup reload read the windows.
-pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, loaded: bool) {
+/// started. `loaded` is the startup reload's [`reload`] result.
+pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, loaded: Option<Timestamp>) {
     let every = shared.config.maintenance_refresh;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut read_failures = u32::from(!loaded);
+    let mut read_failures = u32::from(loaded.is_none());
     let mut claim_attempts = 0u32;
+    // When the last reload judged which windows run. After a failed
+    // reload, no claim was tried; starts until then wait on the back-off.
+    let mut judged = loaded.unwrap_or_else(|| shared.clock.now());
     loop {
         let now = shared.clock.now();
         // Stops once a reload finds the window announced, moved or over.
-        claim_attempts = if shared.windows.claim_pending(now) {
+        claim_attempts = if shared.windows.claim_pending(judged, now) {
             claim_attempts.saturating_add(1)
         } else {
             0
         };
         let next_start = shared
             .windows
-            .next_start(now)
+            .next_start(judged)
             .map(|at| instant_at(&*shared.clock, at));
         let wake = next_wake(
             tokio::time::Instant::now(),
@@ -171,10 +180,9 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, loaded: bo
             () = shared.windows.changed.notified() => {}
             () = sleep_until(wake) => {}
         }
-        read_failures = if reload(&shared).await {
-            0
-        } else {
-            read_failures.saturating_add(1)
+        (read_failures, judged) = match reload(&shared).await {
+            Some(at) => (0, at),
+            None => (read_failures.saturating_add(1), shared.clock.now()),
         };
     }
 }
@@ -187,19 +195,26 @@ fn retry_delay(attempts: u32, cap: Duration) -> Duration {
         .min(cap)
 }
 
-/// Loads the windows once and starts any notices due. `false` if the
-/// windows could not be read, keeping the last ones.
-pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
-    let now = shared.clock.now();
+/// Loads the windows once and starts any notices due. Returns when it
+/// judged which windows run, or `None` if the windows could not be read,
+/// keeping the last ones.
+pub(crate) async fn reload(shared: &Arc<Shared>) -> Option<Timestamp> {
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
-    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(keep));
-    let windows = match shared.store.current_maintenance(since).await {
+    let since = shared.clock.now().as_unix_millis().saturating_sub(keep);
+    let windows = match shared
+        .store
+        .current_maintenance(Timestamp::from_unix_millis(since))
+        .await
+    {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
-            return false;
+            return None;
         }
     };
+    // Read after the windows, so a window that started while they were
+    // read gets its claim now, not a retry that may come after it ends.
+    let now = shared.clock.now();
     let started: Vec<MaintenanceWindow> = windows
         .iter()
         .filter(|w| !w.start_notified && w.is_active(now))
@@ -226,7 +241,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
             }
         }
     }
-    true
+    Some(now)
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -325,14 +340,18 @@ mod tests {
             updated_at: ts(0),
         };
         windows.replace(vec![window(1, 100, 200), window(2, 300, 400)]);
-        assert!(!windows.claim_pending(ts(99)));
+        assert!(!windows.claim_pending(ts(99), ts(99)));
         assert_eq!(windows.next_start(ts(99)), Some(ts(100)));
         // Running: pending, and the next start is the later one.
-        assert!(windows.claim_pending(ts(150)));
+        assert!(windows.claim_pending(ts(150), ts(150)));
         assert_eq!(windows.next_start(ts(150)), Some(ts(300)));
+        // Started since the last judgement: not yet tried, so not on the
+        // back-off but the next start, though it has passed.
+        assert!(!windows.claim_pending(ts(99), ts(150)));
+        assert_eq!(windows.next_start(ts(99)), Some(ts(100)));
         windows.announced(MaintenanceId(1));
-        assert!(!windows.claim_pending(ts(150)));
-        assert!(!windows.claim_pending(ts(200)), "over");
+        assert!(!windows.claim_pending(ts(150), ts(150)));
+        assert!(!windows.claim_pending(ts(200), ts(200)), "over");
         assert_eq!(windows.next_start(ts(400)), None);
     }
 }
