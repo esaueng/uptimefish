@@ -417,7 +417,8 @@ async fn run(args: RunArgs) -> Result<Value, String> {
                 let _ = tx.send(Event::Late);
                 return;
             };
-            let at = clock.origin.elapsed();
+            // When it started, from the same clock read as `lag`.
+            let at = (clock.at(due) + lag).saturating_duration_since(clock.origin);
             let result = checker.check(&all[i], clock.now()).await;
             drop(permit);
             let _ = tx.send(Event::Ran(Sample { at, lag, result }));
