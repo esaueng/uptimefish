@@ -459,21 +459,27 @@ sudo sh -c 'cd /var/lib/uptimefish && for f in uptimeworker.db*; do
   [ -e "$f" ] && mv "$f" "uptimefish${f#uptimeworker}"; done; ls -l'
 ```
 
-Continue only if that listing shows `uptimefish.db` and no `uptimeworker.db`
-(a Postgres install has neither). Then rename the variable names and the two
-default paths in the config and env file, leaving every other value, such as
-a Postgres URL, as it is:
+Continue only if the listing shows your database file and no
+`uptimeworker.db`. With the default settings that file is `uptimefish.db`; a
+database you named yourself keeps its name, and a Postgres install has none.
+
+Next, point the config at the moved directories, and rename the variable
+names (only at the start of a line) in the env file. Other values, such as a
+Postgres URL, stay as they are:
 
 ```sh
 sudo sed -i \
-  -e 's/UPTIMEWORKER_/UPTIMEFISH_/g' \
   -e 's#/var/lib/uptimeworker/uptimeworker\.db#/var/lib/uptimefish/uptimefish.db#g' \
+  -e 's#/var/lib/uptimeworker/#/var/lib/uptimefish/#g' \
   -e 's#/etc/uptimeworker/#/etc/uptimefish/#g' \
   /etc/uptimefish/config.toml /etc/uptimefish/env
+sudo sed -i -E 's/^([[:space:]]*(export[[:space:]]+)?)UPTIMEWORKER_/\1UPTIMEFISH_/' \
+  /etc/uptimefish/env
 sudo chown -R uptimefish:uptimefish /var/lib/uptimefish
 sudo chgrp -R uptimefish /etc/uptimefish
 sudo systemd-run --pty --wait --collect \
   -p User=uptimefish -p Group=uptimefish \
+  -p WorkingDirectory=/var/lib/uptimefish \
   -p EnvironmentFile=-/etc/uptimefish/env \
   -E UPTIMEFISH_CONFIG=/etc/uptimefish/config.toml \
   /usr/local/bin/uptimefish check-config
@@ -481,8 +487,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now uptimefish
 ```
 
-Leave `/etc/uptimefish/env` out of the `sed` line if you don't have one, and
-check `check-config` shows the database you expect before starting. Once the
+Leave out `/etc/uptimefish/env` (and the second `sed`) if you don't have that
+file, and check `check-config` shows the database you expect before starting.
+Once the
 new service runs, remove `/etc/systemd/system/uptimeworker.service`,
 `/usr/local/bin/uptimeworker` and the `uptimeworker` user.
 
@@ -514,10 +521,13 @@ docker stop uptimeworker-uptimeworker-1
 docker exec uptimeworker-postgres-1 pg_dump -U uptimeworker -Fc uptimeworker > uptimeworker.dump
 docker stop uptimeworker-postgres-1
 
-# 2. Rename the settings the new compose file reads.
-sed -i 's/^UPTIMEWORKER_/UPTIMEFISH_/' deploy/.env
-printf 'postgres://uptimefish:%s@postgres:5432/uptimefish' \
-  "$(cat deploy/secrets/postgres_password)" > deploy/secrets/database_url
+# 2. Rename the settings the new compose file reads. The URL keeps its
+#    password exactly as written, including any %-encoding.
+sed -i -E 's/^([[:space:]]*(export[[:space:]]+)?)UPTIMEWORKER_/\1UPTIMEFISH_/' deploy/.env
+sed -i -e 's#^postgres://uptimeworker:#postgres://uptimefish:#' \
+  -e 's#@postgres:5432/uptimeworker$#@postgres:5432/uptimefish#' \
+  deploy/secrets/database_url
+cat deploy/secrets/database_url   # expect postgres://uptimefish:...@postgres:5432/uptimefish
 
 # 3. Start only the new Postgres, wait until it is healthy, restore, and
 #    start Uptime Fish only if the restore succeeded.
