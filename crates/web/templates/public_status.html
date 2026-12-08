@@ -40,7 +40,7 @@
     <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
   </div>
   <header class="sp-head">
-    {% call i::logo() %}{% endcall %}
+    <img class="brand-mark" src="{{ asset("favicon-plain.svg") }}" alt="" width="40" height="40">
     <div>
       <h1>{{ title }}</h1>
       {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}

@@ -4,7 +4,7 @@
 {% block content %}
 <div class="auth-wrap">
 <section class="card auth-card">
-  <div class="auth-logo">{% call i::logo() %}{% endcall %}Uptime Fish</div>
+  <div class="auth-logo"><img class="auth-fish bm-fish" src="{{ layout.asset("logo.svg") }}" alt="" width="50" height="36"><img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="28" height="28">Uptime Fish</div>
   <h1>Log in</h1>
   <p class="meta">Sign in to see your monitors.</p>
   {% call m::form_error(errors) %}{% endcall %}

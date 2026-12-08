@@ -13,7 +13,8 @@ There is no npm, Vite or other front-end build step.
 | File | Purpose |
 | --- | --- |
 | `app.css` | Hand-written styles: design tokens as CSS variables, the fish and plain looks in dark and light themes, system fonts. |
-| `favicon.svg`, `favicon-plain.svg` | The Pulse Fish logo for the fish and plain looks. Both brighten in a dark browser. |
+| `logo.svg` | The Uptime Fish logo artwork, for large placements such as the login card. |
+| `favicon.svg`, `favicon-plain.svg` | The small mark, for the tab and the top bar: the fish in a round badge, and its monochrome silhouette for the plain look. |
 | `favicon-down.svg`, `favicon-plain-down.svg` | The same with a red badge, shown while a monitor is down. |
 | `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |

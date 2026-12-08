@@ -171,9 +171,21 @@ async fn every_page_renders_in_both_looks() {
                 "{path}"
             );
         }
-        assert!(fish.text.contains("/favicon"), "{path}");
-        assert!(!fish.text.contains("/favicon-plain"), "{path}");
-        assert!(plain.text.contains("/favicon-plain"), "{path}");
+        let icon = |page: &crate::harness::Response| {
+            let at = page.text.find("<link rel=\"icon\" href=\"").unwrap();
+            page.text[at..at + page.text[at..].find('>').unwrap()].to_owned()
+        };
+        assert!(icon(&fish).contains("/favicon"), "{path}");
+        assert!(!icon(&fish).contains("/favicon-plain"), "{path}");
+        assert!(icon(&plain).contains("/favicon-plain"), "{path}");
+        // Both looks' logos are on the page; CSS shows one.
+        for page in [&fish, &plain] {
+            assert!(page.text.contains("class=\"brand-mark bm-fish\""), "{path}");
+            assert!(
+                page.text.contains("class=\"brand-mark bm-plain\""),
+                "{path}"
+            );
+        }
     }
     // A forged or unknown value is ignored, not echoed.
     for forged in [
@@ -201,6 +213,14 @@ async fn every_page_renders_in_both_looks() {
     );
 }
 
+/// The `<link rel="icon">` tag for the favicon called `name`.
+fn icon_link(name: &str) -> String {
+    format!(
+        "<link rel=\"icon\" href=\"{}\"",
+        uptimefish_web::assets::url(name)
+    )
+}
+
 /// The favicon gains a red badge while a monitor is down, in either look.
 #[tokio::test]
 async fn the_dashboard_favicon_shows_a_monitor_down() {
@@ -212,7 +232,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .await;
     app.results(id, 10, true).await;
     let calm = app.get("/").cookie(&owner).send().await;
-    assert!(calm.text.contains("/favicon.svg\""));
+    assert!(calm.text.contains(&icon_link("favicon.svg")));
     app.results(id, 10, false).await;
     app.store
         .save_state(
@@ -228,17 +248,17 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .await
         .unwrap();
     let down = app.get("/").cookie(&owner).send().await;
-    assert!(down.text.contains("/favicon-down.svg\""));
+    assert!(down.text.contains(&icon_link("favicon-down.svg")));
     let plain = app
         .get("/")
         .cookie(&owner)
         .with_cookie("uf_look=plain")
         .send()
         .await;
-    assert!(plain.text.contains("/favicon-plain-down.svg\""));
+    assert!(plain.text.contains(&icon_link("favicon-plain-down.svg")));
     // Only the dashboard counts monitors; other pages show the calm mark.
     let other = app.get("/incidents").cookie(&owner).send().await;
-    assert!(other.text.contains("/favicon.svg\""));
+    assert!(other.text.contains(&icon_link("favicon.svg")));
 }
 
 #[tokio::test]
@@ -264,7 +284,7 @@ async fn status_pages_never_vary_by_cookie() {
             .text
             .contains("<html lang=\"en\" data-look=\"plain\">")
     );
-    assert!(plain.text.contains("/favicon-plain.svg\""));
+    assert!(plain.text.contains(&icon_link("favicon-plain.svg")));
     assert!(!plain.text.contains("data-look-set"));
     assert!(plain.text.contains("/theme-init.js\"></script>"));
     assert!(plain.text.contains("data-theme-toggle"));
@@ -618,17 +638,13 @@ fn text_colours_meet_wcag_aa() {
             let ratio = contrast(get("--primary-text"), get(background));
             assert!(ratio >= 4.5, "{combo}: --primary-text on {background}");
         }
-        // Graphics: the focus ring and the logo's line (WCAG 1.4.11, 3:1).
+        // The focus ring is a graphic (WCAG 1.4.11, 3:1).
         for background in backgrounds {
             assert!(
                 contrast(get("--focus"), get(background)) >= 3.0,
                 "{combo}: --focus on {background}"
             );
         }
-        assert!(
-            contrast(get("--logo-ink"), get("--logo-body")) >= 3.0,
-            "{combo}: the logo's line"
-        );
     }
     assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
 }

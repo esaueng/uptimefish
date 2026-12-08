@@ -35,8 +35,6 @@
   --primary-bg: #5fd6e2;
   --primary-text: #04202a;
   --primary-hover: #8ae3ec;
-  --logo-body: #3fd0da;
-  --logo-ink: #062330;
   --fish: #3fd0da;
   --fish-2: #b49cff;
   --fish-belly: #c9f6f8;
@@ -119,8 +117,6 @@
     --primary-bg: #0a6f7c;
     --primary-text: #ffffff;
     --primary-hover: #085d68;
-    --logo-body: #19b3c0;
-    --logo-ink: #062330;
     --fish: #19b3c0;
     --fish-2: #9b7cf5;
     --fish-belly: #d4f7f9;
@@ -170,8 +166,6 @@
   --primary-bg: #0a6f7c;
   --primary-text: #ffffff;
   --primary-hover: #085d68;
-  --logo-body: #19b3c0;
-  --logo-ink: #062330;
   --fish: #19b3c0;
   --fish-2: #9b7cf5;
   --fish-belly: #d4f7f9;
@@ -221,8 +215,6 @@
   --primary-bg: #eef1f5;
   --primary-text: #0a0c10;
   --primary-hover: #ffffff;
-  --logo-body: #e6e9ee;
-  --logo-ink: #0a0c10;
   --chart-line: #79a8ff;
   --chart-fill: rgba(121, 168, 255, 0.10);
   --chart-line-2: #8b95a4;
@@ -250,8 +242,6 @@
     --primary-bg: #12161c;
     --primary-text: #ffffff;
     --primary-hover: #262c35;
-    --logo-body: #12161c;
-    --logo-ink: #ffffff;
     --chart-line: #2259d6;
     --chart-fill: rgba(34, 89, 214, 0.08);
     --chart-line-2: #8c95a3;
@@ -275,8 +265,6 @@
   --primary-bg: #12161c;
   --primary-text: #ffffff;
   --primary-hover: #262c35;
-  --logo-body: #12161c;
-  --logo-ink: #ffffff;
   --chart-line: #2259d6;
   --chart-fill: rgba(34, 89, 214, 0.08);
   --chart-line-2: #8c95a3;
@@ -377,9 +365,8 @@ svg.i-lg { width: 18px; height: 18px; }
 .brand { display: inline-flex; align-items: center; gap: var(--s2); font-family: var(--font-display); font-weight: 650; font-size: var(--fs-base); white-space: nowrap; color: var(--text); }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 24px; height: 24px; flex: none; }
-.brand-mark .bm-body { fill: var(--logo-body); }
-.brand-mark .bm-ink { fill: none; stroke: var(--logo-ink); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-.brand-mark .bm-eye { fill: var(--logo-ink); }
+/* The logo in each look: the fish artwork, or its monochrome silhouette. */
+:root[data-look="plain"] .bm-fish, :root:not([data-look="plain"]) .bm-plain { display: none; }
 .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
 .nav::-webkit-scrollbar { display: none; }
 .nav a { padding: 5px 9px; border-radius: var(--r-pill); color: var(--muted); font-weight: 500; white-space: nowrap; }
@@ -617,6 +604,7 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .auth-card { width: 100%; max-width: 360px; padding: var(--s5); }
 .auth-card .auth-logo { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s4); font-weight: 650; }
 .auth-card .auth-logo .brand-mark { width: 28px; height: 28px; }
+.auth-card .auth-logo .auth-fish { width: 50px; height: 36px; flex: none; margin: -4px 0; }
 .auth-card h1 { font-size: var(--fs-lg); margin-bottom: 4px; }
 .auth-card .form { margin-top: var(--s4); }
 .auth-card .button { width: 100%; height: 34px; }

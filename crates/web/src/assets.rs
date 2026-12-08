@@ -40,6 +40,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/favicon.svg"),
     },
     Asset {
+        name: "logo.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/logo.svg"),
+    },
+    Asset {
         name: "favicon-down.svg",
         content_type: "image/svg+xml",
         bytes: include_bytes!("../assets/favicon-down.svg"),

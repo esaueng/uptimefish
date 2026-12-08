@@ -39,7 +39,7 @@ cut.
 
 ### Added
 
-- A new look for the dashboard: the Pulse Fish logo and favicons, an ocean
+- A new look for the dashboard: the Uptime Fish logo and favicons, an ocean
   palette with rounded shapes and a wavy top bar, in light and dark. A
   Fish/Plain switch next to the theme switch (and on the login page) turns it
   off, remembered in the `uf_look` cookie; public status pages stay plain.

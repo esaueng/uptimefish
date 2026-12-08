@@ -41,7 +41,7 @@
 {%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {%- endif %}</svg>{% endmacro %}
 
-{#- The logo, the Pulse Fish: a heartbeat line inside a fish with a forked
-    tail. Its colours come from --logo-body and --logo-ink, so the look and
-    theme recolour it. -#}
-{% macro logo() %}<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path class="bm-body" d="M29 16c0 5.5-5.5 10-12 10-4.2 0-7.6-2-9.6-4.6L3 25V7l4.4 3.6C9.4 8 12.8 6 17 6c6.5 0 12 4.5 12 10z"/><path class="bm-ink" d="M9.5 17h3l2-4.5 3 8 2-3.5h2.5"/><circle class="bm-eye" cx="23.2" cy="12.8" r="1.8"/></svg>{% endmacro %}
+{#- The logo is artwork in static files (assets/logo.svg and the favicons),
+    shown with <img>: see the templates that use it. Each signed-in or
+    signed-out page carries both looks' marks and CSS shows one, so the
+    look switch needs no reload. -#}
