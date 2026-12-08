@@ -20,9 +20,9 @@ fn page(slug: &str, host: Option<&str>) -> StatusPageInput {
         description: "Live status of Acme services.".into(),
         published: true,
         custom_hostname: host.map(Into::into),
-        bar_window: uptimefish_storage::BarWindow::Days90,
+        bar_window: Some(uptimefish_storage::BarWindow::Days90),
         look: Default::default(),
-        subscriptions_enabled: false,
+        subscriptions_enabled: Some(false),
     }
 }
 

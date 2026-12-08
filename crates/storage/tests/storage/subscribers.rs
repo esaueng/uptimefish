@@ -44,7 +44,7 @@ async fn setup(store: &dyn Storage, name: &str) -> (AccountId, MonitorId, Status
         .monitor
         .id;
     let mut input = page(&name.to_lowercase());
-    input.subscriptions_enabled = true;
+    input.subscriptions_enabled = Some(true);
     let page = store
         .create_status_page(account, &input, ts(0))
         .await
@@ -231,7 +231,7 @@ async fn engine_finds_confirmed_subscribers(store: Arc<dyn Storage>) {
 
     // Nobody hears from a page that turns subscriptions off or unpublishes.
     let mut input = page_input(&page);
-    input.subscriptions_enabled = false;
+    input.subscriptions_enabled = Some(false);
     store
         .update_status_page(acme, page.id, &input, ts(3))
         .await
@@ -244,7 +244,7 @@ async fn engine_finds_confirmed_subscribers(store: Arc<dyn Storage>) {
             .unwrap()
             .is_empty()
     );
-    input.subscriptions_enabled = true;
+    input.subscriptions_enabled = Some(true);
     input.published = false;
     store
         .update_status_page(acme, page.id, &input, ts(4))
@@ -272,9 +272,9 @@ fn page_input(page: &StatusPage) -> uptimefish_storage::StatusPageInput {
         description: page.description.clone(),
         published: page.published,
         custom_hostname: page.custom_hostname.clone(),
-        bar_window: page.bar_window,
+        bar_window: Some(page.bar_window),
         look: Some(page.look),
-        subscriptions_enabled: page.subscriptions_enabled,
+        subscriptions_enabled: Some(page.subscriptions_enabled),
     }
 }
 

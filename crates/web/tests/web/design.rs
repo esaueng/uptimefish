@@ -376,9 +376,9 @@ async fn status_pages_take_the_owners_look() {
         description: page.description.clone(),
         published: true,
         custom_hostname: None,
-        bar_window: page.bar_window,
+        bar_window: Some(page.bar_window),
         look: Some(uptimefish_storage::PageLook::Fish),
-        subscriptions_enabled: false,
+        subscriptions_enabled: Some(false),
     };
     app.store
         .update_status_page(account, page.id, &input, app.now())

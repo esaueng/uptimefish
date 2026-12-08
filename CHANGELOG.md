@@ -11,6 +11,16 @@ cut.
 
 ## Unreleased
 
+### Fixed
+
+- Saving a status page through the API without `bar_window` or
+  `subscriptions_enabled` could undo another admin's change to them made
+  in between. Left out, they now keep whatever the page has when the save
+  is written, as `look` already did.
+- A status page form posted with uptime bars other than the last 24 hours
+  or the last 90 days now shows an error instead of quietly saving the
+  24-hour bars.
+
 ## 0.2.0 - 2026-12-07
 
 ### Breaking

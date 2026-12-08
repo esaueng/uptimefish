@@ -23,6 +23,7 @@
       <label class="check"><input type="radio" name="bar_window" value="24h"{% if form.bar_window == "24h" %} checked{% endif %}><span><strong>Last 24 hours</strong> <span class="hint">24 hourly bars</span></span></label>
       <label class="check"><input type="radio" name="bar_window" value="90d"{% if form.bar_window == "90d" %} checked{% endif %}><span><strong>Last 90 days</strong> <span class="hint">90 daily bars</span></span></label>
     </div>
+    {% if let Some(message) = errors.get("bar_window") %}<p class="error" id="e-bar_window">{{ message }}</p>{% endif %}
   </fieldset>
 
   <fieldset class="group">

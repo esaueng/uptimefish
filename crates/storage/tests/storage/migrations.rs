@@ -182,9 +182,9 @@ async fn old_pages_stay_plain(store: &dyn Storage) {
         description: page.description.clone(),
         published: page.published,
         custom_hostname: None,
-        bar_window: page.bar_window,
+        bar_window: Some(page.bar_window),
         look: Some(PageLook::Fish),
-        subscriptions_enabled: page.subscriptions_enabled,
+        subscriptions_enabled: Some(page.subscriptions_enabled),
     };
     let fish = store
         .update_status_page(AccountId(1), page.id, &input, ts(BASE))

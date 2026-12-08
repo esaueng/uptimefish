@@ -25,9 +25,9 @@ pub fn page(slug: &str) -> StatusPageInput {
         description: String::new(),
         published: true,
         custom_hostname: None,
-        bar_window: BarWindow::Hours24,
+        bar_window: Some(BarWindow::Hours24),
         look: Default::default(),
-        subscriptions_enabled: false,
+        subscriptions_enabled: Some(false),
     }
 }
 
@@ -169,13 +169,13 @@ async fn sections_round_trip(store: Arc<dyn Storage>) {
 async fn page_settings_round_trip(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await.id;
     let mut input = page("acme");
-    input.bar_window = BarWindow::Days90;
-    input.subscriptions_enabled = true;
+    input.bar_window = Some(BarWindow::Days90);
+    input.subscriptions_enabled = Some(true);
     let created = store.create_status_page(acme, &input, ts(1)).await.unwrap();
     assert_eq!(created.bar_window, BarWindow::Days90);
     assert!(created.subscriptions_enabled);
-    input.bar_window = BarWindow::Hours24;
-    input.subscriptions_enabled = false;
+    input.bar_window = Some(BarWindow::Hours24);
+    input.subscriptions_enabled = Some(false);
     let updated = store
         .update_status_page(acme, created.id, &input, ts(2))
         .await
@@ -184,8 +184,36 @@ async fn page_settings_round_trip(store: Arc<dyn Storage>) {
     assert!(!updated.subscriptions_enabled);
     assert_eq!(
         store.status_page_by_slug("acme").await.unwrap(),
-        Some(updated)
+        Some(updated.clone())
     );
+
+    // Another admin changes both settings; an update made from a read taken
+    // before that leaves them out, and their change stands.
+    let mut other = input.clone();
+    other.bar_window = Some(BarWindow::Days90);
+    other.subscriptions_enabled = Some(true);
+    store
+        .update_status_page(acme, created.id, &other, ts(3))
+        .await
+        .unwrap();
+    input.bar_window = None;
+    input.subscriptions_enabled = None;
+    input.title = "Acme Inc".into();
+    let kept = store
+        .update_status_page(acme, created.id, &input, ts(4))
+        .await
+        .unwrap();
+    assert_eq!(kept.title, "Acme Inc");
+    assert_eq!(kept.bar_window, BarWindow::Days90);
+    assert!(kept.subscriptions_enabled);
+
+    // Left out of a new page, they take the defaults.
+    let mut blank = page("blank");
+    blank.bar_window = None;
+    blank.subscriptions_enabled = None;
+    let blank = store.create_status_page(acme, &blank, ts(5)).await.unwrap();
+    assert_eq!(blank.bar_window, BarWindow::Hours24);
+    assert!(!blank.subscriptions_enabled);
 }
 
 async fn sections_stay_in_their_account(store: Arc<dyn Storage>) {
