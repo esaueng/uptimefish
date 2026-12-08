@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-07
+
 ### Breaking
 
 - UptimeWorker is now **Uptime Fish** (https://uptime.fish). Every name
@@ -63,6 +65,13 @@ cut.
   pages keep) or Uptime Fish, in the page form and as `look` in the API.
   Visitors' own theme and look choices never change it. The database gains
   a `status_pages.look` column (migration 0004).
+
+### Changed
+
+- Only requests for static assets negotiate compression. A request for an
+  asset whose `Accept-Encoding` refuses both gzip and identity now gets
+  `406 Not Acceptable`; API calls and pages ignore `Accept-Encoding` and
+  are always answered uncompressed, as before.
 
 ### Fixed
 
