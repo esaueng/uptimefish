@@ -2,8 +2,8 @@
 //! subscriptions, through the pages.
 
 use axum::http::StatusCode;
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{
+use uptimefish_core::Timestamp;
+use uptimefish_storage::{
     BarWindow, MaintenanceFilter, MaintenanceInput, Page, SectionInput, StatusPageMonitor,
 };
 
@@ -144,9 +144,9 @@ async fn the_monitor_form_sets_its_group_and_tags() {
 
 async fn groups_tag(
     app: &crate::harness::App,
-    account: uptimeworker_storage::AccountId,
+    account: uptimefish_storage::AccountId,
     name: &str,
-) -> uptimeworker_storage::TagId {
+) -> uptimefish_storage::TagId {
     app.store
         .tags(account)
         .await
@@ -455,7 +455,7 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         .await;
     assert_eq!(off.status, StatusCode::FORBIDDEN);
 
-    let mut input = uptimeworker_storage::StatusPageInput {
+    let mut input = uptimefish_storage::StatusPageInput {
         slug: page.slug.clone(),
         title: page.title.clone(),
         description: page.description.clone(),
@@ -519,11 +519,11 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
     let subscriber = subscribers().await.remove(0);
     let secret = app
         .store
-        .server_secret(uptimeworker_notify::SUBSCRIBER_LINK_SECRET, &[7; 32])
+        .server_secret(uptimefish_notify::SUBSCRIBER_LINK_SECRET, &[7; 32])
         .await
         .unwrap();
-    let token = uptimeworker_notify::LinkSigner::new(&secret).sign(
-        uptimeworker_notify::LinkPurpose::Unsubscribe,
+    let token = uptimefish_notify::LinkSigner::new(&secret).sign(
+        uptimefish_notify::LinkPurpose::Unsubscribe,
         subscriber.id.get(),
         &subscriber.token_nonce,
         None,
@@ -657,7 +657,7 @@ async fn a_full_account_refuses_new_labels_before_saving() {
     let app = app().await;
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
-    for n in 0..uptimeworker_storage::MAX_LABELS {
+    for n in 0..uptimefish_storage::MAX_LABELS {
         app.store
             .create_tag(account, &format!("tag{n}"), app.now())
             .await

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimeworker_core::{Check, Interval, Monitor, MonitorId, Timestamp};
+use uptimefish_core::{Check, Interval, Monitor, MonitorId, Timestamp};
 
 use super::{Pool, id_from, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};

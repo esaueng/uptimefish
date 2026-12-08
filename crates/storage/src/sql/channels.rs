@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use super::{Conn, LOCK_MONITOR, Pool, count, id_from, lock_row, ms, one, sql_id, time};
 use crate::account::check_name;

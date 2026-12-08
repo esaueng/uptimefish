@@ -14,12 +14,10 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use uptimeworker_api::{
-    ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router,
-};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
-use uptimeworker_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
+use uptimefish_api::{ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
+use uptimefish_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
 
 pub const BASE: &str = "https://uptime.example";
@@ -352,7 +350,7 @@ impl App {
     pub async fn other_account(&self, email: &str) -> (Account, User) {
         let now = self.clock_now();
         let account = self.store.create_account("Other", now).await.unwrap();
-        let hash = uptimeworker_api::auth::hash_password(PASSWORD.into())
+        let hash = uptimefish_api::auth::hash_password(PASSWORD.into())
             .await
             .unwrap();
         let user = self
@@ -372,7 +370,7 @@ impl App {
     }
 
     pub fn clock_now(&self) -> Timestamp {
-        use uptimeworker_api::Clock;
+        use uptimefish_api::Clock;
         self.clock.now()
     }
 
@@ -477,7 +475,7 @@ impl Call<'_> {
         }
         let unsafe_method = !matches!(self.method, Method::GET | Method::HEAD);
         if self.csrf && unsafe_method && !matches!(self.auth, Auth::Bearer(_)) {
-            request = request.header("x-uptimeworker-csrf", "1");
+            request = request.header("x-uptimefish-csrf", "1");
             if !self
                 .headers
                 .iter()

@@ -11,11 +11,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uptimeworker_core::schedule::{first_due, next_due};
-use uptimeworker_core::{
+use uptimefish_core::schedule::{first_due, next_due};
+use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_storage::MonitorRecord;
+use uptimefish_storage::MonitorRecord;
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
@@ -186,7 +186,7 @@ impl MonitorTask {
         self.apply(record).await;
     }
 
-    fn reload_failed(&mut self, error: uptimeworker_storage::StorageError) {
+    fn reload_failed(&mut self, error: uptimefish_storage::StorageError) {
         tracing::warn!(%error, "could not load the monitor; will retry");
         self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
     }

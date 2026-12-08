@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{
-    ConflictKind, StatusPageInput, StatusPageMonitor, Storage, StorageError,
-};
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{ConflictKind, StatusPageInput, StatusPageMonitor, Storage, StorageError};
 
 use crate::harness::{account, monitor, now, suite, ts};
 
@@ -22,7 +20,7 @@ fn page(slug: &str, host: Option<&str>) -> StatusPageInput {
         description: "Live status of Acme services.".into(),
         published: true,
         custom_hostname: host.map(Into::into),
-        bar_window: uptimeworker_storage::BarWindow::Days90,
+        bar_window: uptimefish_storage::BarWindow::Days90,
         subscriptions_enabled: false,
     }
 }

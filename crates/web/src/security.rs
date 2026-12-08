@@ -4,7 +4,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use uptimeworker_api::auth::check_csrf;
+use uptimefish_api::auth::check_csrf;
 
 use crate::error::WebError;
 use crate::pages::subscriptions::is_public_post;

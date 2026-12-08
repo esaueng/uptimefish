@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use sqlx::{FromRow, QueryBuilder};
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use super::{Conn, Db, Pool, id_from, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};

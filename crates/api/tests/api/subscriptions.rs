@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use serde_json::json;
-use uptimeworker_api::{EmailPauses, Pause};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::SubscriberId;
+use uptimefish_api::{EmailPauses, Pause};
+use uptimefish_core::Timestamp;
+use uptimefish_storage::SubscriberId;
 
 use crate::harness::{App, Auth, Mailbox, START, app, app_with_mail, app_with_pauses};
 
@@ -332,17 +332,17 @@ async fn double_opt_in_and_one_click_unsubscribe() {
     let subscriber = listed.body["items"][0]["id"].as_u64().unwrap();
     let secret = app
         .store
-        .server_secret(uptimeworker_notify::SUBSCRIBER_LINK_SECRET, b"unused")
+        .server_secret(uptimefish_notify::SUBSCRIBER_LINK_SECRET, b"unused")
         .await
         .unwrap();
     let stored = app
         .store
-        .subscriber(uptimeworker_storage::SubscriberId(subscriber))
+        .subscriber(uptimefish_storage::SubscriberId(subscriber))
         .await
         .unwrap()
         .unwrap();
-    let leave = uptimeworker_notify::LinkSigner::new(&secret).sign(
-        uptimeworker_notify::LinkPurpose::Unsubscribe,
+    let leave = uptimefish_notify::LinkSigner::new(&secret).sign(
+        uptimefish_notify::LinkPurpose::Unsubscribe,
         subscriber,
         &stored.token_nonce,
         None,
@@ -389,8 +389,8 @@ async fn double_opt_in_and_one_click_unsubscribe() {
         .expect(StatusCode::BAD_REQUEST, "invalid_link");
 
     let deliveries = app.store.deliveries(
-        uptimeworker_storage::AccountId(1),
-        uptimeworker_storage::Page::first(10),
+        uptimefish_storage::AccountId(1),
+        uptimefish_storage::Page::first(10),
     );
     let deliveries = deliveries.await.unwrap();
     assert_eq!(deliveries.len(), 1);
@@ -1023,8 +1023,8 @@ async fn an_email_whose_log_reply_was_lost_counts_once() {
     let deliveries = app
         .store
         .deliveries(
-            uptimeworker_storage::AccountId(1),
-            uptimeworker_storage::Page::first(10),
+            uptimefish_storage::AccountId(1),
+            uptimefish_storage::Page::first(10),
         )
         .await
         .unwrap();

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
-use uptimeworker_storage::PasswordHash;
+use uptimefish_storage::PasswordHash;
 
 use crate::error::ApiError;
 

@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use serde::Deserialize;
-use uptimeworker_api::actions;
+use uptimefish_api::actions;
 
 use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};

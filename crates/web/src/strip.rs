@@ -10,8 +10,8 @@
 
 use std::time::Duration;
 
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::Uptime;
+use uptimefish_core::Timestamp;
+use uptimefish_storage::Uptime;
 
 use crate::format;
 

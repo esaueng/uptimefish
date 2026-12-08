@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use axum::http::HeaderName;
-use uptimeworker_core::Limits;
-use uptimeworker_notify::Network;
+use uptimefish_core::Limits;
+use uptimefish_notify::Network;
 use url::Url;
 
 /// How this deployment runs. Build one with [`ApiConfig::new`] and change
@@ -19,7 +19,7 @@ pub struct ApiConfig {
     /// [`Limits::UNLIMITED`].
     pub limits: Limits,
     /// Which destinations notification channels may use. It must match the
-    /// network the [`Dispatcher`](uptimeworker_notify::Dispatcher) was built
+    /// network the [`Dispatcher`](uptimefish_notify::Dispatcher) was built
     /// with: [`Network::Public`] on hosted nodes, [`Network::Any`] when self-hosting.
     pub network: Network,
     /// Whether anyone may create a new account with `POST /api/v1/signup`.

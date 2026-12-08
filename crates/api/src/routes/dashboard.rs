@@ -4,7 +4,7 @@
 //! `GET /dashboard` answers the whole monitor list in one request, with a
 //! fixed number of storage queries however many monitors the account has:
 //! monitors, states, groups, tags, tag links, current maintenance and the
-//! batched [`monitor_summaries`](uptimeworker_storage::Storage::monitor_summaries).
+//! batched [`monitor_summaries`](uptimefish_storage::Storage::monitor_summaries).
 //! Filtering and sorting happen here, in memory, since an account's
 //! monitors are bounded by its limits.
 
@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{Check, MonitorId, MonitorState, Status, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_core::{Check, MonitorId, MonitorState, Status, Timestamp};
+use uptimefish_storage::{
     MaintenanceFilter, MonitorGroupId, MonitorRecord, MonitorSummary, Page, RecentCheck, Role,
     SearchHit, TagId,
 };

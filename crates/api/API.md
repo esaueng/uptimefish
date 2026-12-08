@@ -1,4 +1,4 @@
-# UptimeWorker REST API, version 1
+# Uptime Fish REST API, version 1
 
 Every endpoint below is under `/api/v1` unless it starts with `/ping` or
 `/healthz`. Requests and responses are JSON (`Content-Type:
@@ -30,7 +30,7 @@ is 401 even when a valid cookie is also sent.
 A request that changes state (any method other than GET, HEAD, OPTIONS and
 TRACE) and has no `Authorization` header must:
 
-1. send `X-UptimeWorker-CSRF` with any non-empty value, or htmx's
+1. send `X-UptimeFish-CSRF` with any non-empty value, or htmx's
    `HX-Request: true`; and
 2. if it has an `Origin` header (else a `Referer`), come from the base URL's
    origin or from the origin matching its `Host` header; and

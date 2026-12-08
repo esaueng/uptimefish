@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping with UptimeWorker. Bug reports, fixes, documentation and
+Thanks for helping with Uptime Fish. Bug reports, fixes, documentation and
 new features are all welcome. For anything larger than a small fix, open an
 issue first so we can agree on the approach before you spend time on it.
 
@@ -24,15 +24,15 @@ cargo test --workspace --locked
 ### Postgres tests
 
 The storage tests always run against SQLite. Set
-`UPTIMEWORKER_TEST_POSTGRES_URL` to run them against Postgres as well; each
+`UPTIMEFISH_TEST_POSTGRES_URL` to run them against Postgres as well; each
 run uses a fresh schema. For example:
 
 ```sh
 docker run -d --name uw-pg -p 127.0.0.1:5432:5432 \
   -e POSTGRES_USER=uwtest -e POSTGRES_PASSWORD=uwtest -e POSTGRES_DB=uwtest \
   postgres:18-alpine
-UPTIMEWORKER_TEST_POSTGRES_URL=postgres://uwtest:uwtest@localhost:5432/uwtest \
-  cargo test -p uptimeworker-storage --locked
+UPTIMEFISH_TEST_POSTGRES_URL=postgres://uwtest:uwtest@localhost:5432/uwtest \
+  cargo test -p uptimefish-storage --locked
 ```
 
 ### Working on the web UI
@@ -42,7 +42,7 @@ The dashboard is server-rendered: Askama templates in
 There is no JavaScript build step. To see it with made-up data:
 
 ```sh
-cargo run -p uptimeworker-web --example demo -- 4100
+cargo run -p uptimefish-web --example demo -- 4100
 ```
 
 Then open <http://localhost:4100> and log in as `demo@acme.test` with the
@@ -54,7 +54,7 @@ password `demo-password`. The public status page is at `/status/acme`.
 target. Its options are documented at the top of `crates/bench/src/main.rs`:
 
 ```sh
-cargo run --release -p uptimeworker-bench -- run --monitors 1000 --duration 60
+cargo run --release -p uptimefish-bench -- run --monitors 1000 --duration 60
 ```
 
 Include before and after numbers when a change targets the checker's or the
@@ -63,7 +63,7 @@ engine's performance.
 ### Docker image
 
 ```sh
-docker buildx build -f deploy/Dockerfile -t uptimeworker .
+docker buildx build -f deploy/Dockerfile -t uptimefish .
 ```
 
 ## Pull requests

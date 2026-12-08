@@ -10,7 +10,7 @@
     page snapshots in localStorage, and show 4xx pages such as a form with
     errors instead of ignoring them. -#}
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"(400|403|404|409|422|429)","swap":true},{"code":"...","swap":false,"error":true}]}'>
-<title>{{ layout.title }} · UptimeWorker</title>
+<title>{{ layout.title }} · Uptime Fish</title>
 <link rel="icon" href="{{ layout.asset("favicon.svg") }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ layout.asset("app.css") }}">
 {#- Runs before first paint so a theme chosen in another tab, or on a
@@ -28,7 +28,7 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
   <div class="topbar-inner">
-    <a class="brand" href="/">{% call i::logo() %}{% endcall %}<span class="brand-name">Uptime Worker</span></a>
+    <a class="brand" href="/">{% call i::logo() %}{% endcall %}<span class="brand-name">Uptime Fish</span></a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
       <a href="/" aria-current="{{ layout.current("monitors") }}">Monitors</a>

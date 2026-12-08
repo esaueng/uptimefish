@@ -8,10 +8,10 @@ use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use uptimeworker_api::ApiError;
-use uptimeworker_api::actions::{self, PageInput, PageMonitor, PageSection};
-use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{
+use uptimefish_api::ApiError;
+use uptimefish_api::actions::{self, PageInput, PageMonitor, PageSection};
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{
     BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId,
     StatusPageSection,
 };

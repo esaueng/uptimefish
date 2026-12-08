@@ -22,11 +22,11 @@
 //! self-hosted install has one account, made on first run by
 //! [`Storage::ensure_default_account`].
 //!
-//! Core types are stored as they are: a [`Monitor`](uptimeworker_core::Monitor)
-//! with its [`Check`](uptimeworker_core::Check) as JSON, so new check types
-//! need no schema change, and [`CheckResult`](uptimeworker_core::CheckResult),
-//! [`MonitorState`](uptimeworker_core::MonitorState) and
-//! [`Incident`](uptimeworker_core::Incident). Times are integer milliseconds
+//! Core types are stored as they are: a [`Monitor`](uptimefish_core::Monitor)
+//! with its [`Check`](uptimefish_core::Check) as JSON, so new check types
+//! need no schema change, and [`CheckResult`](uptimefish_core::CheckResult),
+//! [`MonitorState`](uptimefish_core::MonitorState) and
+//! [`Incident`](uptimefish_core::Incident). Times are integer milliseconds
 //! and ids 64-bit integers in both databases.
 //!
 //! Secrets never sit in the database in usable form: session, API and ping

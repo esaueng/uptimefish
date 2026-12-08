@@ -2,7 +2,7 @@
 
 use sqlx::types::Json;
 use sqlx::{Executor, FromRow};
-use uptimeworker_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
 
 use super::{Conn, Db, LOCK_MONITOR, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};

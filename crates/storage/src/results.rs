@@ -42,7 +42,7 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::calendar::{DAY_MS, HOUR_MS};
 use crate::error::StorageError;

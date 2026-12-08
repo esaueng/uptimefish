@@ -10,8 +10,8 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use uptimeworker_notify::ChannelConfig;
-use uptimeworker_storage::Channel;
+use uptimefish_notify::ChannelConfig;
+use uptimefish_storage::Channel;
 use url::Url;
 
 use super::{FieldErrors, SelectOption, checked, header_lines, options};
@@ -291,8 +291,8 @@ fn check_url(text: &str, field: &'static str, errors: &mut FieldErrors) {
 
 #[cfg(test)]
 mod tests {
-    use uptimeworker_core::Timestamp;
-    use uptimeworker_storage::{AccountId, ChannelConfig as StoredConfig, ChannelId};
+    use uptimefish_core::Timestamp;
+    use uptimefish_storage::{AccountId, ChannelConfig as StoredConfig, ChannelId};
 
     use super::*;
 

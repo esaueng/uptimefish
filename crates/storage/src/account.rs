@@ -8,7 +8,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::error::StorageError;
 use crate::id::{AccountId, ApiTokenId, SessionId, UserId};

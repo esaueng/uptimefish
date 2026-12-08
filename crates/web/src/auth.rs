@@ -4,8 +4,8 @@ use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use uptimeworker_api::auth::{CurrentUser, HTMX_HEADER};
-use uptimeworker_storage::Role;
+use uptimefish_api::auth::{CurrentUser, HTMX_HEADER};
+use uptimefish_storage::Role;
 
 use crate::error::WebError;
 use crate::state::WebState;

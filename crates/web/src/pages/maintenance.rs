@@ -9,9 +9,9 @@ use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use uptimeworker_api::actions::{self, WindowInput};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_api::actions::{self, WindowInput};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{
     MaintenanceFilter, MaintenanceId, MaintenanceWindow, MonitorRecord, Page,
 };
 

@@ -15,9 +15,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, RedactedChannel};
-use uptimeworker_storage::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, RedactedChannel};
+use uptimefish_storage::{
     Channel, ChannelConfig as StoredConfig, ChannelId, ChannelInput, DeliveryKey, EMAIL_KIND,
     NewDelivery, Role, record_delivery_with_retries,
 };

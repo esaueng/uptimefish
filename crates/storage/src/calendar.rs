@@ -4,7 +4,7 @@
 //! per UTC calendar month. All rounding here floors toward negative infinity,
 //! so it is correct before 1970 too.
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 pub(crate) const DAY_MS: i64 = 24 * HOUR_MS;

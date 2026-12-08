@@ -9,11 +9,11 @@ use url::Url;
 use crate::secret::Secret;
 
 /// Where the service runs as a system service, and keeps its database.
-pub const DATA_DIR: &str = "/var/lib/uptimeworker";
+pub const DATA_DIR: &str = "/var/lib/uptimefish";
 /// The database inside [`DATA_DIR`].
-pub const SERVICE_DATABASE: &str = "sqlite:///var/lib/uptimeworker/uptimeworker.db";
+pub const SERVICE_DATABASE: &str = "sqlite:///var/lib/uptimefish/uptimefish.db";
 /// The database for a local run, in the working directory.
-pub const LOCAL_DATABASE: &str = "sqlite://./uptimeworker.db";
+pub const LOCAL_DATABASE: &str = "sqlite://./uptimefish.db";
 
 /// Which database to use. Its `Display` and `Debug` never show a password.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,9 +39,7 @@ impl DatabaseUrl {
         }
         if let Some(path) = value.strip_prefix("sqlite://") {
             if path.is_empty() {
-                return Err(
-                    "a sqlite:// URL needs a file path, such as sqlite://./uptimeworker.db",
-                );
+                return Err("a sqlite:// URL needs a file path, such as sqlite://./uptimefish.db");
             }
             return Ok(Self::Sqlite(PathBuf::from(path)));
         }
@@ -163,7 +161,7 @@ fn data_dir_usable(dir: &Path) -> bool {
         let mut suffix = [0u8; 8];
         getrandom::fill(&mut suffix).is_ok()
             && probe(&dir.join(format!(
-                ".uptimeworker-write-test-{}",
+                ".uptimefish-write-test-{}",
                 u64::from_le_bytes(suffix)
             )))
             .is_ok()
@@ -190,12 +188,12 @@ mod tests {
         assert_eq!(
             DatabaseUrl::parse(SERVICE_DATABASE),
             Ok(DatabaseUrl::Sqlite(PathBuf::from(
-                "/var/lib/uptimeworker/uptimeworker.db"
+                "/var/lib/uptimefish/uptimefish.db"
             )))
         );
         assert_eq!(
             DatabaseUrl::parse(LOCAL_DATABASE),
-            Ok(DatabaseUrl::Sqlite(PathBuf::from("./uptimeworker.db")))
+            Ok(DatabaseUrl::Sqlite(PathBuf::from("./uptimefish.db")))
         );
         assert_eq!(
             DatabaseUrl::parse("sqlite::memory:"),
@@ -248,7 +246,7 @@ mod tests {
     #[test]
     fn the_probe_never_touches_or_counts_existing_files() {
         let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join(".uptimeworker-write-test-1");
+        let existing = dir.path().join(".uptimefish-write-test-1");
         std::fs::write(&existing, "keep me").unwrap();
         // An existing name is a failure, not proof of write access.
         let error = probe(&existing).unwrap_err();

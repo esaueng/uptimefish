@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
-use uptimeworker_storage::{
+use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
+use uptimefish_storage::{
     AccountId, Bucket, DayUptime, Page, Storage, StorageError, TimeRange, Uptime,
 };
 

@@ -13,17 +13,17 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
-use uptimeworker_api::{ApiConfig, ApiState, ManualClock};
-use uptimeworker_core::{
+use uptimefish_api::{ApiConfig, ApiState, ManualClock};
+use uptimefish_core::{
     Check, CheckResult, Failure, HttpCheck, Incident, Interval, LocationId, Monitor, MonitorId,
     MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
-use uptimeworker_storage::{
+use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
+use uptimefish_storage::{
     AccountId, IncidentRecord, NewUser, Role, SqliteStore, StatusPageInput, StatusPageMonitor,
     Storage,
 };
-use uptimeworker_web::WebState;
+use uptimefish_web::WebState;
 use url::Url;
 
 pub const BASE: &str = "https://uptime.example";
@@ -117,8 +117,8 @@ pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     let state =
         ApiState::new(store.clone(), Arc::new(dispatcher), config).with_clock(clock.clone());
     // As the server combines them.
-    let router = uptimeworker_api::router(state.clone())
-        .merge(uptimeworker_web::router(WebState::new(state)));
+    let router =
+        uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state)));
     App {
         router,
         store,
@@ -284,7 +284,7 @@ impl App {
     }
 
     pub fn now(&self) -> Timestamp {
-        use uptimeworker_api::Clock;
+        use uptimefish_api::Clock;
         self.clock.now()
     }
 
@@ -338,7 +338,7 @@ impl App {
             .create_account("Other", self.now())
             .await
             .unwrap();
-        let hash = uptimeworker_api::auth::hash_password(PASSWORD.into())
+        let hash = uptimefish_api::auth::hash_password(PASSWORD.into())
             .await
             .unwrap();
         self.store
@@ -445,7 +445,7 @@ impl App {
                     description: "All our services".into(),
                     published,
                     custom_hostname: hostname.map(str::to_owned),
-                    bar_window: uptimeworker_storage::BarWindow::Days90,
+                    bar_window: uptimefish_storage::BarWindow::Days90,
                     subscriptions_enabled: false,
                 },
                 self.now(),

@@ -21,7 +21,7 @@
 //!
 //! [`Storage::claim_maintenance_start`]: crate::Storage::claim_maintenance_start
 
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use crate::account::check_name;
 use crate::error::StorageError;

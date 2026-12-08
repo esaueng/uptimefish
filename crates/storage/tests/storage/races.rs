@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use uptimeworker_core::{
+use uptimefish_core::{
     CheckResult, Failure, Incident, LocationId, MonitorId, MonitorState, Outcome, Status,
 };
-use uptimeworker_storage::{
+use uptimefish_storage::{
     ChannelConfig, ChannelInput, Page, StatusPageInput, StatusPageMonitor, Storage, TimeRange,
 };
 
@@ -145,7 +145,7 @@ async fn concurrent_link_replacements_do_not_merge(store: Arc<dyn Storage>) {
                     description: String::new(),
                     published: true,
                     custom_hostname: None,
-                    bar_window: uptimeworker_storage::BarWindow::Days90,
+                    bar_window: uptimefish_storage::BarWindow::Days90,
                     subscriptions_enabled: false,
                 },
                 now(),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::*;
 
-const FILE: &str = "uptimeworker.toml";
+const FILE: &str = "uptimefish.toml";
 
 /// Loads `toml` (if any) with `vars`, `_FILE` contents from `files`, and the
 /// local default database.
@@ -109,7 +109,7 @@ fn reads_every_key_from_a_file() {
         security = "tls"
         username = "mailer"
         password = "smtp-pw"
-        from = "UptimeWorker <alerts@example.com>"
+        from = "Uptime Fish <alerts@example.com>"
 
         [auth]
         allow_signup = true
@@ -185,13 +185,13 @@ fn the_environment_overrides_the_file() {
             "#,
         ),
         &[
-            ("UPTIMEWORKER_SERVER_LISTEN", "127.0.0.1:9100"),
-            ("UPTIMEWORKER_CHECKS_MAX_CONCURRENT", "8"),
-            ("UPTIMEWORKER_AUTH_ALLOW_SIGNUP", "true"),
-            ("UPTIMEWORKER_SMTP_HOST", "mail.internal"),
-            ("UPTIMEWORKER_SMTP_SECURITY", "none"),
-            ("UPTIMEWORKER_SMTP_FROM", "alerts@example.com"),
-            ("UPTIMEWORKER_DATABASE_URL", "sqlite:///data/uw.db"),
+            ("UPTIMEFISH_SERVER_LISTEN", "127.0.0.1:9100"),
+            ("UPTIMEFISH_CHECKS_MAX_CONCURRENT", "8"),
+            ("UPTIMEFISH_AUTH_ALLOW_SIGNUP", "true"),
+            ("UPTIMEFISH_SMTP_HOST", "mail.internal"),
+            ("UPTIMEFISH_SMTP_SECURITY", "none"),
+            ("UPTIMEFISH_SMTP_FROM", "alerts@example.com"),
+            ("UPTIMEFISH_DATABASE_URL", "sqlite:///data/uw.db"),
         ],
         &[],
     )
@@ -218,8 +218,8 @@ fn secrets_can_come_from_files() {
             "#,
         ),
         &[
-            ("UPTIMEWORKER_DATABASE_URL_FILE", "/run/secrets/db"),
-            ("UPTIMEWORKER_SMTP_PASSWORD_FILE", "/run/secrets/smtp"),
+            ("UPTIMEFISH_DATABASE_URL_FILE", "/run/secrets/db"),
+            ("UPTIMEFISH_SMTP_PASSWORD_FILE", "/run/secrets/smtp"),
         ],
         &[
             ("/run/secrets/db", "postgres://uw:file-pw@db/uw\n"),
@@ -238,14 +238,12 @@ fn secrets_can_come_from_files() {
 
     let missing = load_with(
         None,
-        &[("UPTIMEWORKER_DATABASE_URL_FILE", "/run/secrets/none")],
+        &[("UPTIMEFISH_DATABASE_URL_FILE", "/run/secrets/none")],
         &[],
     )
     .unwrap_err();
     assert!(
-        missing
-            .to_string()
-            .contains("UPTIMEWORKER_DATABASE_URL_FILE"),
+        missing.to_string().contains("UPTIMEFISH_DATABASE_URL_FILE"),
         "{missing}"
     );
 }
@@ -262,15 +260,15 @@ fn unknown_keys_are_rejected() {
     let error = load("[serve]\nlisten = \"0.0.0.0:80\"\n").unwrap_err();
     assert!(error.to_string().contains("serve"), "{error}");
 
-    let error = load_with(None, &[("UPTIMEWORKER_SERVER_LISTN", "x")], &[]).unwrap_err();
+    let error = load_with(None, &[("UPTIMEFISH_SERVER_LISTN", "x")], &[]).unwrap_err();
     assert!(
-        error.to_string().contains("UPTIMEWORKER_SERVER_LISTN"),
+        error.to_string().contains("UPTIMEFISH_SERVER_LISTN"),
         "{error}"
     );
 
-    let error = load_with(None, &[("UPTIMEWORKER_SEVER_LISTEN", "x")], &[]).unwrap_err();
+    let error = load_with(None, &[("UPTIMEFISH_SEVER_LISTEN", "x")], &[]).unwrap_err();
     assert!(
-        error.to_string().contains("UPTIMEWORKER_SEVER_LISTEN"),
+        error.to_string().contains("UPTIMEFISH_SEVER_LISTEN"),
         "{error}"
     );
 }
@@ -312,11 +310,11 @@ fn bad_values_name_their_key() {
         assert!(error.contains(key), "{toml}: {error}");
     }
 
-    let error = load_with(None, &[("UPTIMEWORKER_CHECKS_MAX_CONCURRENT", "many")], &[])
+    let error = load_with(None, &[("UPTIMEFISH_CHECKS_MAX_CONCURRENT", "many")], &[])
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("UPTIMEWORKER_CHECKS_MAX_CONCURRENT"),
+        error.contains("UPTIMEFISH_CHECKS_MAX_CONCURRENT"),
         "{error}"
     );
 

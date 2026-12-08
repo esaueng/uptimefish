@@ -8,7 +8,7 @@
 //! runs on the caller's clock; in production both are the host's wall
 //! clock.
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 /// Where a claim takes its time from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,8 +12,8 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls::pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::{Failure, LocationId, Outcome, Timestamp};
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::{Failure, LocationId, Outcome, Timestamp};
 
 /// Set to reject every certificate signature, as a reloaded issuer denylist
 /// would.

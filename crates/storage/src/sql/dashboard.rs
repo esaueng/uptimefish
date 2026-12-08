@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use sqlx::{FromRow, QueryBuilder};
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use super::groups::push_ids;
 use super::{Conn, Db, id_from, ms, sql_id, time};

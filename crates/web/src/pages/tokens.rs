@@ -8,8 +8,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
-use uptimeworker_api::actions;
-use uptimeworker_storage::ApiTokenId;
+use uptimefish_api::actions;
+use uptimefish_storage::ApiTokenId;
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};

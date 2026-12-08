@@ -10,8 +10,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{MonitorGroup, MonitorGroupId, Role, Tag, TagId};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{MonitorGroup, MonitorGroupId, Role, Tag, TagId};
 
 use super::List;
 use crate::auth::{Admin, CurrentUser, RequireRole};

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::io;
 
-use uptimeworker_core::Failure;
+use uptimefish_core::Failure;
 
 use crate::resolve::{Blocked, DnsFailed};
 

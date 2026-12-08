@@ -7,8 +7,8 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, ClientBuilder, Response, StatusCode};
 use ring::hmac;
 use serde::Deserialize;
-use uptimeworker_checker::{Network, PolicyResolver, classify_request_error};
-use uptimeworker_core::Failure;
+use uptimefish_checker::{Network, PolicyResolver, classify_request_error};
+use uptimefish_core::Failure;
 use url::Url;
 
 use crate::config::{ChannelConfig, SIGNATURE_HEADER, TIMESTAMP_HEADER, webhook_headers};
@@ -31,7 +31,7 @@ impl Http {
 
     pub(crate) fn client_builder(network: Network) -> ClientBuilder {
         Client::builder()
-            .user_agent(concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("UptimeFish/", env!("CARGO_PKG_VERSION")))
             .dns_resolver(PolicyResolver::new(network))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

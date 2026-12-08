@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use uptimeworker_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
+use uptimefish_storage::{
     AccountId, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId, MaintenanceWindow,
     MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
 };
@@ -196,7 +196,7 @@ impl Store for StorageStore {
                 id,
                 starts_at,
                 ends_at,
-                uptimeworker_storage::ClaimClock::Database,
+                uptimefish_storage::ClaimClock::Database,
             )
             .await
     }

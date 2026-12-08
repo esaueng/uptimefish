@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::{AccountId, month_bounds};
 

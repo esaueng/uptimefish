@@ -8,8 +8,8 @@ use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
-use uptimeworker_core::{Status, Timestamp};
-use uptimeworker_storage::{MonitorRecord, Page, SearchKind};
+use uptimefish_core::{Status, Timestamp};
+use uptimefish_storage::{MonitorRecord, Page, SearchKind};
 
 use super::html;
 use super::incidents::{IncidentRow, incident_rows};

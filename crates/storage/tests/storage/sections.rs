@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{
     BarWindow, PageLayout, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError,
 };
 
@@ -37,7 +37,7 @@ fn listed(monitor: MonitorId, name: Option<&str>) -> StatusPageMonitor {
     }
 }
 
-async fn monitors(store: &dyn Storage, account: uptimeworker_storage::AccountId) -> Vec<MonitorId> {
+async fn monitors(store: &dyn Storage, account: uptimefish_storage::AccountId) -> Vec<MonitorId> {
     let mut ids = Vec::new();
     for name in ["a", "b", "c"] {
         ids.push(

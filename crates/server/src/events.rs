@@ -1,8 +1,8 @@
 //! Connects the API's change notifications to the engine.
 
-use uptimeworker_api::MonitorEvents;
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_engine::EngineHandle;
+use uptimefish_api::MonitorEvents;
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_engine::EngineHandle;
 
 /// Forwards what the API commits to the running engine, so edits, pauses,
 /// heartbeat pings and maintenance windows take effect without a restart.

@@ -1,8 +1,8 @@
-//! The single UptimeWorker binary for self-hosting.
+//! The single Uptime Fish binary for self-hosting.
 //!
 //! One process serves the API, the web dashboard and status pages, and runs
 //! the check engine over one database: SQLite for self-hosting, or Postgres.
-//! The binary, `uptimeworker`, is in `main.rs`; this library holds
+//! The binary, `uptimefish`, is in `main.rs`; this library holds
 //! everything it does, so integration tests can start the real server.
 //!
 //! # Startup
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn reports_join_sources() {
-        let error = server::StartError::Database(uptimeworker_storage::StorageError::NotFound);
+        let error = server::StartError::Database(uptimefish_storage::StorageError::NotFound);
         assert!(report(&error).starts_with("could not open the database: "));
     }
 }

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
-use uptimeworker_storage::{
+use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
+use uptimefish_storage::{
     ClaimClock, MaintenanceFilter, MaintenanceInput, Page, StatusPageMonitor, Storage, TimeRange,
 };
 
@@ -241,7 +241,7 @@ async fn windows_by_time(store: Arc<dyn Storage>) {
         .await
         .unwrap();
 
-    let titles = |windows: Vec<uptimeworker_storage::MaintenanceWindow>| {
+    let titles = |windows: Vec<uptimefish_storage::MaintenanceWindow>| {
         windows.into_iter().map(|w| w.title).collect::<Vec<_>>()
     };
     let page = Page::first(100);
@@ -336,7 +336,7 @@ async fn windows_by_time(store: Arc<dyn Storage>) {
     );
 }
 
-fn page_input(slug: &str) -> uptimeworker_storage::StatusPageInput {
+fn page_input(slug: &str) -> uptimefish_storage::StatusPageInput {
     page(slug)
 }
 

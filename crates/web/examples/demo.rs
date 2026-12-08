@@ -4,7 +4,7 @@
 //! the data stays as seeded.
 //!
 //! ```text
-//! cargo run -p uptimeworker-web --example demo -- 4100
+//! cargo run -p uptimefish-web --example demo -- 4100
 //! ```
 //!
 //! Then open <http://localhost:4100> and log in as `demo@acme.test` with
@@ -17,18 +17,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimeworker_api::{ApiConfig, ApiState};
-use uptimeworker_core::{
+use uptimefish_api::{ApiConfig, ApiState};
+use uptimefish_core::{
     Check, CheckResult, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, HttpCheck, Incident,
     Interval, LocationId, Monitor, MonitorId, MonitorState, Outcome, Status, TcpCheck, Timestamp,
     TlsCheck,
 };
-use uptimeworker_notify::{DeliveryError, Dispatcher, MailTransport, Network};
-use uptimeworker_storage::{
+use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
+use uptimefish_storage::{
     AccountId, BarWindow, MaintenanceInput, MonitorGroupId, NewUser, Role, SectionInput,
     SqliteStore, StatusPageInput, StatusPageMonitor, Storage,
 };
-use uptimeworker_web::WebState;
+use uptimefish_web::WebState;
 use url::Url;
 
 const EMAIL: &str = "demo@acme.test";
@@ -532,7 +532,7 @@ async fn main() {
         .await
         .expect("an account")
         .id;
-    let hash = uptimeworker_api::auth::hash_password(PASSWORD.into())
+    let hash = uptimefish_api::auth::hash_password(PASSWORD.into())
         .await
         .expect("hash the password");
     store
@@ -684,8 +684,8 @@ async fn main() {
     )
     .expect("a dispatcher");
     let state = ApiState::new(store, Arc::new(dispatcher), config);
-    let app = uptimeworker_api::router(state.clone())
-        .merge(uptimeworker_web::router(WebState::new(state)));
+    let app =
+        uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state)));
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .await
         .expect("bind the port");

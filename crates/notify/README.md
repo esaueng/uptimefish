@@ -1,7 +1,7 @@
 # Notification webhooks
 
-UptimeWorker posts UTF-8 JSON with `Content-Type: application/json` and a
-`UptimeWorker/` user agent. The dispatcher attempts delivery once and treats any
+Uptime Fish posts UTF-8 JSON with `Content-Type: application/json` and a
+`UptimeFish/` user agent. The dispatcher attempts delivery once and treats any
 2xx status as successful. Redirect responses fail delivery. Set a signing secret
 to authenticate requests. Use HTTPS to protect the event and credentials in transit.
 
@@ -44,8 +44,8 @@ status returned by the checked target. The initial kinds are `timeout`, `dns`,
 
 ## Verify a signature
 
-Signed requests include `X-UptimeWorker-Timestamp` (decimal Unix seconds at
-dispatch) and `X-UptimeWorker-Signature` (`sha256=` followed by 64 lowercase hex
+Signed requests include `X-UptimeFish-Timestamp` (decimal Unix seconds at
+dispatch) and `X-UptimeFish-Signature` (`sha256=` followed by 64 lowercase hex
 characters). The key is the signing secret's UTF-8 bytes. The signed bytes are
 the timestamp header as sent, a single ASCII period, then the original request
 body bytes. Parse the JSON after verifying the signature so changes in JSON

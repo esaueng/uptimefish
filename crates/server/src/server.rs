@@ -11,13 +11,11 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use uptimeworker_api::{ApiState, Clock as ApiClock, SystemClock};
-use uptimeworker_checker::Checker;
-use uptimeworker_engine::{
-    Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock,
-};
-use uptimeworker_notify::Dispatcher;
-use uptimeworker_storage::StorageError;
+use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
+use uptimefish_checker::Checker;
+use uptimefish_engine::{Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock};
+use uptimefish_notify::Dispatcher;
+use uptimefish_storage::StorageError;
 
 use crate::app::{self, Health};
 use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
@@ -48,11 +46,11 @@ pub enum StartError {
     #[error("could not prepare the database")]
     Setup(#[source] StorageError),
     #[error("could not build the checker")]
-    Checker(#[from] uptimeworker_checker::BuildError),
+    Checker(#[from] uptimefish_checker::BuildError),
     #[error("could not build the notification dispatcher")]
-    Dispatcher(#[from] uptimeworker_notify::BuildError),
+    Dispatcher(#[from] uptimefish_notify::BuildError),
     #[error("invalid engine settings")]
-    Engine(#[from] uptimeworker_engine::ConfigError),
+    Engine(#[from] uptimefish_engine::ConfigError),
     #[error("could not listen on {addr}")]
     Listen {
         addr: SocketAddr,
@@ -134,7 +132,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     tracing::debug!(account = account.id.get(), "default account ready");
     if storage.count_users().await.map_err(StartError::Setup)? == 0 {
         tracing::info!(
-            "no users yet: open {} to create the owner account, or run `uptimeworker create-user --role owner`",
+            "no users yet: open {} to create the owner account, or run `uptimefish create-user --role owner`",
             config.server.base_url
         );
     }
@@ -322,7 +320,7 @@ mod tests {
             while !(http.is_finished() && engine.is_finished()) {
                 tokio::task::yield_now().await;
             }
-            let store = uptimeworker_storage::SqliteStore::open_in_memory()
+            let store = uptimefish_storage::SqliteStore::open_in_memory()
                 .await
                 .unwrap();
             let result = supervise(http, engine, shutdown, Database::Sqlite(store)).await;
@@ -341,7 +339,7 @@ mod tests {
             })
         };
         let engine = tokio::spawn(async { Ok(()) });
-        let store = uptimeworker_storage::SqliteStore::open_in_memory()
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
             .await
             .unwrap();
         let result = supervise(http, engine, shutdown.clone(), Database::Sqlite(store)).await;

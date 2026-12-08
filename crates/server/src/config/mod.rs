@@ -1,7 +1,7 @@
 //! Configuration: defaults, then a TOML file, then environment variables.
 //!
 //! [`Config::load`] reads the file given by `--config` or
-//! `UPTIMEWORKER_CONFIG`, if any, applies `UPTIMEWORKER_<SECTION>_<KEY>`
+//! `UPTIMEFISH_CONFIG`, if any, applies `UPTIMEFISH_<SECTION>_<KEY>`
 //! variables on top (see [`env`]), and validates the result. Unknown keys, in
 //! the file or the environment, are errors, so a typo fails at startup
 //! rather than being ignored. With no file and no variables, the defaults
@@ -25,10 +25,10 @@ use std::time::Duration;
 use axum::http::HeaderName;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
-use uptimeworker_api::ApiConfig;
-use uptimeworker_core::{Limits, LocationId};
-use uptimeworker_engine::{EngineConfig, Retention};
-use uptimeworker_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
+use uptimefish_api::ApiConfig;
+use uptimefish_core::{Limits, LocationId};
+use uptimefish_engine::{EngineConfig, Retention};
+use uptimefish_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
 use url::Url;
 
 pub use database::{DATA_DIR, DatabaseUrl, LOCAL_DATABASE, SERVICE_DATABASE};
@@ -100,7 +100,7 @@ pub struct AuthConfig {
 /// `[log]`.
 #[derive(Debug, Clone)]
 pub struct LogConfig {
-    /// A `tracing` filter, such as `info` or `info,uptimeworker_engine=debug`.
+    /// A `tracing` filter, such as `info` or `info,uptimefish_engine=debug`.
     pub level: String,
     pub format: LogFormat,
 }
@@ -393,9 +393,8 @@ impl Config {
     }
 
     /// Settings for the checker.
-    pub fn checker_config(&self) -> uptimeworker_checker::Config {
-        let mut config =
-            uptimeworker_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network);
+    pub fn checker_config(&self) -> uptimefish_checker::Config {
+        let mut config = uptimefish_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network);
         config.dns_upstream = self.checks.dns_upstream;
         config
     }

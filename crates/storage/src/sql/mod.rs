@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
 use super::{
     BEGIN_WRITE, Db, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS,

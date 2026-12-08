@@ -1,20 +1,20 @@
-//! `uptimeworker`: serve, migrate, create users and check the config.
+//! `uptimefish`: serve, migrate, create users and check the config.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use uptimeworker_server::config::env::CONFIG_VAR;
-use uptimeworker_server::server::{self, Hooks};
-use uptimeworker_server::{Config, VERSION, commands, logging, report};
-use uptimeworker_storage::Role;
+use uptimefish_server::config::env::CONFIG_VAR;
+use uptimefish_server::server::{self, Hooks};
+use uptimefish_server::{Config, VERSION, commands, logging, report};
+use uptimefish_storage::Role;
 
 /// Uptime monitoring in one binary.
 #[derive(Debug, Parser)]
-#[command(name = "uptimeworker", version, about)]
+#[command(name = "uptimefish", version, about)]
 struct Cli {
     /// The TOML config file. Without one, defaults and
-    /// UPTIMEWORKER_<SECTION>_<KEY> environment variables apply.
+    /// UPTIMEFISH_<SECTION>_<KEY> environment variables apply.
     #[arg(long, global = true, env = CONFIG_VAR, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -29,7 +29,7 @@ enum Command {
     /// Run database migrations and exit.
     Migrate,
     /// Create a user in the default account. The password is read from
-    /// UPTIMEWORKER_PASSWORD, or asked for on a terminal.
+    /// UPTIMEFISH_PASSWORD, or asked for on a terminal.
     CreateUser {
         #[arg(long)]
         email: String,
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve);
     if let Command::Version = command {
-        println!("uptimeworker {VERSION}");
+        println!("uptimefish {VERSION}");
         return ExitCode::SUCCESS;
     }
     let config = match Config::load(cli.config.as_deref()) {
@@ -123,7 +123,7 @@ fn main() -> ExitCode {
 }
 
 async fn serve(config: &Config) -> Result<(), String> {
-    tracing::info!(version = VERSION, "starting uptimeworker");
+    tracing::info!(version = VERSION, "starting uptimefish");
     // Installed before listening, so a signal sent once the server answers
     // is always handled gracefully.
     let mut signals = Signals::install().map_err(|e| format!("cannot handle signals: {e}"))?;
@@ -200,10 +200,10 @@ mod tests {
 
     #[test]
     fn serve_is_the_default() {
-        let cli = Cli::try_parse_from(["uptimeworker"]).unwrap();
+        let cli = Cli::try_parse_from(["uptimefish"]).unwrap();
         assert!(cli.command.is_none());
         let cli = Cli::try_parse_from([
-            "uptimeworker",
+            "uptimefish",
             "create-user",
             "--email",
             "a@b.c",

@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::Serialize;
-use uptimeworker_core::{Failure, MonitorId, Timestamp};
+use uptimefish_core::{Failure, MonitorId, Timestamp};
 use url::Url;
 
 /// What happened and where the recipient can find more information.
@@ -115,8 +115,8 @@ impl Event {
                 ),
             },
             EventKind::Test => Text {
-                title: "UptimeWorker test notification".into(),
-                body: "Your UptimeWorker notification channel is working.".into(),
+                title: "Uptime Fish test notification".into(),
+                body: "Your Uptime Fish notification channel is working.".into(),
             },
         }
     }
@@ -238,7 +238,7 @@ enum WebhookEvent<'a> {
         monitor: WebhookMonitor<'a>,
         started_at: Timestamp,
         resolved_at: Timestamp,
-        #[serde(with = "uptimeworker_core::time::millis")]
+        #[serde(with = "uptimefish_core::time::millis")]
         outage_duration_ms: Duration,
     },
     Test,

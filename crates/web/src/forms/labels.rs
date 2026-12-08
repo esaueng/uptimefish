@@ -4,10 +4,10 @@
 //! the monitor's tags as they are, so a tag whose name has a comma (the
 //! API allows one) survives an edit of other fields.
 
-use uptimeworker_api::actions;
-use uptimeworker_api::auth::CurrentUser;
-use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{AccountId, MAX_LABELS, MAX_NAME_BYTES, MonitorGroupId, TagId};
+use uptimefish_api::actions;
+use uptimefish_api::auth::CurrentUser;
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{AccountId, MAX_LABELS, MAX_NAME_BYTES, MonitorGroupId, TagId};
 
 use super::FieldErrors;
 use crate::error::WebError;
@@ -186,7 +186,7 @@ impl Labels {
     /// Creates any group or tag that does not exist yet. The caller must
     /// be an admin.
     async fn resolve(&self, state: &WebState, user: &CurrentUser) -> Result<Resolved, WebError> {
-        user.require(uptimeworker_storage::Role::Admin)?;
+        user.require(uptimefish_storage::Role::Admin)?;
         let storage = state.api().storage();
         let account = user.account();
         let now = state.api().now();

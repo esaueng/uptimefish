@@ -10,7 +10,7 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use uptimeworker_core::{Check, HttpCheck, Interval, Monitor, MonitorId};
+use uptimefish_core::{Check, HttpCheck, Interval, Monitor, MonitorId};
 use url::Url;
 
 /// Serves `200 OK` over TLS on 127.0.0.1 and returns its address and the

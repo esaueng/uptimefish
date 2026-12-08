@@ -11,9 +11,9 @@ use axum::extract::{RawQuery, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
-use uptimeworker_api::actions;
-use uptimeworker_core::{MonitorId, MonitorState, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_api::actions;
+use uptimefish_core::{MonitorId, MonitorState, Timestamp};
+use uptimefish_storage::{
     AccountId, CheckStatus, MaintenanceFilter, MonitorGroupId, MonitorRecord, MonitorSummary, Page,
     TagId, Uptime,
 };

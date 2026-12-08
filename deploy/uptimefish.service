@@ -1,19 +1,19 @@
-# systemd unit for the UptimeWorker binary.
+# systemd unit for the Uptime Fish binary.
 #
 # Install:
-#   install -m 0755 uptimeworker /usr/local/bin/uptimeworker
-#   useradd --system --home-dir /var/lib/uptimeworker --shell /usr/sbin/nologin uptimeworker
-#   install -m 0644 deploy/uptimeworker.service /etc/systemd/system/
-#   install -d -m 0755 /etc/uptimeworker
-#   install -m 0640 -g uptimeworker deploy/config.example.toml /etc/uptimeworker/config.toml
+#   install -m 0755 uptimefish /usr/local/bin/uptimefish
+#   useradd --system --home-dir /var/lib/uptimefish --shell /usr/sbin/nologin uptimefish
+#   install -m 0644 deploy/uptimefish.service /etc/systemd/system/
+#   install -d -m 0755 /etc/uptimefish
+#   install -m 0640 -g uptimefish deploy/config.example.toml /etc/uptimefish/config.toml
 #   systemctl daemon-reload
-#   systemctl enable --now uptimeworker
+#   systemctl enable --now uptimefish
 #
 # See deploy/README.md for the full guide.
 
 [Unit]
-Description=UptimeWorker uptime monitoring
-Documentation=https://github.com/esaueng/uptimeworker/blob/main/deploy/README.md
+Description=Uptime Fish uptime monitoring
+Documentation=https://github.com/esaueng/uptimefish/blob/main/deploy/README.md
 Wants=network-online.target
 After=network-online.target
 # With Postgres on the same host, also add:
@@ -21,20 +21,20 @@ After=network-online.target
 
 [Service]
 Type=exec
-User=uptimeworker
-Group=uptimeworker
-ExecStart=/usr/local/bin/uptimeworker serve
-Environment=UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml
-# Optional secrets and overrides, such as UPTIMEWORKER_DATABASE_URL.
-# Keep this file mode 0640, owner root, group uptimeworker.
-EnvironmentFile=-/etc/uptimeworker/env
+User=uptimefish
+Group=uptimefish
+ExecStart=/usr/local/bin/uptimefish serve
+Environment=UPTIMEFISH_CONFIG=/etc/uptimefish/config.toml
+# Optional secrets and overrides, such as UPTIMEFISH_DATABASE_URL.
+# Keep this file mode 0640, owner root, group uptimefish.
+EnvironmentFile=-/etc/uptimefish/env
 
-# /var/lib/uptimeworker, owned by the service user.
-StateDirectory=uptimeworker
+# /var/lib/uptimefish, owned by the service user.
+StateDirectory=uptimefish
 StateDirectoryMode=0750
-# /etc/uptimeworker. systemd leaves it owned by root.
-ConfigurationDirectory=uptimeworker
-WorkingDirectory=/var/lib/uptimeworker
+# /etc/uptimefish. systemd leaves it owned by root.
+ConfigurationDirectory=uptimefish
+WorkingDirectory=/var/lib/uptimefish
 UMask=0027
 
 Restart=on-failure
@@ -44,7 +44,7 @@ KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=30s
 
-# Hardening. UptimeWorker needs outbound network access and its state
+# Hardening. Uptime Fish needs outbound network access and its state
 # directory, and nothing else.
 NoNewPrivileges=yes
 CapabilityBoundingSet=

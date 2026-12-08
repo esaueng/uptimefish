@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts, OptionalFromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
-use uptimeworker_storage::{AccountId, ApiTokenId, Role, SessionId, TokenHash, User};
+use uptimefish_storage::{AccountId, ApiTokenId, Role, SessionId, TokenHash, User};
 
 use super::session::{expiry, session_token};
 use super::token::MAX_TOKEN_BYTES;

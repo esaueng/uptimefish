@@ -246,11 +246,11 @@ async fn demotions_on_two_processes_keep_an_owner() {
         );
         let owners = app
             .store
-            .users(uptimeworker_storage::AccountId(1))
+            .users(uptimefish_storage::AccountId(1))
             .await
             .unwrap()
             .iter()
-            .filter(|u| u.role == uptimeworker_storage::Role::Owner)
+            .filter(|u| u.role == uptimefish_storage::Role::Owner)
             .count();
         assert!(owners >= 1, "delete={delete}: {statuses:?}");
     }

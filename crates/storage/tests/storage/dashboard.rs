@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
-use uptimeworker_storage::{
+use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
+use uptimefish_storage::{
     BarStatus, ChannelConfig, ChannelInput, CheckStatus, MaintenanceInput, SearchKind, Storage,
 };
 
@@ -317,7 +317,7 @@ async fn search_escapes_wildcards_and_stays_in_the_account(store: Arc<dyn Storag
             .any(|h| h.kind == SearchKind::StatusPage && h.id == status_page.id.get())
     );
 
-    let ids = |hits: Vec<uptimeworker_storage::SearchHit>| -> Vec<u64> {
+    let ids = |hits: Vec<uptimefish_storage::SearchHit>| -> Vec<u64> {
         hits.into_iter().map(|h| h.id).collect()
     };
     assert_eq!(

@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use crate::id::{IncidentId, MaintenanceId, MonitorGroupId, StatusPageId};
 use crate::results::Uptime;

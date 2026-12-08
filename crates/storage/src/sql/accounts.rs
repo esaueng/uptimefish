@@ -1,7 +1,7 @@
 //! Accounts, users, sessions and API tokens.
 
 use sqlx::{Executor, FromRow, Row};
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use super::{Conn, Db, DbRow, Pool, count, id_from, ms, one, sql_id, time};
 use crate::account::{check_name, email_key};

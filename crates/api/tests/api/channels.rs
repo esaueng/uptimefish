@@ -4,7 +4,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::post;
 use serde_json::{Value, json};
-use uptimeworker_storage::{AccountId, ChannelId};
+use uptimefish_storage::{AccountId, ChannelId};
 
 use crate::harness::{Recorded, app, app_with};
 
@@ -62,7 +62,7 @@ async fn responses_redact_secrets() {
 
 #[tokio::test]
 async fn validation_uses_notify_rules() {
-    let app = app_with(|config| config.network = uptimeworker_notify::Network::Public).await;
+    let app = app_with(|config| config.network = uptimefish_notify::Network::Public).await;
     let owner = app.setup_owner().await;
     let send = |config: Value| {
         app.post("/api/v1/channels")
@@ -219,7 +219,7 @@ async fn test_notifications_report_delivery() {
 
     let log = app
         .store
-        .deliveries(AccountId(1), uptimeworker_storage::Page::first(10))
+        .deliveries(AccountId(1), uptimefish_storage::Page::first(10))
         .await
         .unwrap();
     assert_eq!(log.len(), 3);
@@ -299,7 +299,7 @@ async fn link_and_unlink_monitors() {
         .send()
         .await
         .expect(StatusCode::NOT_FOUND, "not_found");
-    let id = uptimeworker_core::MonitorId(monitor);
+    let id = uptimefish_core::MonitorId(monitor);
     assert_eq!(
         app.events.take(),
         [

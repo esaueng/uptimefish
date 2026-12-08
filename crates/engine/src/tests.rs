@@ -12,13 +12,13 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use uptimeworker_core::schedule::first_due;
-use uptimeworker_core::{
+use uptimefish_core::schedule::first_due;
+use uptimefish_core::{
     Check, CheckResult, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, Limits, LocationId,
     Monitor, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
-use uptimeworker_storage::{
+use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
+use uptimefish_storage::{
     AccountId, Channel, ChannelId, ConflictKind, DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord,
     MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, Result, StatusPageId,
     StorageError, Subscriber, SubscriberId, SubscriberTarget,
@@ -798,7 +798,7 @@ impl Harness {
             account: ACCOUNT,
             name: name.into(),
             kind: kind.into(),
-            config: uptimeworker_storage::ChannelConfig::new(config),
+            config: uptimefish_storage::ChannelConfig::new(config),
             enabled: true,
             created_at: ts(T0),
             updated_at: ts(T0),
@@ -1072,9 +1072,9 @@ async fn checks_the_node_cannot_run_are_not_scheduled() {
         .no_dns
         .store(true, std::sync::atomic::Ordering::Relaxed);
     h.add(Monitor {
-        check: Check::Dns(uptimeworker_core::DnsCheck {
+        check: Check::Dns(uptimefish_core::DnsCheck {
             name: "example.com".into(),
-            record_type: uptimeworker_core::DnsRecordType::A,
+            record_type: uptimefish_core::DnsRecordType::A,
             expected_values: vec![],
         }),
         ..http_monitor(1, 20, 1)
@@ -1607,7 +1607,7 @@ async fn short_delivery_retention_keeps_this_months_email_count() {
             .map(|(_, at)| *at)
     });
     // Engine time is 2027-01-15T08:00Z; the month began on 2027-01-01.
-    let (month_start, _) = uptimeworker_storage::month_bounds(ts(T0));
+    let (month_start, _) = uptimefish_storage::month_bounds(ts(T0));
     assert!(ts(T0 - 86_400_000) > month_start);
     assert_eq!(cutoff, Some(month_start));
     engine.stop().await;
@@ -2195,7 +2195,7 @@ async fn alerts_carry_the_dashboard_link() {
     let h = Harness::new();
     let alert = crate::alert::Alert {
         account: ACCOUNT,
-        monitor: uptimeworker_notify::MonitorDetails {
+        monitor: uptimefish_notify::MonitorDetails {
             id: MonitorId(4),
             name: "m".into(),
             target: "t".into(),
@@ -2358,11 +2358,11 @@ async fn subscribers_get_down_and_recovery_emails_with_unsubscribe_links() {
     );
     let token = one_click.path_segments().unwrap().next_back().unwrap();
     let secret = h.store.with(|s| s.secret.clone()).unwrap();
-    let parsed = uptimeworker_notify::LinkToken::parse(token).unwrap();
-    uptimeworker_notify::LinkSigner::new(&secret)
+    let parsed = uptimefish_notify::LinkToken::parse(token).unwrap();
+    uptimefish_notify::LinkSigner::new(&secret)
         .verify(
             &parsed,
-            uptimeworker_notify::LinkPurpose::Unsubscribe,
+            uptimefish_notify::LinkPurpose::Unsubscribe,
             &[7; 16],
             ts(T0),
         )

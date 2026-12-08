@@ -364,7 +364,7 @@ async fn csrf_is_required_for_cookie_writes() {
         .auth(&owner)
         .json(body.clone())
         .no_csrf()
-        .header("x-uptimeworker-csrf", "1")
+        .header("x-uptimefish-csrf", "1")
         .header("origin", "https://evil.example")
         .send()
         .await
@@ -446,7 +446,7 @@ async fn a_login_racing_a_password_change_gets_no_session() {
         .await
         .expect(StatusCode::NO_CONTENT, "");
     let error =
-        uptimeworker_api::auth::start_session(&app.state, &stale, &axum::http::HeaderMap::new())
+        uptimefish_api::auth::start_session(&app.state, &stale, &axum::http::HeaderMap::new())
             .await
             .unwrap_err();
     assert_eq!(error.status(), StatusCode::UNAUTHORIZED);

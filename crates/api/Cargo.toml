@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-api"
+name = "uptimefish-api"
 description = "The axum REST API and authentication."
 version.workspace = true
 edition.workspace = true
@@ -12,9 +12,9 @@ publish = false
 workspace = true
 
 [dependencies]
-uptimeworker-core.workspace = true
-uptimeworker-notify.workspace = true
-uptimeworker-storage.workspace = true
+uptimefish-core.workspace = true
+uptimefish-notify.workspace = true
+uptimefish-storage.workspace = true
 argon2.workspace = true
 axum.workspace = true
 getrandom.workspace = true

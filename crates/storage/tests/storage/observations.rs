@@ -3,10 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use uptimeworker_core::{
-    CheckResult, Failure, LocationId, MonitorId, MonitorState, Outcome, Status,
-};
-use uptimeworker_storage::{AccountId, Page, Storage, StorageError, TimeRange, Uptime};
+use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, MonitorState, Outcome, Status};
+use uptimefish_storage::{AccountId, Page, Storage, StorageError, TimeRange, Uptime};
 
 use crate::harness::{BASE, Backend, MINUTE, account, backend_suite, monitor, now, suite, ts};
 

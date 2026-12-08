@@ -2,7 +2,7 @@
 //! ping tokens.
 //!
 //! Every change is validated by [`Monitor::validate`], checked against the
-//! deployment's [`Limits`](uptimeworker_core::Limits), written to storage and
+//! deployment's [`Limits`](uptimefish_core::Limits), written to storage and
 //! then reported to [`MonitorEvents`](crate::MonitorEvents).
 //!
 //! A heartbeat monitor gets a ping token when it is created, or when another
@@ -17,9 +17,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::time::millis;
-use uptimeworker_core::{Check, Interval, Monitor, MonitorId, MonitorState, Timestamp};
-use uptimeworker_storage::{MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
+use uptimefish_core::time::millis;
+use uptimefish_core::{Check, Interval, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_storage::{MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
 
 use super::List;
 use super::dashboard::{

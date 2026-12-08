@@ -30,45 +30,45 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: uptimeworker:ci
+          tags: uptimefish:ci
           build-args: |
             REVISION=${{ github.sha }}
           cache-from: type=gha,scope=docker-amd64
           cache-to: type=gha,scope=docker-amd64,mode=max
       - name: Smoke test
         run: |
-          docker run --rm uptimeworker:ci version
-          docker image inspect uptimeworker:ci \
+          docker run --rm uptimefish:ci version
+          docker image inspect uptimefish:ci \
             --format 'user={{.Config.User}} size={{.Size}}'
-          test "$(docker image inspect uptimeworker:ci --format '{{.Config.User}}')" = "10001:10001"
-      # The image's defaults alone (SQLite in /var/lib/uptimeworker, no
+          test "$(docker image inspect uptimefish:ci --format '{{.Config.User}}')" = "10001:10001"
+      # The image's defaults alone (SQLite in /var/lib/uptimefish, no
       # config file) must serve, and SIGTERM must stop it cleanly.
       - name: Serve and stop
         run: |
-          docker run -d --name uptimeworker-ci -p 127.0.0.1:8080:8080 uptimeworker:ci
-          trap 'docker rm -f uptimeworker-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name uptimefish-ci -p 127.0.0.1:8080:8080 uptimefish:ci
+          trap 'docker rm -f uptimefish-ci >/dev/null 2>&1 || true' EXIT
           healthy=
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/healthz; then
               healthy=1
               break
             fi
-            if [ "$(docker inspect uptimeworker-ci --format '{{.State.Running}}')" != true ]; then
+            if [ "$(docker inspect uptimefish-ci --format '{{.State.Running}}')" != true ]; then
               break
             fi
             sleep 1
           done
           echo
           if [ -z "$healthy" ]; then
-            docker logs uptimeworker-ci
+            docker logs uptimefish-ci
             echo "/healthz did not answer 200 within 60 s" >&2
             exit 1
           fi
           curl -fsS http://127.0.0.1:8080/readyz
           echo
-          docker stop --time 30 uptimeworker-ci
-          docker logs uptimeworker-ci
-          test "$(docker inspect uptimeworker-ci --format '{{.State.ExitCode}}')" = 0
+          docker stop --time 30 uptimefish-ci
+          docker logs uptimefish-ci
+          test "$(docker inspect uptimefish-ci --format '{{.State.ExitCode}}')" = 0
 
   # Pushes to main also cross-build arm64, so a release tag doesn't find a
   # broken arm64 build. Nothing is pushed.

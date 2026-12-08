@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::{Mutex, Semaphore};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{
+use uptimefish_core::Timestamp;
+use uptimefish_storage::{
     AccountId, EmailBook, StorageError, month_bounds, record_delivery_with_retries,
 };
 
@@ -196,7 +196,7 @@ impl ApiState {
         };
         let sent = match self
             .storage()
-            .count_monthly_deliveries(account, uptimeworker_storage::EMAIL_KIND, now)
+            .count_monthly_deliveries(account, uptimefish_storage::EMAIL_KIND, now)
             .await
         {
             Ok(sent) => sent,
@@ -226,7 +226,7 @@ impl ApiState {
     pub(crate) async fn log_email(
         &self,
         mut reservation: Reservation,
-        delivery: &uptimeworker_storage::NewDelivery,
+        delivery: &uptimefish_storage::NewDelivery,
     ) {
         let book = reservation.book.take();
         let mut guard = match &book {
@@ -258,7 +258,7 @@ impl ApiState {
 
     /// Logs an email that was not sent, whose reservation was already
     /// [released](Reservation::release).
-    pub(crate) async fn log_unsent_email(&self, delivery: &uptimeworker_storage::NewDelivery) {
+    pub(crate) async fn log_unsent_email(&self, delivery: &uptimefish_storage::NewDelivery) {
         if let Err(error) = self.storage().record_delivery(delivery).await {
             tracing::warn!(%error, event = %delivery.event, "could not log an email");
         }

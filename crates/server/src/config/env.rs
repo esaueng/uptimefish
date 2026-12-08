@@ -1,8 +1,8 @@
-//! Settings from `UPTIMEWORKER_<SECTION>_<KEY>` environment variables.
+//! Settings from `UPTIMEFISH_<SECTION>_<KEY>` environment variables.
 //!
 //! A variable names its section, then its key, in upper case:
-//! `UPTIMEWORKER_SERVER_LISTEN` sets `[server] listen`, and
-//! `UPTIMEWORKER_CHECKS_MAX_CONCURRENT` sets `[checks] max_concurrent`.
+//! `UPTIMEFISH_SERVER_LISTEN` sets `[server] listen`, and
+//! `UPTIMEFISH_CHECKS_MAX_CONCURRENT` sets `[checks] max_concurrent`.
 //! Section names have no underscore, so the first one after the prefix ends
 //! the section. Adding `_FILE` reads the value from that file instead, with
 //! one trailing newline removed, for Docker and systemd secrets.
@@ -17,13 +17,13 @@ use std::path::{Path, PathBuf};
 use super::ConfigError;
 
 /// Every environment variable this binary reads starts with this.
-pub const PREFIX: &str = "UPTIMEWORKER_";
+pub const PREFIX: &str = "UPTIMEFISH_";
 /// The config file's path, like `--config`.
-pub const CONFIG_VAR: &str = "UPTIMEWORKER_CONFIG";
+pub const CONFIG_VAR: &str = "UPTIMEFISH_CONFIG";
 /// The new user's password for `create-user`.
-pub const PASSWORD_VAR: &str = "UPTIMEWORKER_PASSWORD";
+pub const PASSWORD_VAR: &str = "UPTIMEFISH_PASSWORD";
 /// A file holding the new user's password, for `create-user`.
-pub const PASSWORD_FILE_VAR: &str = "UPTIMEWORKER_PASSWORD_FILE";
+pub const PASSWORD_FILE_VAR: &str = "UPTIMEFISH_PASSWORD_FILE";
 
 /// The config file's sections.
 pub(super) const SECTIONS: [&str; 7] = [
@@ -141,12 +141,12 @@ mod tests {
     fn maps_section_and_key() {
         let found = overrides(
             vars(&[
-                ("UPTIMEWORKER_SERVER_LISTEN", "127.0.0.1:9000"),
-                ("UPTIMEWORKER_CHECKS_MAX_CONCURRENT", "8"),
-                ("UPTIMEWORKER_SERVER_TRUSTED_PROXY_HEADER", "X-Real-IP"),
-                ("UPTIMEWORKER_CONFIG", "/etc/uptimeworker.toml"),
-                ("UPTIMEWORKER_PASSWORD", "not a setting"),
-                ("UPTIMEWORKER_LOG_LEVEL", ""),
+                ("UPTIMEFISH_SERVER_LISTEN", "127.0.0.1:9000"),
+                ("UPTIMEFISH_CHECKS_MAX_CONCURRENT", "8"),
+                ("UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER", "X-Real-IP"),
+                ("UPTIMEFISH_CONFIG", "/etc/uptimefish.toml"),
+                ("UPTIMEFISH_PASSWORD", "not a setting"),
+                ("UPTIMEFISH_LOG_LEVEL", ""),
                 ("PATH", "/usr/bin"),
             ]),
             no_files,
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn reads_file_variants() {
         let found = overrides(
-            vars(&[("UPTIMEWORKER_DATABASE_URL_FILE", "/run/secrets/db")]),
+            vars(&[("UPTIMEFISH_DATABASE_URL_FILE", "/run/secrets/db")]),
             |path| {
                 assert_eq!(path, Path::new("/run/secrets/db"));
                 Ok("postgres://u:p@db/uw\r\n".into())
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(found[0].value, "postgres://u:p@db/uw");
 
         let error = overrides(
-            vars(&[("UPTIMEWORKER_SMTP_PASSWORD_FILE", "/missing")]),
+            vars(&[("UPTIMEFISH_SMTP_PASSWORD_FILE", "/missing")]),
             no_files,
         )
         .unwrap_err();
@@ -190,17 +190,17 @@ mod tests {
     #[test]
     fn rejects_unknown_sections_and_duplicates() {
         for name in [
-            "UPTIMEWORKER_SEVER_LISTEN",
-            "UPTIMEWORKER_LISTEN",
-            "UPTIMEWORKER_LOG_",
+            "UPTIMEFISH_SEVER_LISTEN",
+            "UPTIMEFISH_LISTEN",
+            "UPTIMEFISH_LOG_",
         ] {
             let error = overrides(vars(&[(name, "x")]), no_files).unwrap_err();
             assert!(error.to_string().contains(name), "{error}");
         }
         let error = overrides(
             vars(&[
-                ("UPTIMEWORKER_SMTP_PASSWORD", "a"),
-                ("UPTIMEWORKER_SMTP_PASSWORD_FILE", "/run/secrets/smtp"),
+                ("UPTIMEFISH_SMTP_PASSWORD", "a"),
+                ("UPTIMEFISH_SMTP_PASSWORD_FILE", "/run/secrets/smtp"),
             ]),
             |_| Ok("b".into()),
         )

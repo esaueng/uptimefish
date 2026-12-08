@@ -2,8 +2,8 @@
 
 use axum::http::StatusCode;
 use serde_json::json;
-use uptimeworker_core::{Failure, Incident, MonitorState, Status, Timestamp};
-use uptimeworker_storage::{ChannelConfig, ChannelInput, StatusPageInput};
+use uptimefish_core::{Failure, Incident, MonitorState, Status, Timestamp};
+use uptimefish_storage::{ChannelConfig, ChannelInput, StatusPageInput};
 
 use crate::harness::{app, http_monitor};
 
@@ -61,7 +61,7 @@ async fn other_accounts_objects_are_not_found() {
                 description: String::new(),
                 published: true,
                 custom_hostname: None,
-                bar_window: uptimeworker_storage::BarWindow::Days90,
+                bar_window: uptimefish_storage::BarWindow::Days90,
                 subscriptions_enabled: false,
             },
             now,
@@ -72,7 +72,7 @@ async fn other_accounts_objects_are_not_found() {
         .store
         .open_incident(
             &Incident {
-                monitor: uptimeworker_core::MonitorId(theirs),
+                monitor: uptimefish_core::MonitorId(theirs),
                 started_at: now,
                 resolved_at: None,
                 cause: Failure::Timeout,

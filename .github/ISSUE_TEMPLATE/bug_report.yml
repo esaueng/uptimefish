@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `uptimeworker version`, or the commit you built.
+      description: Output of `uptimefish version`, or the commit you built.
     validations:
       required: true
   - type: dropdown
@@ -47,5 +47,5 @@ body:
     id: config
     attributes:
       label: Configuration and logs
-      description: Relevant output of `uptimeworker check-config` (secrets are hidden) and of the server log.
+      description: Relevant output of `uptimefish check-config` (secrets are hidden) and of the server log.
       render: text

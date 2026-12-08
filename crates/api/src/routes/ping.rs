@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use uptimeworker_storage::{StorageError, TokenHash};
+use uptimefish_storage::{StorageError, TokenHash};
 
 use crate::auth::client_ip;
 use crate::auth::token::MAX_TOKEN_BYTES;

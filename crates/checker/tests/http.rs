@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::{
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::{
     Check, Failure, HttpCheck, HttpMethod, Interval, JsonExpect, JsonMatch, KeywordMatch,
     LocationId, Monitor, MonitorId, Outcome, StatusRange, Timestamp,
 };
@@ -255,7 +255,7 @@ async fn headers_and_credentials() {
         http
     };
     // Same origin: custom headers and the user agent arrive.
-    for text in ["s3cret", "x-probe: kept", "user-agent: uptimeworker/"] {
+    for text in ["s3cret", "x-probe: kept", "user-agent: uptimefish/"] {
         assert_eq!(
             failure(keyword(with_headers("/headers"), text, true)).await,
             None,
@@ -274,7 +274,7 @@ async fn headers_and_credentials() {
     assert_eq!(
         failure(keyword(
             with_headers("/to-localhost"),
-            "user-agent: uptimeworker/",
+            "user-agent: uptimefish/",
             true
         ))
         .await,

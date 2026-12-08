@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::Uptime;
+use uptimefish_core::Timestamp;
+use uptimefish_storage::Uptime;
 
 /// `2026-01-31 14:05 UTC`.
 pub(crate) fn time(at: Timestamp) -> String {

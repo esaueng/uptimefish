@@ -5,7 +5,7 @@
 //! one monitor reach each channel in order: a channel still retrying "down"
 //! gets "recovered" only after it. Every
 //! attempt goes in the delivery log, which also gives the monthly email
-//! count for [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
+//! count for [`Limits::monthly_alert_emails`](uptimefish_core::Limits::monthly_alert_emails).
 //! An [`EmailBook`] adds the emails under way or not logged, and an email
 //! counts once, whether logged or under way. Each delivery carries a random
 //! key and a failed log write is retried with it, so a write whose reply was
@@ -33,13 +33,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
-use uptimeworker_core::MonitorId;
-use uptimeworker_core::{Check, DnsRecordType, Failure, Timestamp};
-use uptimeworker_notify::{
+use uptimefish_core::MonitorId;
+use uptimefish_core::{Check, DnsRecordType, Failure, Timestamp};
+use uptimefish_notify::{
     ChannelConfig, DeliveryError, Event, EventKind, LinkPurpose, LinkSigner, Links, MonitorDetails,
     Notice, OutgoingEmail, SUBSCRIBER_LINK_SECRET, notice_email, one_click_url, unsubscribe_url,
 };
-use uptimeworker_storage::{
+use uptimefish_storage::{
     AccountId, Channel, ChannelId, DeliveryKey, EMAIL_KIND, EmailBook, IncidentId, MaintenanceId,
     MaintenanceWindow, MonitorRecord, NewDelivery, SubscriberTarget, record_delivery_with_retries,
 };
@@ -442,7 +442,7 @@ impl Alerts {
         &self,
         delivery: &NewDelivery,
         reserved: Reserved,
-    ) -> uptimeworker_storage::Result<()> {
+    ) -> uptimefish_storage::Result<()> {
         let write = || self.store.record_delivery(delivery);
         if !(delivery.ok && reserved == Reserved::Email) {
             return record_delivery_with_retries(delivery, write).await;
@@ -740,7 +740,7 @@ impl std::fmt::Debug for Alerts {
 mod tests {
     use std::time::Duration;
 
-    use uptimeworker_core::{DnsCheck, HeartbeatCheck, HttpCheck, TcpCheck, TlsCheck};
+    use uptimefish_core::{DnsCheck, HeartbeatCheck, HttpCheck, TcpCheck, TlsCheck};
 
     use super::*;
 

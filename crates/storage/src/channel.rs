@@ -8,7 +8,7 @@
 //!
 //! Every alert sent, or attempted, goes in the delivery log. The engine counts
 //! an account's email deliveries in the current UTC calendar month to enforce
-//! [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails).
+//! [`Limits::monthly_alert_emails`](uptimefish_core::Limits::monthly_alert_emails).
 //!
 //! A sender gives each delivery a random [`DeliveryKey`] before logging it.
 //! Logging is idempotent on the key, so a write retried after its reply was
@@ -18,7 +18,7 @@
 use std::fmt;
 
 use serde_json::Value;
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::error::StorageError;
 use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId};

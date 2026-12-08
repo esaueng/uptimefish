@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-bench"
+name = "uptimefish-bench"
 description = "Measures how many checks a machine sustains, against a mock target."
 version.workspace = true
 edition.workspace = true
@@ -12,12 +12,12 @@ publish = false
 workspace = true
 
 [[bin]]
-name = "uptimeworker-bench"
+name = "uptimefish-bench"
 path = "src/main.rs"
 
 [dependencies]
-uptimeworker-checker.workspace = true
-uptimeworker-core.workspace = true
+uptimefish-checker.workspace = true
+uptimefish-core.workspace = true
 rcgen.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde_json.workspace = true

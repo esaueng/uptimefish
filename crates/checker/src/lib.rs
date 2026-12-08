@@ -1,8 +1,8 @@
 //! Runs checks and reports results.
 //!
 //! The same code runs on hosted nodes and in customer agents, so it assumes
-//! no server: give it a [`Monitor`](uptimeworker_core::Monitor) and get back a
-//! [`CheckResult`](uptimeworker_core::CheckResult) for HTTP, keyword, JSON, TCP,
+//! no server: give it a [`Monitor`](uptimefish_core::Monitor) and get back a
+//! [`CheckResult`](uptimefish_core::CheckResult) for HTTP, keyword, JSON, TCP,
 //! DNS and TLS. Results omit response bodies and error text. Heartbeats are
 //! passive and are evaluated by the service from recorded pings.
 //!
@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
-use uptimeworker_core::{Check, CheckResult, Failure, LocationId, Monitor, Outcome, Timestamp};
+use uptimefish_core::{Check, CheckResult, Failure, LocationId, Monitor, Outcome, Timestamp};
 
 mod classify;
 mod crypto;
@@ -57,7 +57,7 @@ impl Config {
             location,
             network,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            user_agent: concat!("UptimeWorker/", env!("CARGO_PKG_VERSION")).to_owned(),
+            user_agent: concat!("UptimeFish/", env!("CARGO_PKG_VERSION")).to_owned(),
             dns_upstream: None,
             extra_root_certs: Vec::new(),
         }

@@ -1,7 +1,7 @@
 //! Embedded assets: types, caching and versioned URLs.
 
 use axum::http::StatusCode;
-use uptimeworker_web::assets::{self, ASSETS, CACHE_CONTROL};
+use uptimefish_web::assets::{self, ASSETS, CACHE_CONTROL};
 
 use crate::harness::app;
 

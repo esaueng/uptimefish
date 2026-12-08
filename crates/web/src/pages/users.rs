@@ -7,9 +7,9 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
-use uptimeworker_api::ApiError;
-use uptimeworker_api::actions::{self, UserChange};
-use uptimeworker_storage::{Role, User, UserId};
+use uptimefish_api::ApiError;
+use uptimefish_api::actions::{self, UserChange};
+use uptimefish_storage::{Role, User, UserId};
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};

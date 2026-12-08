@@ -8,8 +8,8 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use uptimeworker_core::{LimitError, ValidationError};
-use uptimeworker_storage::{ConflictKind, StorageError};
+use uptimefish_core::{LimitError, ValidationError};
+use uptimefish_storage::{ConflictKind, StorageError};
 
 /// An error response: `{"error":{"code":"...","message":"..."}}` with a
 /// matching status. Codes are stable and machine-readable; messages are for

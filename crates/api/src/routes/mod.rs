@@ -23,7 +23,7 @@ use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
 use tower::timeout::TimeoutLayer;
 use tower::{BoxError, ServiceBuilder};
-use uptimeworker_storage::Page;
+use uptimefish_storage::Page;
 
 use crate::auth::csrf_layer;
 use crate::error::ApiError;

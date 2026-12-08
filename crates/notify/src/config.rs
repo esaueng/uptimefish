@@ -6,7 +6,7 @@ use lettre::Address;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use uptimeworker_checker::Network;
+use uptimefish_checker::Network;
 use url::{Host, Url};
 
 const MAX_RECIPIENTS: usize = 20;
@@ -17,8 +17,8 @@ const MAX_HEADER_NAME_BYTES: usize = 128;
 const MAX_HEADER_VALUE_BYTES: usize = 2048;
 const MAX_SECRET_BYTES: usize = 512;
 
-pub(crate) const SIGNATURE_HEADER: &str = "x-uptimeworker-signature";
-pub(crate) const TIMESTAMP_HEADER: &str = "x-uptimeworker-timestamp";
+pub(crate) const SIGNATURE_HEADER: &str = "x-uptimefish-signature";
+pub(crate) const TIMESTAMP_HEADER: &str = "x-uptimefish-timestamp";
 
 /// Destination settings. Serialized values contain credentials and are for storage.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

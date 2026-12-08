@@ -1,7 +1,7 @@
 //! Runs each behaviour test against every backend.
 //!
 //! SQLite always runs, on a fresh file in a temporary directory. Postgres
-//! runs when `UPTIMEWORKER_TEST_POSTGRES_URL` is set, in a fresh schema per
+//! runs when `UPTIMEFISH_TEST_POSTGRES_URL` is set, in a fresh schema per
 //! test that is dropped afterwards; otherwise those tests pass without
 //! doing anything, except in CI, where they fail.
 
@@ -16,15 +16,15 @@ use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
 use tempfile::TempDir;
-use uptimeworker_core::{
+use uptimefish_core::{
     Check, HttpCheck, Interval, JsonExpect, JsonMatch, KeywordMatch, Monitor, MonitorId, Timestamp,
 };
-use uptimeworker_storage::{
+use uptimefish_storage::{
     Account, NewUser, PasswordHash, PostgresStore, Role, SqliteStore, Storage, User,
 };
 use url::Url;
 
-pub const POSTGRES_URL: &str = "UPTIMEWORKER_TEST_POSTGRES_URL";
+pub const POSTGRES_URL: &str = "UPTIMEFISH_TEST_POSTGRES_URL";
 
 /// A lock taken by [`Backend::hold_subscriber`].
 pub enum Holder {
@@ -109,7 +109,7 @@ enum Kind {
 impl Backend {
     pub async fn sqlite() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(dir.path().join("uptimeworker.db"))
+        let store = SqliteStore::open(dir.path().join("uptimefish.db"))
             .await
             .unwrap();
         Self {
@@ -132,7 +132,7 @@ impl Backend {
     pub async fn reopen(&self) -> Arc<dyn Storage> {
         match &self.kind {
             Kind::Sqlite(dir) => Arc::new(
-                SqliteStore::open(dir.path().join("uptimeworker.db"))
+                SqliteStore::open(dir.path().join("uptimefish.db"))
                     .await
                     .unwrap(),
             ),
@@ -147,7 +147,7 @@ impl Backend {
         match &self.kind {
             Kind::Sqlite(dir) => {
                 let options =
-                    SqliteConnectOptions::new().filename(dir.path().join("uptimeworker.db"));
+                    SqliteConnectOptions::new().filename(dir.path().join("uptimefish.db"));
                 let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
                 sqlx::query("BEGIN IMMEDIATE")
                     .execute(&mut conn)
@@ -188,7 +188,7 @@ impl Backend {
         match &self.kind {
             Kind::Sqlite(dir) => {
                 let options = SqliteConnectOptions::new()
-                    .filename(dir.path().join("uptimeworker.db"))
+                    .filename(dir.path().join("uptimefish.db"))
                     .foreign_keys(true);
                 let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
                 sqlx::query("BEGIN IMMEDIATE")
@@ -229,7 +229,7 @@ impl Backend {
         match &self.kind {
             Kind::Sqlite(dir) => {
                 let options =
-                    SqliteConnectOptions::new().filename(dir.path().join("uptimeworker.db"));
+                    SqliteConnectOptions::new().filename(dir.path().join("uptimefish.db"));
                 let pool = SqlitePoolOptions::new()
                     .max_connections(1)
                     .connect_with(options)

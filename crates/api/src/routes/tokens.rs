@@ -7,8 +7,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{ApiToken, ApiTokenId, NewApiToken, Role, TokenHash, UserId};
+use uptimefish_core::Timestamp;
+use uptimefish_storage::{ApiToken, ApiTokenId, NewApiToken, Role, TokenHash, UserId};
 
 use super::List;
 use crate::auth::token::new_api_token;

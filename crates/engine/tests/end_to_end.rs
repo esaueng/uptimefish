@@ -15,18 +15,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::schedule::first_due;
-use uptimeworker_core::{
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::schedule::first_due;
+use uptimefish_core::{
     Check, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, LocationId, Monitor, MonitorId,
     MonitorState, Outcome, Status, Timestamp,
 };
-use uptimeworker_engine::{
+use uptimefish_engine::{
     CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MonotonicClock,
     SystemClock,
 };
-use uptimeworker_notify::Dispatcher;
-use uptimeworker_storage::{
+use uptimefish_notify::Dispatcher;
+use uptimefish_storage::{
     AccountId, ChannelConfig, ChannelInput, IncidentRecord, Page, SqliteStore, Storage, TimeRange,
 };
 use url::Url;

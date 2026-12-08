@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use uptimeworker_core::{Failure, Incident, MonitorState};
-use uptimeworker_storage::{
+use uptimefish_core::{Failure, Incident, MonitorState};
+use uptimefish_storage::{
     ChannelConfig, ChannelInput, ConflictKind, DeliveryKey, EMAIL_KIND, NewDelivery, Page, Storage,
     StorageError, month_bounds,
 };
@@ -146,12 +146,7 @@ async fn monitor_links_replace_atomically(store: Arc<dyn Storage>) {
     );
 }
 
-fn delivery(
-    account: uptimeworker_storage::AccountId,
-    kind: &str,
-    at: i64,
-    ok: bool,
-) -> NewDelivery {
+fn delivery(account: uptimefish_storage::AccountId, kind: &str, at: i64, ok: bool) -> NewDelivery {
     NewDelivery {
         account,
         channel: None,
@@ -169,7 +164,7 @@ fn key(byte: u8) -> Option<DeliveryKey> {
     Some(DeliveryKey::from_bytes([byte; 16]))
 }
 
-async fn email_count(store: &dyn Storage, account: uptimeworker_storage::AccountId) -> u32 {
+async fn email_count(store: &dyn Storage, account: uptimefish_storage::AccountId) -> u32 {
     store
         .count_monthly_deliveries(account, EMAIL_KIND, ts(BASE))
         .await

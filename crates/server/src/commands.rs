@@ -3,11 +3,11 @@
 use std::io::IsTerminal;
 
 use thiserror::Error;
-use uptimeworker_api::auth::{hash_password, validate_password};
-use uptimeworker_api::{Clock, SystemClock};
-use uptimeworker_checker::Checker;
-use uptimeworker_notify::Dispatcher;
-use uptimeworker_storage::{ConflictKind, NewUser, Role, StorageError, User};
+use uptimefish_api::auth::{hash_password, validate_password};
+use uptimefish_api::{Clock, SystemClock};
+use uptimefish_checker::Checker;
+use uptimefish_notify::Dispatcher;
+use uptimefish_storage::{ConflictKind, NewUser, Role, StorageError, User};
 
 use crate::config::env::{PASSWORD_FILE_VAR, PASSWORD_VAR, strip_newline};
 use crate::config::{Config, NOTIFICATION_TIMEOUT};
@@ -30,9 +30,9 @@ pub enum CommandError {
     #[error("could not read the password")]
     Prompt(#[source] std::io::Error),
     #[error("could not build the checker")]
-    Checker(#[from] uptimeworker_checker::BuildError),
+    Checker(#[from] uptimefish_checker::BuildError),
     #[error("could not build the notification dispatcher")]
-    Dispatcher(#[from] uptimeworker_notify::BuildError),
+    Dispatcher(#[from] uptimefish_notify::BuildError),
 }
 
 /// Opens the database, which runs any pending migrations, and closes it.
@@ -46,7 +46,7 @@ pub async fn migrate(config: &Config) -> Result<(), CommandError> {
 }
 
 /// Creates a user in the default account. The password comes from the file
-/// named by `UPTIMEWORKER_PASSWORD_FILE`, `UPTIMEWORKER_PASSWORD`, or a
+/// named by `UPTIMEFISH_PASSWORD_FILE`, `UPTIMEFISH_PASSWORD`, or a
 /// prompt without echo on a terminal.
 pub async fn create_user(config: &Config, email: &str, role: Role) -> Result<User, CommandError> {
     let email = validate_email(email)?;
