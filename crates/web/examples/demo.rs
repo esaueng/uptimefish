@@ -559,6 +559,8 @@ async fn main() {
                 published: true,
                 custom_hostname: None,
                 bar_window: BarWindow::Hours24,
+                // The owner opted this page into the fish look.
+                look: Some(uptimefish_storage::PageLook::Fish),
                 subscriptions_enabled: true,
             },
             Timestamp::from_unix_millis(now),

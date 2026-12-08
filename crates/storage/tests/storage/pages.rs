@@ -21,6 +21,7 @@ fn page(slug: &str, host: Option<&str>) -> StatusPageInput {
         published: true,
         custom_hostname: host.map(Into::into),
         bar_window: uptimefish_storage::BarWindow::Days90,
+        look: Default::default(),
         subscriptions_enabled: false,
     }
 }

@@ -8,13 +8,14 @@ use crate::error::{Result, StorageError};
 use crate::id::{AccountId, SectionId, StatusPageId};
 use crate::status_page::{is_valid_slug, normalize_hostname};
 use crate::{
-    PageLayout, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    PageLayout, PageLook, SectionInput, StatusPage, StatusPageInput, StatusPageMonitor,
+    StatusPageSection,
 };
 
 macro_rules! columns {
     () => {
         "id, account_id, slug, title, description, published, custom_hostname, created_at, \
-         updated_at, bar_window, subscriptions_enabled"
+         updated_at, bar_window, subscriptions_enabled, look"
     };
 }
 
@@ -31,6 +32,7 @@ struct PageRow {
     updated_at: i64,
     bar_window: String,
     subscriptions_enabled: bool,
+    look: String,
 }
 
 impl TryFrom<PageRow> for StatusPage {
@@ -49,6 +51,10 @@ impl TryFrom<PageRow> for StatusPage {
                 .bar_window
                 .parse()
                 .map_err(|_| StorageError::bad_value("bar window"))?,
+            look: row
+                .look
+                .parse()
+                .map_err(|_| StorageError::bad_value("look"))?,
             subscriptions_enabled: row.subscriptions_enabled,
             created_at: time(row.created_at),
             updated_at: time(row.updated_at),
@@ -66,8 +72,8 @@ pub(super) async fn create(
     let page = page.normalized()?;
     let row: PageRow = sqlx::query_as(concat!(
         "INSERT INTO status_pages (account_id, slug, title, description, published, \
-         custom_hostname, created_at, updated_at, bar_window, subscriptions_enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9) RETURNING ",
+         custom_hostname, created_at, updated_at, bar_window, subscriptions_enabled, look) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10) RETURNING ",
         columns!()
     ))
     .bind(sql_id(account.get()))
@@ -79,6 +85,7 @@ pub(super) async fn create(
     .bind(ms(now))
     .bind(page.bar_window.as_str())
     .bind(page.subscriptions_enabled)
+    .bind(page.look.unwrap_or_default().as_str())
     .fetch_one(&mut *conn)
     .await?;
     let page = StatusPage::try_from(row)?;
@@ -129,7 +136,7 @@ pub(super) async fn update(
     let page = page.normalized()?;
     let row: PageRow = sqlx::query_as(concat!(
         "UPDATE status_pages SET slug = $1, title = $2, description = $3, published = $4, \
-         custom_hostname = $5, updated_at = $6, bar_window = $9, subscriptions_enabled = $10 \
+         custom_hostname = $5, updated_at = $6, bar_window = $9, subscriptions_enabled = $10, look = COALESCE($11, look) \
          WHERE id = $7 AND account_id = $8 RETURNING ",
         columns!()
     ))
@@ -143,6 +150,7 @@ pub(super) async fn update(
     .bind(sql_id(account.get()))
     .bind(page.bar_window.as_str())
     .bind(page.subscriptions_enabled)
+    .bind(page.look.map(PageLook::as_str))
     .fetch_one(&mut *conn)
     .await?;
     row.try_into()

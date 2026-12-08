@@ -348,6 +348,69 @@ async fn status_pages_never_vary_by_cookie() {
     assert!(plain.text.contains("data-relative"), "a live updated time");
 }
 
+/// An owner can switch a status page to the fish look; visitors' cookies
+/// still change nothing, and the page stays free of the dashboard's fish.
+#[tokio::test]
+async fn status_pages_take_the_owners_look() {
+    let app = app().await;
+    app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Website", "https://example.com/")
+        .await;
+    app.page(account, "acme", true, None, &[(id, None)]).await;
+    let page = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        page.look,
+        uptimefish_storage::PageLook::Plain,
+        "the default"
+    );
+    let input = uptimefish_storage::StatusPageInput {
+        slug: page.slug.clone(),
+        title: page.title.clone(),
+        description: page.description.clone(),
+        published: true,
+        custom_hostname: None,
+        bar_window: page.bar_window,
+        look: Some(uptimefish_storage::PageLook::Fish),
+        subscriptions_enabled: false,
+    };
+    app.store
+        .update_status_page(account, page.id, &input, app.now())
+        .await
+        .unwrap();
+
+    let fish = app.get("/status/acme").send().await;
+    fish.ok();
+    let visitor = app
+        .get("/status/acme")
+        .with_cookie("uf_theme=light; uf_look=plain")
+        .send()
+        .await;
+    assert_eq!(fish.text, visitor.text, "shared caches keep one copy");
+    assert!(fish.text.contains("<html lang=\"en\" data-look=\"fish\">"));
+    assert!(fish.text.contains(&icon_link("favicon.svg")));
+    // The doodle fish is the page's mark, and the footer's next to the
+    // handwritten wordmark.
+    assert!(fish.text.contains("<svg class=\"doodle brand-mark\""));
+    assert!(
+        fish.text
+            .contains("<span>Powered by</span><svg class=\"doodle sp-foot-mark\"")
+    );
+    assert!(
+        fish.text
+            .contains("<span class=\"wordmark\">Uptime Fish</span></footer>")
+    );
+    for dashboard_only in ["id=\"aquarium\"", "data-look-set", "hx-", "htmx", "fish.js"] {
+        assert!(!fish.text.contains(dashboard_only), "{dashboard_only}");
+    }
+}
+
 #[tokio::test]
 async fn status_pages_show_no_targets_or_other_accounts_data() {
     let app = app().await;
@@ -684,6 +747,22 @@ fn text_colours_meet_wcag_aa() {
         "--maint-text",
     ];
     let backgrounds = ["--bg", "--surface", "--surface-2", "--surface-3"];
+    // The uptime squares are painted in those status colours, unmixed, so
+    // the 3:1 check below covers them.
+    for (at, _) in css.match_indices(".squares .q-") {
+        let rule = &css[at..at + css[at..].find('}').unwrap()];
+        let paint = rule.split("background:").nth(1).unwrap().trim();
+        assert!(
+            [
+                "var(--up);",
+                "var(--warn);",
+                "var(--down);",
+                "var(--maint);"
+            ]
+            .contains(&paint),
+            "{rule}"
+        );
+    }
     for (combo, t) in &combos {
         let get = |name: &str| {
             t.get(name)
@@ -710,8 +789,9 @@ fn text_colours_meet_wcag_aa() {
                 "{combo}: --focus on {background}"
             );
         }
-        // Status glyphs are graphics too (3:1): the shape against the page
-        // or card, and the mark cut out of it in the surface colour.
+        // Status glyphs and the status pages' uptime squares are graphics
+        // too (3:1): the shape against the page or card, and a glyph's mark
+        // cut out of it in the surface colour.
         for glyph in ["--up", "--warn", "--down", "--paused", "--maint"] {
             for background in backgrounds {
                 let ratio = contrast(get(glyph), get(background));

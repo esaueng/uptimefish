@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use uptimefish_storage::{
-    AccountId, DeliveryKey, EMAIL_KIND, NewDelivery, Page, PostgresStore, SqliteStore, Storage,
+    AccountId, DeliveryKey, EMAIL_KIND, NewDelivery, Page, PageLook, PostgresStore, SqliteStore,
+    StatusPageInput, Storage,
 };
 
 use crate::harness::{
@@ -158,6 +159,106 @@ async fn postgres_delivery_keys_migrate_existing_rows() {
         .await
         .unwrap();
     old_deliveries_survive_the_key_migration(&store).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// The last migration before status pages had a look.
+const BEFORE_PAGE_LOOKS: i64 = 3;
+
+/// A status page made before looks, written as that schema had it.
+const OLD_PAGE: &str = "    INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
+    INSERT INTO status_pages (account_id, slug, title, description, published, created_at,
+        updated_at) VALUES (1, 'acme', 'Acme', '', TRUE, 0, 0);";
+
+/// After the look migration, pages made before it are plain, and an owner
+/// can switch one to the fish look and back.
+async fn old_pages_stay_plain(store: &dyn Storage) {
+    let page = store.status_page_by_slug("acme").await.unwrap().unwrap();
+    assert_eq!(page.look, PageLook::Plain);
+    let mut input = StatusPageInput {
+        slug: page.slug.clone(),
+        title: page.title.clone(),
+        description: page.description.clone(),
+        published: page.published,
+        custom_hostname: None,
+        bar_window: page.bar_window,
+        look: Some(PageLook::Fish),
+        subscriptions_enabled: page.subscriptions_enabled,
+    };
+    let fish = store
+        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
+        .await
+        .unwrap();
+    assert_eq!(fish.look, PageLook::Fish);
+    let read = store.status_page_by_slug("acme").await.unwrap().unwrap();
+    assert_eq!(read.look, PageLook::Fish);
+    // An update made from a read taken before the switch to fish leaves
+    // the look out: the switch stands.
+    input.look = None;
+    input.title = "Acme Inc".into();
+    let kept = store
+        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
+        .await
+        .unwrap();
+    assert_eq!(kept.look, PageLook::Fish);
+    assert_eq!(kept.title, "Acme Inc");
+    input.look = Some(PageLook::Plain);
+    let plain = store
+        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
+        .await
+        .unwrap();
+    assert_eq!(plain.look, PageLook::Plain);
+}
+
+#[tokio::test]
+async fn sqlite_page_looks_migrate_existing_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimefish.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&file)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrator_through("sqlite", BEFORE_PAGE_LOOKS, &migrations)
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(OLD_PAGE).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let store = SqliteStore::open(&file).await.unwrap();
+    old_pages_stay_plain(&store).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_page_looks_migrate_existing_pages() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_PAGE_LOOKS, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(OLD_PAGE).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    old_pages_stay_plain(&store).await;
     store.close().await;
     drop_schema(&url, &schema).await;
 }

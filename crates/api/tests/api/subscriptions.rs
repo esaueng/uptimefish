@@ -66,6 +66,7 @@ async fn sections_and_settings_round_trip() {
         .await;
     let body = &shown.body;
     assert_eq!(body["bar_window"], "24h", "new pages show 24 hours");
+    assert_eq!(body["look"], "plain", "new pages are plain");
     assert_eq!(body["subscriptions_enabled"], true);
     assert_eq!(
         body["subscriptions_available"], false,
@@ -130,6 +131,29 @@ async fn sections_and_settings_round_trip() {
         .await;
     assert_eq!(ninety.body["bar_window"], "90d");
     assert_eq!(ninety.body["subscriptions_enabled"], false);
+
+    // The look: fish on request, kept when left out, and nothing else.
+    let fish = app
+        .put(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .json(json!({ "slug": "acme", "title": "Acme", "look": "fish" }))
+        .send()
+        .await;
+    fish.expect(StatusCode::OK, "");
+    assert_eq!(fish.body["look"], "fish");
+    let kept = app
+        .put(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .json(json!({ "slug": "acme", "title": "Acme" }))
+        .send()
+        .await;
+    assert_eq!(kept.body["look"], "fish");
+    app.put(&format!("/api/v1/status-pages/{id}"))
+        .auth(&owner)
+        .json(json!({ "slug": "acme", "title": "Acme", "look": "Fish" }))
+        .send()
+        .await
+        .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body");
 }
 
 #[tokio::test]

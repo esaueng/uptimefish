@@ -62,6 +62,7 @@ async fn other_accounts_objects_are_not_found() {
                 published: true,
                 custom_hostname: None,
                 bar_window: uptimefish_storage::BarWindow::Days90,
+                look: Default::default(),
                 subscriptions_enabled: false,
             },
             now,

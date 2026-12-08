@@ -88,6 +88,8 @@ pub(crate) struct Overall {
 #[derive(Template)]
 #[template(path = "public_status.html")]
 struct PublicPage {
+    /// The owner's choice, `plain` or `fish`; never the visitor's.
+    look: &'static str,
     title: String,
     description: String,
     overall: Overall,
@@ -108,6 +110,16 @@ struct PublicPage {
 impl PublicPage {
     fn asset(&self, name: &str) -> String {
         assets::url(name)
+    }
+
+    /// The page's favicon, and in plain its mark: the doodle fish's badge,
+    /// or its monochrome silhouette. The fish look draws the doodle inline.
+    fn mark(&self) -> String {
+        assets::url(if self.look == "fish" {
+            "favicon.svg"
+        } else {
+            "favicon-plain.svg"
+        })
     }
 
     fn has_active_maintenance(&self) -> bool {
@@ -298,6 +310,7 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
         .partition(|incident| incident.open);
 
     Ok(PublicPage {
+        look: page.look.as_str(),
         title: page.title.clone(),
         description: page.description.clone(),
         overall: overall(view.status),

@@ -365,7 +365,7 @@ A test notification is logged in the delivery log and answers:
 
 Body: `{slug, title, description?, published?, custom_hostname?, monitors?:
 [{monitor, display_name?}], sections?: [{name, monitors}], bar_window?,
-subscriptions_enabled?}`. Slugs are 1–63 lowercase letters, digits or
+look?, subscriptions_enabled?}`. Slugs are 1–63 lowercase letters, digits or
 inner hyphens, unique across all accounts (409 `slug_taken`). Monitors are
 shown in the given order, each once across the page, and must be the
 account's.
@@ -375,9 +375,11 @@ name shows no heading). Give either `sections` or a flat `monitors` list,
 not both: a flat list fills a single section, keeping the current first
 section's name. Pages made before sections have one unnamed section.
 `bar_window` is `24h` (24 hourly bars, the default for new pages) or `90d`
-(90 daily bars). `subscriptions_enabled` (default false) lets visitors
-subscribe by email. On update, `bar_window` and `subscriptions_enabled`
-keep their values when left out.
+(90 daily bars). `look` is `plain` (the default) or `fish`, the Uptime
+Fish look; visitors' own theme and look choices never change it.
+`subscriptions_enabled` (default false) lets visitors subscribe by email.
+On update, `bar_window`, `look` and `subscriptions_enabled` keep their
+values when left out.
 
 A page is the body's fields plus `id`, `created_at`, `updated_at`,
 `sections: [{id, name, monitors}]`, `monitors` (every section's, flattened,

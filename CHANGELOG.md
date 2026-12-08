@@ -59,6 +59,10 @@ cut.
   motion. Empty lists, the 404 page, login, loading and uptime cards get
   small fish touches, and the command palette can feed the fish. The plain
   look has none of it.
+- Status pages have a look setting, plain (the default, and what existing
+  pages keep) or Uptime Fish, in the page form and as `look` in the API.
+  Visitors' own theme and look choices never change it. The database gains
+  a `status_pages.look` column (migration 0004).
 
 ### Fixed
 
@@ -66,6 +70,8 @@ cut.
   faint against white cards (the pending triangle was 2.6:1). They now reach
   at least 3:1, and the account menu's Theme and Look choices move with the
   arrow keys.
+- Healthy squares in a status page's uptime bars were too faint in the light
+  theme (2.5:1 against the card); they now use the full up colour.
 - An email whose delivery-log write was stored but whose reply was lost no
   longer counts twice toward the monthly email limit. Each delivery now has a
   unique key, and a failed log write is retried with it. The database gains a
