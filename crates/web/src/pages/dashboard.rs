@@ -14,8 +14,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_api::actions;
 use uptimefish_core::{MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, CheckStatus, MaintenanceFilter, MonitorGroupId, MonitorRecord, MonitorSummary, Page,
-    TagId, Uptime,
+    AccountId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
 };
 
 use super::{StatusView, html, public, states, status_of};
@@ -530,15 +529,12 @@ pub(crate) async fn in_maintenance(
     account: AccountId,
     now: Timestamp,
 ) -> Result<HashSet<MonitorId>, WebError> {
-    let windows = state
+    Ok(state
         .api()
         .storage()
-        .maintenance_windows(account, MaintenanceFilter::Current(now), Page::first(1000))
-        .await?;
-    Ok(windows
-        .iter()
-        .filter(|window| window.is_active(now))
-        .flat_map(|window| window.monitors.iter().copied())
+        .monitors_in_maintenance(account, now)
+        .await?
+        .into_iter()
         .collect())
 }
 

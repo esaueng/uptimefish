@@ -1,3 +1,3 @@
 {#- `GET /fragments/mood`: the aquarium fish's mood element, refreshed. -#}
 {% import "icons.html" as i %}
-{% call i::fish_mood(sea, false) %}{% endcall %}
+{% call i::fish_mood(sea, "every 30s, refresh-mood", false) %}{% endcall %}

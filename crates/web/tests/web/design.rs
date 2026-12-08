@@ -818,9 +818,10 @@ async fn the_aquarium_follows_the_monitors() {
         }
     }
     // `seeded` has one monitor down. The dashboard counts it as it renders,
-    // so its mood is known and only refreshes.
+    // so its mood is known, with no timer of its own: the table's poll
+    // refreshes it.
     let dashboard = app.get("/").cookie(&owner).send().await;
-    assert_eq!(mood(&dashboard.text), Some(("down", "every 30s")));
+    assert_eq!(mood(&dashboard.text), Some(("down", None)));
     // The table's refresh carries the mood out of band, so the two agree.
     let rows = app.get("/fragments/monitors").cookie(&owner).send().await;
     rows.ok();
@@ -828,20 +829,25 @@ async fn the_aquarium_follows_the_monitors() {
         rows.text
             .contains("<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\"")
     );
-    assert!(
-        rows.text
-            .contains("hx-swap=\"outerHTML\" hx-swap-oob=\"true\" hidden>")
-    );
+    assert!(rows.text.contains(
+        "<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\" hx-swap-oob=\"true\" hidden>"
+    ));
     // A filter that hides the down monitor does not calm the fish.
     let filtered = app.get("/?status=up").cookie(&owner).send().await;
-    assert_eq!(mood(&filtered.text), Some(("down", "every 30s")));
+    assert_eq!(mood(&filtered.text), Some(("down", None)));
     // Other pages fetch the account's mood once loaded, then poll it; the
     // poll's answer polls on without loading again.
     let other = app.get("/incidents").cookie(&owner).send().await;
-    assert_eq!(mood(&other.text), Some(("unknown", "load, every 30s")));
+    assert_eq!(
+        mood(&other.text),
+        Some(("unknown", Some("load, every 30s, refresh-mood")))
+    );
     let fetched = app.get("/fragments/mood").cookie(&owner).send().await;
     fetched.ok();
-    assert_eq!(mood(&fetched.text), Some(("down", "every 30s")));
+    assert_eq!(
+        mood(&fetched.text),
+        Some(("down", Some("every 30s, refresh-mood")))
+    );
     assert!(!fetched.text.contains("hx-swap-oob"));
     let css = std::str::from_utf8(
         assets::ASSETS
@@ -902,8 +908,9 @@ async fn the_aquarium_follows_the_monitors() {
     );
 }
 
-/// The aquarium fish's mood on a page: its sea and its poll trigger.
-fn mood(page: &str) -> Option<(&str, &str)> {
+/// The aquarium fish's mood on a page: its sea and its poll trigger, if it
+/// polls.
+fn mood(page: &str) -> Option<(&str, Option<&str>)> {
     let at = page.find("id=\"fish-mood\"")?;
     let tag = &page[at..at + page[at..].find('>')?];
     let attr = |name: &str| {
@@ -911,7 +918,7 @@ fn mood(page: &str) -> Option<(&str, &str)> {
         let start = tag.find(&key)? + key.len();
         Some(&tag[start..start + tag[start..].find('"')?])
     };
-    Some((attr("data-sea")?, attr("hx-trigger")?))
+    Some((attr("data-sea")?, attr("hx-trigger")))
 }
 
 /// The mood every signed-in page fetches.
@@ -950,7 +957,10 @@ async fn the_sea_is_calm_or_in_maintenance() {
     assert_eq!(mood(&maint.text).unwrap().0, "maint");
     // Asleep on every page, not only the dashboard: other pages fetch it.
     let other = app.get("/channels").cookie(&owner).send().await;
-    assert_eq!(mood(&other.text), Some(("unknown", "load, every 30s")));
+    assert_eq!(
+        mood(&other.text),
+        Some(("unknown", Some("load, every 30s, refresh-mood")))
+    );
     assert_eq!(fetched_mood(&app, &owner).await, "maint");
     let web = app
         .http_monitor(account, "Website", "https://example.com/")
@@ -959,6 +969,41 @@ async fn the_sea_is_calm_or_in_maintenance() {
     let down = app.get("/").cookie(&owner).send().await;
     assert_eq!(mood(&down.text).unwrap().0, "down");
     assert_eq!(fetched_mood(&app, &owner).await, "down");
+}
+
+/// The mood poll is background traffic: a tab left open on any page still
+/// signs out at the idle deadline, while a person clicking around stays in.
+#[tokio::test]
+async fn mood_polls_never_keep_an_idle_session_alive() {
+    let app = app().await;
+    let idle = app.setup().await;
+    let busy = app.login(OWNER).await;
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for _ in 0..6 {
+        app.clock.advance(day);
+        let polled = app
+            .get("/fragments/mood")
+            .cookie(&idle)
+            .header("hx-request", "true")
+            .send()
+            .await;
+        polled.ok();
+        app.get("/account").cookie(&busy).send().await.ok();
+    }
+    // Seven days and a minute after its last real request.
+    app.clock.advance(day + std::time::Duration::from_secs(60));
+    let polled = app
+        .get("/fragments/mood")
+        .cookie(&idle)
+        .header("hx-request", "true")
+        .send()
+        .await;
+    assert_eq!(polled.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(polled.header("hx-redirect"), Some("/login"));
+    let page = app.get("/account").cookie(&idle).send().await;
+    assert!(page.redirect().is_some_and(|to| to.starts_with("/login")));
+    // The session that loaded pages is still signed in.
+    app.get("/account").cookie(&busy).send().await.ok();
 }
 
 /// The fish worries while any monitor is down, however many incidents have

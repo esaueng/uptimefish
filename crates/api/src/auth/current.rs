@@ -74,6 +74,14 @@ pub(crate) fn role_rank(role: Role) -> u8 {
     }
 }
 
+/// Marks a request as background traffic, such as a page's poll, in its
+/// extensions (add it with `axum::Extension(BackgroundRequest)` as a route
+/// layer). It authenticates as usual but is not the person's activity, so
+/// it never extends a session's idle expiry: a tab left open still signs
+/// out at the idle deadline.
+#[derive(Debug, Clone, Copy)]
+pub struct BackgroundRequest;
+
 /// The outcome of authenticating, cached in the request's extensions.
 #[derive(Clone)]
 struct Authenticated(Option<CurrentUser>);
@@ -121,15 +129,19 @@ where
             return Ok(cached.clone());
         }
         let state = ApiState::from_ref(state);
-        let user = authenticate(&state, &parts.headers).await?;
+        let activity = parts.extensions.get::<BackgroundRequest>().is_none();
+        let user = authenticate(&state, &parts.headers, activity).await?;
         parts.extensions.insert(Authenticated(user.clone()));
         Ok(user)
     }
 }
 
+/// `activity`: whether a session this authenticates is touched, sliding its
+/// idle expiry (see [`BackgroundRequest`]).
 async fn authenticate(
     state: &ApiState,
     headers: &HeaderMap,
+    activity: bool,
 ) -> Result<Option<CurrentUser>, ApiError> {
     if let Some(authorization) = headers.get(header::AUTHORIZATION) {
         // A request that offers a token is judged by it alone.
@@ -146,7 +158,7 @@ async fn authenticate(
         return by_token(state, token).await;
     }
     match session_token(state.config(), headers) {
-        Some(token) if token.len() <= MAX_TOKEN_BYTES => by_session(state, token).await,
+        Some(token) if token.len() <= MAX_TOKEN_BYTES => by_session(state, token, activity).await,
         _ => Ok(None),
     }
 }
@@ -176,7 +188,11 @@ async fn by_token(state: &ApiState, token: &str) -> Result<Option<CurrentUser>, 
     }))
 }
 
-async fn by_session(state: &ApiState, token: &str) -> Result<Option<CurrentUser>, ApiError> {
+async fn by_session(
+    state: &ApiState,
+    token: &str,
+    activity: bool,
+) -> Result<Option<CurrentUser>, ApiError> {
     let now = state.now();
     let config = state.config();
     let hash = TokenHash::of(token);
@@ -191,7 +207,7 @@ async fn by_session(state: &ApiState, token: &str) -> Result<Option<CurrentUser>
     let stale = now
         .duration_since(session.last_seen_at)
         .is_none_or(|since| since >= TOUCH_EVERY);
-    if stale {
+    if activity && stale {
         state
             .storage()
             .touch_session(session.id, now, expiry(config, session.created_at, now))

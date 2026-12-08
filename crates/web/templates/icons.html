@@ -55,13 +55,16 @@
     while a monitor is down, asleep in maintenance) is set by CSS from the
     page's data, see app.css. -#}
 {#- The fish's mood: the account's sea (`down`, `maint` or `calm`), which
-    app.css reads from the following siblings. A page that doesn't know it
-    yet (`unknown`) fetches it on load; it refreshes every 30 seconds, and
-    the dashboard's table poll carries it out of band (`oob`). -#}
-{% macro fish_mood(sea, oob) %}<span id="fish-mood" class="fish-mood" data-sea="{{ sea }}" hx-get="/fragments/mood" hx-trigger="{% if sea == "unknown" %}load, {% endif %}every 30s" hx-swap="outerHTML"{% if oob %} hx-swap-oob="true"{% endif %} hidden></span>{% endmacro %}
+    app.css reads from the following siblings and look.js the favicon from.
+    `trigger` is when it polls /fragments/mood, a background request that
+    never extends the session: a page that doesn't know it yet (`unknown`)
+    fetches it on load and every 30 seconds after, while the dashboard's
+    has no timer of its own, as its table poll carries it out of band
+    (`oob`). fish.js skips the polls in the plain look. -#}
+{% macro fish_mood(sea, trigger, oob) %}<span id="fish-mood" class="fish-mood" data-sea="{{ sea }}"{% if !trigger.is_empty() %} hx-get="/fragments/mood" hx-trigger="{{ trigger }}" hx-swap="outerHTML"{% endif %}{% if oob %} hx-swap-oob="true"{% endif %} hidden></span>{% endmacro %}
 
 {% macro aquarium(fish, sea) %}<div class="aquarium fish-aquarium" id="aquarium" aria-hidden="true">
-{%- if fish %}{% call fish_mood(sea, false) %}{% endcall %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>
+{%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>
 <div class="fish-track"><div class="fish-drift"><div class="fish-heading"><div class="fish-cover">{% call doodle("swimmer") %}{% endcall %}</div></div></div></div>{% endif -%}
 </div>{% endmacro %}
 

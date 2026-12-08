@@ -1,6 +1,6 @@
 {#- The dashboard table's poll: the table, plus the incident banner out of band. -#}
 {% import "incident_banner.html" as b %}
 {% import "icons.html" as i %}
-{% call i::fish_mood(table.sea, true) %}{% endcall %}
+{% call i::fish_mood(table.sea, "", true) %}{% endcall %}
 {% call b::incident_banner(table.down, true) %}{% endcall %}
 {% include "dashboard_table.html" %}

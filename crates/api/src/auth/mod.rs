@@ -23,7 +23,9 @@ pub(crate) use csrf::csrf_layer;
 pub use csrf::{CSRF_HEADER, HTMX_HEADER, check_csrf};
 pub use current::client_ip;
 pub(crate) use current::role_rank;
-pub use current::{Admin, AuthMethod, CurrentUser, MinimumRole, Owner, RequireRole, Viewer};
+pub use current::{
+    Admin, AuthMethod, BackgroundRequest, CurrentUser, MinimumRole, Owner, RequireRole, Viewer,
+};
 pub(crate) use password::verify_password;
 pub use password::{MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS, hash_password, validate_password};
 pub use session::{

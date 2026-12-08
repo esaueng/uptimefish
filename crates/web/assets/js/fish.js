@@ -59,6 +59,23 @@ document.body.addEventListener("htmx:afterSettle", () => {
   before = new Map();
 });
 
+// The mood polls only feed the fish: in plain, a page fetches the mood once
+// (for the favicon) and skips the polls after; switching to fish fetches it
+// at once and the polls resume.
+document.body.addEventListener("htmx:beforeRequest", (event) => {
+  const source = event.detail.elt;
+  if (source && source.id === "fish-mood" && look() === "plain" && source.dataset.sea !== "unknown") {
+    event.preventDefault();
+  }
+});
+
+document.addEventListener("uf:look", (event) => {
+  const source = document.getElementById("fish-mood");
+  if (event.detail.look === "fish" && source && source.hasAttribute("hx-get")) {
+    window.htmx?.trigger(source, "refresh-mood");
+  }
+});
+
 function pause() {
   tank()?.classList.toggle("is-paused", document.hidden);
 }
