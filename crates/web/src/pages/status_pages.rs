@@ -51,6 +51,9 @@ pub(crate) struct SectionChoice {
     pub name: String,
 }
 
+/// The error for a posted look that is neither plain nor fish.
+const BAD_LOOK: &str = "Choose Plain or Uptime Fish.";
+
 /// The page form's fields.
 pub(crate) struct PageForm {
     pub slug: String,
@@ -293,6 +296,9 @@ impl PageForm {
     /// monitor that is gone, so it is not dropped unnoticed.
     fn layout_errors(&self) -> FieldErrors {
         let mut errors = FieldErrors::default();
+        if self.bad_look {
+            errors.add("look", BAD_LOOK);
+        }
         if self.unknown {
             errors.add(
                 "monitors",
@@ -343,7 +349,7 @@ impl PageForm {
     fn input(&self) -> Result<PageInput, FieldErrors> {
         let mut errors = FieldErrors::default();
         if self.bad_look {
-            errors.add("look", "Choose Plain or Uptime Fish.");
+            errors.add("look", BAD_LOOK);
         }
         if self.unknown {
             errors.add(
@@ -711,6 +717,15 @@ mod tests {
         assert!(form.input().unwrap_err().get("look").is_some());
         // The form shows the page's look again, not plain.
         assert_eq!(form.look, "fish");
+        // A layout button, which saves nothing, says so too.
+        let op = form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("look", "Fish"),
+            ("op", "add"),
+        ]));
+        assert!(op.is_some());
+        assert!(form.layout_errors().get("look").is_some());
         form.read(fields(&[
             ("slug", "acme"),
             ("title", "Acme"),
