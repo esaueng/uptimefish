@@ -59,6 +59,15 @@ export function set(look) {
   document.dispatchEvent(new CustomEvent("uf:look", { detail: { look: current() } }));
 }
 
+// The dashboard's favicon follows the table's poll: #monitor-table says
+// whether any monitor is down (data-down), whatever the filter shows.
+document.addEventListener("htmx:afterSettle", () => {
+  const table = document.getElementById("monitor-table");
+  if (table && table.dataset.down) {
+    favicon(current(), table.dataset.down === "true");
+  }
+});
+
 document.addEventListener("click", (event) => {
   const choice = event.target.closest("[data-look-set]");
   if (choice) {

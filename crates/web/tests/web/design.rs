@@ -236,10 +236,11 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     app.results(id, 10, true).await;
     let calm = app.get("/").cookie(&owner).send().await;
     assert!(calm.text.contains(&icon_link("favicon.svg")));
-    assert!(
-        calm.text
-            .contains("<div id=\"incident-banner\" hx-swap-oob=\"true\"></div>")
-    );
+    // The page renders the banner in place (out of band only in the poll)
+    // and tells the favicon script nothing is down.
+    assert!(calm.text.contains("<div id=\"incident-banner\"></div>"));
+    assert!(!calm.text.contains("hx-swap-oob"));
+    assert!(calm.text.contains("data-down=\"false\""));
     // Each row has a status pill with the word; CSS shows it in the fish
     // look, where it stands in for the bare symbol.
     assert!(
@@ -272,14 +273,37 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         down.text
             .contains("<span class=\"badge badge-down row-pill\">")
     );
-    // A filter that hides the down row keeps the banner, and the table's
-    // refresh carries it out of band.
+    assert!(down.text.contains("data-down=\"true\""));
+    // Filtering swaps the whole #monitors from the full page, and htmx
+    // runs out-of-band swaps before it selects: a banner marked
+    // out of band there would be swapped into the old #monitors and lost,
+    // leaving later polls nowhere to put it. So the filtered page carries
+    // exactly one banner, in place, and the poll that follows the filter
+    // carries it out of band, with the favicon's down flag.
     let filtered = app.get("/?status=up").cookie(&owner).send().await;
-    assert!(filtered.text.contains("incident-note"));
-    let rows = app.get("/fragments/monitors").cookie(&owner).send().await;
-    assert!(rows.text.contains(
+    assert_eq!(filtered.text.matches("id=\"incident-banner\"").count(), 1);
+    assert!(
+        filtered
+            .text
+            .contains("<div id=\"incident-banner\"><p class=\"notice error incident-note\">")
+    );
+    assert!(!filtered.text.contains("hx-swap-oob"));
+    let monitors = filtered.text.find("<div id=\"monitors\">").unwrap();
+    let banner = filtered.text.find("id=\"incident-banner\"").unwrap();
+    assert!(
+        monitors < banner,
+        "the banner is inside #monitors, which filters replace"
+    );
+    let rows = app
+        .get("/fragments/monitors?status=up")
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(rows.text.trim_start().starts_with(
         "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
     ));
+    assert_eq!(rows.text.matches("id=\"incident-banner\"").count(), 1);
+    assert!(rows.text.contains("data-down=\"true\""));
     let plain = app
         .get("/")
         .cookie(&owner)
@@ -675,6 +699,17 @@ fn text_colours_meet_wcag_aa() {
                 contrast(get("--focus"), get(background)) >= 3.0,
                 "{combo}: --focus on {background}"
             );
+        }
+        // Status glyphs are graphics too (3:1): the shape against the page
+        // or card, and the mark cut out of it in the surface colour.
+        for glyph in ["--up", "--warn", "--down", "--paused", "--maint"] {
+            for background in backgrounds {
+                let ratio = contrast(get(glyph), get(background));
+                assert!(
+                    ratio >= 3.0,
+                    "{combo}: {glyph} glyph on {background} is {ratio:.2}:1"
+                );
+            }
         }
         // The fish look's ink outlines (3:1, as graphics) and the current
         // page's label over the highlighter.

@@ -53,6 +53,10 @@ cut.
 
 ### Fixed
 
+- In the light theme, the up, pending and paused status symbols were too
+  faint against white cards (the pending triangle was 2.6:1). They now reach
+  at least 3:1, and the account menu's Theme and Look choices move with the
+  arrow keys.
 - An email whose delivery-log write was stored but whose reply was lost no
   longer counts twice toward the monthly email limit. Each delivery now has a
   unique key, and a failed log write is retried with it. The database gains a

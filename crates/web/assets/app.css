@@ -142,9 +142,9 @@
     --warn-text: #93500c;
     --down: #c8442f;
     --down-text: #b93d29;
-    --paused: #8a8f96;
+    --paused: #7d828a;
     --paused-text: #5d6470;
-    --maint: #b9801f;
+    --maint: #ac771d;
     --maint-text: #8a5f12;
     --none: #e4e0d6;
     --up-soft: rgba(47, 138, 85, 0.08);
@@ -194,9 +194,9 @@
   --warn-text: #93500c;
   --down: #c8442f;
   --down-text: #b93d29;
-  --paused: #8a8f96;
+  --paused: #7d828a;
   --paused-text: #5d6470;
-  --maint: #b9801f;
+  --maint: #ac771d;
   --maint-text: #8a5f12;
   --none: #e4e0d6;
   --up-soft: rgba(47, 138, 85, 0.08);
@@ -284,13 +284,13 @@
     --chart-fill: rgba(34, 89, 214, 0.08);
     --chart-line-2: #8c95a3;
     --shadow: 0 12px 32px rgba(15, 20, 26, 0.14), 0 0 0 1px var(--border);
-    --up: #1fa856;
+    --up: #1c994e;
     --up-text: #157a3d;
-    --warn: #e08e0b;
+    --warn: #b97509;
     --warn-text: #985c00;
     --down: #dc2f32;
     --down-text: #b42024;
-    --paused: #8c95a3;
+    --paused: #7c8797;
     --paused-text: #586273;
     --maint: #3b6fe0;
     --maint-text: #2552b8;
@@ -325,13 +325,13 @@
   --chart-fill: rgba(34, 89, 214, 0.08);
   --chart-line-2: #8c95a3;
   --shadow: 0 12px 32px rgba(15, 20, 26, 0.14), 0 0 0 1px var(--border);
-  --up: #1fa856;
+  --up: #1c994e;
   --up-text: #157a3d;
-  --warn: #e08e0b;
+  --warn: #b97509;
   --warn-text: #985c00;
   --down: #dc2f32;
   --down-text: #b42024;
-  --paused: #8c95a3;
+  --paused: #7c8797;
   --paused-text: #586273;
   --maint: #3b6fe0;
   --maint-text: #2552b8;
@@ -1060,6 +1060,11 @@ ul.sp-card { list-style: none; margin: 0; }
   .mtable td.col-24h { grid-area: d24; }
   .mtable td.changed { grid-area: changed; min-width: 56px; }
   .mtable td.col-30d, .mtable td.col-avg { display: none; }
+  /* Fish rows carry a status pill, so the name gets the whole first line
+     and the figures sit beside the strip; a pill that doesn't fit beside
+     the name wraps under it rather than squeezing it. */
+  :root:not([data-look="plain"]) .mtable tr.mon-row { grid-template-areas: "name name name" "strip d24 changed"; align-items: center; }
+  :root:not([data-look="plain"]) .name-cell .cell { flex-wrap: wrap; row-gap: 4px; }
   .mtable .strip { max-width: none; }
   .mtable tr.group-row { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3); background: var(--surface-2); border-bottom: 1px solid var(--border); }
   .mtable tr.group-row td { padding: 0; border: 0; height: 34px; display: flex; align-items: center; background: none; }

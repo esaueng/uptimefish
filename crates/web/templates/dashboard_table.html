@@ -1,10 +1,6 @@
 {% import "icons.html" as i %}
 {% import "strip.html" as s %}
-{#- Down monitors, above the table; refreshed with it out of band. #}
-<div id="incident-banner" hx-swap-oob="true">{% if !table.down.is_empty() %}<p class="notice error incident-note"><strong>Incident</strong>
-{%- for monitor in table.down.iter().take(3) %}{% if loop.index0 > 0 %};{% endif %} <a href="/monitors/{{ monitor.id }}">{{ monitor.name }}</a> is down{% if let Some(since) = monitor.since %} · since <time datetime="{{ since.iso }}" data-relative title="{{ since.exact }}">{{ since.words }}</time>{% endif %}{% endfor %}
-{%- if table.down.len() > 3 %}; and {{ table.down.len() - 3 }} more{% endif %}</p>{% endif %}</div>
-<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
+<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" data-down="{{ !table.down.is_empty() }}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
 {% if !table.any %}
 <section class="empty-state">
   <span class="empty-icon">{% call i::icon("activity") %}{% endcall %}</span>

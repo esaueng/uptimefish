@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "incident_banner.html" as b %}
 {% block content %}
 <div id="monitors">
 <div class="page-head">
@@ -85,6 +86,7 @@
 </form>
 {% endif %}
 {% endif %}
+{% call b::incident_banner(table.down, false) %}{% endcall %}
 {% include "dashboard_table.html" %}
 </div>
 {% endblock %}

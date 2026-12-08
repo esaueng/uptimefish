@@ -333,7 +333,7 @@ impl Table {
 }
 
 #[derive(Template)]
-#[template(path = "dashboard_table.html")]
+#[template(path = "dashboard_poll.html")]
 struct TableFragment {
     table: Table,
 }
