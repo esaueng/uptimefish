@@ -131,17 +131,20 @@ fn is_asset(
     )
 }
 
-/// Where the static assets are served, the only responses compressed.
-const ASSETS_PREFIX: &str = "/assets/";
-
-/// Drops `Accept-Encoding` from every request outside [`ASSETS_PREFIX`],
-/// so the compression layer negotiates only for assets. tower-http 0.7
-/// answers 406 when a request refuses every encoding offered, and does so
-/// after the handler has run: without this, a delete sent with
-/// `Accept-Encoding: identity;q=0` would succeed but report failure. For an
-/// asset, a 406 to a GET is harmless.
+/// Drops `Accept-Encoding` from every request that didn't match the asset
+/// route, so the compression layer negotiates only for assets. tower-http
+/// 0.7 answers 406 when a request refuses every encoding offered, and does
+/// so after the handler has run: without this, a delete sent with
+/// `Accept-Encoding: identity;q=0` would succeed but report failure. Paths
+/// under `/assets/` that fall through to the dashboard's 404 page have no
+/// matched route, so they keep their 404. For an asset, a 406 to a GET is
+/// harmless.
 async fn negotiate_assets_only<B>(mut request: Request<B>) -> Request<B> {
-    if !request.uri().path().starts_with(ASSETS_PREFIX) {
+    let asset = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str() == uptimefish_web::assets::ROUTE);
+    if !asset {
         request.headers_mut().remove(header::ACCEPT_ENCODING);
     }
     request
@@ -182,11 +185,6 @@ mod tests {
         assert!(!with("application/json"));
         assert!(!with("text/html; charset=utf-8"));
         assert!(!with("text/plain"));
-    }
-
-    #[test]
-    fn assets_are_served_under_the_compressed_prefix() {
-        assert!(uptimefish_web::assets::url("htmx.min.js").starts_with(ASSETS_PREFIX));
     }
 
     #[test]

@@ -138,6 +138,9 @@ pub fn version() -> &'static str {
     &INDEX.version
 }
 
+/// The route the assets are served on, as axum's `MatchedPath` reports it.
+pub const ROUTE: &str = "/assets/{version}/{*path}";
+
 /// The URL path of the asset called `name`.
 pub fn url(name: &str) -> String {
     format!("/assets/{}/{name}", version())
