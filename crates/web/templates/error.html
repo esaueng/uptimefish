@@ -3,7 +3,7 @@
 {% block content %}
 <section class="message-page">
   {% if not_found && layout.look_is("fish") %}
-  {% call i::lost_fish(layout.asset("logo.svg")) %}{% endcall %}
+  {% call i::lost_fish() %}{% endcall %}
   <h1>This page swam off</h1>
   {% else %}
   <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>

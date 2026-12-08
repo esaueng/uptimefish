@@ -60,11 +60,6 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/favicon-plain-down.svg"),
     },
     Asset {
-        name: "aquarium-fish.svg",
-        content_type: "image/svg+xml",
-        bytes: include_bytes!("../assets/aquarium-fish.svg"),
-    },
-    Asset {
         name: "theme-init.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/theme-init.js"),

@@ -789,7 +789,6 @@ async fn mark_down(app: &App, id: uptimefish_core::MonitorId) {
 #[tokio::test]
 async fn the_aquarium_follows_the_monitors() {
     let (app, owner, paths) = seeded().await;
-    let fish = assets::url("aquarium-fish.svg");
     // Error pages draw the sea without the fish, which is off looking for
     // the page.
     for path in paths.iter().filter(|path| *path != "/no-such-page") {
@@ -801,32 +800,19 @@ async fn the_aquarium_follows_the_monitors() {
             ),
             "{path}"
         );
-        // The swim's hooks, one asset, and a still frame per mood for
-        // reduced motion.
+        // The swim's hooks around the doodle fish, which carries every
+        // mood's parts for CSS to show.
         assert!(
             page.text.contains(
-                "<div class=\"fish-track\"><div class=\"fish-drift\"><div class=\"fish-heading\"><div class=\"fish-cover\">"
+                "<div class=\"fish-track\"><div class=\"fish-drift\"><div class=\"fish-heading\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
             ),
             "{path}"
         );
-        for (mood, src, still) in [
-            ("normal", fish.clone(), format!("{fish}#still")),
-            (
-                "worried",
-                format!("{fish}#worried"),
-                format!("{fish}#still-worried"),
-            ),
-            (
-                "maintenance",
-                format!("{fish}#maintenance"),
-                format!("{fish}#still"),
-            ),
-        ] {
+        for part in ["df-tail", "df-brow", "df-sweat", "df-asleep", "df-eye"] {
             assert!(
-                page.text.contains(&format!(
-                    "<picture class=\"fish-{mood}\"><source media=\"(prefers-reduced-motion: reduce)\" srcset=\"{still}\"><img src=\"{src}\" alt=\"\"></picture>"
-                )),
-                "{path} {mood}"
+                page.text.contains(&format!("class=\"{part}"))
+                    || page.text.contains(&format!(" {part}\"")),
+                "{path} {part}"
             );
         }
     }
@@ -860,6 +846,13 @@ async fn the_aquarium_follows_the_monitors() {
             .bytes,
     )
     .unwrap();
+    for mood in [
+        ".swimmer :is(.df-brow, .df-sweat) { display: inline; }",
+        ".swimmer .df-asleep { display: inline; }",
+        ".swimmer .df-tail { animation: tail-wiggle",
+    ] {
+        assert!(css.contains(mood), "{mood}");
+    }
     for hook in [
         "body:has(#monitor-table[data-sea=\"down\"]) .fish-aquarium",
         "body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium",
@@ -884,9 +877,11 @@ async fn the_aquarium_follows_the_monitors() {
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));
     assert!(!login.text.contains("class=\"fish-track\""));
-    assert!(login.text.contains(&format!(
-        "<picture class=\"peek-fish\" aria-hidden=\"true\"><source media=\"(prefers-reduced-motion: reduce)\" srcset=\"{fish}#still\"><img src=\"{fish}\""
-    )));
+    assert!(
+        login
+            .text
+            .contains("<span class=\"peek-fish\" aria-hidden=\"true\"><svg class=\"doodle \"")
+    );
 }
 
 /// The sea the dashboard's table shows.

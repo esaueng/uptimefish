@@ -136,22 +136,12 @@ impl Layout {
         self.look.unwrap_or("fish") == look
     }
 
-    /// The swimming fish's URL, for the aquarium and the login card.
-    pub(crate) fn aquarium_fish(&self) -> String {
-        assets::url(AQUARIUM_FISH)
-    }
-
     /// The favicon's URL: the logo in the page's look, with a red badge
     /// while a monitor is down.
     pub(crate) fn favicon(&self) -> String {
         assets::url(favicon(self.look_is("plain"), self.sea == "down"))
     }
 }
-
-/// The swimming fish: an animated SVG whose `#worried`, `#maintenance`,
-/// `#still` and `#still-worried` fragments select its moods. Swap the
-/// artwork here; app.css styles it through `.fish-aquarium`.
-pub(crate) const AQUARIUM_FISH: &str = "aquarium-fish.svg";
 
 /// The sea for the dashboard's counts: down outranks maintenance.
 pub(crate) fn sea(down: usize, maintenance: usize) -> &'static str {
