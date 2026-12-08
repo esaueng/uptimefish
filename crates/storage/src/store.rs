@@ -681,6 +681,14 @@ pub trait Storage: Send + Sync + 'static {
     /// engine.
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
 
+    /// The account's monitors that a window covers at `now` (started, not
+    /// ended), however many windows there are.
+    async fn monitors_in_maintenance(
+        &self,
+        account: AccountId,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorId>>;
+
     /// Marks that subscribers were told the window started, if it still
     /// starts at `starts_at` and ends at `ends_at` and is running when the
     /// claim takes effect. Returns `true` only to the first caller, so only

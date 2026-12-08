@@ -264,6 +264,22 @@ pub(super) async fn current(conn: &mut Conn, now: Timestamp) -> Result<Vec<Maint
     with_monitors(conn, rows, None).await
 }
 
+/// The account's monitors a window covers at `now`.
+pub(super) async fn covered(
+    pool: &Pool,
+    account: AccountId,
+    now: Timestamp,
+) -> Result<Vec<MonitorId>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT m.monitor_id FROM maintenance_monitors m          JOIN maintenance_windows w ON w.id = m.window_id          WHERE w.account_id = $1 AND w.starts_at <= $2 AND w.ends_at > $2",
+    )
+    .bind(sql_id(account.get()))
+    .bind(ms(now))
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().map(|id| MonitorId(id_from(id))).collect())
+}
+
 /// Run in a write transaction holding the window's row. Claims only a
 /// window that still has the times the caller read and is running at the
 /// claim's time, read once, in `c`.

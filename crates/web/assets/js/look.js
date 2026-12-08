@@ -59,12 +59,18 @@ export function set(look) {
   document.dispatchEvent(new CustomEvent("uf:look", { detail: { look: current() } }));
 }
 
-// The dashboard's favicon follows the table's poll: #monitor-table says
-// whether any monitor is down (data-down), whatever the filter shows.
+// The favicon follows the polls: on the dashboard, #monitor-table says
+// whether any monitor is down (data-down), whatever the filter shows;
+// elsewhere the aquarium's #fish-mood says so once it has loaded.
 document.addEventListener("htmx:afterSettle", () => {
   const table = document.getElementById("monitor-table");
   if (table && table.dataset.down) {
     favicon(current(), table.dataset.down === "true");
+    return;
+  }
+  const mood = document.getElementById("fish-mood");
+  if (mood && mood.dataset.sea && mood.dataset.sea !== "unknown") {
+    favicon(current(), mood.dataset.sea === "down");
   }
 });
 

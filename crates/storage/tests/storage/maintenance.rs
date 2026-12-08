@@ -297,6 +297,34 @@ async fn windows_by_time(store: Arc<dyn Storage>) {
     assert_eq!(current, expected, "every account's, for the engine");
     let _ = (past, ends_now);
 
+    // The monitors a window covers now: started, not ended, this account's.
+    let covered = |at: i64| {
+        let store = store.clone();
+        async move {
+            let mut ids = store.monitors_in_maintenance(acme, ts(at)).await.unwrap();
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(
+        covered(now).await,
+        [a],
+        "the active window, not the upcoming one"
+    );
+    assert_eq!(
+        covered(now + HOUR + MINUTE).await,
+        [b],
+        "the upcoming one, started"
+    );
+    assert!(covered(now + 3 * HOUR).await.is_empty(), "all ended");
+    assert!(
+        store
+            .monitors_in_maintenance(other, ts(now))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // A page sees windows covering its monitors, with only those.
     let shown = store
         .create_status_page(acme, &page_input("shown"), ts(1))
@@ -329,6 +357,10 @@ async fn windows_by_time(store: Arc<dyn Storage>) {
         [("mixed", vec![b]), ("upcoming", vec![b])]
     );
     let _ = mixed;
+    // Two windows covering `a` count it once.
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(covered(now).await, both);
     not_found(
         store
             .status_page_maintenance(other, shown.id, ts(now))

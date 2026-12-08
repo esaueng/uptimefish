@@ -946,6 +946,14 @@ impl Storage for Store {
         maintenance::delete(&self.pool, account, id).await
     }
 
+    async fn monitors_in_maintenance(
+        &self,
+        account: AccountId,
+        now: Timestamp,
+    ) -> Result<Vec<MonitorId>> {
+        maintenance::covered(&self.pool, account, now).await
+    }
+
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
         let mut conn = self.pool.acquire().await?;
         maintenance::current(&mut conn, now).await

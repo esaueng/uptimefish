@@ -7,4 +7,4 @@
   {% endfor %}
 </ul>
 {% endif %}
-<span id="notif-indicator" hx-swap-oob="true"{% if open == 0 %} hidden{% else %} class="indicator"{% endif %}>{% if open > 0 %}<span class="visually-hidden">{{ open }} ongoing</span>{% endif %}</span>
+<span id="notif-indicator" data-checked="true" hx-swap-oob="true"{% if open == 0 %} hidden{% else %} class="indicator"{% endif %}>{% if open > 0 %}<span class="visually-hidden">{{ open }} ongoing</span>{% endif %}</span>

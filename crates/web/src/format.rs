@@ -194,6 +194,19 @@ pub(crate) fn uptime(uptime: Uptime) -> String {
     }
 }
 
+/// How full an uptime card's water is, in tenths (2 to 9), or `None` with
+/// no checks. Decoration for the fish look: 90% uptime or less is the
+/// lowest level and 100% the highest, so the level shows small changes
+/// near the top. The number on the card stays the content.
+pub(crate) fn water_level(uptime: Uptime) -> Option<u8> {
+    let ratio = uptime.ratio()?;
+    let fill = ((ratio - 0.9) / 0.1).clamp(0.0, 1.0);
+    // 2.0 to 9.0 after clamping, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let level = (2.0 + 7.0 * fill).round() as u8;
+    Some(level)
+}
+
 fn percent(ratio: f64) -> String {
     let hundredths = (ratio * 10_000.0).floor() / 100.0;
     format!("{hundredths:.2}%")
@@ -290,5 +303,17 @@ mod tests {
             }),
             "99.99%"
         );
+    }
+
+    #[test]
+    fn water_levels() {
+        let level = |checks, up| water_level(Uptime { checks, up });
+        assert_eq!(level(0, 0), None);
+        assert_eq!(level(10, 10), Some(9));
+        assert_eq!(level(1000, 999), Some(9));
+        assert_eq!(level(100, 97), Some(7));
+        assert_eq!(level(100, 96), Some(6));
+        assert_eq!(level(10, 9), Some(2));
+        assert_eq!(level(10, 0), Some(2));
     }
 }

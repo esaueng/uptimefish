@@ -20,8 +20,12 @@ pub(crate) struct Layout {
     /// `plain` when the person turned the fish look off; `None` is the
     /// default fish look.
     pub look: Option<&'static str>,
-    /// Whether a monitor is down, which the favicon shows with a badge.
-    pub down: bool,
+    /// The state of the monitors, for the favicon and the aquarium fish's
+    /// mood: `down` while any is down, `maint` while one is in maintenance,
+    /// otherwise `calm`. The dashboard counts them as it renders; other
+    /// signed-in pages start `unknown`, and the aquarium's mood element
+    /// fetches the account's sea once loaded and every 30 seconds after.
+    pub sea: &'static str,
 }
 
 /// The signed-in user, as the frame shows them.
@@ -62,7 +66,7 @@ impl Layout {
             user: None,
             theme: prefs.theme,
             look: prefs.look,
-            down: false,
+            sea: "calm",
         }
     }
 
@@ -83,7 +87,7 @@ impl Layout {
             }),
             theme: prefs.theme,
             look: prefs.look,
-            down: false,
+            sea: "unknown",
         }
     }
 
@@ -135,7 +139,18 @@ impl Layout {
     /// The favicon's URL: the logo in the page's look, with a red badge
     /// while a monitor is down.
     pub(crate) fn favicon(&self) -> String {
-        assets::url(favicon(self.look_is("plain"), self.down))
+        assets::url(favicon(self.look_is("plain"), self.sea == "down"))
+    }
+}
+
+/// The sea for the dashboard's counts: down outranks maintenance.
+pub(crate) fn sea(down: usize, maintenance: usize) -> &'static str {
+    if down > 0 {
+        "down"
+    } else if maintenance > 0 {
+        "maint"
+    } else {
+        "calm"
     }
 }
 
@@ -152,4 +167,20 @@ pub(crate) fn favicon(plain: bool, down: bool) -> &'static str {
 /// Owners and admins may change data; viewers only read.
 pub(crate) fn can_edit(current: &CurrentUser) -> bool {
     matches!(current.role(), Role::Owner | Role::Admin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seas_and_favicons() {
+        assert_eq!(sea(0, 0), "calm");
+        assert_eq!(sea(0, 2), "maint");
+        assert_eq!(sea(1, 2), "down");
+        assert_eq!(favicon(false, false), "favicon.svg");
+        assert_eq!(favicon(false, true), "favicon-down.svg");
+        assert_eq!(favicon(true, false), "favicon-plain.svg");
+        assert_eq!(favicon(true, true), "favicon-plain-down.svg");
+    }
 }

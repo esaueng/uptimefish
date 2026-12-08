@@ -8,7 +8,8 @@ const input = document.getElementById("palette-q");
 const results = document.getElementById("palette-results");
 
 function options() {
-  return Array.from(results.querySelectorAll('[role="option"]'));
+  // Options the look hides (such as "Feed the fish" in plain) are skipped.
+  return Array.from(results.querySelectorAll('[role="option"]')).filter((option) => option.getClientRects().length > 0);
 }
 
 function select(option) {

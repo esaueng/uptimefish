@@ -3,8 +3,10 @@
 
 use axum::http::StatusCode;
 use uptimefish_core::{
-    Check, DnsCheck, DnsRecordType, HeartbeatCheck, MonitorState, Status, TcpCheck, TlsCheck,
+    Check, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, Incident, MonitorState, Status,
+    TcpCheck, Timestamp, TlsCheck,
 };
+use uptimefish_web::assets;
 
 use crate::harness::{App, OWNER, app};
 
@@ -299,7 +301,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .cookie(&owner)
         .send()
         .await;
-    assert!(rows.text.trim_start().starts_with(
+    assert!(rows.text.contains(
         "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
     ));
     assert_eq!(rows.text.matches("id=\"incident-banner\"").count(), 1);
@@ -555,7 +557,15 @@ async fn dashboard_scripts_find_their_elements() {
     let page = app.get("/").cookie(&owner).send().await;
     page.ok();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
-    for script in ["bulk.js", "groups.js", "palette.js", "menus.js", "theme.js"] {
+    for script in [
+        "bulk.js",
+        "groups.js",
+        "palette.js",
+        "menus.js",
+        "theme.js",
+        "look.js",
+        "fish.js",
+    ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for part in source.split("getElementById(\"").skip(1) {
             let id = &part[..part.find('"').unwrap()];
@@ -755,4 +765,421 @@ fn the_fish_look_is_flat_and_self_hosted() {
             .unwrap()
             .contains("SIL OPEN FONT LICENSE Version 1.1")
     );
+}
+
+/// Marks a monitor down, as the engine would after failed checks.
+async fn mark_down(app: &App, id: uptimefish_core::MonitorId) {
+    app.results(id, 5, false).await;
+    app.store
+        .save_state(
+            id,
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 5,
+                since: Some(app.now()),
+                outage_since: Some(app.now()),
+                last_failure_at: Some(app.now()),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// The aquarium is decoration under every signed-in page, and its sea
+/// follows the monitors on the dashboard: down outranks maintenance.
+#[tokio::test]
+async fn the_aquarium_follows_the_monitors() {
+    let (app, owner, paths) = seeded().await;
+    // Error pages draw the sea without the fish, which is off looking for
+    // the page.
+    for path in paths.iter().filter(|path| *path != "/no-such-page") {
+        let page = app.get(path).cookie(&owner).send().await;
+        assert_eq!(page.text.matches("id=\"aquarium\"").count(), 1, "{path}");
+        assert!(
+            page.text.contains(
+                "<div class=\"aquarium fish-aquarium\" id=\"aquarium\" aria-hidden=\"true\">"
+            ),
+            "{path}"
+        );
+        // The swim's hooks around the doodle fish, which carries every
+        // mood's parts for CSS to show.
+        assert!(
+            page.text.contains(
+                "<div class=\"fish-track\"><div class=\"fish-drift\"><div class=\"fish-heading\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
+            ),
+            "{path}"
+        );
+        for part in ["df-tail", "df-brow", "df-sweat", "df-asleep", "df-eye"] {
+            assert!(
+                page.text.contains(&format!("class=\"{part}"))
+                    || page.text.contains(&format!(" {part}\"")),
+                "{path} {part}"
+            );
+        }
+    }
+    // `seeded` has one monitor down. The dashboard counts it as it renders,
+    // so its mood is known, with no timer of its own: the table's poll
+    // refreshes it.
+    let dashboard = app.get("/").cookie(&owner).send().await;
+    assert_eq!(mood(&dashboard.text), Some(("down", None)));
+    // The table's refresh carries the mood out of band, so the two agree.
+    let rows = app.get("/fragments/monitors").cookie(&owner).send().await;
+    rows.ok();
+    assert!(
+        rows.text
+            .contains("<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\"")
+    );
+    assert!(rows.text.contains(
+        "<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\" hx-swap-oob=\"true\" hidden>"
+    ));
+    // A filter that hides the down monitor does not calm the fish.
+    let filtered = app.get("/?status=up").cookie(&owner).send().await;
+    assert_eq!(mood(&filtered.text), Some(("down", None)));
+    // Other pages fetch the account's mood once loaded, then poll it; the
+    // poll's answer polls on without loading again.
+    let other = app.get("/incidents").cookie(&owner).send().await;
+    assert_eq!(
+        mood(&other.text),
+        Some(("unknown", Some("load, every 30s, refresh-mood")))
+    );
+    let fetched = app.get("/fragments/mood").cookie(&owner).send().await;
+    fetched.ok();
+    assert_eq!(
+        mood(&fetched.text),
+        Some(("down", Some("every 30s, refresh-mood")))
+    );
+    assert!(!fetched.text.contains("hx-swap-oob"));
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    for rule in [
+        ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
+        ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
+        ".swimmer .df-tail { animation: tail-wiggle",
+    ] {
+        assert!(css.contains(rule), "{rule}");
+    }
+    // Moods show only on the fish's face: a rule that changed the swim's
+    // timing mid-cycle would make the fish jump.
+    for (at, _) in css.match_indices(".fish-mood[") {
+        let body = &css[at..at + css[at..].find('}').unwrap()];
+        let body = &body[body.find('{').unwrap()..];
+        for timing in ["animation", "--fish-cycle", "--tail-beat", "transition"] {
+            assert!(!body.contains(timing), "a mood changes {timing}: {body}");
+        }
+    }
+    // The mood no longer comes from the notification menu's recent eight.
+    assert!(!css.contains("notif-indicator"));
+    // The sea is the page's footer, never fixed over the content.
+    let aquarium = &css[css.find("\n.aquarium {").unwrap()..];
+    let aquarium = &aquarium[..aquarium.find('}').unwrap()];
+    assert!(aquarium.contains("position: relative"), "{aquarium}");
+    assert!(!aquarium.contains("fixed"), "{aquarium}");
+    assert!(!css.contains("padding-bottom: var(--sea-band)"));
+    assert!(
+        dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
+    );
+    // The fish never turns: it swims one way and wraps.
+    for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
+        assert!(!css.contains(turn), "{turn}");
+    }
+    // Plain keeps the markup, so switching back needs no reload; CSS hides it.
+    let plain = app
+        .get("/")
+        .cookie(&owner)
+        .with_cookie("uf_look=plain")
+        .send()
+        .await;
+    assert!(plain.text.contains("id=\"aquarium\""));
+    // Signed-out pages get the sea floor without the swimming fish, and a
+    // fish peeking over the card instead.
+    let login = app.get("/login").send().await;
+    assert!(login.text.contains("id=\"aquarium\""));
+    assert!(!login.text.contains("class=\"fish-track\""));
+    assert!(
+        login
+            .text
+            .contains("<span class=\"peek-fish\" aria-hidden=\"true\"><svg class=\"doodle \"")
+    );
+}
+
+/// The aquarium fish's mood on a page: its sea and its poll trigger, if it
+/// polls.
+fn mood(page: &str) -> Option<(&str, Option<&str>)> {
+    let at = page.find("id=\"fish-mood\"")?;
+    let tag = &page[at..at + page[at..].find('>')?];
+    let attr = |name: &str| {
+        let key = format!("{name}=\"");
+        let start = tag.find(&key)? + key.len();
+        Some(&tag[start..start + tag[start..].find('"')?])
+    };
+    Some((attr("data-sea")?, attr("hx-trigger")))
+}
+
+/// The mood every signed-in page fetches.
+async fn fetched_mood(app: &App, owner: &str) -> String {
+    let page = app.get("/fragments/mood").cookie(owner).send().await;
+    page.ok();
+    mood(&page.text).unwrap().0.to_owned()
+}
+
+#[tokio::test]
+async fn the_sea_is_calm_or_in_maintenance() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let db = app
+        .http_monitor(account, "Database", "https://db.example/")
+        .await;
+    app.results(db, 10, true).await;
+    let calm = app.get("/").cookie(&owner).send().await;
+    assert_eq!(mood(&calm.text).unwrap().0, "calm");
+    assert_eq!(fetched_mood(&app, &owner).await, "calm");
+    let saved = app
+        .post("/maintenance")
+        .cookie(&owner)
+        .form(&[
+            ("title", "Upgrade"),
+            ("description", ""),
+            ("starts_at", "2026-01-01T00:00"),
+            ("ends_at", "2026-01-01T01:00"),
+            ("monitor", &db.get().to_string()),
+        ])
+        .send()
+        .await;
+    assert_eq!(saved.redirect(), Some("/maintenance"), "{}", saved.text);
+    let maint = app.get("/").cookie(&owner).send().await;
+    assert_eq!(mood(&maint.text).unwrap().0, "maint");
+    // Asleep on every page, not only the dashboard: other pages fetch it.
+    let other = app.get("/channels").cookie(&owner).send().await;
+    assert_eq!(
+        mood(&other.text),
+        Some(("unknown", Some("load, every 30s, refresh-mood")))
+    );
+    assert_eq!(fetched_mood(&app, &owner).await, "maint");
+    let web = app
+        .http_monitor(account, "Website", "https://example.com/")
+        .await;
+    mark_down(&app, web).await;
+    let down = app.get("/").cookie(&owner).send().await;
+    assert_eq!(mood(&down.text).unwrap().0, "down");
+    assert_eq!(fetched_mood(&app, &owner).await, "down");
+}
+
+/// The mood poll is background traffic: a tab left open on any page still
+/// signs out at the idle deadline, while a person clicking around stays in.
+#[tokio::test]
+async fn mood_polls_never_keep_an_idle_session_alive() {
+    let app = app().await;
+    let idle = app.setup().await;
+    let busy = app.login(OWNER).await;
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for _ in 0..6 {
+        app.clock.advance(day);
+        let polled = app
+            .get("/fragments/mood")
+            .cookie(&idle)
+            .header("hx-request", "true")
+            .send()
+            .await;
+        polled.ok();
+        app.get("/account").cookie(&busy).send().await.ok();
+    }
+    // Seven days and a minute after its last real request.
+    app.clock.advance(day + std::time::Duration::from_secs(60));
+    let polled = app
+        .get("/fragments/mood")
+        .cookie(&idle)
+        .header("hx-request", "true")
+        .send()
+        .await;
+    assert_eq!(polled.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(polled.header("hx-redirect"), Some("/login"));
+    let page = app.get("/account").cookie(&idle).send().await;
+    assert!(page.redirect().is_some_and(|to| to.starts_with("/login")));
+    // The session that loaded pages is still signed in.
+    app.get("/account").cookie(&busy).send().await.ok();
+}
+
+/// The fish worries while any monitor is down, however many incidents have
+/// opened and closed since: the mood reads the monitors, not the
+/// notification menu's eight most recent incidents.
+#[tokio::test]
+async fn an_old_outage_still_worries_the_fish() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let old = app
+        .http_monitor(account, "Old outage", "https://old.example/")
+        .await;
+    app.incident(old).await;
+    let up = MonitorState {
+        status: Status::Up,
+        consecutive_failures: 0,
+        since: Some(app.now()),
+        outage_since: None,
+        last_failure_at: None,
+    };
+    for n in 0..9_i64 {
+        let flaky = app
+            .http_monitor(account, &format!("Flaky {n}"), "https://flaky.example/")
+            .await;
+        let at = Timestamp::from_unix_millis(app.now().as_unix_millis() - 300_000 + n * 1_000);
+        app.store
+            .open_incident(
+                &Incident {
+                    monitor: flaky,
+                    started_at: at,
+                    resolved_at: None,
+                    cause: Failure::Status { code: 503 },
+                },
+                &MonitorState {
+                    status: Status::Down,
+                    consecutive_failures: 3,
+                    since: Some(at),
+                    outage_since: Some(at),
+                    last_failure_at: Some(at),
+                },
+            )
+            .await
+            .unwrap();
+        app.store
+            .resolve_incident(flaky, app.now(), &up)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // The bell's recent eight are all resolved, but the old outage is open.
+    let bell = app
+        .get("/fragments/notifications")
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(!bell.text.contains("Old outage"));
+    assert_eq!(fetched_mood(&app, &owner).await, "down");
+}
+
+/// The fish look's words appear only in quiet places, and plain keeps the
+/// neutral ones.
+#[tokio::test]
+async fn quiet_places_speak_fish_only_in_the_fish_look() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let get = |path: &'static str, plain: bool| {
+        let call = app.get(path).cookie(&owner);
+        let call = if plain {
+            call.with_cookie("uf_look=plain")
+        } else {
+            call
+        };
+        call.send()
+    };
+    // Both looks' words and pictures are in the page, each marked for CSS
+    // to show in its own look, so switching the look needs no reload.
+    let cases = [
+        (
+            "/",
+            "<span class=\"fish-only\">Your tank is empty</span>",
+            "<span class=\"plain-only\">No monitors yet</span>",
+        ),
+        (
+            "/incidents",
+            "<span class=\"fish-only\">Calm waters</span>",
+            "<span class=\"plain-only\">No incidents</span>",
+        ),
+        (
+            "/no-such-page",
+            "<h1 class=\"fish-only\">This page swam off</h1>",
+            "<h1 class=\"plain-only\">Not found</h1>",
+        ),
+    ];
+    for (path, fish, plain) in cases {
+        for look in [false, true] {
+            let page = get(path, look).await;
+            assert!(page.text.contains(fish), "{path}");
+            assert!(page.text.contains(plain), "{path}");
+            let art = if path == "/no-such-page" {
+                "class=\"lost-fish\""
+            } else {
+                "class=\"fish-art fish-only\""
+            };
+            assert!(page.text.contains(art), "{path}");
+        }
+    }
+    for path in ["/channels", "/status-pages", "/maintenance"] {
+        let page = get(path, true).await;
+        assert!(page.text.contains("class=\"fish-art fish-only\""), "{path}");
+        assert!(
+            page.text.contains("class=\"empty-icon plain-only\""),
+            "{path}"
+        );
+    }
+    // The palette's easter egg is a fish-look command, hidden in plain (and
+    // skipped by the palette's arrow keys there).
+    for look in [false, true] {
+        assert!(get("/", look).await.text.contains(
+            "<li class=\"fish-only\"><a id=\"pc-feed\" role=\"option\" href=\"#\" data-feed-fish>"
+        ));
+    }
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert!(css.contains(
+        ":root[data-look=\"plain\"] :is(.fish-only, .lost-fish), :root:not([data-look=\"plain\"]) .plain-only { display: none !important; }"
+    ));
+    // Loading says so in words as well as bubbles.
+    let page = get("/", false).await;
+    assert!(
+        page.text
+            .contains("role=\"status\"><span class=\"loader\" aria-hidden=\"true\">")
+    );
+    assert!(
+        page.text
+            .contains("<span class=\"visually-hidden\">Loading</span>")
+    );
+    // Errors other than a 404 stay neutral in either look.
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let forbidden = app.get("/users/new").cookie(&viewer).send().await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert!(!forbidden.text.contains("swam"));
+}
+
+/// Uptime cards carry a water level for the fish look; the figure stays
+/// the content.
+#[tokio::test]
+async fn uptime_cards_fill_with_water() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Website", "https://example.com/")
+        .await;
+    app.results(id, 97, true).await;
+    app.results(id, 3, false).await;
+    let page = app
+        .get(&format!("/monitors/{id}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    page.ok();
+    assert!(page.text.contains("<span class=\"water lvl-7\" aria-hidden=\"true\"></span><span class=\"micro\">Uptime 24h</span><span class=\"v\">97.00%</span>"), "{}", page.text);
+    let fresh = app
+        .http_monitor(account, "New", "https://example.org/")
+        .await;
+    let empty = app
+        .get(&format!("/monitors/{fresh}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(!empty.text.contains("class=\"water"), "no checks, no water");
 }

@@ -20,6 +20,7 @@ async fn served_with_types_and_long_caching() {
         ("app.js", "text/javascript; charset=utf-8"),
         ("theme.js", "text/javascript; charset=utf-8"),
         ("look.js", "text/javascript; charset=utf-8"),
+        ("fish.js", "text/javascript; charset=utf-8"),
         ("menus.js", "text/javascript; charset=utf-8"),
         ("time.js", "text/javascript; charset=utf-8"),
         ("palette.js", "text/javascript; charset=utf-8"),
@@ -61,8 +62,8 @@ async fn served_with_types_and_long_caching() {
     }
 }
 
-/// The logo and favicons are images under the page's CSP, and are served
-/// with it too: nothing in them may need inline styles or scripts, or load
+/// The favicons are images under the page's CSP, and are served with it
+/// too: nothing in them may need inline styles or scripts, or load
 /// anything else.
 #[test]
 fn images_are_self_contained() {

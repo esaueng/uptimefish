@@ -4,8 +4,13 @@
 <div class="page-head"><h1>Incidents</h1></div>
 {% if incidents.is_empty() %}
 <section class="empty-state card">
+  {% if page == 1 %}
+  {% call i::empty_art("check") %}{% endcall %}
+  <h2><span class="fish-only">Calm waters</span><span class="plain-only">No incidents</span></h2>
+  {% else %}
   <span class="empty-icon">{% call i::icon("check") %}{% endcall %}</span>
-  <h2>{% if page > 1 %}No more incidents{% else %}No incidents{% endif %}</h2>
+  <h2>No more incidents</h2>
+  {% endif %}
   <p>An incident opens when a monitor goes down and closes when it recovers.</p>
 </section>
 {% else %}

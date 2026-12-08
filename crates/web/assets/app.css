@@ -1022,6 +1022,116 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .strip rect { rx: 1.5px; }
 :root:not([data-look="plain"]) .strip circle { stroke: var(--surface); stroke-width: 1.5px; }
 
+/* The aquarium: a pale band of sea as the footer of signed-in pages, after
+   the content (so nothing ever sits over it), under a hand-drawn
+   waterline, with the doodle fish swimming across. Decorative
+   (aria-hidden) and never clickable; hidden in plain. The fish always
+   faces right and swims right, wrapping off-screen; it never turns. Its
+   mood is the account's sea, which the server puts on .fish-mood (polled,
+   see icons.html): worried (raised brows and a sweat drop) while a monitor
+   is down, asleep (closed eyes, bubbles) during maintenance. Moods change
+   only the face, never the swim, so the fish never jumps. Hooks:
+   .fish-aquarium > .fish-mood ~ .fish-track > .fish-drift > .fish-heading >
+   .fish-cover. */
+:root { --sea-band: 140px; }
+.aquarium {
+  position: relative; flex: none; pointer-events: none; overflow: hidden;
+  height: var(--sea-band); padding-top: 10px; box-sizing: border-box;
+  background: var(--sea) content-box; container-type: inline-size;
+  --fish-width: clamp(80px, 22cqw, 140px); --fish-cycle: 18s; --fish-phase: 0s; --fish-bottom: 16px; --tail-beat: 0.8s;
+}
+/* The waterline: the sea's wavy top, then an ink line along it. */
+.aquarium::before, .aquarium::after { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 10px; }
+.aquarium::before { background: var(--sea); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5V10H0z'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5V10H0z'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; }
+.aquarium::after { background: var(--line); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5' fill='none' stroke='%23000' stroke-width='1.6'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5' fill='none' stroke='%23000' stroke-width='1.6'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; }
+:root[data-look="plain"] .aquarium, :root[data-look="plain"] .peek-fish { display: none; }
+/* Words and pictures for one look only. Both are in the page, so switching
+   the look needs no reload. */
+:root[data-look="plain"] :is(.fish-only, .lost-fish), :root:not([data-look="plain"]) .plain-only { display: none !important; }
+/* The content fills short pages, so the sea sits at the bottom of the
+   window or, on longer pages, after the content. */
+body:has(> .aquarium) { display: flex; flex-direction: column; }
+body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
+
+.fish-track { position: absolute; left: 8px; bottom: var(--fish-bottom); width: var(--fish-width); animation: fish-travel var(--fish-cycle) var(--fish-phase) linear infinite; }
+.fish-track.is-feeding { transition: transform 1.2s cubic-bezier(0.3, 0.7, 0.4, 1); }
+.fish-drift { animation: fish-drift 5.9s ease-in-out infinite; }
+.fish-cover .doodle { display: block; width: 100%; height: auto; }
+.swimmer .df-tail { animation: tail-wiggle var(--tail-beat) ease-in-out infinite alternate; }
+.fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
+.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
+.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
+/* The cycle resets only while the fish is outside the clipped aquarium. */
+@keyframes fish-travel {
+  0% { transform: translateX(calc(-100% - 24px)); opacity: 0; }
+  4% { opacity: 1; }
+  83% { opacity: 1; }
+  84%, 100% { transform: translateX(calc(100cqw + 20px)); opacity: 0; }
+}
+@keyframes fish-drift {
+  0%, 100% { transform: translateY(0); }
+  31% { transform: translateY(-10px); }
+  57% { transform: translateY(-6px); }
+  79% { transform: translateY(-2px); }
+}
+@keyframes tail-wiggle { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
+
+/* Bubbles while in maintenance, and the pellet for "Feed the fish". */
+.bubbles { position: absolute; inset: 0; display: none; }
+.fish-mood[data-sea="maint"] ~ .bubbles { display: block; }
+.bubbles span { position: absolute; bottom: 20px; width: 9px; height: 9px; border: 1.5px solid var(--line); border-radius: 50%; opacity: 0; animation: rise-up 4s ease-in infinite; }
+.bubbles .b1 { left: 12%; }
+.bubbles .b2 { left: 30%; width: 7px; height: 7px; animation-delay: 1.3s; }
+.bubbles .b3 { left: 55%; animation-delay: 0.6s; }
+.bubbles .b4 { left: 74%; width: 6px; height: 6px; animation-delay: 2.2s; }
+.bubbles .b5 { left: 90%; animation-delay: 3s; }
+.pellet { position: absolute; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--line); animation: sink 1.4s ease-in forwards; }
+/* Paused while the tab is hidden (fish.js). */
+.aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
+@keyframes rise-up { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: 0.8; } 100% { opacity: 0; transform: translate(6px, -80px); } }
+@keyframes sink { from { transform: translateY(0); } to { transform: translateY(64px); } }
+
+/* Fish-look touches in quiet places: empty states, the 404 page, login,
+   loading, uptime cards and recovered rows. */
+.fish-art { display: block; width: 120px; height: 84px; margin: 0 auto var(--s3); }
+.fa-bowl { fill: var(--sea); stroke: var(--line); stroke-width: 3; stroke-linecap: round; }
+.fa-water { fill: none; stroke: var(--line); stroke-width: 2.5; stroke-linecap: round; }
+.fa-bubble { fill: none; stroke: var(--muted); stroke-width: 2; }
+.fa-weed { fill: none; stroke: var(--up); stroke-width: 3; stroke-linecap: round; }
+.auth-stack { position: relative; width: 100%; max-width: 360px; }
+.auth-stack .auth-card { position: relative; z-index: 1; }
+.peek-fish { position: absolute; right: 28px; top: -40px; width: 64px; animation: bob 2.6s ease-in-out infinite alternate; }
+.peek-fish .doodle { display: block; width: 100%; height: auto; }
+@keyframes bob { to { transform: translateY(-5px); } }
+.lost-fish { position: relative; display: block; width: 100px; margin: 0 auto var(--s3); }
+.lost-fish .doodle { display: block; width: 100%; height: auto; }
+.lost-fish::after { content: "?"; position: absolute; right: -14px; top: -14px; font: 700 24px var(--font); color: var(--muted); }
+.loader { display: inline-flex; gap: 5px; height: 20px; align-items: flex-end; vertical-align: middle; margin-right: var(--s2); }
+.loader span { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--line); animation: loader-rise 1.2s ease-in-out infinite; }
+.loader span:nth-child(2) { animation-delay: 0.15s; }
+.loader span:nth-child(3) { animation-delay: 0.3s; }
+:root[data-look="plain"] .loader span { width: 5px; height: 5px; border: 0; border-radius: 1px; background: var(--muted); animation: none; }
+@keyframes loader-rise { 50% { transform: translateY(-10px) scale(0.8); opacity: 0.6; } }
+.stat { position: relative; overflow: hidden; }
+.stat > :not(.water) { position: relative; }
+.water { display: none; }
+:root:not([data-look="plain"]) .water { display: block; position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--level) * 10%); background: var(--sea); }
+.lvl-2 { --level: 2; } .lvl-3 { --level: 3; } .lvl-4 { --level: 4; } .lvl-5 { --level: 5; }
+.lvl-6 { --level: 6; } .lvl-7 { --level: 7; } .lvl-8 { --level: 8; } .lvl-9 { --level: 9; }
+:root:not([data-look="plain"]) .recovered::before, :root:not([data-look="plain"]) .recovered::after {
+  content: ""; position: absolute; left: 25px; top: 0; width: 6px; height: 6px; border: 1.5px solid var(--up); border-radius: 50%;
+  opacity: 0; pointer-events: none; animation: burst 1.1s ease-out;
+}
+:root:not([data-look="plain"]) .recovered::after { left: 30px; width: 4px; height: 4px; animation-delay: 0.15s; }
+@keyframes burst { 0% { opacity: 1; transform: translateY(4px); } 100% { opacity: 0; transform: translateY(-16px); } }
+
+/* Reduced motion: the fish stay, still, showing their mood; nothing else
+   moves. */
+@media (prefers-reduced-motion: reduce) {
+  .aquarium *, .peek-fish, .loader span, .recovered::before, .recovered::after { animation: none !important; }
+  .bubbles, .pellet { display: none !important; }
+}
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 960px) {
@@ -1033,7 +1143,7 @@ ul.sp-card { list-style: none; margin: 0; }
 }
 
 @media (max-width: 720px) {
-  :root { --fs-base: 14px; }
+  :root { --fs-base: 14px; --sea-band: 112px; }
   /* The navigation moves to its own scrollable row under the brand. */
   .topbar { height: auto; }
   .topbar-inner { flex-wrap: wrap; row-gap: 0; gap: 0 var(--s2); padding: 0 var(--s2) 0 var(--s4); }

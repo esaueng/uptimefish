@@ -14,8 +14,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_api::actions;
 use uptimefish_core::{MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, CheckStatus, MaintenanceFilter, MonitorGroupId, MonitorRecord, MonitorSummary, Page,
-    TagId, Uptime,
+    AccountId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
 };
 
 use super::{StatusView, html, public, states, status_of};
@@ -323,6 +322,9 @@ pub(crate) struct Table {
     pub query: String,
     pub can_edit: bool,
     pub any: bool,
+    /// The monitors' state for the aquarium, see [`Layout::sea`]. Counted
+    /// over every monitor, whatever the filters.
+    pub sea: &'static str,
 }
 
 impl Table {
@@ -373,7 +375,7 @@ pub(crate) async fn home(
     let filters = ListQuery::parse(parts.uri.query());
     let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
     let mut layout = Layout::signed_in("Monitors", "monitors", &user);
-    layout.down = counts.down > 0;
+    layout.sea = table.sea;
     html(&Dashboard {
         layout,
         counts,
@@ -527,16 +529,49 @@ pub(crate) async fn in_maintenance(
     account: AccountId,
     now: Timestamp,
 ) -> Result<HashSet<MonitorId>, WebError> {
-    let windows = state
+    Ok(state
         .api()
         .storage()
-        .maintenance_windows(account, MaintenanceFilter::Current(now), Page::first(1000))
-        .await?;
-    Ok(windows
-        .iter()
-        .filter(|window| window.is_active(now))
-        .flat_map(|window| window.monitors.iter().copied())
+        .monitors_in_maintenance(account, now)
+        .await?
+        .into_iter()
         .collect())
+}
+
+/// A monitor's status as the dashboard shows it: in maintenance while a
+/// current window covers it (unless paused), otherwise its own status.
+fn status_view(
+    record: &MonitorRecord,
+    state: Option<&MonitorState>,
+    maintenance: &HashSet<MonitorId>,
+) -> StatusView {
+    if maintenance.contains(&record.monitor.id) && !record.monitor.paused {
+        StatusView::MAINTENANCE
+    } else {
+        StatusView::of(status_of(record, state))
+    }
+}
+
+/// The account's sea for the aquarium fish's mood and the favicon, see
+/// [`crate::layout::sea`]: counted over every monitor as the dashboard
+/// counts them, from three storage reads whatever the number of monitors.
+pub(crate) async fn account_sea(
+    state: &WebState,
+    account: AccountId,
+) -> Result<&'static str, WebError> {
+    let storage = state.api().storage();
+    let records = storage.monitors(account).await?;
+    let states = states(storage.as_ref(), account).await?;
+    let maintenance = in_maintenance(state, account, state.api().now()).await?;
+    let (mut down, mut maint) = (0, 0);
+    for record in &records {
+        match status_view(record, states.get(&record.monitor.id), &maintenance).class {
+            "down" => down += 1,
+            "maint" => maint += 1,
+            _ => {}
+        }
+    }
+    Ok(crate::layout::sea(down, maint))
 }
 
 /// Builds the table, the status counts and the tag filter for a view, with
@@ -585,12 +620,7 @@ async fn table(
     for record in &records {
         let id = record.monitor.id;
         let monitor_state = states.get(&id);
-        let in_window = maintenance.contains(&id) && !record.monitor.paused;
-        let status = if in_window {
-            StatusView::MAINTENANCE
-        } else {
-            StatusView::of(status_of(record, monitor_state))
-        };
+        let status = status_view(record, monitor_state, &maintenance);
         match status.class {
             "up" => counts.up += 1,
             "down" => counts.down += 1,
@@ -648,6 +678,7 @@ async fn table(
             query: filters.encode(),
             can_edit: crate::layout::can_edit(user),
             any,
+            sea: crate::layout::sea(counts.down, counts.maintenance),
         },
         counts,
         tags,

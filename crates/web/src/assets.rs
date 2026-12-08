@@ -80,6 +80,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/look.js"),
     },
     Asset {
+        name: "fish.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/fish.js"),
+    },
+    Asset {
         name: "menus.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/menus.js"),

@@ -119,6 +119,14 @@ pub(crate) struct Figure {
     pub value: String,
 }
 
+/// An uptime figure, with the water level its card fills to in the fish
+/// look (see [`format::water_level`]).
+pub(crate) struct UptimeFigure {
+    pub label: &'static str,
+    pub value: String,
+    pub water: Option<u8>,
+}
+
 /// One check result.
 pub(crate) struct CheckRow {
     pub at: String,
@@ -162,7 +170,7 @@ struct MonitorPage {
     ranges: Vec<RangeLink>,
     range_label: &'static str,
     series_url: String,
-    uptimes: Vec<Figure>,
+    uptimes: Vec<UptimeFigure>,
     settings: Vec<Figure>,
     checks: Vec<CheckRow>,
     incidents: Vec<IncidentRow>,
@@ -260,9 +268,10 @@ async fn monitor_page(
     let mut uptimes = Vec::with_capacity(RANGES.len());
     for figure in RANGES {
         let uptime = storage.uptime(account, id, figure.ending(now)).await?;
-        uptimes.push(Figure {
+        uptimes.push(UptimeFigure {
             label: figure.key,
             value: format::uptime(uptime),
+            water: format::water_level(uptime),
         });
     }
 
