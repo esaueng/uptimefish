@@ -484,6 +484,23 @@ async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
     assert_eq!(api.status().as_u16(), 200);
     assert!(!api.headers().contains_key("content-encoding"));
 
+    // A client that refuses every encoding the server offers still gets the
+    // real answer, uncompressed, not a 406 after the handler ran.
+    for refusal in ["identity;q=0", "*;q=0", "gzip;q=0, identity;q=0"] {
+        let refused = |path: String| {
+            http.get(format!("{}{path}", app.base))
+                .header("accept-encoding", refusal)
+                .send()
+        };
+        let api = refused("/api/v1/setup".into()).await.unwrap();
+        assert_eq!(api.status().as_u16(), 200, "{refusal}");
+        let script = refused(uptimefish_web::assets::url("htmx.min.js"))
+            .await
+            .unwrap();
+        assert_eq!(script.status().as_u16(), 200, "{refusal}");
+        assert!(!script.headers().contains_key("content-encoding"));
+    }
+
     // Unknown paths outside the API get the dashboard's 404.
     let missing = get("/no-such-page".into()).await.unwrap();
     assert_eq!(missing.status().as_u16(), 404);

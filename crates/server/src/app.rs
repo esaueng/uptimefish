@@ -7,7 +7,9 @@
 //! token. Panics in handlers become 500s. Only static assets (scripts,
 //! styles, SVG) are compressed: API and page responses can hold secrets
 //! next to text an attacker controls, which compression would leak
-//! (BREACH).
+//! (BREACH). A client that accepts no encoding the server offers gets an
+//! uncompressed response rather than a 406, so a request that refuses gzip
+//! and identity still learns whether its change was applied.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,7 @@ pub fn router(api: ApiState, health: Health) -> Router {
         .merge(web)
         .merge(readyz)
         .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
+        .layer(axum::middleware::map_request(identity_unless_gzip))
         .layer(CatchPanicLayer::new())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http().make_span_with(span_for))
@@ -128,6 +131,50 @@ fn is_asset(
     )
 }
 
+/// Drops `Accept-Encoding` unless it accepts gzip, the only encoding the
+/// server offers, so the compression layer falls back to an uncompressed
+/// response. Without this, tower-http answers 406 when a client refuses both
+/// gzip and identity, after the handler has already run: a delete would
+/// succeed but report failure.
+async fn identity_unless_gzip<B>(mut request: Request<B>) -> Request<B> {
+    let values: Option<Vec<&str>> = request
+        .headers()
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .collect();
+    if !values.is_some_and(|values| accepts_gzip(values.into_iter())) {
+        request.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+    request
+}
+
+/// Whether `Accept-Encoding` values accept gzip with a non-zero quality:
+/// an explicit `gzip` (or `x-gzip`) entry decides, else a `*` entry, else no.
+fn accepts_gzip<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    let mut gzip = None;
+    let mut wildcard = None;
+    for entry in values.flat_map(|value| value.split(',')) {
+        let mut parts = entry.split(';');
+        let coding = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let mut quality = Some(true);
+        for param in parts {
+            if let Some((name, value)) = param.split_once('=')
+                && name.trim().eq_ignore_ascii_case("q")
+            {
+                quality = value.trim().parse::<f32>().ok().map(|q| q > 0.0);
+            }
+        }
+        let Some(positive) = quality else { continue };
+        match coding.as_str() {
+            "gzip" | "x-gzip" => gzip = Some(gzip.unwrap_or(false) || positive),
+            "*" => wildcard = Some(positive),
+            _ => {}
+        }
+    }
+    gzip.or(wildcard).unwrap_or(false)
+}
+
 /// 128 random bits, as hex.
 #[derive(Debug, Clone, Copy)]
 struct RandomRequestId;
@@ -163,6 +210,24 @@ mod tests {
         assert!(!with("application/json"));
         assert!(!with("text/html; charset=utf-8"));
         assert!(!with("text/plain"));
+    }
+
+    #[test]
+    fn gzip_acceptance_follows_quality_values() {
+        let accepts = |value: &str| accepts_gzip(std::iter::once(value));
+        assert!(accepts("gzip"));
+        assert!(accepts("br, gzip;q=0.5"));
+        assert!(accepts("X-GZIP"));
+        assert!(accepts("*"));
+        assert!(accepts("identity;q=0, *;q=0.1"));
+        assert!(!accepts(""));
+        assert!(!accepts("identity"));
+        assert!(!accepts("identity;q=0"));
+        assert!(!accepts("gzip;q=0"));
+        assert!(!accepts("gzip;q=0, *"));
+        assert!(!accepts("*;q=0"));
+        assert!(!accepts("br"));
+        assert!(!accepts("gzip;q=nonsense"));
     }
 
     #[test]
