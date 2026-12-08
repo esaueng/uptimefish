@@ -567,7 +567,7 @@ requests: use it for liveness. `GET /readyz` also checks that the database
 answers and the check engine runs, and reports the engine's counters:
 
 ```json
-{"status":"ready","version":"0.1.0","storage":{"reachable":true},
+{"status":"ready","version":"0.2.0","storage":{"reachable":true},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
  "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0}}}
 ```
