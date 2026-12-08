@@ -1173,11 +1173,6 @@ body > main { position: relative; z-index: 1; }
 .stat > :not(.water) { position: relative; }
 .water { display: none; }
 :root:not([data-look="plain"]) .water { display: block; position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--level) * 10%); background: color-mix(in srgb, var(--fish) 14%, transparent); }
-:root:not([data-look="plain"]) .water::before {
-  content: ""; position: absolute; left: 0; width: 200%; top: -6px; height: 7px; animation: drift 6s linear infinite;
-  background: radial-gradient(circle at 12px 7px, color-mix(in srgb, var(--fish) 14%, transparent) 7px, transparent 7.5px) 0 0 / 24px 7px repeat-x;
-}
-@keyframes drift { to { transform: translateX(-24px); } }
 .lvl-2 { --level: 2; } .lvl-3 { --level: 3; } .lvl-4 { --level: 4; } .lvl-5 { --level: 5; }
 .lvl-6 { --level: 6; } .lvl-7 { --level: 7; } .lvl-8 { --level: 8; } .lvl-9 { --level: 9; }
 :root:not([data-look="plain"]) .recovered::before, :root:not([data-look="plain"]) .recovered::after {
@@ -1190,7 +1185,7 @@ body > main { position: relative; z-index: 1; }
 /* Reduced motion: the fish stay, still (their <picture> sources pick the
    artwork's still frames and swim.css stops the swim); nothing else moves. */
 @media (prefers-reduced-motion: reduce) {
-  .aquarium *, .peek-fish, .brand-mark, .water::before, .loader span, .recovered::before, .recovered::after { animation: none !important; }
+  .aquarium *, .peek-fish, .brand-mark, .loader span, .recovered::before, .recovered::after { animation: none !important; }
   .bubbles, .pellet { display: none !important; }
 }
 
