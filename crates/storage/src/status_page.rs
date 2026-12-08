@@ -54,12 +54,18 @@ pub struct StatusPageInput {
     pub description: String,
     pub published: bool,
     pub custom_hostname: Option<String>,
-    pub bar_window: BarWindow,
+    /// The uptime bars to save, or `None` to leave them: hourly for a new
+    /// page, and on an update whatever the stored page has when the write
+    /// happens, so leaving them out never undoes a concurrent change.
+    pub bar_window: Option<BarWindow>,
     /// The look to save, or `None` to leave it: plain for a new page, and
     /// on an update whatever the stored page has when the write happens,
     /// so leaving it out never undoes a concurrent change.
     pub look: Option<PageLook>,
-    pub subscriptions_enabled: bool,
+    /// Whether visitors may subscribe, or `None` to leave it: off for a new
+    /// page, and on an update whatever the stored page has when the write
+    /// happens.
+    pub subscriptions_enabled: Option<bool>,
 }
 
 /// The uptime bars a status page shows for each monitor.
@@ -358,9 +364,9 @@ mod tests {
             description: String::new(),
             published: true,
             custom_hostname: Some("STATUS.acme.io".into()),
-            bar_window: BarWindow::Hours24,
+            bar_window: Some(BarWindow::Hours24),
             look: Default::default(),
-            subscriptions_enabled: false,
+            subscriptions_enabled: Some(false),
         };
         assert_eq!(
             input.normalized().unwrap().custom_hostname.as_deref(),

@@ -458,6 +458,50 @@ async fn the_status_page_editor_arranges_sections() {
         .unwrap();
     assert_eq!(kept.look, uptimefish_storage::PageLook::Fish);
 
+    // Uptime bars that are neither 24h nor 90d are a field error too, not
+    // a silent switch to the default; the page keeps its bars.
+    let mut bad = fields(None);
+    for (key, value) in &mut bad {
+        if *key == "bar_window" {
+            *value = "90".to_owned();
+        }
+    }
+    let pairs: Vec<(&str, &str)> = bad.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let refused = app
+        .post(&format!("/status-pages/{}", page.id.get()))
+        .cookie(&owner)
+        .form(&pairs)
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused
+            .text
+            .contains("Choose the last 24 hours or the last 90 days.")
+    );
+    assert!(refused.text.contains("value=\"24h\" checked"));
+    bad.push(("op", "add".to_owned()));
+    let pairs: Vec<(&str, &str)> = bad.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let shown = app
+        .post(&format!("/status-pages/{}", page.id.get()))
+        .cookie(&owner)
+        .form(&pairs)
+        .send()
+        .await;
+    shown.ok();
+    assert!(
+        shown
+            .text
+            .contains("Choose the last 24 hours or the last 90 days.")
+    );
+    let kept = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.bar_window, BarWindow::Hours24);
+
     let public = app.get("/status/acme").send().await;
     public.ok();
     assert!(public.text.contains("<span>Services</span>"));
@@ -504,9 +548,9 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         description: page.description.clone(),
         published: true,
         custom_hostname: None,
-        bar_window: page.bar_window,
+        bar_window: Some(page.bar_window),
         look: Some(page.look),
-        subscriptions_enabled: true,
+        subscriptions_enabled: Some(true),
     };
     app.store
         .update_status_page(account, page.id, &input, app.now())

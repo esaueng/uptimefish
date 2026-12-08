@@ -558,10 +558,10 @@ async fn main() {
                 description: String::new(),
                 published: true,
                 custom_hostname: None,
-                bar_window: BarWindow::Hours24,
+                bar_window: Some(BarWindow::Hours24),
                 // The owner opted this page into the fish look.
                 look: Some(uptimefish_storage::PageLook::Fish),
-                subscriptions_enabled: true,
+                subscriptions_enabled: Some(true),
             },
             Timestamp::from_unix_millis(now),
         )

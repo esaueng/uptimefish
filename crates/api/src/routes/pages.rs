@@ -157,14 +157,14 @@ fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
 
 /// Checks the input and returns it in storage's form. Every monitor must
 /// be the caller's and appear once, so storing them cannot fail halfway.
-/// Settings the input leaves out come from `existing` (the look is left to
-/// the write itself; see `StatusPageInput::look`), or the defaults
-/// for a new page.
+/// Settings the input leaves out (`bar_window`, `look`,
+/// `subscriptions_enabled`) are left to the write itself: the defaults for
+/// a new page, and on an update whatever the stored page has when the write
+/// happens, so leaving them out never undoes a concurrent change.
 async fn checked(
     state: &ApiState,
     current: &CurrentUser,
     input: PageInput,
-    existing: Option<&StatusPage>,
 ) -> Result<(StatusPageInput, PageLayout), ApiError> {
     if !is_valid_slug(&input.slug) {
         return Err(ApiError::invalid(
@@ -246,17 +246,9 @@ async fn checked(
         description: input.description,
         published: input.published,
         custom_hostname: input.custom_hostname.filter(|host| !host.trim().is_empty()),
-        bar_window: input
-            .bar_window
-            .or(existing.map(|p| p.bar_window))
-            .unwrap_or_default(),
-        // Left out, the stored look stays as it is when the update is
-        // written (see `StatusPageInput::look`).
+        bar_window: input.bar_window,
         look: input.look,
-        subscriptions_enabled: input
-            .subscriptions_enabled
-            .or(existing.map(|p| p.subscriptions_enabled))
-            .unwrap_or(false),
+        subscriptions_enabled: input.subscriptions_enabled,
     };
     let layout = match input.sections {
         Some(sections) => PageLayout::Sections(
@@ -357,7 +349,7 @@ pub async fn create_status_page(
 ) -> Result<StatusPage, ApiError> {
     current.require(Role::Admin)?;
     let account = current.account();
-    let (input, layout) = checked(state, current, input, None).await?;
+    let (input, layout) = checked(state, current, input).await?;
     let page = state
         .storage()
         .create_status_page(account, &input, state.now())
@@ -393,8 +385,8 @@ pub async fn update_status_page(
     current.require(Role::Admin)?;
     let account = current.account();
     // 404 before 422 for another account's page.
-    let existing = state.storage().status_page(account, id).await?;
-    let (input, layout) = checked(state, current, input, Some(&existing)).await?;
+    state.storage().status_page(account, id).await?;
+    let (input, layout) = checked(state, current, input).await?;
     // Together, so a rejected layout cannot leave new settings, such as
     // `published`, behind.
     let page = state

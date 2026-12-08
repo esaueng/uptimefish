@@ -54,6 +54,9 @@ pub(crate) struct SectionChoice {
 /// The error for a posted look that is neither plain nor fish.
 const BAD_LOOK: &str = "Choose Plain or Uptime Fish.";
 
+/// The error for posted uptime bars that are neither `24h` nor `90d`.
+const BAD_BAR_WINDOW: &str = "Choose the last 24 hours or the last 90 days.";
+
 /// The page form's fields.
 pub(crate) struct PageForm {
     pub slug: String,
@@ -74,6 +77,9 @@ pub(crate) struct PageForm {
     /// The posted `look` was neither `plain` nor `fish`; `look` keeps the
     /// page's.
     pub bad_look: bool,
+    /// The posted `bar_window` was neither `24h` nor `90d`; `bar_window`
+    /// keeps the page's.
+    pub bad_bar_window: bool,
 }
 
 #[derive(Template)]
@@ -187,6 +193,7 @@ impl PageForm {
                 monitors: choices,
                 unknown: false,
                 bad_look: false,
+                bad_bar_window: false,
             },
             None => Self {
                 slug: String::new(),
@@ -201,6 +208,7 @@ impl PageForm {
                 monitors: choices,
                 unknown: false,
                 bad_look: false,
+                bad_bar_window: false,
             },
         }
     }
@@ -215,6 +223,7 @@ impl PageForm {
         self.subscriptions_enabled = false;
         self.unknown = false;
         self.bad_look = false;
+        self.bad_bar_window = false;
         for choice in &mut self.monitors {
             choice.listed = false;
         }
@@ -233,9 +242,10 @@ impl PageForm {
                 "description" => self.description = value,
                 "published" => self.published = !value.is_empty(),
                 "custom_hostname" => self.custom_hostname = value.trim().to_owned(),
-                "bar_window" => {
-                    self.bar_window = value.parse::<BarWindow>().unwrap_or_default().as_str();
-                }
+                "bar_window" => match value.parse::<BarWindow>() {
+                    Ok(window) => self.bar_window = window.as_str(),
+                    Err(_) => self.bad_bar_window = true,
+                },
                 "look" => match value.parse::<PageLook>() {
                     Ok(look) => self.look = look.as_str(),
                     Err(_) => self.bad_look = true,
@@ -299,6 +309,9 @@ impl PageForm {
         if self.bad_look {
             errors.add("look", BAD_LOOK);
         }
+        if self.bad_bar_window {
+            errors.add("bar_window", BAD_BAR_WINDOW);
+        }
         if self.unknown {
             errors.add(
                 "monitors",
@@ -350,6 +363,9 @@ impl PageForm {
         let mut errors = FieldErrors::default();
         if self.bad_look {
             errors.add("look", BAD_LOOK);
+        }
+        if self.bad_bar_window {
+            errors.add("bar_window", BAD_BAR_WINDOW);
         }
         if self.unknown {
             errors.add(
