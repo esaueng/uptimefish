@@ -871,6 +871,9 @@ body.public .wrap { max-width: 880px; padding-top: var(--s4); }
 .sp-updated { display: inline-flex; align-items: center; gap: 6px; }
 .sp-head { display: flex; align-items: center; gap: var(--s3); margin: var(--s3) 0 var(--s5); }
 .sp-head .brand-mark { width: 40px; height: 40px; }
+.sp-head .doodle.brand-mark { width: 54px; height: 38px; }
+.sp-foot .doodle { width: 24px; height: 17px; }
+.sp-foot .wordmark { font-size: var(--fs-md); }
 .sp-head h1 { font-size: var(--fs-2xl); }
 .sp-head .description { color: var(--muted); margin: 2px 0 0; }
 .banner {

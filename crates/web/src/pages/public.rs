@@ -112,7 +112,8 @@ impl PublicPage {
         assets::url(name)
     }
 
-    /// The page's mark: the fish badge, or its plain silhouette.
+    /// The page's favicon, and in plain its mark: the doodle fish's badge,
+    /// or its monochrome silhouette. The fish look draws the doodle inline.
     fn mark(&self) -> String {
         assets::url(if self.look == "fish" {
             "favicon.svg"

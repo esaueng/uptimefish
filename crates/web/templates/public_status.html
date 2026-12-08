@@ -40,7 +40,7 @@
     <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
   </div>
   <header class="sp-head">
-    <img class="brand-mark" src="{{ mark() }}" alt="" width="40" height="40">
+    {% if look == "fish" %}{% call i::doodle("brand-mark") %}{% endcall %}{% else %}<img class="brand-mark" src="{{ mark() }}" alt="" width="40" height="40">{% endif %}
     <div>
       <h1>{{ title }}</h1>
       {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
@@ -107,7 +107,7 @@
   </section>
   {% endif %}
 
-  <footer class="sp-foot">{% if look == "fish" %}<img class="sp-foot-mark" src="{{ mark() }}" alt="" width="16" height="16">{% endif %}Powered by Uptime Fish</footer>
+  <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span>{% call i::doodle("sp-foot-mark") %}{% endcall %}<span class="wordmark">Uptime Fish</span>{% else %}Powered by Uptime Fish{% endif %}</footer>
 </main>
 </body>
 </html>

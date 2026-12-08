@@ -395,11 +395,17 @@ async fn status_pages_take_the_owners_look() {
     assert_eq!(fish.text, visitor.text, "shared caches keep one copy");
     assert!(fish.text.contains("<html lang=\"en\" data-look=\"fish\">"));
     assert!(fish.text.contains(&icon_link("favicon.svg")));
-    assert!(fish.text.contains(&format!(
-        "<img class=\"brand-mark\" src=\"{}\"",
-        assets::url("favicon.svg")
-    )));
-    assert!(fish.text.contains("Powered by Uptime Fish"));
+    // The doodle fish is the page's mark, and the footer's next to the
+    // handwritten wordmark.
+    assert!(fish.text.contains("<svg class=\"doodle brand-mark\""));
+    assert!(
+        fish.text
+            .contains("<span>Powered by</span><svg class=\"doodle sp-foot-mark\"")
+    );
+    assert!(
+        fish.text
+            .contains("<span class=\"wordmark\">Uptime Fish</span></footer>")
+    );
     for dashboard_only in ["id=\"aquarium\"", "data-look-set", "hx-", "htmx", "fish.js"] {
         assert!(!fish.text.contains(dashboard_only), "{dashboard_only}");
     }
