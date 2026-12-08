@@ -3,7 +3,8 @@
 
 use axum::http::StatusCode;
 use uptimefish_core::{
-    Check, DnsCheck, DnsRecordType, HeartbeatCheck, MonitorState, Status, TcpCheck, TlsCheck,
+    Check, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, Incident, MonitorState, Status,
+    TcpCheck, Timestamp, TlsCheck,
 };
 use uptimefish_web::assets;
 
@@ -300,7 +301,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .cookie(&owner)
         .send()
         .await;
-    assert!(rows.text.trim_start().starts_with(
+    assert!(rows.text.contains(
         "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
     ));
     assert_eq!(rows.text.matches("id=\"incident-banner\"").count(), 1);
@@ -816,28 +817,32 @@ async fn the_aquarium_follows_the_monitors() {
             );
         }
     }
-    // `seeded` has one monitor down: the dashboard's table says so, and CSS
-    // reads the fish's mood from it.
+    // `seeded` has one monitor down. The dashboard counts it as it renders,
+    // so its mood is known and only refreshes.
     let dashboard = app.get("/").cookie(&owner).send().await;
-    assert_eq!(table_sea(&dashboard.text), Some("down"));
-    // The table's refresh carries it too.
+    assert_eq!(mood(&dashboard.text), Some(("down", "every 30s")));
+    // The table's refresh carries the mood out of band, so the two agree.
     let rows = app.get("/fragments/monitors").cookie(&owner).send().await;
     rows.ok();
-    assert_eq!(table_sea(&rows.text), Some("down"));
-    // A filter that hides the down monitor does not calm the sea.
-    let filtered = app.get("/?status=up").cookie(&owner).send().await;
-    assert_eq!(table_sea(&filtered.text), Some("down"));
-    // Elsewhere the notifications menu tells: CSS and fish.js wait for its
-    // checked indicator.
-    let bell = app
-        .get("/fragments/notifications")
-        .cookie(&owner)
-        .send()
-        .await;
     assert!(
-        bell.text
-            .contains("id=\"notif-indicator\" data-checked=\"true\"")
+        rows.text
+            .contains("<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\"")
     );
+    assert!(
+        rows.text
+            .contains("hx-swap=\"outerHTML\" hx-swap-oob=\"true\" hidden>")
+    );
+    // A filter that hides the down monitor does not calm the fish.
+    let filtered = app.get("/?status=up").cookie(&owner).send().await;
+    assert_eq!(mood(&filtered.text), Some(("down", "every 30s")));
+    // Other pages fetch the account's mood once loaded, then poll it; the
+    // poll's answer polls on without loading again.
+    let other = app.get("/incidents").cookie(&owner).send().await;
+    assert_eq!(mood(&other.text), Some(("unknown", "load, every 30s")));
+    let fetched = app.get("/fragments/mood").cookie(&owner).send().await;
+    fetched.ok();
+    assert_eq!(mood(&fetched.text), Some(("down", "every 30s")));
+    assert!(!fetched.text.contains("hx-swap-oob"));
     let css = std::str::from_utf8(
         assets::ASSETS
             .iter()
@@ -846,20 +851,33 @@ async fn the_aquarium_follows_the_monitors() {
             .bytes,
     )
     .unwrap();
-    for mood in [
-        ".swimmer :is(.df-brow, .df-sweat) { display: inline; }",
-        ".swimmer .df-asleep { display: inline; }",
+    for rule in [
+        ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
+        ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
         ".swimmer .df-tail { animation: tail-wiggle",
     ] {
-        assert!(css.contains(mood), "{mood}");
+        assert!(css.contains(rule), "{rule}");
     }
-    for hook in [
-        "body:has(#monitor-table[data-sea=\"down\"]) .fish-aquarium",
-        "body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium",
-        "body:has(#monitor-table[data-sea=\"maint\"]) .fish-aquarium",
-    ] {
-        assert!(css.contains(hook), "{hook}");
+    // Moods show only on the fish's face: a rule that changed the swim's
+    // timing mid-cycle would make the fish jump.
+    for (at, _) in css.match_indices(".fish-mood[") {
+        let body = &css[at..at + css[at..].find('}').unwrap()];
+        let body = &body[body.find('{').unwrap()..];
+        for timing in ["animation", "--fish-cycle", "--tail-beat", "transition"] {
+            assert!(!body.contains(timing), "a mood changes {timing}: {body}");
+        }
     }
+    // The mood no longer comes from the notification menu's recent eight.
+    assert!(!css.contains("notif-indicator"));
+    // The sea is the page's footer, never fixed over the content.
+    let aquarium = &css[css.find("\n.aquarium {").unwrap()..];
+    let aquarium = &aquarium[..aquarium.find('}').unwrap()];
+    assert!(aquarium.contains("position: relative"), "{aquarium}");
+    assert!(!aquarium.contains("fixed"), "{aquarium}");
+    assert!(!css.contains("padding-bottom: var(--sea-band)"));
+    assert!(
+        dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
+    );
     // The fish never turns: it swims one way and wraps.
     for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
         assert!(!css.contains(turn), "{turn}");
@@ -884,12 +902,23 @@ async fn the_aquarium_follows_the_monitors() {
     );
 }
 
-/// The sea the dashboard's table shows.
-fn table_sea(page: &str) -> Option<&str> {
-    let at = page.find("id=\"monitor-table\"")?;
+/// The aquarium fish's mood on a page: its sea and its poll trigger.
+fn mood(page: &str) -> Option<(&str, &str)> {
+    let at = page.find("id=\"fish-mood\"")?;
     let tag = &page[at..at + page[at..].find('>')?];
-    let start = tag.find("data-sea=\"")? + "data-sea=\"".len();
-    Some(&tag[start..start + tag[start..].find('"')?])
+    let attr = |name: &str| {
+        let key = format!("{name}=\"");
+        let start = tag.find(&key)? + key.len();
+        Some(&tag[start..start + tag[start..].find('"')?])
+    };
+    Some((attr("data-sea")?, attr("hx-trigger")?))
+}
+
+/// The mood every signed-in page fetches.
+async fn fetched_mood(app: &App, owner: &str) -> String {
+    let page = app.get("/fragments/mood").cookie(owner).send().await;
+    page.ok();
+    mood(&page.text).unwrap().0.to_owned()
 }
 
 #[tokio::test]
@@ -902,7 +931,8 @@ async fn the_sea_is_calm_or_in_maintenance() {
         .await;
     app.results(db, 10, true).await;
     let calm = app.get("/").cookie(&owner).send().await;
-    assert_eq!(table_sea(&calm.text), Some("calm"));
+    assert_eq!(mood(&calm.text).unwrap().0, "calm");
+    assert_eq!(fetched_mood(&app, &owner).await, "calm");
     let saved = app
         .post("/maintenance")
         .cookie(&owner)
@@ -917,13 +947,76 @@ async fn the_sea_is_calm_or_in_maintenance() {
         .await;
     assert_eq!(saved.redirect(), Some("/maintenance"), "{}", saved.text);
     let maint = app.get("/").cookie(&owner).send().await;
-    assert_eq!(table_sea(&maint.text), Some("maint"));
+    assert_eq!(mood(&maint.text).unwrap().0, "maint");
+    // Asleep on every page, not only the dashboard: other pages fetch it.
+    let other = app.get("/channels").cookie(&owner).send().await;
+    assert_eq!(mood(&other.text), Some(("unknown", "load, every 30s")));
+    assert_eq!(fetched_mood(&app, &owner).await, "maint");
     let web = app
         .http_monitor(account, "Website", "https://example.com/")
         .await;
     mark_down(&app, web).await;
     let down = app.get("/").cookie(&owner).send().await;
-    assert_eq!(table_sea(&down.text), Some("down"));
+    assert_eq!(mood(&down.text).unwrap().0, "down");
+    assert_eq!(fetched_mood(&app, &owner).await, "down");
+}
+
+/// The fish worries while any monitor is down, however many incidents have
+/// opened and closed since: the mood reads the monitors, not the
+/// notification menu's eight most recent incidents.
+#[tokio::test]
+async fn an_old_outage_still_worries_the_fish() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let old = app
+        .http_monitor(account, "Old outage", "https://old.example/")
+        .await;
+    app.incident(old).await;
+    let up = MonitorState {
+        status: Status::Up,
+        consecutive_failures: 0,
+        since: Some(app.now()),
+        outage_since: None,
+        last_failure_at: None,
+    };
+    for n in 0..9_i64 {
+        let flaky = app
+            .http_monitor(account, &format!("Flaky {n}"), "https://flaky.example/")
+            .await;
+        let at = Timestamp::from_unix_millis(app.now().as_unix_millis() - 300_000 + n * 1_000);
+        app.store
+            .open_incident(
+                &Incident {
+                    monitor: flaky,
+                    started_at: at,
+                    resolved_at: None,
+                    cause: Failure::Status { code: 503 },
+                },
+                &MonitorState {
+                    status: Status::Down,
+                    consecutive_failures: 3,
+                    since: Some(at),
+                    outage_since: Some(at),
+                    last_failure_at: Some(at),
+                },
+            )
+            .await
+            .unwrap();
+        app.store
+            .resolve_incident(flaky, app.now(), &up)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // The bell's recent eight are all resolved, but the old outage is open.
+    let bell = app
+        .get("/fragments/notifications")
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(!bell.text.contains("Old outage"));
+    assert_eq!(fetched_mood(&app, &owner).await, "down");
 }
 
 /// The fish look's words appear only in quiet places, and plain keeps the
@@ -941,38 +1034,64 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
         };
         call.send()
     };
+    // Both looks' words and pictures are in the page, each marked for CSS
+    // to show in its own look, so switching the look needs no reload.
     let cases = [
-        ("/", "Your tank is empty", "No monitors yet"),
-        ("/incidents", "Calm waters", "No incidents"),
-        ("/no-such-page", "This page swam off", "Not found"),
+        (
+            "/",
+            "<span class=\"fish-only\">Your tank is empty</span>",
+            "<span class=\"plain-only\">No monitors yet</span>",
+        ),
+        (
+            "/incidents",
+            "<span class=\"fish-only\">Calm waters</span>",
+            "<span class=\"plain-only\">No incidents</span>",
+        ),
+        (
+            "/no-such-page",
+            "<h1 class=\"fish-only\">This page swam off</h1>",
+            "<h1 class=\"plain-only\">Not found</h1>",
+        ),
     ];
     for (path, fish, plain) in cases {
-        let page = get(path, false).await;
-        assert!(page.text.contains(fish), "{path}");
-        let art = if path == "/no-such-page" {
-            "class=\"lost-fish\""
-        } else {
-            "class=\"fish-art\""
-        };
-        assert!(page.text.contains(art), "{path}");
-        let page = get(path, true).await;
-        assert!(page.text.contains(plain), "{path}");
-        assert!(!page.text.contains(fish), "{path}");
-        assert!(!page.text.contains("class=\"fish-art\""), "{path}");
+        for look in [false, true] {
+            let page = get(path, look).await;
+            assert!(page.text.contains(fish), "{path}");
+            assert!(page.text.contains(plain), "{path}");
+            let art = if path == "/no-such-page" {
+                "class=\"lost-fish\""
+            } else {
+                "class=\"fish-art fish-only\""
+            };
+            assert!(page.text.contains(art), "{path}");
+        }
     }
     for path in ["/channels", "/status-pages", "/maintenance"] {
+        let page = get(path, true).await;
+        assert!(page.text.contains("class=\"fish-art fish-only\""), "{path}");
         assert!(
-            get(path, false).await.text.contains("class=\"fish-art\""),
-            "{path}"
-        );
-        assert!(
-            get(path, true).await.text.contains("class=\"empty-icon\""),
+            page.text.contains("class=\"empty-icon plain-only\""),
             "{path}"
         );
     }
-    // The palette's easter egg is a fish-look command only.
-    assert!(get("/", false).await.text.contains("data-feed-fish"));
-    assert!(!get("/", true).await.text.contains("data-feed-fish"));
+    // The palette's easter egg is a fish-look command, hidden in plain (and
+    // skipped by the palette's arrow keys there).
+    for look in [false, true] {
+        assert!(get("/", look).await.text.contains(
+            "<li class=\"fish-only\"><a id=\"pc-feed\" role=\"option\" href=\"#\" data-feed-fish>"
+        ));
+    }
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert!(css.contains(
+        ":root[data-look=\"plain\"] :is(.fish-only, .lost-fish), :root:not([data-look=\"plain\"]) .plain-only { display: none !important; }"
+    ));
     // Loading says so in words as well as bubbles.
     let page = get("/", false).await;
     assert!(

@@ -1,17 +1,15 @@
-// The aquarium under signed-in pages (fish look only; plain hides it with
-// CSS, and reduced motion keeps the fish still). It is decoration:
+// The aquarium at the foot of signed-in pages (fish look only; plain hides
+// it with CSS, and reduced motion keeps the fish still). It is decoration:
 // aria-hidden, never clickable, and paused while the tab is hidden.
 //
-// The fish's mood needs no script: CSS reads it from the page's data, the
-// dashboard table's data-sea ("down", "maint" or "calm") or, on other
-// pages, the notifications indicator, so htmx refreshes carry it. This
-// keeps the favicon's down badge current from the same data.
+// The fish's mood needs no script: the server renders the account's sea on
+// #fish-mood ("down", "maint" or "calm"), htmx polls it, and CSS reads it.
 //
 // Also: a bubble burst on a dashboard row that recovers, and the palette's
 // "Feed the fish" command. The fish always faces the way it swims; feeding
 // never turns it.
 
-import { current as look, favicon } from "./look.js";
+import { current as look } from "./look.js";
 
 const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -19,24 +17,9 @@ function tank() {
   return document.getElementById("aquarium");
 }
 
-/** The sea the page's data shows, or null when it shows none. */
-function observed() {
-  const table = document.getElementById("monitor-table");
-  if (table && table.dataset.sea) {
-    return table.dataset.sea;
-  }
-  const indicator = document.getElementById("notif-indicator");
-  if (indicator && indicator.dataset.checked === "true") {
-    return indicator.hidden ? "calm" : "down";
-  }
-  return null;
-}
-
-function refresh() {
-  const sea = observed();
-  if (sea) {
-    favicon(look(), sea === "down");
-  }
+/** The fish's mood: the account's sea, or "unknown" before it loads. */
+function mood() {
+  return document.getElementById("fish-mood")?.dataset.sea || "unknown";
 }
 
 /** Statuses of the dashboard's rows, by monitor link. */
@@ -61,7 +44,6 @@ document.body.addEventListener("htmx:beforeSwap", (event) => {
 });
 
 document.body.addEventListener("htmx:afterSettle", () => {
-  refresh();
   if (!before.size) {
     return;
   }
@@ -77,9 +59,12 @@ document.body.addEventListener("htmx:afterSettle", () => {
   before = new Map();
 });
 
-document.addEventListener("visibilitychange", () => {
+function pause() {
   tank()?.classList.toggle("is-paused", document.hidden);
-});
+}
+
+document.addEventListener("visibilitychange", pause);
+pause(); // A page opened in a background tab starts paused.
 
 /** Seconds in a CSS time such as "18s" or "1800ms". */
 function seconds(value) {
@@ -92,7 +77,7 @@ function seconds(value) {
 function feed() {
   const aquarium = tank();
   const track = aquarium?.querySelector(".fish-track");
-  if (!track || look() === "plain" || reduced.matches || observed() === "down" || track.classList.contains("is-feeding")) {
+  if (!track || look() === "plain" || reduced.matches || mood() === "down" || track.classList.contains("is-feeding")) {
     return;
   }
   const width = aquarium.clientWidth;
@@ -145,4 +130,3 @@ document.addEventListener("click", (event) => {
   }
 });
 
-refresh();

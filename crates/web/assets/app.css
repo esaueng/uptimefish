@@ -1022,19 +1022,20 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .strip rect { rx: 1.5px; }
 :root:not([data-look="plain"]) .strip circle { stroke: var(--surface); stroke-width: 1.5px; }
 
-/* The aquarium: a pale band of sea along the bottom of signed-in pages,
-   under a hand-drawn waterline, with the doodle fish swimming across.
-   Decorative (aria-hidden), behind the content and never clickable;
-   hidden in plain. The fish always faces right and swims right, wrapping
-   off-screen; it never turns. Its mood follows the page's data with no
-   script: worried (raised brows, a sweat drop, a quicker tail) while the
-   dashboard's table says a monitor is down, or elsewhere while the
-   notifications menu shows an ongoing incident; asleep and slow during
-   maintenance. Hooks: .fish-aquarium > .fish-track > .fish-drift >
-   .fish-heading > .fish-cover, and .is-worried / .is-maintenance. */
+/* The aquarium: a pale band of sea as the footer of signed-in pages, after
+   the content (so nothing ever sits over it), under a hand-drawn
+   waterline, with the doodle fish swimming across. Decorative
+   (aria-hidden) and never clickable; hidden in plain. The fish always
+   faces right and swims right, wrapping off-screen; it never turns. Its
+   mood is the account's sea, which the server puts on .fish-mood (polled,
+   see icons.html): worried (raised brows and a sweat drop) while a monitor
+   is down, asleep (closed eyes, bubbles) during maintenance. Moods change
+   only the face, never the swim, so the fish never jumps. Hooks:
+   .fish-aquarium > .fish-mood ~ .fish-track > .fish-drift > .fish-heading >
+   .fish-cover. */
 :root { --sea-band: 140px; }
 .aquarium {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 0; pointer-events: none; overflow: hidden;
+  position: relative; flex: none; pointer-events: none; overflow: hidden;
   height: var(--sea-band); padding-top: 10px; box-sizing: border-box;
   background: var(--sea) content-box; container-type: inline-size;
   --fish-width: clamp(80px, 22cqw, 140px); --fish-cycle: 18s; --fish-phase: 0s; --fish-bottom: 16px; --tail-beat: 0.8s;
@@ -1044,20 +1045,22 @@ ul.sp-card { list-style: none; margin: 0; }
 .aquarium::before { background: var(--sea); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5V10H0z'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5V10H0z'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; }
 .aquarium::after { background: var(--line); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5' fill='none' stroke='%23000' stroke-width='1.6'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='10'%3E%3Cpath d='M0 5Q30 2.4 60 5.2T120 5T180 4.8T240 5' fill='none' stroke='%23000' stroke-width='1.6'/%3E%3C/svg%3E") 0 0 / 240px 10px repeat-x; }
 :root[data-look="plain"] .aquarium, :root[data-look="plain"] .peek-fish { display: none; }
-/* Content always paints over the sea, and the page ends clear of it. */
-body > main { position: relative; z-index: 1; }
-:root:not([data-look="plain"]) body:not(.public):not(.bare) > main { padding-bottom: var(--sea-band); }
+/* Words and pictures for one look only. Both are in the page, so switching
+   the look needs no reload. */
+:root[data-look="plain"] :is(.fish-only, .lost-fish), :root:not([data-look="plain"]) .plain-only { display: none !important; }
+/* The content fills short pages, so the sea sits at the bottom of the
+   window or, on longer pages, after the content. */
+body:has(> .aquarium) { display: flex; flex-direction: column; }
+body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 
 .fish-track { position: absolute; left: 8px; bottom: var(--fish-bottom); width: var(--fish-width); animation: fish-travel var(--fish-cycle) var(--fish-phase) linear infinite; }
 .fish-track.is-feeding { transition: transform 1.2s cubic-bezier(0.3, 0.7, 0.4, 1); }
 .fish-drift { animation: fish-drift 5.9s ease-in-out infinite; }
 .fish-cover .doodle { display: block; width: 100%; height: auto; }
 .swimmer .df-tail { animation: tail-wiggle var(--tail-beat) ease-in-out infinite alternate; }
-:is(.is-worried, body:has(#monitor-table[data-sea="down"]) .fish-aquarium, body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium) { --tail-beat: 0.35s; }
-:is(.is-worried, body:has(#monitor-table[data-sea="down"]) .fish-aquarium, body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium) .swimmer :is(.df-brow, .df-sweat) { display: inline; }
-:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) { --fish-cycle: 28s; --tail-beat: 1.6s; }
-:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .swimmer .df-eye { display: none; }
-:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .swimmer .df-asleep { display: inline; }
+.fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
+.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
+.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
 /* The cycle resets only while the fish is outside the clipped aquarium. */
 @keyframes fish-travel {
   0% { transform: translateX(calc(-100% - 24px)); opacity: 0; }
@@ -1075,7 +1078,7 @@ body > main { position: relative; z-index: 1; }
 
 /* Bubbles while in maintenance, and the pellet for "Feed the fish". */
 .bubbles { position: absolute; inset: 0; display: none; }
-:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .bubbles { display: block; }
+.fish-mood[data-sea="maint"] ~ .bubbles { display: block; }
 .bubbles span { position: absolute; bottom: 20px; width: 9px; height: 9px; border: 1.5px solid var(--line); border-radius: 50%; opacity: 0; animation: rise-up 4s ease-in infinite; }
 .bubbles .b1 { left: 12%; }
 .bubbles .b2 { left: 30%; width: 7px; height: 7px; animation-delay: 1.3s; }

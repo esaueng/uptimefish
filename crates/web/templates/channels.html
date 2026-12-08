@@ -7,7 +7,7 @@
     {% if layout.can_edit() %}<a class="button primary small" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
   </div>
 {% if channels.is_empty() %}
-<section class="empty-state">{% call i::empty_art("send", layout.look_is("fish")) %}{% endcall %}<h2>No channels yet</h2><p>Add email, Slack, Discord, Telegram, Microsoft Teams, Pushover, ntfy or a webhook.</p></section>
+<section class="empty-state">{% call i::empty_art("send") %}{% endcall %}<h2>No channels yet</h2><p>Add email, Slack, Discord, Telegram, Microsoft Teams, Pushover, ntfy or a webhook.</p></section>
 {% else %}
 <ul class="list">
   {% for channel in channels %}

@@ -326,8 +326,6 @@ pub(crate) struct Table {
     /// The monitors' state for the aquarium, see [`Layout::sea`]. Counted
     /// over every monitor, whatever the filters.
     pub sea: &'static str,
-    /// Whether the empty states use the fish look's words.
-    pub fish: bool,
 }
 
 impl Table {
@@ -544,6 +542,42 @@ pub(crate) async fn in_maintenance(
         .collect())
 }
 
+/// A monitor's status as the dashboard shows it: in maintenance while a
+/// current window covers it (unless paused), otherwise its own status.
+fn status_view(
+    record: &MonitorRecord,
+    state: Option<&MonitorState>,
+    maintenance: &HashSet<MonitorId>,
+) -> StatusView {
+    if maintenance.contains(&record.monitor.id) && !record.monitor.paused {
+        StatusView::MAINTENANCE
+    } else {
+        StatusView::of(status_of(record, state))
+    }
+}
+
+/// The account's sea for the aquarium fish's mood and the favicon, see
+/// [`crate::layout::sea`]: counted over every monitor as the dashboard
+/// counts them, from three storage reads whatever the number of monitors.
+pub(crate) async fn account_sea(
+    state: &WebState,
+    account: AccountId,
+) -> Result<&'static str, WebError> {
+    let storage = state.api().storage();
+    let records = storage.monitors(account).await?;
+    let states = states(storage.as_ref(), account).await?;
+    let maintenance = in_maintenance(state, account, state.api().now()).await?;
+    let (mut down, mut maint) = (0, 0);
+    for record in &records {
+        match status_view(record, states.get(&record.monitor.id), &maintenance).class {
+            "down" => down += 1,
+            "maint" => maint += 1,
+            _ => {}
+        }
+    }
+    Ok(crate::layout::sea(down, maint))
+}
+
 /// Builds the table, the status counts and the tag filter for a view, with
 /// a fixed number of storage reads however many monitors there are.
 async fn table(
@@ -590,12 +624,7 @@ async fn table(
     for record in &records {
         let id = record.monitor.id;
         let monitor_state = states.get(&id);
-        let in_window = maintenance.contains(&id) && !record.monitor.paused;
-        let status = if in_window {
-            StatusView::MAINTENANCE
-        } else {
-            StatusView::of(status_of(record, monitor_state))
-        };
+        let status = status_view(record, monitor_state, &maintenance);
         match status.class {
             "up" => counts.up += 1,
             "down" => counts.down += 1,
@@ -654,7 +683,6 @@ async fn table(
             can_edit: crate::layout::can_edit(user),
             any,
             sea: crate::layout::sea(counts.down, counts.maintenance),
-            fish: crate::theme::current().look.is_none(),
         },
         counts,
         tags,

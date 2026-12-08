@@ -1,12 +1,12 @@
 {% import "icons.html" as i %}
 {% import "strip.html" as s %}
-<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" data-down="{{ !table.down.is_empty() }}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML" data-sea="{{ table.sea }}">
+<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" data-down="{{ !table.down.is_empty() }}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
 {% if !table.any %}
 <section class="empty-state">
-  {% call i::empty_art("activity", table.fish) %}{% endcall %}
-  <h2>{% if table.fish %}Your tank is empty{% else %}No monitors yet{% endif %}</h2>
+  {% call i::empty_art("activity") %}{% endcall %}
+  <h2><span class="fish-only">Your tank is empty</span><span class="plain-only">No monitors yet</span></h2>
   {% if table.can_edit %}
-  <p>{% if table.fish %}Add a monitor and a fish will keep an eye on it: a website, API, port, DNS record, certificate or cron job.{% else %}Watch a website, API, port, DNS record, certificate or cron job.{% endif %}</p>
+  <p><span class="fish-only">Add a monitor and a fish will keep an eye on it: a website, API, port, DNS record, certificate or cron job.</span><span class="plain-only">Watch a website, API, port, DNS record, certificate or cron job.</span></p>
   <a class="button primary" href="/monitors/new">{% call i::icon("plus") %}{% endcall %}Create your first monitor</a>
   {% else %}
   <p>An owner or admin can add monitors.</p>

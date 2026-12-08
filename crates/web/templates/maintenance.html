@@ -9,7 +9,7 @@
   {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
 </div>
 {% if current.is_empty() && past.is_empty() %}
-<section class="empty-state card">{% call i::empty_art("wrench", layout.look_is("fish")) %}{% endcall %}<h2>No maintenance planned</h2><p>Schedule a window before planned work so it does not page anyone or dent your uptime.</p></section>
+<section class="empty-state card">{% call i::empty_art("wrench") %}{% endcall %}<h2>No maintenance planned</h2><p>Schedule a window before planned work so it does not page anyone or dent your uptime.</p></section>
 {% else %}
 <section aria-labelledby="current-heading">
   <h2 id="current-heading" class="section-title">In progress and scheduled</h2>

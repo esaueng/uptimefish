@@ -57,6 +57,22 @@ pub(crate) async fn notifications(
     html(&Notifications { incidents, open })
 }
 
+#[derive(Template)]
+#[template(path = "fish_mood.html")]
+struct Mood {
+    sea: &'static str,
+}
+
+/// `GET /fragments/mood`: the aquarium fish's mood from the account's
+/// monitors, polled by every signed-in page.
+pub(crate) async fn mood(
+    State(state): State<WebState>,
+    user: SignedIn,
+) -> Result<Response, WebError> {
+    let sea = super::dashboard::account_sea(&state, user.account()).await?;
+    html(&Mood { sea })
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct SearchQuery {
     q: Option<String>,

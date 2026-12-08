@@ -96,6 +96,7 @@ pub fn router(state: WebState) -> Router {
         .route("/", get(dashboard::home))
         .route("/fragments/monitors", get(dashboard::rows))
         .route("/fragments/notifications", get(shell::notifications))
+        .route("/fragments/mood", get(shell::mood))
         .route("/fragments/search", get(shell::search))
         .route("/settings", get(shell::settings))
         .route("/monitors/bulk", post(dashboard::bulk))

@@ -96,7 +96,7 @@
 {% endif %}
 {% block content %}{% endblock %}
 </main>
-{% call i::aquarium(layout.user.is_some()) %}{% endcall %}
+{% call i::aquarium(layout.user.is_some(), layout.sea) %}{% endcall %}
 {% if layout.user.is_some() %}
 <dialog id="palette" class="palette" aria-label="Search and go to">
   <div class="palette-input">
