@@ -132,6 +132,8 @@ pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub text: String,
+    /// The body as sent, for binary assets such as fonts.
+    pub bytes: Vec<u8>,
 }
 
 impl Response {
@@ -257,6 +259,7 @@ impl Call<'_> {
             status,
             headers,
             text: String::from_utf8_lossy(&bytes).into_owned(),
+            bytes: bytes.to_vec(),
         }
     }
 }

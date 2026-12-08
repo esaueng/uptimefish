@@ -4,7 +4,7 @@
 {% block content %}
 <div class="auth-wrap">
 <section class="card auth-card">
-  <div class="auth-logo"><img class="auth-fish bm-fish" src="{{ layout.asset("logo.svg") }}" alt="" width="50" height="36"><img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="28" height="28">Uptime Fish</div>
+  <div class="auth-logo">{% call i::doodle("auth-fish bm-fish") %}{% endcall %}<img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="28" height="28"><span class="wordmark">Uptime Fish</span></div>
   <h1>Welcome</h1>
   <p class="meta">Create the owner account to get started. You can add more users later.</p>
   {% call m::form_error(errors) %}{% endcall %}

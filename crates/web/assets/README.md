@@ -13,8 +13,8 @@ There is no npm, Vite or other front-end build step.
 | File | Purpose |
 | --- | --- |
 | `app.css` | Hand-written styles: design tokens as CSS variables, the fish and plain looks in dark and light themes, system fonts. |
-| `logo.svg` | The Uptime Fish logo artwork, for large placements such as the login card. |
-| `favicon.svg`, `favicon-plain.svg` | The small mark, for the tab and the top bar: the fish in a round badge, and its monochrome silhouette for the plain look. |
+| `favicon.svg`, `favicon-plain.svg` | The tab's mark: the doodle fish on a paper badge, and its monochrome silhouette, which the plain look also shows in the top bar. The fish look draws the doodle inline (`icons.html`), coloured by app.css. |
+| `fonts/kalam-bold.woff2` | Kalam Bold (SIL Open Font License 1.1, `fonts/OFL.txt`), subset to the letters of the "Uptime Fish" wordmark, the only handwriting in the fish look. |
 | `favicon-down.svg`, `favicon-plain-down.svg` | The same with a red badge, shown while a monitor is down. |
 | `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
@@ -47,6 +47,25 @@ values are checked against the embedded bytes by a unit test in
 The licence files are the ones in the same npm packages (SHA-256
 `d3d2456f76414f2456104660ebd65aff1c04cd7966b942bdabd63f3cdb316a38` for htmx,
 `8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd` for uPlot).
+
+### Bundled font
+
+`fonts/kalam-bold.woff2` is Kalam Bold 2.001 by the Indian Type Foundry,
+under the SIL Open Font License 1.1 (`fonts/OFL.txt`, SHA-256
+`f62ef357d3a1c3d27edd35a6e1ba350e8a8d13499797964eeadefbf0b3b15d1f`, from
+<https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/OFL.txt>).
+Unlike the files above it is not an unmodified copy: it is a subset of
+<https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Bold.ttf>
+(SHA-256 `2f6576601db015d4f6c08678120277fc8510b98c06e932ce7a6a9cbff4cbdded`)
+to the letters of the wordmark, made with fontTools:
+
+```sh
+pyftsubset Kalam-Bold.ttf --text="Uptime Fish" --flavor=woff2   --layout-features=kern,liga,calt --no-hinting --desubroutinize   --output-file=kalam-bold.woff2
+```
+
+The font declares no Reserved Font Name, so the subset keeps it; app.css
+names it "Uptime Fish Hand" anyway. Add letters to `--text` if the
+wordmark changes.
 
 ### How the files were verified
 

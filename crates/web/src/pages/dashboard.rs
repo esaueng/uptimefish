@@ -305,8 +305,17 @@ pub(crate) struct TagOption {
     pub checked: bool,
 }
 
+/// A monitor that is down, for the incident banner over the table.
+pub(crate) struct DownMonitor {
+    pub id: u64,
+    pub name: String,
+    pub since: Option<When>,
+}
+
 /// The monitor table, inside the page and alone for polling.
 pub(crate) struct Table {
+    /// Every monitor that is down, whatever the filters show.
+    pub down: Vec<DownMonitor>,
     pub groups: Vec<Group>,
     /// Every group's id and name, in order, for "Move to group".
     pub group_names: Vec<(u64, String)>,
@@ -595,6 +604,15 @@ async fn table(
     }
 
     let any = !rows.is_empty();
+    let down = rows
+        .iter()
+        .filter(|row| row.status.class == "down")
+        .map(|row| DownMonitor {
+            id: row.id,
+            name: row.name.clone(),
+            since: row.changed_at.map(|at| When::of(now, at)),
+        })
+        .collect();
     let q = filters.q.to_lowercase();
     rows.retain(|row| {
         (filters.statuses.is_empty() || filters.statuses.contains(&row.status.class))
@@ -623,6 +641,7 @@ async fn table(
         .collect();
     Ok((
         Table {
+            down,
             groups,
             group_names,
             grouped,

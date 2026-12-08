@@ -12,7 +12,7 @@ async fn served_with_types_and_long_caching() {
         ("app.css", "text/css; charset=utf-8"),
         ("uplot.min.css", "text/css; charset=utf-8"),
         ("favicon.svg", "image/svg+xml"),
-        ("logo.svg", "image/svg+xml"),
+        ("kalam-bold.woff2", "font/woff2"),
         ("favicon-down.svg", "image/svg+xml"),
         ("favicon-plain.svg", "image/svg+xml"),
         ("favicon-plain-down.svg", "image/svg+xml"),
@@ -48,7 +48,7 @@ async fn served_with_types_and_long_caching() {
         let etag = response.header("etag").unwrap().to_owned();
         assert!(etag.starts_with('"') && etag.len() == 34, "{etag}");
         let asset = ASSETS.iter().find(|a| a.name == name).unwrap();
-        assert_eq!(response.text.len(), asset.bytes.len());
+        assert_eq!(response.bytes, asset.bytes, "{name}");
 
         let cached = app
             .get(&assets::url(name))

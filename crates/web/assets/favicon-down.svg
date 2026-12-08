@@ -1,16 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img"><title>Uptime Fish favicon: a monitor is down</title>
-<defs>
-<radialGradient id="f0" cx=".38" cy=".32" r=".76"><stop stop-color="#2b5968" /><stop offset="1" stop-color="#081b28" /></radialGradient>
-<linearGradient id="f1" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#4c8b98" /><stop offset=".38" stop-color="#7bc7bc" /><stop offset=".68" stop-color="#d3e8da" /><stop offset="1" stop-color="#8fa7b5" /></linearGradient>
-</defs>
-<circle cx="16" cy="16" r="15.4" fill="url(#f0)" stroke="#577c8a" stroke-width=".75" />
-<path d="M10 13.2Q8.1 11.2 6 8.7Q5.2 8 5.1 9.6C5 12 5.5 14.1 6.7 16Q5.1 18.2 5.3 22.6Q5.5 24 6.6 22.8L10.3 18.6Z" fill="#83b5be" stroke="#457988" stroke-width=".5" stroke-linejoin="round" />
-<path d="M10 13.6Q14.4 5.8 20 7.1Q22 7.6 22.7 10.8L23.3 20.2Q22.5 24.6 19.4 25Q14.1 25.7 10.9 19.3Z" fill="#559eaa" stroke="#559eaa" stroke-width=".85" stroke-linejoin="round" />
-<path d="M8.4 15.7Q10 14.4 13.3 11.4C16.8 8.3 23.1 8.2 26.1 12Q28.1 14.2 28.3 17.2Q28.2 19.8 24.5 22.1C21.1 24.5 16.3 23.2 13.4 21Q10.6 19.1 8.4 17.4Z" fill="url(#f1)" stroke="#a3cdd0" stroke-width=".37" />
-<path d="M19 13.4Q17.4 17.1 19 20.5" fill="none" stroke="#3f8086" stroke-width=".85" stroke-linecap="round" />
-<path d="M18.6 16.5 15.4 18.9Q17.7 19.6 19.3 17.6Z" fill="#57919b" />
-<ellipse cx="22.6" cy="18.2" rx="1.8" ry="0.91" fill="#e4ad99" opacity=".66" /><circle cx="23.8" cy="14.8" r="2" fill="#0b2230" /><circle cx="23.25" cy="14.15" r="0.69" fill="#e3f9ef" />
-<path d="M25.6 18.2Q26.2 18.6 27.5 17.9" stroke="#466b75" stroke-width=".65" stroke-linecap="round" />
-<circle cx="25" cy="25" r="6.5" fill="#dc2f32" stroke="#fff" stroke-width="1.5" />
-<path d="M25 21.5v4M25 28.2v.1" stroke="#fff" stroke-width="2.2" stroke-linecap="round" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><circle cx="64" cy="64" r="61" fill="#f8f6f1" stroke="#23272e" stroke-width="5"/><g transform="translate(4 23)" fill="none" stroke="#23272e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 44c6-20 26-33 47-33 23 0 41 14 41 32 0 19-18 32-42 32-21 0-40-12-46-31z" fill="#9fd3d6"/><path d="M23 44 6 27c-2 9-2 25 0 33z" fill="#7fbcc2"/><circle cx="90" cy="35" r="8" fill="#ffffff"/><circle cx="92" cy="35" r="4" fill="#23272e" stroke="none"/></g><circle cx="101" cy="101" r="24" fill="#c8442f" stroke="#ffffff" stroke-width="5"/><path d="M101 88v14M101 112v.5" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/></svg>

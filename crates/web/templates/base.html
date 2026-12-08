@@ -28,7 +28,7 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
   <div class="topbar-inner">
-    <a class="brand" href="/"><img class="brand-mark bm-fish" src="{{ layout.asset("favicon.svg") }}" alt="" width="24" height="24"><img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="24" height="24"><span class="brand-name">Uptime Fish</span></a>
+    <a class="brand" href="/">{% call i::doodle("brand-mark bm-fish") %}{% endcall %}<img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="24" height="24"><span class="brand-name wordmark">Uptime Fish</span></a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
       <a href="/" aria-current="{{ layout.current("monitors") }}">Monitors</a>

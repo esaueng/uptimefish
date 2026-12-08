@@ -1,16 +1,16 @@
 /* Uptime Fish: one hand-written stylesheet, no build step.
  *
  * Design tokens are custom properties on :root, in two looks and two
- * themes each. The fish look (ocean palette, rounded shapes, a wavy top bar)
- * is the default; data-look="plain" on <html> (from the uf_look cookie)
+ * themes each. The fish look (warm paper, ink lines, slightly uneven
+ * hand-drawn corners, a wavy line under the top bar) is the default; data-look="plain" on <html> (from the uf_look cookie)
  * restores the neutral look, and every fish-only decoration is gated on
  * :root:not([data-look="plain"]). Dark is the default theme; light applies
  * when the system prefers it, unless the person picked a theme, which sets
  * data-theme="light" or "dark" on <html> (from the uf_theme cookie, on the
  * server, or by theme-init.js before first paint).
  * Status colours appear only where they carry meaning: --up, --warn,
- * --down, --paused and --maint, the same in both looks, and always with a
- * shape or a word as well. Every text colour meets WCAG AA (4.5:1) on --bg
+ * --down, --paused and --maint (each look has its own), and always with a
+ * shape or a word as well. No gradients, glows, blur or coloured shadows. Every text colour meets WCAG AA (4.5:1) on --bg
  * and the three surfaces in every look and theme; a test in
  * tests/web/design.rs checks it.
  * The palette lives only in these token blocks, so it can be swapped here.
@@ -21,55 +21,61 @@
 /* Fish, dark: the default. */
 :root {
   color-scheme: dark;
-  --bg: #06141f;
-  --surface: #0a1c29;
-  --surface-2: #0e2433;
-  --surface-3: #132c3e;
-  --border: #173448;
-  --border-strong: #22465e;
-  --text: #e4f2f7;
-  --text-2: #b3ccd8;
-  --muted: #86a3b3;
-  --accent: #5fd6e2;
-  --focus: #5fd6e2;
-  --primary-bg: #5fd6e2;
-  --primary-text: #04202a;
-  --primary-hover: #8ae3ec;
-  --fish: #3fd0da;
-  --fish-2: #b49cff;
-  --fish-belly: #c9f6f8;
-  --fish-ink: #062330;
-  --sand: #0d2a36;
-  --weed: #12705f;
+  --bg: #1f2226;
+  --surface: #262a2f;
+  --surface-2: #2b3035;
+  --surface-3: #31363c;
+  --border: #3a3e44;
+  --border-strong: #545961;
+  --line: #c9c5bb;
+  --text: #e9e6df;
+  --text-2: #cfccc4;
+  --muted: #a3a29c;
+  --accent: #8fd0d6;
+  --focus: #8fd0d6;
+  --primary-bg: #e9e6df;
+  --primary-text: #1f2226;
+  --primary-hover: #ffffff;
+  --hi: #4d4320;
+  --sea: #242c30;
+  --fish: #9fd3d6;
+  --fish-2: #7fbcc2;
+  --fish-belly: #c6ecec;
+  --fish-ink: #e9e6df;
+  --blush: #f4a59a;
+  --fish-eye: #fffefb;
+  --fish-pupil: #23272e;
 
-  --up: #2fc46b;
-  --up-text: #4ade80;
-  --warn: #f2a529;
-  --warn-text: #fbbf4b;
-  --down: #f0484b;
-  --down-text: #ff7a7a;
-  --paused: #6c7584;
-  --paused-text: #a1a9b6;
-  --maint: #5b8def;
-  --maint-text: #8fb3ff;
-  --none: #232a34;
+  --up: #6cc58b;
+  --up-text: #6cc58b;
+  --warn: #f0a35e;
+  --warn-text: #f0a35e;
+  --down: #f07a66;
+  --down-text: #f4846f;
+  --paused: #7d828a;
+  --paused-text: #a3a9b3;
+  --maint: #e2b25e;
+  --maint-text: #e2b25e;
+  --none: #34383e;
 
-  --up-soft: rgba(47, 196, 107, 0.11);
-  --up-line: rgba(47, 196, 107, 0.28);
-  --warn-soft: rgba(242, 165, 41, 0.12);
-  --warn-line: rgba(242, 165, 41, 0.32);
-  --down-soft: rgba(240, 72, 75, 0.12);
-  --down-line: rgba(240, 72, 75, 0.34);
-  --maint-soft: rgba(91, 141, 239, 0.12);
-  --maint-line: rgba(91, 141, 239, 0.32);
+  --up-soft: rgba(108, 197, 139, 0.10);
+  --up-line: #6cc58b;
+  --warn-soft: rgba(240, 163, 94, 0.10);
+  --warn-line: #f0a35e;
+  --down-soft: rgba(240, 122, 102, 0.10);
+  --down-line: #f07a66;
+  --maint-soft: rgba(226, 178, 94, 0.10);
+  --maint-line: #e2b25e;
 
-  --chart-line: #5fd6e2;
-  --chart-fill: rgba(95, 214, 226, 0.10);
-  --chart-line-2: #86a3b3;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
+  --chart-line: #8fd0d6;
+  --chart-fill: rgba(143, 208, 214, 0.10);
+  --chart-line-2: #7d828a;
+  --shadow: 0 0 0 1.5px var(--line);
 
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
-  --font-display: ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Variable Display", var(--font);
+  /* Handwriting only for the wordmark: a subset of Kalam Bold (OFL-1.1),
+     bundled in assets/fonts. */
+  --font-hand: "Uptime Fish Hand", var(--font);
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --fs-xs: 10.5px;
   --fs-sm: 12px;
@@ -90,9 +96,13 @@
   --r2: 6px;
   --r3: 8px;
   --r4: 10px;
-  --r-card: 14px;
-  --r-pill: 999px;
-  --r-chip: 999px;
+  /* Slightly uneven corners, as if drawn by hand. */
+  --r-card: 7px 11px 8px 12px / 12px 8px 11px 7px;
+  --r-card-2: 11px 7px 12px 8px / 8px 12px 7px 11px;
+  --r-pill: 9px 7px 10px 6px / 6px 10px 7px 9px;
+  --r-chip: 9px 7px 10px 6px / 6px 10px 7px 9px;
+  --r-button: 6px 8px 6px 7px;
+  --bw: 1.5px;
   --topbar: 48px;
   --page: 1080px;
 }
@@ -102,97 +112,105 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
-    --bg: #eef8fb;
-    --surface: #ffffff;
-    --surface-2: #f2fafc;
-    --surface-3: #e2f1f6;
-    --border: #cfe5ed;
-    --border-strong: #b3d3df;
-    --text: #0b2230;
-    --text-2: #2c4a5a;
-    --muted: #4c6979;
-    --accent: #0a6f7c;
-    --focus: #0a6f7c;
-    --primary-bg: #0a6f7c;
-    --primary-text: #ffffff;
-    --primary-hover: #085d68;
-    --fish: #19b3c0;
-    --fish-2: #9b7cf5;
-    --fish-belly: #d4f7f9;
-    --fish-ink: #062330;
-    --sand: #f1e6cf;
-    --weed: #3aa58a;
-    --up: #1fa856;
-    --up-text: #157a3d;
-    --warn: #e08e0b;
-    --warn-text: #985c00;
-    --down: #dc2f32;
-    --down-text: #b42024;
-    --paused: #8c95a3;
-    --paused-text: #586273;
-    --maint: #3b6fe0;
-    --maint-text: #2552b8;
-    --none: #e3e7ed;
-    --up-soft: rgba(31, 168, 86, 0.09);
-    --up-line: rgba(31, 168, 86, 0.30);
-    --warn-soft: rgba(224, 142, 11, 0.10);
-    --warn-line: rgba(224, 142, 11, 0.34);
-    --down-soft: rgba(220, 47, 50, 0.08);
-    --down-line: rgba(220, 47, 50, 0.30);
-    --maint-soft: rgba(59, 111, 224, 0.08);
-    --maint-line: rgba(59, 111, 224, 0.30);
-    --chart-line: #0a6f7c;
-    --chart-fill: rgba(10, 111, 124, 0.08);
-    --chart-line-2: #8c95a3;
-    --shadow: 0 12px 32px rgba(11, 34, 48, 0.14), 0 0 0 1px var(--border);
+    --bg: #f8f6f1;
+    --surface: #fffefb;
+    --surface-2: #f3f0e8;
+    --surface-3: #ebe7dd;
+    --border: #d9d5cc;
+    --border-strong: #b9b4a9;
+    --line: #3a3f47;
+    --text: #23272e;
+    --text-2: #3d424a;
+    --muted: #5d6168;
+    --accent: #1d6670;
+    --focus: #1d6670;
+    --primary-bg: #23272e;
+    --primary-text: #f8f6f1;
+    --primary-hover: #3a3f47;
+    --hi: #f6e3a1;
+    --sea: #e3eef0;
+    --fish: #9fd3d6;
+    --fish-2: #7fbcc2;
+    --fish-belly: #c6ecec;
+    --fish-ink: #23272e;
+    --blush: #f4a59a;
+    --fish-eye: #fffefb;
+    --fish-pupil: #23272e;
+    --up: #2f8a55;
+    --up-text: #24713f;
+    --warn: #b8611a;
+    --warn-text: #93500c;
+    --down: #c8442f;
+    --down-text: #b93d29;
+    --paused: #8a8f96;
+    --paused-text: #5d6470;
+    --maint: #b9801f;
+    --maint-text: #8a5f12;
+    --none: #e4e0d6;
+    --up-soft: rgba(47, 138, 85, 0.08);
+    --up-line: #2f8a55;
+    --warn-soft: rgba(184, 97, 26, 0.08);
+    --warn-line: #b8611a;
+    --down-soft: rgba(200, 68, 47, 0.07);
+    --down-line: #c8442f;
+    --maint-soft: rgba(185, 128, 31, 0.08);
+    --maint-line: #b9801f;
+    --chart-line: #1d6670;
+    --chart-fill: rgba(29, 102, 112, 0.08);
+    --chart-line-2: #8a8f96;
+    --shadow: 0 0 0 1.5px var(--line);
   }
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #eef8fb;
-  --surface: #ffffff;
-  --surface-2: #f2fafc;
-  --surface-3: #e2f1f6;
-  --border: #cfe5ed;
-  --border-strong: #b3d3df;
-  --text: #0b2230;
-  --text-2: #2c4a5a;
-  --muted: #4c6979;
-  --accent: #0a6f7c;
-  --focus: #0a6f7c;
-  --primary-bg: #0a6f7c;
-  --primary-text: #ffffff;
-  --primary-hover: #085d68;
-  --fish: #19b3c0;
-  --fish-2: #9b7cf5;
-  --fish-belly: #d4f7f9;
-  --fish-ink: #062330;
-  --sand: #f1e6cf;
-  --weed: #3aa58a;
-  --up: #1fa856;
-  --up-text: #157a3d;
-  --warn: #e08e0b;
-  --warn-text: #985c00;
-  --down: #dc2f32;
-  --down-text: #b42024;
-  --paused: #8c95a3;
-  --paused-text: #586273;
-  --maint: #3b6fe0;
-  --maint-text: #2552b8;
-  --none: #e3e7ed;
-  --up-soft: rgba(31, 168, 86, 0.09);
-  --up-line: rgba(31, 168, 86, 0.30);
-  --warn-soft: rgba(224, 142, 11, 0.10);
-  --warn-line: rgba(224, 142, 11, 0.34);
-  --down-soft: rgba(220, 47, 50, 0.08);
-  --down-line: rgba(220, 47, 50, 0.30);
-  --maint-soft: rgba(59, 111, 224, 0.08);
-  --maint-line: rgba(59, 111, 224, 0.30);
-  --chart-line: #0a6f7c;
-  --chart-fill: rgba(10, 111, 124, 0.08);
-  --chart-line-2: #8c95a3;
-  --shadow: 0 12px 32px rgba(11, 34, 48, 0.14), 0 0 0 1px var(--border);
+  --bg: #f8f6f1;
+  --surface: #fffefb;
+  --surface-2: #f3f0e8;
+  --surface-3: #ebe7dd;
+  --border: #d9d5cc;
+  --border-strong: #b9b4a9;
+  --line: #3a3f47;
+  --text: #23272e;
+  --text-2: #3d424a;
+  --muted: #5d6168;
+  --accent: #1d6670;
+  --focus: #1d6670;
+  --primary-bg: #23272e;
+  --primary-text: #f8f6f1;
+  --primary-hover: #3a3f47;
+  --hi: #f6e3a1;
+  --sea: #e3eef0;
+  --fish: #9fd3d6;
+  --fish-2: #7fbcc2;
+  --fish-belly: #c6ecec;
+  --fish-ink: #23272e;
+  --blush: #f4a59a;
+  --fish-eye: #fffefb;
+  --fish-pupil: #23272e;
+  --up: #2f8a55;
+  --up-text: #24713f;
+  --warn: #b8611a;
+  --warn-text: #93500c;
+  --down: #c8442f;
+  --down-text: #b93d29;
+  --paused: #8a8f96;
+  --paused-text: #5d6470;
+  --maint: #b9801f;
+  --maint-text: #8a5f12;
+  --none: #e4e0d6;
+  --up-soft: rgba(47, 138, 85, 0.08);
+  --up-line: #2f8a55;
+  --warn-soft: rgba(184, 97, 26, 0.08);
+  --warn-line: #b8611a;
+  --down-soft: rgba(200, 68, 47, 0.07);
+  --down-line: #c8442f;
+  --maint-soft: rgba(185, 128, 31, 0.08);
+  --maint-line: #b9801f;
+  --chart-line: #1d6670;
+  --chart-fill: rgba(29, 102, 112, 0.08);
+  --chart-line-2: #8a8f96;
+  --shadow: 0 0 0 1.5px var(--line);
 }
 
 /* Plain, dark: the neutral look, the same as before the fish look. Only
@@ -215,10 +233,34 @@
   --chart-line: #79a8ff;
   --chart-fill: rgba(121, 168, 255, 0.10);
   --chart-line-2: #8b95a4;
-  --font-display: var(--font);
+  --font-hand: var(--font);
   --r-card: 8px;
+  --r-card-2: 8px;
   --r-pill: 6px;
   --r-chip: 4px;
+  --r-button: 6px;
+  --bw: 1px;
+  --line: var(--border);
+  --up: #2fc46b;
+  --up-text: #4ade80;
+  --warn: #f2a529;
+  --warn-text: #fbbf4b;
+  --down: #f0484b;
+  --down-text: #ff7a7a;
+  --paused: #6c7584;
+  --paused-text: #a1a9b6;
+  --maint: #5b8def;
+  --maint-text: #8fb3ff;
+  --none: #232a34;
+  --up-soft: rgba(47, 196, 107, 0.11);
+  --up-line: rgba(47, 196, 107, 0.28);
+  --warn-soft: rgba(242, 165, 41, 0.12);
+  --warn-line: rgba(242, 165, 41, 0.32);
+  --down-soft: rgba(240, 72, 75, 0.12);
+  --down-line: rgba(240, 72, 75, 0.34);
+  --maint-soft: rgba(91, 141, 239, 0.12);
+  --maint-line: rgba(91, 141, 239, 0.32);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
 }
 
 /* Plain, light. */
@@ -242,6 +284,25 @@
     --chart-fill: rgba(34, 89, 214, 0.08);
     --chart-line-2: #8c95a3;
     --shadow: 0 12px 32px rgba(15, 20, 26, 0.14), 0 0 0 1px var(--border);
+    --up: #1fa856;
+    --up-text: #157a3d;
+    --warn: #e08e0b;
+    --warn-text: #985c00;
+    --down: #dc2f32;
+    --down-text: #b42024;
+    --paused: #8c95a3;
+    --paused-text: #586273;
+    --maint: #3b6fe0;
+    --maint-text: #2552b8;
+    --none: #e3e7ed;
+    --up-soft: rgba(31, 168, 86, 0.09);
+    --up-line: rgba(31, 168, 86, 0.30);
+    --warn-soft: rgba(224, 142, 11, 0.10);
+    --warn-line: rgba(224, 142, 11, 0.34);
+    --down-soft: rgba(220, 47, 50, 0.08);
+    --down-line: rgba(220, 47, 50, 0.30);
+    --maint-soft: rgba(59, 111, 224, 0.08);
+    --maint-line: rgba(59, 111, 224, 0.30);
   }
 }
 
@@ -264,6 +325,25 @@
   --chart-fill: rgba(34, 89, 214, 0.08);
   --chart-line-2: #8c95a3;
   --shadow: 0 12px 32px rgba(15, 20, 26, 0.14), 0 0 0 1px var(--border);
+  --up: #1fa856;
+  --up-text: #157a3d;
+  --warn: #e08e0b;
+  --warn-text: #985c00;
+  --down: #dc2f32;
+  --down-text: #b42024;
+  --paused: #8c95a3;
+  --paused-text: #586273;
+  --maint: #3b6fe0;
+  --maint-text: #2552b8;
+  --none: #e3e7ed;
+  --up-soft: rgba(31, 168, 86, 0.09);
+  --up-line: rgba(31, 168, 86, 0.30);
+  --warn-soft: rgba(224, 142, 11, 0.10);
+  --warn-line: rgba(224, 142, 11, 0.34);
+  --down-soft: rgba(220, 47, 50, 0.08);
+  --down-line: rgba(220, 47, 50, 0.30);
+  --maint-soft: rgba(59, 111, 224, 0.08);
+  --maint-line: rgba(59, 111, 224, 0.30);
 }
 
 /* ---------- Base ---------- */
@@ -287,7 +367,7 @@ a:hover { color: var(--text); text-decoration: underline; text-underline-offset:
 main a:not(.button):not(.chip):not(.row-link) { color: var(--accent); }
 main a:not(.button):not(.chip):not(.row-link):hover { text-decoration-color: currentColor; }
 
-h1, h2, h3 { margin: 0; font-family: var(--font-display); font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
+h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
 h1 { font-size: var(--fs-xl); }
 h2 { font-size: var(--fs-md); }
 h3 { font-size: var(--fs-base); }
@@ -355,7 +435,7 @@ svg.i-lg { width: 18px; height: 18px; }
   border-bottom: 1px solid var(--border);
 }
 .topbar-inner { height: 100%; display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s4); }
-.brand { display: inline-flex; align-items: center; gap: var(--s2); font-family: var(--font-display); font-weight: 650; font-size: var(--fs-base); white-space: nowrap; color: var(--text); }
+.brand { display: inline-flex; align-items: center; gap: var(--s2); font-weight: 650; font-size: var(--fs-base); white-space: nowrap; color: var(--text); }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 24px; height: 24px; flex: none; }
 /* The logo in each look: the fish artwork, or its monochrome silhouette. */
@@ -519,6 +599,7 @@ td.actions { justify-content: flex-end; }
 .notice.maint { display: flex; gap: var(--s2); align-items: flex-start; }
 .notice.maint > .i { flex: none; margin-top: 2px; color: var(--maint-text); }
 .notice.maint p { margin: 0; }
+.incident-note strong { color: var(--down-text); margin-right: var(--s1); }
 noscript .notice { margin: var(--s3) auto 0; max-width: var(--page); }
 
 .empty-state { text-align: center; padding: var(--s7) var(--s4); }
@@ -597,7 +678,6 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .auth-card { width: 100%; max-width: 360px; padding: var(--s5); }
 .auth-card .auth-logo { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s4); font-weight: 650; }
 .auth-card .auth-logo .brand-mark { width: 28px; height: 28px; }
-.auth-card .auth-logo .auth-fish { width: 50px; height: 36px; flex: none; margin: -4px 0; }
 .auth-card h1 { font-size: var(--fs-lg); margin-bottom: 4px; }
 .auth-card .form { margin-top: var(--s4); }
 .auth-card .button { width: 100%; height: 34px; }
@@ -861,11 +941,84 @@ ul.sp-card { list-style: none; margin: 0; }
 .message-page p { color: var(--muted); }
 
 /* ---------- Fish look ----------
-   Decoration only: none of it carries data, and plain turns all of it off. */
+   A formal, hand-drawn touch on the normal layout: ink outlines with
+   slightly uneven corners, a wavy line under the top bar, a highlighter
+   under the current page, dashed row dividers and status pills with words.
+   Flat colours only. None of it carries data, and plain turns it all off.
+   Handwriting is the wordmark's alone. */
 
-:root:not([data-look="plain"]) .topbar { background: var(--surface); border-bottom-color: transparent; backdrop-filter: none; }
-:root:not([data-look="plain"]) .brand { font-size: var(--fs-md); font-weight: 700; }
-:root:not([data-look="plain"]) .stat .v { font-family: var(--font-display); }
+@font-face {
+  font-family: "Uptime Fish Hand";
+  src: url("kalam-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+:root:not([data-look="plain"]) {
+  /* A hand-drawn wavy line, tiled; drawn through a mask so it takes the
+     theme's ink. */
+  --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='8'%3E%3Cpath d='M0 4Q30 1.6 60 4.2T120 4T180 3.8T240 4' fill='none' stroke='%23000' stroke-width='1.5'/%3E%3C/svg%3E");
+}
+:root:not([data-look="plain"]) .wordmark { font-family: var(--font-hand); font-weight: 700; letter-spacing: 0.2px; }
+:root:not([data-look="plain"]) .brand { font-size: 21px; }
+:root:not([data-look="plain"]) .brand .doodle { width: 34px; height: 24px; }
+.auth-card .auth-logo .doodle { width: 50px; height: 35px; flex: none; margin: -4px 0; }
+:root:not([data-look="plain"]) .auth-card .auth-logo { font-size: var(--fs-xl); }
+
+/* The doodle fish, coloured by the look. */
+.doodle { overflow: visible; fill: none; stroke: var(--fish-ink); stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
+.doodle .df-body { fill: var(--fish); }
+.doodle .df-tail { fill: var(--fish-2); transform-box: view-box; transform-origin: 23px 44px; }
+.doodle .df-fin { fill: var(--fish-belly); stroke-width: 2.4; }
+.doodle .df-thin { stroke-width: 2.4; }
+.doodle .df-white { fill: var(--fish-eye); }
+.doodle .df-pupil { fill: var(--fish-pupil); stroke: none; }
+.doodle .df-shine { fill: var(--fish-eye); stroke: none; }
+.doodle .df-blush { fill: var(--blush); stroke: none; opacity: 0.8; }
+.doodle .df-sweat { fill: var(--fish-belly); stroke-width: 2; }
+.doodle .df-asleep, .doodle .df-brow, .doodle .df-sweat { display: none; }
+
+/* The top bar: paper, with a wavy ink line under it. */
+:root:not([data-look="plain"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }
+:root:not([data-look="plain"]) .topbar::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -4px; height: 8px; pointer-events: none;
+  background: var(--line); -webkit-mask: var(--wave) 0 0 / 240px 8px repeat-x; mask: var(--wave) 0 0 / 240px 8px repeat-x;
+}
+/* A highlighter stroke under the current page. */
+:root:not([data-look="plain"]) .nav a { position: relative; z-index: 0; border-radius: 0; }
+:root:not([data-look="plain"]) .nav a:hover { background: none; }
+:root:not([data-look="plain"]) .nav a[aria-current="page"] { background: none; font-weight: 600; }
+:root:not([data-look="plain"]) .nav a[aria-current="page"]::after, :root:not([data-look="plain"]) .subnav a[aria-current="page"]::after {
+  content: ""; position: absolute; left: 6px; right: 6px; bottom: 5px; height: 7px; z-index: -1;
+  background: var(--hi); border-radius: 3px 5px 2px 4px;
+}
+:root:not([data-look="plain"]) .subnav a { position: relative; z-index: 0; }
+:root:not([data-look="plain"]) .subnav a[aria-current="page"] { border-bottom-color: transparent; }
+:root:not([data-look="plain"]) .subnav a[aria-current="page"]::after { left: 0; right: 0; bottom: 6px; }
+
+/* Ink outlines with uneven corners. */
+:root:not([data-look="plain"]) :is(.card, .monitors-card, .stat, .chips, .menu-panel) { border: var(--bw) solid var(--line); border-radius: var(--r-card); box-shadow: none; }
+:root:not([data-look="plain"]) :is(.card, .stat):nth-child(even) { border-radius: var(--r-card-2); }
+:root:not([data-look="plain"]) .stats { gap: var(--s3); background: none; border: 0; border-radius: 0; overflow: visible; }
+:root:not([data-look="plain"]) .stat { background: var(--surface); }
+:root:not([data-look="plain"]) .chips { border-radius: var(--r-pill); }
+:root:not([data-look="plain"]) .button { border-width: var(--bw); border-radius: var(--r-button); }
+:root:not([data-look="plain"]) .button:not(.primary):not(.danger) { border-color: var(--line); background: var(--surface); }
+:root:not([data-look="plain"]) .button.primary { border-color: var(--primary-bg); }
+:root:not([data-look="plain"]) :is(input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="search"], input[type="datetime-local"], input:not([type]), select, textarea) {
+  border-width: var(--bw); border-color: var(--line); border-radius: var(--r-button);
+}
+:root:not([data-look="plain"]) :is(.notice, .banner) { border-width: var(--bw); border-style: solid; border-radius: var(--r-card); }
+:root:not([data-look="plain"]) .dot-down { box-shadow: none; }
+
+/* Dashed dividers between rows. */
+:root:not([data-look="plain"]) :is(td, th) { border-bottom-style: dashed; }
+
+/* Status pills: an outline, a dot and the word. */
+:root:not([data-look="plain"]) .badge { background: transparent; border: var(--bw) solid currentColor; border-radius: var(--r-pill); font-weight: 600; }
+:root:not([data-look="plain"]) .badge:not(:has(.dot))::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.row-pill { display: none; }
+:root:not([data-look="plain"]) .row-pill { display: inline-flex; margin-left: auto; }
+:root:not([data-look="plain"]) .name-cell .cell > .dot { display: none; }
 :root:not([data-look="plain"]) .strip rect { rx: 1.5px; }
 :root:not([data-look="plain"]) .strip circle { stroke: var(--surface); stroke-width: 1.5px; }
 

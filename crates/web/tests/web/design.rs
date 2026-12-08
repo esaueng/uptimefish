@@ -180,7 +180,10 @@ async fn every_page_renders_in_both_looks() {
         assert!(icon(&plain).contains("/favicon-plain"), "{path}");
         // Both looks' logos are on the page; CSS shows one.
         for page in [&fish, &plain] {
-            assert!(page.text.contains("class=\"brand-mark bm-fish\""), "{path}");
+            assert!(
+                page.text.contains("class=\"doodle brand-mark bm-fish\""),
+                "{path}"
+            );
             assert!(
                 page.text.contains("class=\"brand-mark bm-plain\""),
                 "{path}"
@@ -233,6 +236,16 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     app.results(id, 10, true).await;
     let calm = app.get("/").cookie(&owner).send().await;
     assert!(calm.text.contains(&icon_link("favicon.svg")));
+    assert!(
+        calm.text
+            .contains("<div id=\"incident-banner\" hx-swap-oob=\"true\"></div>")
+    );
+    // Each row has a status pill with the word; CSS shows it in the fish
+    // look, where it stands in for the bare symbol.
+    assert!(
+        calm.text
+            .contains("row-pill\"><span class=\"dot dot-sm dot-")
+    );
     app.results(id, 10, false).await;
     app.store
         .save_state(
@@ -249,6 +262,24 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .unwrap();
     let down = app.get("/").cookie(&owner).send().await;
     assert!(down.text.contains(&icon_link("favicon-down.svg")));
+    // The incident shows as a banner over the table, and the row's pill
+    // says Down in words.
+    assert!(down.text.contains(&format!(
+        "<p class=\"notice error incident-note\"><strong>Incident</strong> <a href=\"/monitors/{}\">Website</a> is down",
+        id.get()
+    )));
+    assert!(
+        down.text
+            .contains("<span class=\"badge badge-down row-pill\">")
+    );
+    // A filter that hides the down row keeps the banner, and the table's
+    // refresh carries it out of band.
+    let filtered = app.get("/?status=up").cookie(&owner).send().await;
+    assert!(filtered.text.contains("incident-note"));
+    let rows = app.get("/fragments/monitors").cookie(&owner).send().await;
+    assert!(rows.text.contains(
+        "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
+    ));
     let plain = app
         .get("/")
         .cookie(&owner)
@@ -645,6 +676,48 @@ fn text_colours_meet_wcag_aa() {
                 "{combo}: --focus on {background}"
             );
         }
+        // The fish look's ink outlines (3:1, as graphics) and the current
+        // page's label over the highlighter.
+        if combo.starts_with("fish") {
+            for background in backgrounds {
+                assert!(
+                    contrast(get("--line"), get(background)) >= 3.0,
+                    "{combo}: --line on {background}"
+                );
+            }
+            assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
+        }
     }
     assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
+}
+
+/// The fish look is flat and needs nothing from another site: no blurred,
+/// glowing or graded fills, and its one font is bundled.
+#[test]
+fn the_fish_look_is_flat_and_self_hosted() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap();
+    for banned in [
+        "radial-gradient",
+        "drop-shadow",
+        "text-shadow",
+        "url(http",
+        "fonts.googleapis",
+        "@import",
+    ] {
+        assert!(!css.contains(banned), "{banned}");
+    }
+    // Only the select's arrow, which predates the looks, is drawn with a
+    // linear gradient.
+    assert_eq!(css.matches("linear-gradient").count(), 2);
+    // Plain's frosted top bar and the down symbol's halo are off in fish.
+    assert!(css.contains(":root:not([data-look=\"plain\"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }"));
+    assert!(css.contains(":root:not([data-look=\"plain\"]) .dot-down { box-shadow: none; }"));
+    assert!(css.contains("src: url(\"kalam-bold.woff2\") format(\"woff2\");"));
+    let licence = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/OFL.txt");
+    assert!(
+        std::fs::read_to_string(licence)
+            .unwrap()
+            .contains("SIL OPEN FONT LICENSE Version 1.1")
+    );
 }

@@ -40,9 +40,9 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/favicon.svg"),
     },
     Asset {
-        name: "logo.svg",
-        content_type: "image/svg+xml",
-        bytes: include_bytes!("../assets/logo.svg"),
+        name: "kalam-bold.woff2",
+        content_type: "font/woff2",
+        bytes: include_bytes!("../assets/fonts/kalam-bold.woff2"),
     },
     Asset {
         name: "favicon-down.svg",
@@ -260,6 +260,8 @@ mod tests {
         let uplot = include_str!("../assets/vendor/uplot-1.6.32/LICENSE");
         assert!(htmx.contains("Zero-Clause BSD"));
         assert!(uplot.contains("The MIT License"));
+        let kalam = include_str!("../assets/fonts/OFL.txt");
+        assert!(kalam.contains("SIL OPEN FONT LICENSE Version 1.1"));
     }
 
     #[test]
