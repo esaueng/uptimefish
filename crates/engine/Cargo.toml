@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-engine"
+name = "uptimefish-engine"
 description = "Runs scheduled checks, tracks monitor state, raises incidents and sends alerts."
 version.workspace = true
 edition.workspace = true
@@ -12,10 +12,10 @@ publish = false
 workspace = true
 
 [dependencies]
-uptimeworker-core.workspace = true
-uptimeworker-checker.workspace = true
-uptimeworker-notify.workspace = true
-uptimeworker-storage.workspace = true
+uptimefish-core.workspace = true
+uptimefish-checker.workspace = true
+uptimefish-notify.workspace = true
+uptimefish-storage.workspace = true
 async-trait.workspace = true
 getrandom.workspace = true
 serde.workspace = true

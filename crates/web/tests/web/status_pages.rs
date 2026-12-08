@@ -46,11 +46,11 @@ async fn published_pages_show_listed_monitors_by_display_name() {
                 .unwrap()
                 .id,
             &[
-                uptimeworker_storage::StatusPageMonitor {
+                uptimefish_storage::StatusPageMonitor {
                     monitor: api,
                     display_name: Some("Public API".into()),
                 },
-                uptimeworker_storage::StatusPageMonitor {
+                uptimefish_storage::StatusPageMonitor {
                     monitor: foreign,
                     display_name: None,
                 },

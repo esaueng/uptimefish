@@ -1,6 +1,6 @@
-# Running UptimeWorker
+# Running Uptime Fish
 
-UptimeWorker is one binary, `uptimeworker`. It stores everything in SQLite or
+Uptime Fish is one binary, `uptimefish`. It stores everything in SQLite or
 Postgres and needs nothing else. This guide covers running it with Docker,
 with Docker Compose and Postgres, or as a systemd service.
 
@@ -9,10 +9,10 @@ Files in this directory:
 | File | What it is |
 | --- | --- |
 | `Dockerfile` | The container image. Build from the repository root. |
-| `docker-compose.yml` | UptimeWorker on SQLite, data in a named volume. |
-| `docker-compose.postgres.yml` | UptimeWorker on Postgres 17. |
+| `docker-compose.yml` | Uptime Fish on SQLite, data in a named volume. |
+| `docker-compose.postgres.yml` | Uptime Fish on Postgres 17. |
 | `.env.example` | Optional settings for the Postgres compose file. |
-| `uptimeworker.service` | A hardened systemd unit for the binary. |
+| `uptimefish.service` | A hardened systemd unit for the binary. |
 | `config.example.toml` | Every configuration key, with its default. |
 
 ## Quick start
@@ -20,12 +20,12 @@ Files in this directory:
 ### Docker
 
 ```sh
-docker volume create uptimeworker
-docker run -d --name uptimeworker \
+docker volume create uptimefish
+docker run -d --name uptimefish \
   -p 127.0.0.1:8080:8080 \
-  -v uptimeworker:/var/lib/uptimeworker \
-  -e UPTIMEWORKER_DATABASE_URL=sqlite:///var/lib/uptimeworker/uptimeworker.db \
-  ghcr.io/esaueng/uptimeworker:latest
+  -v uptimefish:/var/lib/uptimefish \
+  -e UPTIMEFISH_DATABASE_URL=sqlite:///var/lib/uptimefish/uptimefish.db \
+  ghcr.io/esaueng/uptimefish:latest
 ```
 
 Open <http://localhost:8080> and complete first-run setup.
@@ -40,19 +40,19 @@ reach ports published on `127.0.0.1`. On an older engine, upgrade, or create
 the owner before publishing the port: start the container without `-p`, run
 `create-user` (see [First run](#first-run)), then start it again with `-p`.
 
-The image runs as UID 10001, keeps its data in the `/var/lib/uptimeworker`
-volume and listens on port 8080. It starts `uptimeworker serve` by default.
+The image runs as UID 10001, keeps its data in the `/var/lib/uptimefish`
+volume and listens on port 8080. It starts `uptimefish serve` by default.
 Run any other subcommand by naming it:
 
 ```sh
-docker run --rm ghcr.io/esaueng/uptimeworker:latest version
+docker run --rm ghcr.io/esaueng/uptimefish:latest version
 ```
 
-To use a config file, mount it and point `UPTIMEWORKER_CONFIG` at it:
+To use a config file, mount it and point `UPTIMEFISH_CONFIG` at it:
 
 ```sh
-  -v /srv/uptimeworker/config.toml:/etc/uptimeworker/config.toml:ro \
-  -e UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml \
+  -v /srv/uptimefish/config.toml:/etc/uptimefish/config.toml:ro \
+  -e UPTIMEFISH_CONFIG=/etc/uptimefish/config.toml \
 ```
 
 Images are published for `linux/amd64` and `linux/arm64`. Tags follow the
@@ -62,13 +62,13 @@ or before the first release, build the image from the repository root under
 the same name:
 
 ```sh
-docker buildx build -f deploy/Dockerfile -t ghcr.io/esaueng/uptimeworker:latest .
+docker buildx build -f deploy/Dockerfile -t ghcr.io/esaueng/uptimefish:latest .
 ```
 
 To build the image yourself, from the repository root:
 
 ```sh
-docker buildx build -f deploy/Dockerfile -t uptimeworker .
+docker buildx build -f deploy/Dockerfile -t uptimefish .
 ```
 
 ### Docker Compose with SQLite
@@ -87,7 +87,7 @@ environment. Create the files once, from the repository root:
 mkdir -m 700 deploy/secrets
 pw="$(openssl rand -hex 24)"
 printf '%s' "$pw" > deploy/secrets/postgres_password
-printf 'postgres://uptimeworker:%s@postgres:5432/uptimeworker' "$pw" \
+printf 'postgres://uptimefish:%s@postgres:5432/uptimefish' "$pw" \
   > deploy/secrets/database_url
 chmod 644 deploy/secrets/*
 docker compose -f deploy/docker-compose.postgres.yml up -d
@@ -97,27 +97,27 @@ Compose bind-mounts secret files as they are, so they must be readable by the
 container's user. The `700` directory keeps other users on the host out. Both
 `deploy/secrets/` and `deploy/.env` are in `.gitignore`.
 
-Postgres starts first. UptimeWorker waits until `pg_isready` passes, then
+Postgres starts first. Uptime Fish waits until `pg_isready` passes, then
 runs its migrations and starts.
 
 ### Binary and systemd
 
 Download the binary from a
-[release](https://github.com/esaueng/uptimeworker/releases), build it, or take
+[release](https://github.com/esaueng/uptimefish/releases), build it, or take
 it from the image:
 
 ```sh
 # A release: pick the version and x86_64 or aarch64.
 version=1.2.3 target=x86_64-unknown-linux-gnu
-curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/uptimeworker-$version-$target.tar.gz"
-curl -fLO "https://github.com/esaueng/uptimeworker/releases/download/v$version/SHA256SUMS"
+curl -fLO "https://github.com/esaueng/uptimefish/releases/download/v$version/uptimefish-$version-$target.tar.gz"
+curl -fLO "https://github.com/esaueng/uptimefish/releases/download/v$version/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS &&
-  tar -xzf "uptimeworker-$version-$target.tar.gz"
+  tar -xzf "uptimefish-$version-$target.tar.gz"
 # or build it
-cargo build --release --locked -p uptimeworker-server
+cargo build --release --locked -p uptimefish-server
 # or copy it out of the image
-id=$(docker create ghcr.io/esaueng/uptimeworker:latest)
-docker cp "$id":/usr/local/bin/uptimeworker ./uptimeworker
+id=$(docker create ghcr.io/esaueng/uptimefish:latest)
+docker cp "$id":/usr/local/bin/uptimefish ./uptimefish
 docker rm "$id"
 ```
 
@@ -126,22 +126,22 @@ binaries). Install it with the unit, changing the first path to wherever
 your binary is:
 
 ```sh
-sudo install -m 0755 target/release/uptimeworker /usr/local/bin/uptimeworker
-sudo useradd --system --home-dir /var/lib/uptimeworker \
-  --shell /usr/sbin/nologin uptimeworker
-sudo install -d -m 0755 /etc/uptimeworker
-sudo install -m 0640 -g uptimeworker deploy/config.example.toml \
-  /etc/uptimeworker/config.toml
-sudo install -m 0644 deploy/uptimeworker.service /etc/systemd/system/
+sudo install -m 0755 target/release/uptimefish /usr/local/bin/uptimefish
+sudo useradd --system --home-dir /var/lib/uptimefish \
+  --shell /usr/sbin/nologin uptimefish
+sudo install -d -m 0755 /etc/uptimefish
+sudo install -m 0640 -g uptimefish deploy/config.example.toml \
+  /etc/uptimefish/config.toml
+sudo install -m 0644 deploy/uptimefish.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now uptimeworker
+sudo systemctl enable --now uptimefish
 ```
 
-The unit runs as the `uptimeworker` user. systemd creates
-`/var/lib/uptimeworker` for it. The unit reads
-`/etc/uptimeworker/config.toml` and, if it exists, the environment file
-`/etc/uptimeworker/env`. Put secrets in the environment file, mode `0640`,
-owner `root`, group `uptimeworker`.
+The unit runs as the `uptimefish` user. systemd creates
+`/var/lib/uptimefish` for it. The unit reads
+`/etc/uptimefish/config.toml` and, if it exists, the environment file
+`/etc/uptimefish/env`. Put secrets in the environment file, mode `0640`,
+owner `root`, group `uptimefish`.
 
 The unit is locked down: no capabilities, a read-only system, no access to
 home directories or devices, and only IPv4, IPv6 and Unix sockets. To listen
@@ -158,24 +158,24 @@ can complete it, so do this before exposing the server to a network you
 don't trust.
 
 **On the command line.** `create-user` takes the password from
-`UPTIMEWORKER_PASSWORD`, or from the file named by
-`UPTIMEWORKER_PASSWORD_FILE`, or prompts for it on a terminal:
+`UPTIMEFISH_PASSWORD`, or from the file named by
+`UPTIMEFISH_PASSWORD_FILE`, or prompts for it on a terminal:
 
 ```sh
 # Docker
-docker exec -it uptimeworker uptimeworker create-user --email you@example.com --role owner
+docker exec -it uptimefish uptimefish create-user --email you@example.com --role owner
 
 # Compose
-docker compose -f deploy/docker-compose.yml exec uptimeworker \
-  uptimeworker create-user --email you@example.com --role owner
+docker compose -f deploy/docker-compose.yml exec uptimefish \
+  uptimefish create-user --email you@example.com --role owner
 
 # systemd: the same user, config and environment file as the service
 sudo systemd-run --pty --wait --collect \
-  -p User=uptimeworker -p Group=uptimeworker \
-  -p WorkingDirectory=/var/lib/uptimeworker \
-  -p EnvironmentFile=-/etc/uptimeworker/env \
-  -E UPTIMEWORKER_CONFIG=/etc/uptimeworker/config.toml \
-  /usr/local/bin/uptimeworker create-user --email you@example.com --role owner
+  -p User=uptimefish -p Group=uptimefish \
+  -p WorkingDirectory=/var/lib/uptimefish \
+  -p EnvironmentFile=-/etc/uptimefish/env \
+  -E UPTIMEFISH_CONFIG=/etc/uptimefish/config.toml \
+  /usr/local/bin/uptimefish create-user --email you@example.com --role owner
 ```
 
 Roles are `owner`, `admin` and `viewer`. Run admin commands such as
@@ -186,44 +186,44 @@ owner.
 ## Configuration
 
 Settings come from a TOML file, given by `--config <path>` or
-`UPTIMEWORKER_CONFIG`, and from environment variables. Each key has a
-variable named `UPTIMEWORKER_<SECTION>_<KEY>`, which wins over the file.
+`UPTIMEFISH_CONFIG`, and from environment variables. Each key has a
+variable named `UPTIMEFISH_<SECTION>_<KEY>`, which wins over the file.
 [`config.example.toml`](config.example.toml) lists every key with a comment.
 
 Check a config without starting the server:
 
 ```sh
-uptimeworker check-config
+uptimefish check-config
 ```
 
 | Key | Default | Environment variable |
 | --- | --- | --- |
-| `server.listen` | `0.0.0.0:8080` | `UPTIMEWORKER_SERVER_LISTEN` |
-| `server.base_url` | `http://localhost:8080` | `UPTIMEWORKER_SERVER_BASE_URL` |
-| `server.trusted_proxy_header` | unset | `UPTIMEWORKER_SERVER_TRUSTED_PROXY_HEADER` |
-| `database.url` | see below | `UPTIMEWORKER_DATABASE_URL` |
-| `checks.network` | `any` | `UPTIMEWORKER_CHECKS_NETWORK` |
-| `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEWORKER_CHECKS_MAX_CONCURRENT` |
-| `checks.dns_upstream` | unset, system resolver | `UPTIMEWORKER_CHECKS_DNS_UPSTREAM` |
-| `checks.location_name` | `local` | `UPTIMEWORKER_CHECKS_LOCATION_NAME` |
-| `retention.results_days` | `90` | `UPTIMEWORKER_RETENTION_RESULTS_DAYS` |
-| `retention.rollups_days` | `400` | `UPTIMEWORKER_RETENTION_ROLLUPS_DAYS` |
-| `retention.deliveries_days` | `400` | `UPTIMEWORKER_RETENTION_DELIVERIES_DAYS` |
-| `retention.unconfirmed_subscribers_days` | `7` | `UPTIMEWORKER_RETENTION_UNCONFIRMED_SUBSCRIBERS_DAYS` |
-| `smtp.host` | unset, no email | `UPTIMEWORKER_SMTP_HOST` |
-| `smtp.port` | 587, 465 or 25, by `security` | `UPTIMEWORKER_SMTP_PORT` |
-| `smtp.security` | `starttls`; or `tls` or `none` | `UPTIMEWORKER_SMTP_SECURITY` |
-| `smtp.username` | unset | `UPTIMEWORKER_SMTP_USERNAME` |
-| `smtp.password` | unset | `UPTIMEWORKER_SMTP_PASSWORD` |
-| `smtp.from` | unset; an address without a display name | `UPTIMEWORKER_SMTP_FROM` |
-| `auth.allow_signup` | `false` | `UPTIMEWORKER_AUTH_ALLOW_SIGNUP` |
-| `auth.session_idle_hours` | `168` | `UPTIMEWORKER_AUTH_SESSION_IDLE_HOURS` |
-| `auth.session_absolute_days` | `30` | `UPTIMEWORKER_AUTH_SESSION_ABSOLUTE_DAYS` |
-| `auth.subscription_link_hours` | `48` | `UPTIMEWORKER_AUTH_SUBSCRIPTION_LINK_HOURS` |
-| `log.level` | `info` | `UPTIMEWORKER_LOG_LEVEL` |
-| `log.format` | `text` | `UPTIMEWORKER_LOG_FORMAT` |
+| `server.listen` | `0.0.0.0:8080` | `UPTIMEFISH_SERVER_LISTEN` |
+| `server.base_url` | `http://localhost:8080` | `UPTIMEFISH_SERVER_BASE_URL` |
+| `server.trusted_proxy_header` | unset | `UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER` |
+| `database.url` | see below | `UPTIMEFISH_DATABASE_URL` |
+| `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
+| `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
+| `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
+| `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
+| `retention.results_days` | `90` | `UPTIMEFISH_RETENTION_RESULTS_DAYS` |
+| `retention.rollups_days` | `400` | `UPTIMEFISH_RETENTION_ROLLUPS_DAYS` |
+| `retention.deliveries_days` | `400` | `UPTIMEFISH_RETENTION_DELIVERIES_DAYS` |
+| `retention.unconfirmed_subscribers_days` | `7` | `UPTIMEFISH_RETENTION_UNCONFIRMED_SUBSCRIBERS_DAYS` |
+| `smtp.host` | unset, no email | `UPTIMEFISH_SMTP_HOST` |
+| `smtp.port` | 587, 465 or 25, by `security` | `UPTIMEFISH_SMTP_PORT` |
+| `smtp.security` | `starttls`; or `tls` or `none` | `UPTIMEFISH_SMTP_SECURITY` |
+| `smtp.username` | unset | `UPTIMEFISH_SMTP_USERNAME` |
+| `smtp.password` | unset | `UPTIMEFISH_SMTP_PASSWORD` |
+| `smtp.from` | unset; an address without a display name | `UPTIMEFISH_SMTP_FROM` |
+| `auth.allow_signup` | `false` | `UPTIMEFISH_AUTH_ALLOW_SIGNUP` |
+| `auth.session_idle_hours` | `168` | `UPTIMEFISH_AUTH_SESSION_IDLE_HOURS` |
+| `auth.session_absolute_days` | `30` | `UPTIMEFISH_AUTH_SESSION_ABSOLUTE_DAYS` |
+| `auth.subscription_link_hours` | `48` | `UPTIMEFISH_AUTH_SUBSCRIPTION_LINK_HOURS` |
+| `log.level` | `info` | `UPTIMEFISH_LOG_LEVEL` |
+| `log.format` | `text` | `UPTIMEFISH_LOG_FORMAT` |
 
-`database.url` is either `sqlite:///var/lib/uptimeworker/uptimeworker.db`
+`database.url` is either `sqlite:///var/lib/uptimefish/uptimefish.db`
 (three slashes, then an absolute path) or
 `postgres://user:password@host:5432/database`. Add `?sslmode=verify-full` to
 a Postgres URL to require TLS with a verified certificate. Postgres
@@ -233,15 +233,15 @@ URLs may only carry query parameters the driver knows: `sslmode`,
 `user`, `password`, `application_name`, `options`, `options[<name>]` and
 `statement-cache-capacity`. Any other name is refused at startup, because
 the driver would log its value. When `database.url` is unset, the server
-uses `sqlite:///var/lib/uptimeworker/uptimeworker.db` if
-`/var/lib/uptimeworker` exists and is writable, and
-`sqlite://./uptimeworker.db` in the working directory otherwise. Run
-`uptimeworker check-config` to see the value it picks.
+uses `sqlite:///var/lib/uptimefish/uptimefish.db` if
+`/var/lib/uptimefish` exists and is writable, and
+`sqlite://./uptimefish.db` in the working directory otherwise. Run
+`uptimefish check-config` to see the value it picks.
 
 Unknown keys are errors, in the file and in the environment: any variable
-starting with `UPTIMEWORKER_` must name a setting, apart from
-`UPTIMEWORKER_CONFIG`, and `UPTIMEWORKER_PASSWORD` and
-`UPTIMEWORKER_PASSWORD_FILE`, which `create-user` reads. An empty variable counts
+starting with `UPTIMEFISH_` must name a setting, apart from
+`UPTIMEFISH_CONFIG`, and `UPTIMEFISH_PASSWORD` and
+`UPTIMEFISH_PASSWORD_FILE`, which `create-user` reads. An empty variable counts
 as unset.
 
 ### Secrets
@@ -252,8 +252,8 @@ instead of the environment, by adding `_FILE` to the variable's name:
 
 | Variable | File variant |
 | --- | --- |
-| `UPTIMEWORKER_DATABASE_URL` | `UPTIMEWORKER_DATABASE_URL_FILE` |
-| `UPTIMEWORKER_SMTP_PASSWORD` | `UPTIMEWORKER_SMTP_PASSWORD_FILE` |
+| `UPTIMEFISH_DATABASE_URL` | `UPTIMEFISH_DATABASE_URL_FILE` |
+| `UPTIMEFISH_SMTP_PASSWORD` | `UPTIMEFISH_SMTP_PASSWORD_FILE` |
 
 The file holds the value alone; one trailing newline is ignored. Any other
 setting takes a `_FILE` variant the same way. Use the file
@@ -294,15 +294,15 @@ bundle over `/etc/ssl/certs/ca-certificates.crt`.
 
 ## Behind a reverse proxy
 
-Put a proxy with TLS in front of UptimeWorker before exposing it. Set
+Put a proxy with TLS in front of Uptime Fish before exposing it. Set
 `base_url` to the public https URL, so links in alerts and emails are right,
-and set `trusted_proxy_header` so UptimeWorker sees the real client address
+and set `trusted_proxy_header` so Uptime Fish sees the real client address
 instead of the proxy's.
 
 Only set `trusted_proxy_header` when every request comes through the proxy.
 If clients can reach port 8080 directly, they can forge the header.
 
-With systemd, bind UptimeWorker to loopback:
+With systemd, bind Uptime Fish to loopback:
 
 ```toml
 [server]
@@ -318,8 +318,8 @@ instead, with `-p 127.0.0.1:8080:8080` as in the examples, and set the other
 two keys:
 
 ```sh
-  -e UPTIMEWORKER_SERVER_BASE_URL=https://uptime.example.com \
-  -e UPTIMEWORKER_SERVER_TRUSTED_PROXY_HEADER=X-Forwarded-For \
+  -e UPTIMEFISH_SERVER_BASE_URL=https://uptime.example.com \
+  -e UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER=X-Forwarded-For \
 ```
 
 **Caddy**, which gets certificates by itself:
@@ -354,7 +354,7 @@ server {
 ```
 
 **Status pages on their own hostnames.** A status page can have a custom
-hostname, such as `status.example.com`. UptimeWorker picks the page by the
+hostname, such as `status.example.com`. Uptime Fish picks the page by the
 `Host` header, so the proxy must accept that hostname, hold a certificate
 for it and pass `Host` through unchanged. In Caddy, list the hostname in the
 site address (`uptime.example.com, status.example.com { ... }`). In nginx,
@@ -366,8 +366,8 @@ All state is in the database. Back it up, and test a restore.
 
 ### SQLite
 
-SQLite runs in WAL mode. Recent writes sit in `uptimeworker.db-wal` until
-they are copied into the main file, so copying `uptimeworker.db` alone while
+SQLite runs in WAL mode. Recent writes sit in `uptimefish.db-wal` until
+they are copied into the main file, so copying `uptimefish.db` alone while
 the server runs can lose data or give a corrupt copy. Use one of these.
 
 **Online, with the `sqlite3` tool.** `.backup` takes a consistent copy while
@@ -375,15 +375,15 @@ the server runs:
 
 ```sh
 # systemd
-sudo -u uptimeworker sqlite3 /var/lib/uptimeworker/uptimeworker.db \
-  ".backup '/var/lib/uptimeworker/backup.db'"
+sudo -u uptimefish sqlite3 /var/lib/uptimefish/uptimefish.db \
+  ".backup '/var/lib/uptimefish/backup.db'"
 
 # Docker: the image has no sqlite3, so use a throwaway container that
 # mounts the same volume. It installs sqlite3 as root, then runs it as
 # UID 10001 so any file it creates in the volume keeps the right owner.
-docker run --rm -v uptimeworker:/data -v "$PWD":/backup alpine:3 sh -c \
+docker run --rm -v uptimefish:/data -v "$PWD":/backup alpine:3 sh -c \
   'apk add -q sqlite setpriv && setpriv --reuid=10001 --regid=10001 --clear-groups \
-     sqlite3 /data/uptimeworker.db ".backup /backup/uptimeworker.db"'
+     sqlite3 /data/uptimefish.db ".backup /backup/uptimefish.db"'
 ```
 
 For the Docker form, `$PWD` must be writable by UID 10001.
@@ -393,27 +393,27 @@ any `-wal` and `-shm` files. A clean shutdown folds the WAL into the main
 file, but copying all three is always safe.
 
 ```sh
-sudo systemctl stop uptimeworker
-sudo cp -a /var/lib/uptimeworker /var/backups/uptimeworker-$(date +%F)
-sudo systemctl start uptimeworker
+sudo systemctl stop uptimefish
+sudo cp -a /var/lib/uptimefish /var/backups/uptimefish-$(date +%F)
+sudo systemctl start uptimefish
 ```
 
 To restore, stop the server, put the backup file in place as
-`uptimeworker.db`, delete any `-wal` and `-shm` files next to it, fix the
+`uptimefish.db`, delete any `-wal` and `-shm` files next to it, fix the
 owner and start the server.
 
 ### Postgres
 
 ```sh
-pg_dump --format=custom --file=uptimeworker.dump "$DATABASE_URL"
+pg_dump --format=custom --file=uptimefish.dump "$DATABASE_URL"
 
 # Compose
 docker compose -f deploy/docker-compose.postgres.yml exec -T postgres \
-  pg_dump -U uptimeworker --format=custom uptimeworker > uptimeworker.dump
+  pg_dump -U uptimefish --format=custom uptimefish > uptimefish.dump
 ```
 
 Restore into an empty database with `pg_restore --no-owner -d <url>
-uptimeworker.dump`.
+uptimefish.dump`.
 
 ## Upgrades
 
@@ -427,25 +427,129 @@ docker compose -f deploy/docker-compose.yml pull
 docker compose -f deploy/docker-compose.yml up -d
 
 # systemd
-sudo systemctl stop uptimeworker
-sudo install -m 0755 uptimeworker /usr/local/bin/uptimeworker
-sudo systemctl start uptimeworker
+sudo systemctl stop uptimefish
+sudo install -m 0755 uptimefish /usr/local/bin/uptimefish
+sudo systemctl start uptimefish
 ```
 
 To run migrations by themselves first, for example to watch them on a large
-database, run `uptimeworker migrate`.
+database, run `uptimefish migrate`.
 
 Read the release notes before skipping versions.
 
+### Upgrading from UptimeWorker
+
+Uptime Fish was called UptimeWorker up to 0.1.0. The rename changed every
+name, with no fallback to the old ones, so an existing install needs these
+one-time steps. Take a backup first (see [Backups](#backups)), and follow the
+procedure for your setup from start to finish.
+
+**systemd.** Stop the old service, install the new binary and unit, and move
+the config and data to the new names. The data directory is readable only by
+its owner, so the rename runs in a root shell:
+
+```sh
+sudo systemctl disable --now uptimeworker
+sudo install -m 0755 uptimefish /usr/local/bin/uptimefish
+sudo install -m 0644 deploy/uptimefish.service /etc/systemd/system/
+sudo useradd --system --home-dir /var/lib/uptimefish --shell /usr/sbin/nologin uptimefish
+sudo mv /etc/uptimeworker /etc/uptimefish
+sudo mv /var/lib/uptimeworker /var/lib/uptimefish
+sudo sh -c 'cd /var/lib/uptimefish && for f in uptimeworker.db*; do
+  [ -e "$f" ] && mv "$f" "uptimefish${f#uptimeworker}"; done; ls -l'
+```
+
+Continue only if that listing shows `uptimefish.db` and no `uptimeworker.db`
+(a Postgres install has neither). Then rename the variable names and the two
+default paths in the config and env file, leaving every other value, such as
+a Postgres URL, as it is:
+
+```sh
+sudo sed -i \
+  -e 's/UPTIMEWORKER_/UPTIMEFISH_/g' \
+  -e 's#/var/lib/uptimeworker/uptimeworker\.db#/var/lib/uptimefish/uptimefish.db#g' \
+  -e 's#/etc/uptimeworker/#/etc/uptimefish/#g' \
+  /etc/uptimefish/config.toml /etc/uptimefish/env
+sudo chown -R uptimefish:uptimefish /var/lib/uptimefish
+sudo chgrp -R uptimefish /etc/uptimefish
+sudo systemd-run --pty --wait --collect \
+  -p User=uptimefish -p Group=uptimefish \
+  -p EnvironmentFile=-/etc/uptimefish/env \
+  -E UPTIMEFISH_CONFIG=/etc/uptimefish/config.toml \
+  /usr/local/bin/uptimefish check-config
+sudo systemctl daemon-reload
+sudo systemctl enable --now uptimefish
+```
+
+Leave `/etc/uptimefish/env` out of the `sed` line if you don't have one, and
+check `check-config` shows the database you expect before starting. Once the
+new service runs, remove `/etc/systemd/system/uptimeworker.service`,
+`/usr/local/bin/uptimeworker` and the `uptimeworker` user.
+
+**Docker Compose with SQLite.** The project is now `uptimefish`, so its
+volume is `uptimefish_data`. Stop the old stack, copy the old volume into a
+new one, rename the database file, and check the result before starting:
+
+```sh
+docker stop uptimeworker-uptimeworker-1
+docker volume create uptimefish_data
+docker run --rm -v uptimeworker_data:/from:ro -v uptimefish_data:/to alpine sh -c '
+  cp -a /from/. /to/ && cd /to &&
+  for f in uptimeworker.db*; do [ -e "$f" ] && mv "$f" "uptimefish${f#uptimeworker}"; done; ls -l'
+```
+
+Continue only if the listing shows `uptimefish.db`. Then start the new stack:
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+**Docker Compose with Postgres.** The database and role are now
+`uptimefish`, and Postgres only creates them in an empty volume, so the data
+moves with a dump and restore into a fresh `uptimefish_postgres` volume:
+
+```sh
+# 1. Dump the old database while its Postgres still runs.
+docker stop uptimeworker-uptimeworker-1
+docker exec uptimeworker-postgres-1 pg_dump -U uptimeworker -Fc uptimeworker > uptimeworker.dump
+docker stop uptimeworker-postgres-1
+
+# 2. Rename the settings the new compose file reads.
+sed -i 's/^UPTIMEWORKER_/UPTIMEFISH_/' deploy/.env
+printf 'postgres://uptimefish:%s@postgres:5432/uptimefish' \
+  "$(cat deploy/secrets/postgres_password)" > deploy/secrets/database_url
+
+# 3. Start only the new Postgres, wait until it is healthy, restore, and
+#    start Uptime Fish only if the restore succeeded.
+docker compose -f deploy/docker-compose.postgres.yml up -d --wait postgres
+docker compose -f deploy/docker-compose.postgres.yml exec -T postgres \
+  pg_restore -U uptimefish -d uptimefish --no-owner --exit-on-error < uptimeworker.dump \
+  && docker compose -f deploy/docker-compose.postgres.yml up -d
+```
+
+Skip the `deploy/.env` line if you don't have that file. If the restore
+fails, fix the cause, then remove the new volume
+(`docker compose -f deploy/docker-compose.postgres.yml down -v`) and repeat
+step 3, so the restore always starts from an empty database.
+
+Container names follow `<project>-<service>-1`; check `docker ps -a` if
+yours differ. When the new stack works, remove the old containers and
+volumes.
+
+**Webhook receivers and API clients.** Signed webhooks now arrive with
+`X-UptimeFish-Timestamp` and `X-UptimeFish-Signature` (same algorithm and
+secret), and API clients that use session cookies must send
+`X-UptimeFish-CSRF`. Update both before or right after the upgrade.
+
 ## Logs and health
 
-UptimeWorker logs to standard error. Set `log.format = "json"` for a log
+Uptime Fish logs to standard error. Set `log.format = "json"` for a log
 collector.
 
 ```sh
-docker logs -f uptimeworker
+docker logs -f uptimefish
 docker compose -f deploy/docker-compose.yml logs -f
-journalctl -u uptimeworker -f
+journalctl -u uptimefish -f
 ```
 
 `GET /healthz` answers `200 {"status":"ok"}` while the process serves
@@ -489,8 +593,8 @@ Back up first if you might want the data later.
 **Docker:**
 
 ```sh
-docker rm -f uptimeworker
-docker volume rm uptimeworker        # deletes all data
+docker rm -f uptimefish
+docker volume rm uptimefish        # deletes all data
 ```
 
 **Compose:**
@@ -504,9 +608,9 @@ rm -rf deploy/secrets deploy/.env
 **systemd:**
 
 ```sh
-sudo systemctl disable --now uptimeworker
-sudo rm /etc/systemd/system/uptimeworker.service /usr/local/bin/uptimeworker
+sudo systemctl disable --now uptimefish
+sudo rm /etc/systemd/system/uptimefish.service /usr/local/bin/uptimefish
 sudo systemctl daemon-reload
-sudo rm -rf /var/lib/uptimeworker /etc/uptimeworker   # deletes all data and config
-sudo userdel uptimeworker
+sudo rm -rf /var/lib/uptimefish /etc/uptimefish   # deletes all data and config
+sudo userdel uptimefish
 ```

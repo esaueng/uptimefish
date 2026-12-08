@@ -95,19 +95,19 @@ jobs:
       - run: |
           rustup toolchain install
           rustup target add "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET" --package uptimeworker-server
+      - run: cargo build --release --locked --target "$TARGET" --package uptimefish-server
       - name: Version matches the tag
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          out="$("target/$TARGET/release/uptimeworker" version)"
+          out="$("target/$TARGET/release/uptimefish" version)"
           echo "$out"
-          test "$out" = "uptimeworker $VERSION" || { echo "::error::binary does not report $VERSION"; exit 1; }
+          test "$out" = "uptimefish $VERSION" || { echo "::error::binary does not report $VERSION"; exit 1; }
       - name: Package
         run: |
-          name="uptimeworker-$VERSION-$TARGET"
+          name="uptimefish-$VERSION-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/uptimeworker" LICENSE NOTICE README.md CHANGELOG.md \
-            deploy/config.example.toml deploy/uptimeworker.service "dist/$name/"
+          cp "target/$TARGET/release/uptimefish" LICENSE NOTICE README.md CHANGELOG.md \
+            deploy/config.example.toml deploy/uptimefish.service "dist/$name/"
           tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -143,7 +143,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/esaueng/uptimeworker
+          images: ghcr.io/esaueng/uptimefish
           # v1.2.3 gives 1.2.3, 1.2 and latest. A pre-release such as
           # v1.2.3-rc.1 gets only its own tag and never moves latest.
           tags: |
@@ -173,7 +173,7 @@ jobs:
       - if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/esaueng/uptimeworker
+          subject-name: ghcr.io/esaueng/uptimefish
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
@@ -238,7 +238,7 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "UptimeWorker $VERSION" --notes-file notes.md "${flags[@]}"
+            --title "Uptime Fish $VERSION" --notes-file notes.md "${flags[@]}"
           # The only release for this tag must be the draft just created.
           created="$(releases_for_tag)"
           if [ "$(printf '%s\n' "$created" | wc -l)" -ne 1 ] || [ "${created#* }" != true ]; then

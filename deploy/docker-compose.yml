@@ -1,15 +1,15 @@
-# UptimeWorker on SQLite, with the database in a named volume.
+# Uptime Fish on SQLite, with the database in a named volume.
 #
 #   docker compose -f deploy/docker-compose.yml up -d
 #
 # Then open http://localhost:8080 and create the first user. Put a reverse
 # proxy with TLS in front before exposing it; see deploy/README.md.
 
-name: uptimeworker
+name: uptimefish
 
 services:
-  uptimeworker:
-    image: ghcr.io/esaueng/uptimeworker:latest
+  uptimefish:
+    image: ghcr.io/esaueng/uptimefish:latest
     # To build from this checkout instead of pulling:
     # build:
     #   context: ..
@@ -19,10 +19,10 @@ services:
       # Loopback only: put a reverse proxy in front. See deploy/README.md.
       - "127.0.0.1:8080:8080"
     environment:
-      UPTIMEWORKER_DATABASE_URL: sqlite:///var/lib/uptimeworker/uptimeworker.db
-      UPTIMEWORKER_SERVER_BASE_URL: http://localhost:8080
+      UPTIMEFISH_DATABASE_URL: sqlite:///var/lib/uptimefish/uptimefish.db
+      UPTIMEFISH_SERVER_BASE_URL: http://localhost:8080
     volumes:
-      - data:/var/lib/uptimeworker
+      - data:/var/lib/uptimefish
     # Give in-flight checks and writes time to finish on SIGTERM.
     stop_grace_period: 30s
 

@@ -3,8 +3,8 @@
 use askama::Template;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use uptimeworker_api::ApiError;
-use uptimeworker_storage::StorageError;
+use uptimefish_api::ApiError;
+use uptimefish_storage::StorageError;
 
 use crate::layout::Layout;
 

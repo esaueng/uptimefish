@@ -5,7 +5,7 @@
 //! the two without this crate depending on the engine: the server passes an
 //! implementation that forwards to it, and tests pass a recorder.
 
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 /// Receives changes the API has already committed to storage. Calls must
 /// return quickly; an implementation that needs to do work queues it.

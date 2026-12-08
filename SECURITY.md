@@ -6,7 +6,7 @@ Please do not report security vulnerabilities in public issues, pull requests
 or discussions.
 
 Report them privately through GitHub's
-[private vulnerability reporting](https://github.com/esaueng/uptimeworker/security/advisories/new)
+[private vulnerability reporting](https://github.com/esaueng/uptimefish/security/advisories/new)
 ("Report a vulnerability" on the repository's Security tab). Include:
 
 - the affected version or commit,
@@ -20,12 +20,12 @@ you ask us not to.
 
 ## Supported versions
 
-UptimeWorker has not reached 1.0. Security fixes go into `main` and the next
+Uptime Fish has not reached 1.0. Security fixes go into `main` and the next
 release; older releases are not patched. Run the latest release.
 
 ## Scope
 
-In scope: the `uptimeworker` binary and container image, the REST API, the
+In scope: the `uptimefish` binary and container image, the REST API, the
 dashboard and status pages, and the deployment files in `deploy/`.
 
 Things that are expected behaviour, not vulnerabilities:

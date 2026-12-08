@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 /// A source of the current time.
 pub trait Clock: Send + Sync + 'static {

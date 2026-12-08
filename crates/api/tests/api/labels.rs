@@ -2,7 +2,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use uptimeworker_core::MonitorId;
+use uptimefish_core::MonitorId;
 
 use crate::harness::{App, Auth, Recorded, app, http_monitor};
 

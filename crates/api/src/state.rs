@@ -3,9 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use uptimeworker_core::Timestamp;
-use uptimeworker_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
-use uptimeworker_storage::{EmailBook, Storage};
+use uptimefish_core::Timestamp;
+use uptimefish_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
+use uptimefish_storage::{EmailBook, Storage};
 
 use crate::auth::rate_limit::Limiters;
 use crate::clock::{Clock, SystemClock};
@@ -20,7 +20,7 @@ use crate::events::{MonitorEvents, NoopMonitorEvents};
 /// ```ignore
 /// let state = ApiState::new(storage, dispatcher, ApiConfig::new(base_url))
 ///     .with_events(Arc::new(engine_handle));
-/// let app = uptimeworker_api::router(state);
+/// let app = uptimefish_api::router(state);
 /// ```
 #[derive(Clone)]
 pub struct ApiState {
@@ -84,10 +84,10 @@ impl ApiState {
     /// The clock a confirmation claim reads: the database's, which the
     /// claim reads once it holds the row, so waiting for a lock cannot
     /// shorten the resend cooldown. Everything else uses [`now`](Self::now).
-    pub(crate) fn claim_clock(&self) -> uptimeworker_storage::ClaimClock {
+    pub(crate) fn claim_clock(&self) -> uptimefish_storage::ClaimClock {
         match &self.inner.claim_clock {
-            Some(clock) => uptimeworker_storage::ClaimClock::Fixed(clock.now()),
-            None => uptimeworker_storage::ClaimClock::Database,
+            Some(clock) => uptimefish_storage::ClaimClock::Fixed(clock.now()),
+            None => uptimefish_storage::ClaimClock::Database,
         }
     }
 

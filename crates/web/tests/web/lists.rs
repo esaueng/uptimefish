@@ -2,7 +2,7 @@
 //! actions.
 
 use axum::http::StatusCode;
-use uptimeworker_core::{MonitorId, MonitorState, Status};
+use uptimefish_core::{MonitorId, MonitorState, Status};
 
 use crate::harness::{App, OWNER, app};
 
@@ -18,7 +18,7 @@ fn names(html: &str) -> Vec<String> {
 }
 
 async fn set_status(app: &App, id: MonitorId, status: Status, minutes_ago: i64) {
-    let at = uptimeworker_core::Timestamp::from_unix_millis(
+    let at = uptimefish_core::Timestamp::from_unix_millis(
         app.now().as_unix_millis() - minutes_ago * 60_000,
     );
     app.store

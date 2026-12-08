@@ -11,9 +11,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
-use uptimeworker_api::actions::{self, PingSecret};
-use uptimeworker_core::{Check, MonitorId, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_api::actions::{self, PingSecret};
+use uptimefish_core::{Check, MonitorId, Timestamp};
+use uptimefish_storage::{
     ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
 };
 
@@ -319,7 +319,7 @@ async fn monitor_page(
             up: result.outcome.is_up(),
             outcome: match (&result.outcome, result.outcome.failure()) {
                 (_, Some(failure)) => sentence(&failure.to_string()),
-                (uptimeworker_core::Outcome::Up { status: Some(code) }, None) => {
+                (uptimefish_core::Outcome::Up { status: Some(code) }, None) => {
                     format!("Up (HTTP {code})")
                 }
                 _ => "Up".to_owned(),
@@ -569,9 +569,9 @@ fn checked(
     form: &MonitorForm,
     id: MonitorId,
     paused: bool,
-    existing: Option<&uptimeworker_core::Monitor>,
+    existing: Option<&uptimefish_core::Monitor>,
     current_tags: Option<&str>,
-) -> Result<(uptimeworker_core::Monitor, Labels), FieldErrors> {
+) -> Result<(uptimefish_core::Monitor, Labels), FieldErrors> {
     let monitor = form.to_monitor(id, paused, existing);
     let labels = Labels::parse(&form.group, &form.tags, current_tags);
     match (monitor, labels) {
@@ -958,12 +958,12 @@ mod tests {
 
     fn record(check: Check) -> MonitorRecord {
         MonitorRecord {
-            account: uptimeworker_storage::AccountId(1),
-            monitor: uptimeworker_core::Monitor {
+            account: uptimefish_storage::AccountId(1),
+            monitor: uptimefish_core::Monitor {
                 id: MonitorId(7),
                 name: "Job".to_owned(),
                 check,
-                interval: uptimeworker_core::Interval::from_secs(60).unwrap(),
+                interval: uptimefish_core::Interval::from_secs(60).unwrap(),
                 timeout: Duration::from_secs(10),
                 failure_threshold: std::num::NonZeroU32::new(1).unwrap(),
                 paused: false,
@@ -981,11 +981,11 @@ mod tests {
     /// the URL must be shown on its own instead.
     #[test]
     fn a_monitor_no_longer_a_heartbeat_gets_the_url_alone() {
-        let heartbeat = Check::Heartbeat(uptimeworker_core::HeartbeatCheck {
+        let heartbeat = Check::Heartbeat(uptimefish_core::HeartbeatCheck {
             grace: Duration::from_secs(60),
         });
         assert!(still_heartbeat(Ok(record(heartbeat))).is_ok());
-        let http = Check::Http(uptimeworker_core::HttpCheck::get(
+        let http = Check::Http(uptimefish_core::HttpCheck::get(
             url::Url::parse("https://shop.example/").unwrap(),
         ));
         assert!(still_heartbeat(Ok(record(http))).is_err());

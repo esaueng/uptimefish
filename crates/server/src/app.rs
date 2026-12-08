@@ -27,10 +27,10 @@ use tower_http::request_id::{
     MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
 };
 use tower_http::trace::TraceLayer;
-use uptimeworker_api::ApiState;
-use uptimeworker_engine::EngineHandle;
-use uptimeworker_storage::Storage;
-use uptimeworker_web::WebState;
+use uptimefish_api::ApiState;
+use uptimefish_engine::EngineHandle;
+use uptimefish_storage::Storage;
+use uptimefish_web::WebState;
 
 /// How long the readiness probe waits for storage.
 const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,8 +51,8 @@ pub fn router(api: ApiState, health: Health) -> Router {
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
-    let web = uptimeworker_web::router(WebState::new(api.clone()));
-    uptimeworker_api::router(api)
+    let web = uptimefish_web::router(WebState::new(api.clone()));
+    uptimefish_api::router(api)
         .merge(web)
         .merge(readyz)
         .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))

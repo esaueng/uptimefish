@@ -4,8 +4,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{Incident, MonitorId, Timestamp};
-use uptimeworker_storage::{IncidentId, IncidentNote, IncidentRecord, NoteId};
+use uptimefish_core::{Incident, MonitorId, Timestamp};
+use uptimefish_storage::{IncidentId, IncidentNote, IncidentRecord, NoteId};
 
 use super::{List, Paging};
 use crate::auth::{Admin, CurrentUser, RequireRole};

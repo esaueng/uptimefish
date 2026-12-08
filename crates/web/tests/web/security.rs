@@ -1,7 +1,7 @@
 //! Security headers on every response, and escaping.
 
 use axum::http::StatusCode;
-use uptimeworker_web::{CONTENT_SECURITY_POLICY, assets};
+use uptimefish_web::{CONTENT_SECURITY_POLICY, assets};
 
 use crate::harness::{App, OWNER, app};
 

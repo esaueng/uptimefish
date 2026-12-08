@@ -129,13 +129,13 @@ pub fn tls_config(
             } else {
                 (Key::Rsa4096, Key::Rsa2048, Key::Rsa2048)
             };
-            let root_params = ca_params("UptimeWorker bench root", None);
+            let root_params = ca_params("Uptime Fish bench root", None);
             let root_key = key(root_kind)?;
             let root = root_params
                 .self_signed(&root_key)
                 .map_err(|e| e.to_string())?;
             let root_issuer = Issuer::new(root_params, root_key);
-            let inter_params = ca_params("UptimeWorker bench intermediate", Some(0));
+            let inter_params = ca_params("Uptime Fish bench intermediate", Some(0));
             let inter_key = key(inter_kind)?;
             let inter = inter_params
                 .signed_by(&inter_key, &root_issuer)

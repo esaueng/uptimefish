@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-core"
+name = "uptimefish-core"
 description = "Monitor model, schedules, state machine and incidents, shared by every other crate."
 version.workspace = true
 edition.workspace = true

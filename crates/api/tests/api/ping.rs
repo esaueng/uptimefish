@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use crate::harness::{App, Auth, Recorded, START, app, heartbeat_monitor, http_monitor};
 

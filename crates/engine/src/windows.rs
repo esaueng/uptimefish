@@ -34,9 +34,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use uptimeworker_core::monitor::MAX_TIMEOUT;
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{MaintenanceId, MaintenanceWindow};
+use uptimefish_core::monitor::MAX_TIMEOUT;
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{MaintenanceId, MaintenanceWindow};
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
@@ -268,7 +268,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 
 #[cfg(test)]
 mod tests {
-    use uptimeworker_storage::AccountId;
+    use uptimefish_storage::AccountId;
 
     use super::*;
 

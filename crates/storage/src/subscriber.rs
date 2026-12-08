@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::id::{AccountId, StatusPageId, SubscriberId};
 

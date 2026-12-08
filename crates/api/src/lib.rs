@@ -3,8 +3,8 @@
 //! [`router`] serves the JSON API under `/api/v1`, plus two unauthenticated
 //! routes: heartbeat pings at `/ping/{token}` and a liveness probe at
 //! `/healthz`. Everything it needs is in an [`ApiState`]: the shared
-//! [`Storage`](uptimeworker_storage::Storage), the notification
-//! [`Dispatcher`](uptimeworker_notify::Dispatcher), an [`ApiConfig`], a
+//! [`Storage`](uptimefish_storage::Storage), the notification
+//! [`Dispatcher`](uptimefish_notify::Dispatcher), an [`ApiConfig`], a
 //! [`Clock`] and a [`MonitorEvents`] sink that tells the check engine about
 //! changes without this crate depending on it.
 //!
@@ -32,7 +32,7 @@
 //!
 //! A state-changing request (any method but GET, HEAD, OPTIONS and TRACE)
 //! under `/api/v1` that does not carry an `Authorization` header must pass
-//! [`auth::check_csrf`]: it must send an `X-UptimeWorker-CSRF` header (any
+//! [`auth::check_csrf`]: it must send an `X-UptimeFish-CSRF` header (any
 //! non-empty value) or htmx's `HX-Request: true`, which a cross-site form
 //! cannot send and a cross-site script cannot send without a CORS preflight
 //! this API never grants; and its `Origin` (or, without one, `Referer`) must

@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-storage"
+name = "uptimefish-storage"
 description = "Storage trait with SQLite and Postgres backends, and migrations."
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
-uptimeworker-core.workspace = true
+uptimefish-core.workspace = true
 async-trait.workspace = true
 getrandom.workspace = true
 serde.workspace = true

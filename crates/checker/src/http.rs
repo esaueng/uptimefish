@@ -10,7 +10,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls_platform_verifier::Verifier;
 use serde_json::Value;
-use uptimeworker_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, KeywordMatch};
+use uptimefish_core::{Failure, HttpCheck, HttpMethod, JsonMatch, JsonMiss, KeywordMatch};
 use url::{Host, Url};
 
 use crate::classify::classify;
@@ -277,7 +277,7 @@ fn redirect_target(current: &Url, response: &Response) -> Result<Option<Url>, Fa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uptimeworker_core::LocationId;
+    use uptimefish_core::LocationId;
 
     use crate::Network;
 

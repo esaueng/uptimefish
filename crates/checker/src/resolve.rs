@@ -24,7 +24,7 @@ use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::{Hosts, TokioResolver, system_conf};
 use reqwest::dns::{Addrs, Resolve, Resolving};
 use tokio::net::TcpStream;
-use uptimeworker_core::Failure;
+use uptimefish_core::Failure;
 
 use crate::network::Network;
 

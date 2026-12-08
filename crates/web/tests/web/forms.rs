@@ -1,8 +1,8 @@
 //! Forms change data, report errors inline and never echo secrets.
 
 use axum::http::StatusCode;
-use uptimeworker_core::{Check, DnsCheck, DnsRecordType};
-use uptimeworker_storage::{ChannelId, Role};
+use uptimefish_core::{Check, DnsCheck, DnsRecordType};
+use uptimefish_storage::{ChannelId, Role};
 
 use crate::harness::{OWNER, PASSWORD, app};
 

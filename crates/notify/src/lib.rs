@@ -1,4 +1,4 @@
-//! Delivers UptimeWorker events to email, chat, push and webhook destinations.
+//! Delivers Uptime Fish events to email, chat, push and webhook destinations.
 //!
 //! The check engine and the API supply an [`Event`] and a [`ChannelConfig`].
 //! A [`Dispatcher`] makes one attempt within its configured timeout and reports
@@ -14,7 +14,7 @@
 //! and [`notice_email`] and sent with [`Dispatcher::send_email`]; see the
 //! `subscriber` module for the signed links in them.
 //!
-//! The [webhook format](https://github.com/esaueng/uptimeworker/blob/main/crates/notify/README.md)
+//! The [webhook format](https://github.com/esaueng/uptimefish/blob/main/crates/notify/README.md)
 //! documents version 1 of the JSON and how to verify a signature.
 
 mod config;
@@ -34,4 +34,4 @@ pub use subscriber::{
     SUBSCRIBER_LINK_SECRET, confirm_url, confirmation_email, notice_email, one_click_url,
     unsubscribe_url,
 };
-pub use uptimeworker_checker::Network;
+pub use uptimefish_checker::Network;

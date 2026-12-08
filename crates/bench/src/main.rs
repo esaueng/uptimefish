@@ -5,11 +5,11 @@
 //! of throughput, start lag, check latency, CPU and peak memory.
 //!
 //! ```text
-//! uptimeworker-bench run [--monitors N] [--interval SECS] [--duration SECS]
+//! uptimefish-bench run [--monitors N] [--interval SECS] [--duration SECS]
 //!                        [--concurrency N] [--timeout MS]
 //!                        [--check http|keyword|json|tcp] [--target URL]
 //!                        [--ca-cert FILE]
-//! uptimeworker-bench mock [--listen ADDR] [--delay-ms MS]
+//! uptimefish-bench mock [--listen ADDR] [--delay-ms MS]
 //!                         [--tls-name NAME]... [--cert-out FILE]
 //!                         [--tls-chain ecdsa|rsa|self-p256|self-p384]
 //! ```
@@ -46,9 +46,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::schedule::{first_due, next_due};
-use uptimeworker_core::{
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::schedule::{first_due, next_due};
+use uptimefish_core::{
     Check, CheckResult, HttpCheck, Interval, JsonExpect, JsonMatch, KeywordMatch, LocationId,
     Monitor, MonitorId, TcpCheck, Timestamp,
 };
@@ -57,11 +57,11 @@ use url::{Host, Url};
 use crate::stats::{Samples, Timeline};
 
 const USAGE: &str = "usage:
-  uptimeworker-bench run [--monitors N] [--interval SECS] [--duration SECS]
+  uptimefish-bench run [--monitors N] [--interval SECS] [--duration SECS]
                          [--concurrency N] [--timeout MS]
                          [--check http|keyword|json|tcp] [--target URL]
                          [--ca-cert FILE]
-  uptimeworker-bench mock [--listen ADDR] [--delay-ms MS]
+  uptimefish-bench mock [--listen ADDR] [--delay-ms MS]
                           [--tls-name NAME]... [--cert-out FILE]
                           [--tls-chain ecdsa|rsa|self-p256|self-p384]";
 
@@ -972,7 +972,7 @@ mod tests {
         .await
         .unwrap();
         let path = std::env::temp_dir().join(format!(
-            "uptimeworker-bench-{}-{}-{}.der",
+            "uptimefish-bench-{}-{}-{}.der",
             std::process::id(),
             chain.name(),
             addr.port()
@@ -1094,7 +1094,7 @@ mod tests {
     async fn a_missing_ca_cert_file_is_an_error() {
         let result = run(RunArgs {
             duration: Duration::from_secs(1),
-            ca_cert: Some(PathBuf::from("/nonexistent/uptimeworker-bench.der")),
+            ca_cert: Some(PathBuf::from("/nonexistent/uptimefish-bench.der")),
             ..RunArgs::default()
         })
         .await;

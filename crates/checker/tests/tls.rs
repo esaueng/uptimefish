@@ -5,8 +5,8 @@
 mod common;
 
 use common::{monitor, serve_tls};
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::{Failure, LocationId, Outcome, Timestamp};
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::{Failure, LocationId, Outcome, Timestamp};
 
 #[tokio::test]
 async fn a_self_signed_target_passes_only_when_its_certificate_is_trusted() {

@@ -7,7 +7,7 @@ use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
-use uptimeworker_core::{Failure, TlsCheck};
+use uptimefish_core::{Failure, TlsCheck};
 use x509_parser::parse_x509_certificate;
 
 use crate::resolve::Targets;
@@ -68,7 +68,7 @@ mod tests {
     use time::OffsetDateTime;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
-    use uptimeworker_core::{Check, Interval, LocationId, Monitor, MonitorId, Outcome, Timestamp};
+    use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, Outcome, Timestamp};
 
     use super::*;
     use crate::{Checker, Config, Network};

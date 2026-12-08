@@ -8,8 +8,8 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{NewUser, Role, User, UserId, UserUpdate};
+use uptimefish_core::Timestamp;
+use uptimefish_storage::{NewUser, Role, User, UserId, UserUpdate};
 
 use super::List;
 use crate::auth::{

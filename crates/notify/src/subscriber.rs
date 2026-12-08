@@ -33,7 +33,7 @@
 use std::fmt;
 
 use ring::hmac;
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 use url::Url;
 
 use crate::email::html_escape;
@@ -178,7 +178,7 @@ impl LinkSigner {
 
     fn message(purpose: LinkPurpose, subscriber: u64, expires: i64, nonce: &[u8]) -> Vec<u8> {
         let mut message = format!(
-            "uptimeworker-subscriber-link-v1|{}|{subscriber}|{expires}|",
+            "uptimefish-subscriber-link-v1|{}|{subscriber}|{expires}|",
             purpose.letter()
         )
         .into_bytes();

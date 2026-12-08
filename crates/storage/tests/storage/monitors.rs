@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use uptimeworker_core::{Interval, MonitorId, MonitorState, Status};
-use uptimeworker_storage::{ConflictKind, Storage, StorageError, TokenHash};
+use uptimefish_core::{Interval, MonitorId, MonitorState, Status};
+use uptimefish_storage::{ConflictKind, Storage, StorageError, TokenHash};
 
 use crate::harness::{account, json_monitor, keyword_monitor, monitor, now, suite, ts};
 
@@ -26,7 +26,7 @@ async fn monitors_round_trip(store: Arc<dyn Storage>) {
         assert_ne!(record.monitor.id, MonitorId(0), "storage assigns ids");
         assert_eq!(
             record.monitor,
-            uptimeworker_core::Monitor {
+            uptimefish_core::Monitor {
                 id: record.monitor.id,
                 ..m
             }

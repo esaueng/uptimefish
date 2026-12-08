@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use uptimeworker_core::{
+use uptimefish_core::{
     Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, Interval, JsonExpect,
     JsonMatch, KeywordMatch, Monitor, MonitorId, StatusRange, TcpCheck, TlsCheck, ValidationError,
 };
@@ -584,7 +584,7 @@ fn sentence(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use uptimeworker_core::MonitorId;
+    use uptimefish_core::MonitorId;
 
     use super::*;
 

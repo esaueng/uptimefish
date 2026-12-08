@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uptimeworker_storage::{
+use uptimefish_storage::{
     ConflictKind, DEFAULT_ACCOUNT_NAME, NewApiToken, PasswordHash, Role, Storage, StorageError,
     TokenHash, UserUpdate,
 };

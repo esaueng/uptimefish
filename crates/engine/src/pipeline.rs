@@ -21,10 +21,10 @@
 //! So the saved state always counts every stored failure, and loading a
 //! monitor can trust it alone.
 
-use uptimeworker_core::{
+use uptimefish_core::{
     CheckResult, Incident, MonitorId, MonitorState, Outcome, Timestamp, Transition,
 };
-use uptimeworker_storage::{ConflictKind, MonitorRecord, Result, StorageError};
+use uptimefish_storage::{ConflictKind, MonitorRecord, Result, StorageError};
 
 use crate::alert::{Alert, AlertKind};
 use crate::store::Store;

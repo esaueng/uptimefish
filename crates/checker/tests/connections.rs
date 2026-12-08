@@ -8,8 +8,8 @@ use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, MX, NS, TXT};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
-use uptimeworker_checker::{Checker, Config, Network};
-use uptimeworker_core::{
+use uptimefish_checker::{Checker, Config, Network};
+use uptimefish_core::{
     Check, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, Interval, LocationId, Monitor,
     MonitorId, Outcome, TcpCheck, Timestamp, TlsCheck,
 };

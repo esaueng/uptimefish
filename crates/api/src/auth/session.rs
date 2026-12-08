@@ -10,8 +10,8 @@
 use std::net::IpAddr;
 
 use axum::http::{HeaderMap, HeaderValue, header};
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::{StorageError, TokenHash, User};
+use uptimefish_core::Timestamp;
+use uptimefish_storage::{StorageError, TokenHash, User};
 
 use super::password::verify_password;
 use super::rate_limit::Limiters;

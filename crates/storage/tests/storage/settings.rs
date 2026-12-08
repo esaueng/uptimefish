@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use uptimeworker_storage::{Storage, StorageError};
+use uptimefish_storage::{Storage, StorageError};
 
 use crate::harness::{account, suite};
 

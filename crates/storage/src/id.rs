@@ -1,6 +1,6 @@
 //! Identifiers for the rows this crate owns.
 //!
-//! Like [`MonitorId`](uptimeworker_core::MonitorId), each is a distinct type
+//! Like [`MonitorId`](uptimefish_core::MonitorId), each is a distinct type
 //! over a `u64` that storage assigns, so a user id cannot be passed where an
 //! account id is expected.
 

@@ -1,7 +1,7 @@
 //! Status pages and the monitors shown on them.
 
 use sqlx::{Executor, FromRow};
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use super::{Conn, Db, LOCK_PAGE, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};

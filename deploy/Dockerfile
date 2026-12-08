@@ -1,8 +1,8 @@
-# The UptimeWorker image: one static-ish binary on distroless/cc.
+# The Uptime Fish image: one static-ish binary on distroless/cc.
 #
 # Build from the repository root:
 #
-#   docker buildx build -f deploy/Dockerfile -t uptimeworker .
+#   docker buildx build -f deploy/Dockerfile -t uptimefish .
 #
 # The builder always runs on the build machine's own architecture and
 # cross-compiles for the target, so an arm64 image builds at native speed on
@@ -62,33 +62,33 @@ FROM chef AS builder
 COPY --from=planner /src/recipe.json recipe.json
 # This layer changes only when Cargo.toml or Cargo.lock does.
 RUN cargo chef cook --release --locked --target "$(cat /target)" \
-      --package uptimeworker-server --recipe-path recipe.json
+      --package uptimefish-server --recipe-path recipe.json
 COPY . .
 RUN set -eux; \
     target="$(cat /target)"; \
-    cargo build --release --locked --target "$target" --package uptimeworker-server; \
+    cargo build --release --locked --target "$target" --package uptimefish-server; \
     mkdir -p /out/data; \
-    cp "target/$target/release/uptimeworker" /out/uptimeworker
+    cp "target/$target/release/uptimefish" /out/uptimefish
 
 # --- runtime ----------------------------------------------------------------
 FROM ${RUNTIME_IMAGE}
 ARG VERSION=dev
 ARG REVISION=unknown
-LABEL org.opencontainers.image.title="UptimeWorker" \
+LABEL org.opencontainers.image.title="Uptime Fish" \
       org.opencontainers.image.description="Uptime monitoring in a single binary." \
-      org.opencontainers.image.source="https://github.com/esaueng/uptimeworker" \
+      org.opencontainers.image.source="https://github.com/esaueng/uptimefish" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
-COPY --from=builder /out/uptimeworker /usr/local/bin/uptimeworker
+COPY --from=builder /out/uptimefish /usr/local/bin/uptimefish
 # The data directory must exist and belong to the runtime user, so a new
 # named volume mounted here inherits that ownership.
-COPY --from=builder --chown=10001:10001 /out/data /var/lib/uptimeworker
+COPY --from=builder --chown=10001:10001 /out/data /var/lib/uptimefish
 USER 10001:10001
-WORKDIR /var/lib/uptimeworker
-VOLUME ["/var/lib/uptimeworker"]
+WORKDIR /var/lib/uptimefish
+VOLUME ["/var/lib/uptimefish"]
 EXPOSE 8080
 # distroless has no shell or HTTP client, so there is no HEALTHCHECK here.
 # Probe GET /healthz from the orchestrator or the reverse proxy instead.
-ENTRYPOINT ["uptimeworker"]
+ENTRYPOINT ["uptimefish"]
 CMD ["serve"]

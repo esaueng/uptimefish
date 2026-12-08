@@ -2,9 +2,9 @@
 //! without network I/O under paused time.
 
 use async_trait::async_trait;
-use uptimeworker_checker::Checker;
-use uptimeworker_core::{Check, CheckResult, Monitor, Timestamp};
-use uptimeworker_notify::{ChannelConfig, DeliveryError, Dispatcher, Event, OutgoingEmail};
+use uptimefish_checker::Checker;
+use uptimefish_core::{Check, CheckResult, Monitor, Timestamp};
+use uptimefish_notify::{ChannelConfig, DeliveryError, Dispatcher, Event, OutgoingEmail};
 
 /// Runs one active check.
 #[async_trait]

@@ -6,8 +6,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
-use uptimeworker_api::actions::{self, ChannelChange};
-use uptimeworker_storage::ChannelId;
+use uptimefish_api::actions::{self, ChannelChange};
+use uptimefish_storage::ChannelId;
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};

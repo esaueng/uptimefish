@@ -1,8 +1,8 @@
 //! What every page's frame needs: its title, the navigation, the theme and
 //! the signed-in user.
 
-use uptimeworker_api::auth::CurrentUser;
-use uptimeworker_storage::Role;
+use uptimefish_api::auth::CurrentUser;
+use uptimefish_storage::Role;
 
 use crate::{assets, theme};
 

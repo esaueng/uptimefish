@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use uptimeworker_core::Timestamp;
-use uptimeworker_storage::month_bounds;
+use uptimefish_core::Timestamp;
+use uptimefish_storage::month_bounds;
 
 use crate::config::Retention;
 use crate::engine::Shared;

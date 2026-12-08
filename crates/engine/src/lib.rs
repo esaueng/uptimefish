@@ -21,8 +21,8 @@
 //!
 //! # The per-result pipeline
 //!
-//! 1. Apply the [`CheckResult`](uptimeworker_core::CheckResult) to a copy of
-//!    the [`MonitorState`](uptimeworker_core::MonitorState).
+//! 1. Apply the [`CheckResult`](uptimefish_core::CheckResult) to a copy of
+//!    the [`MonitorState`](uptimefish_core::MonitorState).
 //! 2. On `Down`, open an incident; on `Recovered`, resolve the open one.
 //!    Either way, storage saves the new state in the same transaction, and
 //!    allows at most one open incident per monitor. The result is appended
@@ -47,7 +47,7 @@
 //! # Heartbeats
 //!
 //! Heartbeat monitors are never checked. Their task sleeps until the deadline
-//! from [`HeartbeatCheck::overdue_at`](uptimeworker_core::HeartbeatCheck::overdue_at)
+//! from [`HeartbeatCheck::overdue_at`](uptimefish_core::HeartbeatCheck::overdue_at)
 //! and then records a failed result, [`Failure::HeartbeatOverdue`], which
 //! goes through the same pipeline. Each further interval without a ping
 //! counts as one more failure, so `failure_threshold` means missed intervals.
@@ -67,7 +67,7 @@
 //! still being retried. Retryable errors
 //! are retried with jittered exponential backoff, honouring `Retry-After`
 //! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
-//! channels count against [`Limits::monthly_alert_emails`](uptimeworker_core::Limits::monthly_alert_emails);
+//! channels count against [`Limits::monthly_alert_emails`](uptimefish_core::Limits::monthly_alert_emails);
 //! over the limit, the delivery is skipped and logged as `email_limit`.
 //! Status-page subscribers get down and recovery notices by email too, as
 //! described in the `alert` module, counted against the same limit.
@@ -100,7 +100,7 @@
 //! the monotonic clock, so a wall-clock step neither bursts nor stalls the
 //! schedule.
 //!
-//! [`Failure::HeartbeatOverdue`]: uptimeworker_core::Failure::HeartbeatOverdue
+//! [`Failure::HeartbeatOverdue`]: uptimefish_core::Failure::HeartbeatOverdue
 
 mod alert;
 mod clock;

@@ -10,7 +10,7 @@
 //! same account, so a monitor can never be grouped or tagged across
 //! accounts.
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 use crate::account::check_name;
 use crate::error::StorageError;

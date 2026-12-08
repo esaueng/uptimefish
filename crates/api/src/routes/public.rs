@@ -26,7 +26,7 @@
 //! The confirmation link expires after
 //! [`ApiConfig::subscription_confirm_ttl`](crate::ApiConfig::subscription_confirm_ttl);
 //! unsubscribe links never expire. Both are signed (see
-//! [`uptimeworker_notify::LinkSigner`]) and stop working once the
+//! [`uptimefish_notify::LinkSigner`]) and stop working once the
 //! subscriber is deleted. Unsubscribing is idempotent. The one-click
 //! `List-Unsubscribe-Post` endpoint (RFC 8058) takes the token in the path
 //! and ignores the body.
@@ -40,11 +40,11 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_notify::{
     LinkError, LinkPurpose, LinkToken, MAX_LINK_TOKEN_BYTES, confirm_url, confirmation_email,
 };
-use uptimeworker_storage::{
+use uptimefish_storage::{
     BarStatus, BarWindow, DeliveryKey, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket,
     StatusPage, Subscriber, Subscription, Uptime,
 };
@@ -500,7 +500,7 @@ pub async fn subscribe(
 async fn send_confirmation(
     state: &ApiState,
     subscriber: &Subscriber,
-    message: &uptimeworker_notify::OutgoingEmail,
+    message: &uptimefish_notify::OutgoingEmail,
 ) {
     let pauses = state.email_pauses();
     let _finished = pauses.finished_guard();
@@ -622,7 +622,7 @@ async fn linked(
     let parsed = LinkToken::parse(token).map_err(|_| invalid())?;
     let Some(subscriber) = state
         .storage()
-        .subscriber(uptimeworker_storage::SubscriberId(parsed.subscriber))
+        .subscriber(uptimefish_storage::SubscriberId(parsed.subscriber))
         .await?
     else {
         return Ok(None);

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use uptimeworker_core::MonitorId;
-use uptimeworker_storage::{ConflictKind, MonitorGroupId, Storage, StorageError, TagId};
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{ConflictKind, MonitorGroupId, Storage, StorageError, TagId};
 
 use crate::harness::{account, monitor, now, suite, ts};
 

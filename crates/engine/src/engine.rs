@@ -10,10 +10,10 @@ use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-use uptimeworker_checker::Checker;
-use uptimeworker_core::MonitorId;
-use uptimeworker_notify::Dispatcher;
-use uptimeworker_storage::{Storage, StorageError};
+use uptimefish_checker::Checker;
+use uptimefish_core::MonitorId;
+use uptimefish_notify::Dispatcher;
+use uptimefish_storage::{Storage, StorageError};
 
 use crate::alert::Alerts;
 use crate::clock::Clock;

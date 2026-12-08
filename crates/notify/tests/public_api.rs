@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use lettre::Message;
 use serde_json::{Value, json};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_notify::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_notify::{
     BuildError, ChannelConfig, DeliveryError, Dispatcher, Event, EventKind, Links, MailTransport,
     MonitorDetails, Network, SmtpConfig, SmtpCredentials, SmtpTls, ValidationError,
 };
@@ -130,7 +130,7 @@ fn validates_bounds_formats_and_reserved_headers() {
             ValidationError::HeaderName,
         ),
         (
-            json!({"kind":"webhook", "url":"https://example.com", "headers":[["X-UptimeWorker-Timestamp", "0"]]}),
+            json!({"kind":"webhook", "url":"https://example.com", "headers":[["X-UptimeFish-Timestamp", "0"]]}),
             ValidationError::HeaderName,
         ),
         (
@@ -289,10 +289,10 @@ async fn subscriber_notices_carry_one_click_unsubscribe_headers() {
     let one_click =
         url::Url::parse("https://up.example.com/api/v1/public/subscriptions/unsubscribe/u.1.0.ab")
             .unwrap();
-    let email = uptimeworker_notify::notice_email(
+    let email = uptimefish_notify::notice_email(
         "reader@example.com",
         "Acme",
-        &uptimeworker_notify::Notice::Down {
+        &uptimefish_notify::Notice::Down {
             service: "API".into(),
         },
         None,
@@ -300,7 +300,7 @@ async fn subscriber_notices_carry_one_click_unsubscribe_headers() {
         &one_click,
     );
     dispatcher.send_email(&email).await.unwrap();
-    let confirmation = uptimeworker_notify::confirmation_email(
+    let confirmation = uptimefish_notify::confirmation_email(
         "reader@example.com",
         "Acme",
         &url::Url::parse("https://up.example.com/subscriptions/confirm/c.1.9.ab").unwrap(),

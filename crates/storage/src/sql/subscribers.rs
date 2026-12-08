@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use sqlx::FromRow;
-use uptimeworker_core::{MonitorId, Timestamp};
+use uptimefish_core::{MonitorId, Timestamp};
 
 use super::{Conn, Pool, id_from, ms, one, sql_id, time};
 use crate::account::email_key;

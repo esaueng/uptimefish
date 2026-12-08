@@ -1,5 +1,5 @@
 //! The storage behaviour suite. Every test runs against SQLite, and against
-//! Postgres when `UPTIMEWORKER_TEST_POSTGRES_URL` is set.
+//! Postgres when `UPTIMEFISH_TEST_POSTGRES_URL` is set.
 
 mod harness;
 

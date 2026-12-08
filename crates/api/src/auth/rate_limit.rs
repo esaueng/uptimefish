@@ -19,7 +19,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 /// Login attempts per client IP address.
 pub(crate) const LOGIN_PER_IP: (u32, Duration) = (20, Duration::from_secs(15 * 60));

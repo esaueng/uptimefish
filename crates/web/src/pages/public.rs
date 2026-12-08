@@ -17,9 +17,9 @@ use askama::Template;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
-use uptimeworker_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{BarWindow, Page, StatusPage, Uptime};
+use uptimefish_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{BarWindow, Page, StatusPage, Uptime};
 
 use super::{StatusView, html};
 use crate::assets;
@@ -153,7 +153,7 @@ async fn render(
 }
 
 fn status_view(status: PublicStatus) -> StatusView {
-    use uptimeworker_core::Status;
+    use uptimefish_core::Status;
     match status {
         PublicStatus::Up => StatusView::of(Status::Up),
         PublicStatus::Down => StatusView::of(Status::Down),

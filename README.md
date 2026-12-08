@@ -1,6 +1,6 @@
-# UptimeWorker
+# Uptime Fish
 
-[![CI](https://github.com/esaueng/uptimeworker/actions/workflows/ci.yml/badge.svg)](https://github.com/esaueng/uptimeworker/actions/workflows/ci.yml)
+[![CI](https://github.com/esaueng/uptimefish/actions/workflows/ci.yml/badge.svg)](https://github.com/esaueng/uptimefish/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 An uptime monitoring service written in Rust. It runs as a single binary with
@@ -8,7 +8,7 @@ SQLite for self-hosting, or with Postgres behind a hosted platform. The
 dashboard and public status pages are served by the same binary, with no
 JavaScript build step and nothing else to run.
 
-> UptimeWorker is young and has no tagged release yet. Expect breaking
+> Uptime Fish is young (0.x) and was called UptimeWorker until 0.1.0. Expect breaking
 > changes to the configuration, the API and the database schema until 1.0.
 
 ## Features
@@ -36,14 +36,14 @@ JavaScript build step and nothing else to run.
 From source, with the Rust toolchain installed:
 
 ```sh
-cargo run -p uptimeworker-server -- serve
+cargo run -p uptimefish-server -- serve
 ```
 
 Or with Docker, building the image from this repository:
 
 ```sh
-docker buildx build -f deploy/Dockerfile -t uptimeworker .
-docker run --rm -p 127.0.0.1:8080:8080 -v uptimeworker:/var/lib/uptimeworker uptimeworker
+docker buildx build -f deploy/Dockerfile -t uptimefish .
+docker run --rm -p 127.0.0.1:8080:8080 -v uptimefish:/var/lib/uptimefish uptimefish
 ```
 
 Open <http://localhost:8080> and create the owner account. Until that
@@ -51,13 +51,13 @@ account exists, anyone who can reach the server can claim it, so keep it on
 loopback until setup is done.
 
 With no config file the server listens on `0.0.0.0:8080`, keeps its data in
-`./uptimeworker.db` (or the `/var/lib/uptimeworker` volume in the image) and
+`./uptimefish.db` (or the `/var/lib/uptimefish` volume in the image) and
 may check any address, private ones included. You can also create the owner
 from the command line:
 
 ```sh
-UPTIMEWORKER_PASSWORD='a long password' \
-  cargo run -p uptimeworker-server -- create-user --email you@example.com --role owner
+UPTIMEFISH_PASSWORD='a long password' \
+  cargo run -p uptimefish-server -- create-user --email you@example.com --role owner
 ```
 
 ## Running it in production
@@ -66,16 +66,16 @@ UPTIMEWORKER_PASSWORD='a long password' \
 or Postgres, systemd, every configuration key, reverse proxies, backups,
 upgrades and health checks.
 
-The binary is `uptimeworker`. Its subcommands are `serve` (the default),
+The binary is `uptimefish`. Its subcommands are `serve` (the default),
 `migrate`, `create-user`, `check-config` and `version`. Settings come from a
-TOML file (`--config` or `UPTIMEWORKER_CONFIG`) and
-`UPTIMEWORKER_<SECTION>_<KEY>` environment variables; `check-config` prints
+TOML file (`--config` or `UPTIMEFISH_CONFIG`) and
+`UPTIMEFISH_<SECTION>_<KEY>` environment variables; `check-config` prints
 the effective settings with secrets hidden. `GET /healthz` answers while the
 process runs, and `GET /readyz` also checks the database and the engine.
 
-Each release on the [releases page](https://github.com/esaueng/uptimeworker/releases)
+Each release on the [releases page](https://github.com/esaueng/uptimefish/releases)
 has Linux binaries for x86_64 and aarch64, and the same version is published
-as a multi-arch image at `ghcr.io/esaueng/uptimeworker`. Changes are listed
+as a multi-arch image at `ghcr.io/esaueng/uptimefish`. Changes are listed
 in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
@@ -123,7 +123,7 @@ cargo test --workspace --locked
 ```
 
 To browse the dashboard with made-up data, run
-`cargo run -p uptimeworker-web --example demo -- 4100` and log in at
+`cargo run -p uptimefish-web --example demo -- 4100` and log in at
 <http://localhost:4100> as `demo@acme.test` with `demo-password`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for Postgres tests, the benchmark and

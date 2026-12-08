@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
-use uptimeworker_core::Timestamp;
+use uptimefish_core::Timestamp;
 
 /// The current time, for results, states, incidents and the schedule.
 pub trait Clock: Send + Sync + 'static {

@@ -21,10 +21,10 @@ use axum::routing::{get, post};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use uptimeworker_core::schedule::first_due;
-use uptimeworker_core::{Interval, MonitorId, Timestamp};
-use uptimeworker_server::server::{self, Hooks, Running};
-use uptimeworker_server::{Config, config::DatabaseUrl};
+use uptimefish_core::schedule::first_due;
+use uptimefish_core::{Interval, MonitorId, Timestamp};
+use uptimefish_server::server::{self, Hooks, Running};
+use uptimefish_server::{Config, config::DatabaseUrl};
 
 /// How far before a slot the clock is moved. Leaves the engine this long to
 /// pick up the edit before the slot passes.
@@ -63,13 +63,13 @@ impl TestClock {
     }
 }
 
-impl uptimeworker_api::Clock for TestClock {
+impl uptimefish_api::Clock for TestClock {
     fn now(&self) -> Timestamp {
         TestClock::now(self)
     }
 }
 
-impl uptimeworker_engine::Clock for TestClock {
+impl uptimefish_engine::Clock for TestClock {
     fn now(&self) -> Timestamp {
         TestClock::now(self)
     }
@@ -143,7 +143,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         || DatabaseUrl::SqliteMemory,
     )
     .unwrap();
-    config.database = DatabaseUrl::Sqlite(dir.join("uptimeworker.db"));
+    config.database = DatabaseUrl::Sqlite(dir.join("uptimefish.db"));
     config
 }
 
@@ -151,7 +151,7 @@ impl Harness {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
-        uptimeworker_server::logging::init(&config.log);
+        uptimefish_server::logging::init(&config.log);
         let clock = TestClock::new();
         let running = server::start(
             &config,
@@ -182,7 +182,7 @@ impl Harness {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
-            .header("x-uptimeworker-csrf", "1");
+            .header("x-uptimefish-csrf", "1");
         if let Some(cookie) = &self.cookie {
             request = request.header(COOKIE, cookie);
         }
@@ -221,7 +221,7 @@ impl Harness {
         let response = self
             .http
             .post(format!("{}/api/v1/setup", self.base))
-            .header("x-uptimeworker-csrf", "1")
+            .header("x-uptimefish-csrf", "1")
             .json(&json!({"email": "owner@example.com", "password": "correct horse battery"}))
             .send()
             .await
@@ -441,7 +441,7 @@ async fn shutdown_stops_listening_and_closes_the_database() {
     assert!(started.elapsed() < Duration::from_secs(12));
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     // With every connection closed, the files can be removed, even on Windows.
-    let db = app._dir.path().join("uptimeworker.db");
+    let db = app._dir.path().join("uptimefish.db");
     std::fs::remove_file(&db).unwrap();
 }
 
@@ -474,7 +474,7 @@ async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
     assert!(setup.headers().contains_key("x-request-id"));
     assert!(!setup.headers().contains_key("content-encoding"));
 
-    let script = get(uptimeworker_web::assets::url("htmx.min.js"))
+    let script = get(uptimefish_web::assets::url("htmx.min.js"))
         .await
         .unwrap();
     assert_eq!(script.status().as_u16(), 200);

@@ -5,7 +5,7 @@
 //! one. Opening and resolving also save the monitor's state in the same
 //! transaction, so the state and the incident never disagree after a crash.
 
-use uptimeworker_core::{Incident, Timestamp};
+use uptimefish_core::{Incident, Timestamp};
 
 use crate::error::StorageError;
 use crate::id::{AccountId, IncidentId, NoteId};

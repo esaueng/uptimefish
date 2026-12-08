@@ -63,7 +63,7 @@ where
 mod tests {
     use std::sync::Mutex;
 
-    use uptimeworker_core::Timestamp;
+    use uptimefish_core::Timestamp;
 
     use super::*;
     use crate::{AccountId, DeliveryKey, EMAIL_KIND};

@@ -7,7 +7,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use uptimeworker_storage::{NewUser, Role, User};
+use uptimefish_storage::{NewUser, Role, User};
 
 use super::users::UserView;
 use crate::auth::{

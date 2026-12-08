@@ -5,7 +5,7 @@
 //! cookie off cross-site POSTs in current browsers; two checks make that not
 //! the only defence:
 //!
-//! 1. **A custom header.** The request must carry `X-UptimeWorker-CSRF` with
+//! 1. **A custom header.** The request must carry `X-UptimeFish-CSRF` with
 //!    any non-empty value, or `HX-Request: true`, which htmx adds to every
 //!    request it makes. An HTML form cannot set headers, and a cross-origin
 //!    script needs a CORS preflight to, which this API never approves.
@@ -29,8 +29,8 @@ use crate::state::ApiState;
 
 /// The custom header a cookie-authenticated, state-changing request must
 /// send. Any non-empty value works; htmx pages can send it with
-/// `hx-headers='{"X-UptimeWorker-CSRF": "1"}'`, or rely on [`HTMX_HEADER`].
-pub const CSRF_HEADER: &str = "x-uptimeworker-csrf";
+/// `hx-headers='{"X-UptimeFish-CSRF": "1"}'`, or rely on [`HTMX_HEADER`].
+pub const CSRF_HEADER: &str = "x-uptimefish-csrf";
 /// htmx's request header, accepted in place of [`CSRF_HEADER`] when `true`.
 pub const HTMX_HEADER: &str = "hx-request";
 
@@ -43,7 +43,7 @@ pub fn check_csrf(config: &ApiConfig, headers: &HeaderMap) -> Result<(), ApiErro
             .get(HTMX_HEADER)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
     if !custom {
-        return Err(csrf_error("missing the X-UptimeWorker-CSRF header"));
+        return Err(csrf_error("missing the X-UptimeFish-CSRF header"));
     }
     if let Some(site) = headers.get("sec-fetch-site")
         && !matches!(site.as_bytes(), b"same-origin" | b"none")

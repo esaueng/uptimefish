@@ -1,8 +1,8 @@
-# UptimeWorker configuration.
+# Uptime Fish configuration.
 #
-# Pass the file with --config <path> or UPTIMEWORKER_CONFIG. Every key can
-# also be set by an environment variable named UPTIMEWORKER_<SECTION>_<KEY>,
-# such as UPTIMEWORKER_SERVER_LISTEN, which wins over this file.
+# Pass the file with --config <path> or UPTIMEFISH_CONFIG. Every key can
+# also be set by an environment variable named UPTIMEFISH_<SECTION>_<KEY>,
+# such as UPTIMEFISH_SERVER_LISTEN, which wins over this file.
 #
 # The values below are the defaults unless a comment says otherwise.
 # Commented-out keys are optional and unset by default.
@@ -20,11 +20,11 @@ base_url = "http://localhost:8080"
 
 [database]
 # sqlite:///absolute/path or postgres://user:password@host:5432/db.
-# Unset: this path if /var/lib/uptimeworker is writable, else
-# sqlite://./uptimeworker.db in the working directory.
-# Prefer UPTIMEWORKER_DATABASE_URL or UPTIMEWORKER_DATABASE_URL_FILE for a
+# Unset: this path if /var/lib/uptimefish is writable, else
+# sqlite://./uptimefish.db in the working directory.
+# Prefer UPTIMEFISH_DATABASE_URL or UPTIMEFISH_DATABASE_URL_FILE for a
 # Postgres URL with a password in it.
-url = "sqlite:///var/lib/uptimeworker/uptimeworker.db"
+url = "sqlite:///var/lib/uptimefish/uptimefish.db"
 
 [checks]
 # "any" lets checks reach any address, including private networks; this is
@@ -60,12 +60,12 @@ unconfirmed_subscribers_days = 7
 # security = "starttls"
 # # Defaults to 587 for starttls, 465 for tls and 25 for none.
 # port = 587
-# username = "uptimeworker@example.com"
+# username = "uptimefish@example.com"
 # # Set username and password together, or neither. Prefer
-# # UPTIMEWORKER_SMTP_PASSWORD or UPTIMEWORKER_SMTP_PASSWORD_FILE.
+# # UPTIMEFISH_SMTP_PASSWORD or UPTIMEFISH_SMTP_PASSWORD_FILE.
 # password = "change-me"
 # # The sender address alone, without a display name.
-# from = "uptimeworker@example.com"
+# from = "uptimefish@example.com"
 
 [auth]
 # Let anyone who can reach the server create an account. First-run setup,

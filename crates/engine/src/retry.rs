@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use uptimeworker_notify::DeliveryError;
+use uptimefish_notify::DeliveryError;
 
 /// Retries for retryable delivery errors: jittered exponential backoff, or
 /// the destination's `Retry-After` when it sends one.

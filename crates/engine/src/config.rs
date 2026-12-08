@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
-use uptimeworker_core::{Limits, LocationId};
-use uptimeworker_storage::AccountId;
+use uptimefish_core::{Limits, LocationId};
+use uptimefish_storage::AccountId;
 use url::Url;
 
 use crate::retry::RetryPolicy;

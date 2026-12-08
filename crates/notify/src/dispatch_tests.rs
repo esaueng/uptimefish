@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
-use uptimeworker_core::{Failure, MonitorId, Timestamp};
+use uptimefish_core::{Failure, MonitorId, Timestamp};
 use url::Url;
 
 use super::*;
@@ -282,7 +282,7 @@ async fn pushover_sends_json_and_emergency_priority_options() {
     assert_eq!(
         data,
         json!({
-            "title": "UptimeWorker test notification", "message": "Your UptimeWorker notification channel is working.",
+            "title": "Uptime Fish test notification", "message": "Your Uptime Fish notification channel is working.",
             "user": "u".repeat(30), "token": "a".repeat(30), "priority": 2, "retry": 60, "expire": 3600,
         })
     );
@@ -332,10 +332,10 @@ async fn webhook_signature_matches_a_reference_over_the_exact_wire_bytes() {
     );
     assert_eq!(request.body, br#"{"version":1,"event":"test","links":{}}"#);
     assert_eq!(request.headers["x-extra"], "fixture-value");
-    assert_eq!(request.headers["x-uptimeworker-timestamp"], "1700000000");
+    assert_eq!(request.headers["x-uptimefish-timestamp"], "1700000000");
     // Python's standard-library hmac.digest over b"1700000000." + request.body.
     assert_eq!(
-        request.headers["x-uptimeworker-signature"],
+        request.headers["x-uptimefish-signature"],
         "sha256=f135ed0f915799b394d915b6a363c268bc21203ea1757a66d2a1725a3074506e"
     );
 }
@@ -393,8 +393,8 @@ async fn http_error_codes_and_retry_delays_exclude_raw_response_data() {
         let repr = format!("{error:?} {error}");
         assert!(!repr.contains("provider-body-fixture") && !repr.contains("path-fixture"));
         let request = mock.received.await.unwrap();
-        assert!(!request.headers.contains_key("x-uptimeworker-signature"));
-        assert!(!request.headers.contains_key("x-uptimeworker-timestamp"));
+        assert!(!request.headers.contains_key("x-uptimefish-signature"));
+        assert!(!request.headers.contains_key("x-uptimefish-timestamp"));
     }
 }
 

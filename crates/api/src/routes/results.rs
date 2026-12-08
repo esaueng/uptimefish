@@ -8,8 +8,8 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{Bucket, TimeRange, Uptime};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{Bucket, TimeRange, Uptime};
 
 use super::{List, Paging};
 use crate::auth::CurrentUser;

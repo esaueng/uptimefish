@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{
     AccountId, ClaimClock, MaintenanceInput, Page, StatusPage, StatusPageMonitor, Storage,
     StorageError, SubscriberId, Subscription,
 };
@@ -265,8 +265,8 @@ async fn engine_finds_confirmed_subscribers(store: Arc<dyn Storage>) {
     assert!(store.monitor_subscribers(id).await.unwrap().is_empty());
 }
 
-fn page_input(page: &StatusPage) -> uptimeworker_storage::StatusPageInput {
-    uptimeworker_storage::StatusPageInput {
+fn page_input(page: &StatusPage) -> uptimefish_storage::StatusPageInput {
+    uptimefish_storage::StatusPageInput {
         slug: page.slug.clone(),
         title: page.title.clone(),
         description: page.description.clone(),

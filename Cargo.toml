@@ -7,19 +7,19 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/esaueng/uptimeworker"
+repository = "https://github.com/esaueng/uptimefish"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-uptimeworker-core = { path = "crates/core" }
-uptimeworker-checker = { path = "crates/checker" }
-uptimeworker-notify = { path = "crates/notify" }
-uptimeworker-storage = { path = "crates/storage" }
-uptimeworker-api = { path = "crates/api" }
-uptimeworker-engine = { path = "crates/engine" }
-uptimeworker-web = { path = "crates/web" }
+uptimefish-core = { path = "crates/core" }
+uptimefish-checker = { path = "crates/checker" }
+uptimefish-notify = { path = "crates/notify" }
+uptimefish-storage = { path = "crates/storage" }
+uptimefish-api = { path = "crates/api" }
+uptimefish-engine = { path = "crates/engine" }
+uptimefish-web = { path = "crates/web" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use uptimeworker_core::{CheckResult, Failure, Incident, LocationId, MonitorState, Outcome};
-use uptimeworker_storage::{
+use uptimefish_core::{CheckResult, Failure, Incident, LocationId, MonitorState, Outcome};
+use uptimefish_storage::{
     ChannelConfig, ChannelInput, NewApiToken, Page, Role, StatusPageInput, StatusPageMonitor,
     Storage, StorageError, TimeRange, TokenHash, UserUpdate,
 };
@@ -114,7 +114,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
         description: String::new(),
         published: true,
         custom_hostname: None,
-        bar_window: uptimeworker_storage::BarWindow::Days90,
+        bar_window: uptimefish_storage::BarWindow::Days90,
         subscriptions_enabled: false,
     };
     let a_page = store

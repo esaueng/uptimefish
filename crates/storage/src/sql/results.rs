@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimeworker_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
+use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
 
 use super::{Conn, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};

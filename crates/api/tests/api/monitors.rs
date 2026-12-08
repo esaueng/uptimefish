@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::json;
-use uptimeworker_core::{
+use uptimefish_core::{
     CheckResult, Failure, Incident, Interval, Limits, LocationId, MonitorId, MonitorState, Outcome,
     Status, Timestamp,
 };
@@ -180,7 +180,7 @@ async fn limits_are_enforced() {
         .expect(StatusCode::UNPROCESSABLE_ENTITY, "limit_reached");
     assert_eq!(
         app.store
-            .monitors(uptimeworker_storage::AccountId(1))
+            .monitors(uptimefish_storage::AccountId(1))
             .await
             .unwrap()
             .len(),

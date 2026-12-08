@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
-use uptimeworker_checker::Network;
+use uptimefish_checker::Network;
 
 use crate::config::{ChannelConfig, ValidationError};
 use crate::email::{Email, MailTransport, SmtpConfig};

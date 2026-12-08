@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-checker"
+name = "uptimefish-checker"
 description = "Runs active uptime checks from hosted nodes and agents."
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
-uptimeworker-core.workspace = true
+uptimefish-core.workspace = true
 reqwest.workspace = true
 # Only for recognising its error type in a failed request.
 hyper = { version = "1.13", default-features = false }

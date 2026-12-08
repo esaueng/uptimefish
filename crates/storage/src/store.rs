@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use uptimeworker_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
 
 use crate::account::{Account, ApiToken, NewApiToken, NewUser, Session, User, UserUpdate};
 use crate::channel::{Channel, ChannelInput, Delivery, NewDelivery};
@@ -194,7 +194,7 @@ pub trait Storage: Send + Sync + 'static {
 
     async fn monitors(&self, account: AccountId) -> Result<Vec<MonitorRecord>>;
 
-    /// For [`Limits::allow_new`](uptimeworker_core::Limits::allow_new).
+    /// For [`Limits::allow_new`](uptimefish_core::Limits::allow_new).
     async fn count_monitors(&self, account: AccountId) -> Result<u32>;
 
     /// Replaces the monitor with id `monitor.id`. Keeps its ping token.
@@ -414,7 +414,7 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Successful deliveries of `channel_kind` in the UTC calendar month
     /// containing `at`. With [`EMAIL_KIND`](crate::EMAIL_KIND), this is what
-    /// [`Limits::allow_alert_email`](uptimeworker_core::Limits::allow_alert_email)
+    /// [`Limits::allow_alert_email`](uptimefish_core::Limits::allow_alert_email)
     /// takes.
     async fn count_monthly_deliveries(
         &self,

@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to UptimeWorker, newest first. Versions follow
+Notable changes to Uptime Fish, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor version
 (0.x.0) may change the configuration, the API or the database schema in ways
 that are not backwards compatible; such changes are listed under **Breaking**.
@@ -10,6 +10,29 @@ user-visible change. [RELEASING.md](RELEASING.md) describes how a release is
 cut.
 
 ## Unreleased
+
+### Breaking
+
+- UptimeWorker is now **Uptime Fish** (https://uptime.fish). Every name
+  changes, with no fallback to the old ones:
+  - the binary is `uptimefish`, the crates are `uptimefish-*`, and the image
+    is `ghcr.io/esaueng/uptimefish`;
+  - environment variables start with `UPTIMEFISH_` instead of
+    `UPTIMEWORKER_` (for example `UPTIMEFISH_CONFIG`,
+    `UPTIMEFISH_DATABASE_URL`);
+  - the default paths are `/etc/uptimefish/config.toml` and
+    `/var/lib/uptimefish/uptimefish.db`, and the systemd unit and system
+    user are `uptimefish`;
+  - the Docker Compose project, service and Postgres database and role are
+    named `uptimefish`;
+  - webhooks are signed in `X-UptimeFish-Timestamp` and
+    `X-UptimeFish-Signature` (same algorithm), API clients send
+    `X-UptimeFish-CSRF`, and the user agent is `UptimeFish/<version>`.
+
+  Existing installs need a one-time upgrade: follow the procedure for your
+  setup (systemd, Docker Compose with SQLite, or Docker Compose with Postgres)
+  in [deploy/README.md](deploy/README.md#upgrading-from-uptimeworker) from
+  start to finish, and update webhook receivers to read the new header names.
 
 ### Fixed
 
@@ -24,7 +47,7 @@ The first public release.
 
 ### Added
 
-- A single `uptimeworker` binary with SQLite or Postgres storage, and the
+- A single `uptimefish` binary with SQLite or Postgres storage, and the
   `serve`, `migrate`, `create-user`, `check-config` and `version`
   subcommands.
 - HTTP(S), keyword, JSON, TCP, DNS, TLS certificate and heartbeat monitors,

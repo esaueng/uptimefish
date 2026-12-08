@@ -7,8 +7,8 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
-use uptimeworker_api::actions;
-use uptimeworker_api::auth::{CurrentUser, client_ip, end_session, start_session, verify_login};
+use uptimefish_api::actions;
+use uptimefish_api::auth::{CurrentUser, client_ip, end_session, start_session, verify_login};
 
 use super::{html, html_with};
 use crate::auth::{safe_next, see_other};

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uptimeworker_storage::{PostgresStore, SqliteStore, Storage, StorageError};
+use uptimefish_storage::{PostgresStore, SqliteStore, Storage, StorageError};
 
 use crate::config::DatabaseUrl;
 

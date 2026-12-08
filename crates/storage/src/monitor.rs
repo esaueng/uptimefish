@@ -1,12 +1,12 @@
 //! Stored monitors.
 //!
-//! A [`Monitor`] is stored as columns plus its [`Check`](uptimeworker_core::Check)
+//! A [`Monitor`] is stored as columns plus its [`Check`](uptimefish_core::Check)
 //! as JSON, so new check types need no schema change. Storage assigns the
-//! [`MonitorId`](uptimeworker_core::MonitorId); the id in a monitor passed to
+//! [`MonitorId`](uptimefish_core::MonitorId); the id in a monitor passed to
 //! `create_monitor` is ignored. Limits and settings validation are the API's
 //! job, not this crate's.
 
-use uptimeworker_core::{Monitor, Timestamp};
+use uptimefish_core::{Monitor, Timestamp};
 
 use crate::id::{AccountId, MonitorGroupId};
 

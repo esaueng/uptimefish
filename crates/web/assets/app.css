@@ -1,4 +1,4 @@
-/* UptimeWorker: one hand-written stylesheet, no build step.
+/* Uptime Fish: one hand-written stylesheet, no build step.
  *
  * Design tokens are custom properties on :root. Dark is the default look;
  * light applies when the system prefers it, unless the person picked a

@@ -2,16 +2,16 @@
 
 Releases are cut from `main` by pushing a tag. The tag `vX.Y.Z` publishes:
 
-- `uptimeworker-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` and
-  `uptimeworker-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz`, each holding the
+- `uptimefish-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` and
+  `uptimefish-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz`, each holding the
   binary, `LICENSE`, `NOTICE`, `README.md`, `CHANGELOG.md`, the example
   config and the systemd unit, plus `SHA256SUMS`;
-- the container image `ghcr.io/esaueng/uptimeworker` tagged `X.Y.Z`, `X.Y`
+- the container image `ghcr.io/esaueng/uptimefish` tagged `X.Y.Z`, `X.Y`
   and `latest`;
 - a GitHub release whose notes are the `X.Y.Z` section of `CHANGELOG.md`.
 
 Once the repository is public, the archives and the image also get signed
-build provenance (`gh attestation verify <file> --repo esaueng/uptimeworker`).
+build provenance (`gh attestation verify <file> --repo esaueng/uptimefish`).
 
 ## Choosing the version
 
@@ -43,7 +43,7 @@ tag; it never moves `latest` or `X.Y`.
 
    ```sh
    git fetch origin
-   git tag -a vX.Y.Z -m "UptimeWorker X.Y.Z" origin/main
+   git tag -a vX.Y.Z -m "Uptime Fish X.Y.Z" origin/main
    git push origin vX.Y.Z
    ```
 
@@ -62,7 +62,7 @@ already pushed, the next attempt overwrites its tags. Fix the problem on
 
 ```sh
 git push origin :refs/tags/vX.Y.Z
-git tag -f -a vX.Y.Z -m "UptimeWorker X.Y.Z" origin/main
+git tag -f -a vX.Y.Z -m "Uptime Fish X.Y.Z" origin/main
 git push origin vX.Y.Z
 ```
 

@@ -3028,7 +3028,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
-name = "uptimeworker-api"
+name = "uptimefish-api"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -3042,14 +3042,14 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "uptimeworker-core",
- "uptimeworker-notify",
- "uptimeworker-storage",
+ "uptimefish-core",
+ "uptimefish-notify",
+ "uptimefish-storage",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-bench"
+name = "uptimefish-bench"
 version = "0.1.0"
 dependencies = [
  "rcgen",
@@ -3057,13 +3057,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
- "uptimeworker-checker",
- "uptimeworker-core",
+ "uptimefish-checker",
+ "uptimefish-core",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-checker"
+name = "uptimefish-checker"
 version = "0.1.0"
 dependencies = [
  "hickory-resolver",
@@ -3078,14 +3078,14 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
- "uptimeworker-core",
+ "uptimefish-core",
  "url",
  "webpki-roots",
  "x509-parser",
 ]
 
 [[package]]
-name = "uptimeworker-core"
+name = "uptimefish-core"
 version = "0.1.0"
 dependencies = [
  "rustls-pki-types",
@@ -3096,7 +3096,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "uptimeworker-engine"
+name = "uptimefish-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3107,15 +3107,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uptimeworker-checker",
- "uptimeworker-core",
- "uptimeworker-notify",
- "uptimeworker-storage",
+ "uptimefish-checker",
+ "uptimefish-core",
+ "uptimefish-notify",
+ "uptimefish-storage",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-notify"
+name = "uptimefish-notify"
 version = "0.1.0"
 dependencies = [
  "httpdate",
@@ -3129,13 +3129,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "uptimeworker-checker",
- "uptimeworker-core",
+ "uptimefish-checker",
+ "uptimefish-core",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-server"
+name = "uptimefish-server"
 version = "0.1.0"
 dependencies = [
  "axum",
@@ -3154,18 +3154,18 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "uptimeworker-api",
- "uptimeworker-checker",
- "uptimeworker-core",
- "uptimeworker-engine",
- "uptimeworker-notify",
- "uptimeworker-storage",
- "uptimeworker-web",
+ "uptimefish-api",
+ "uptimefish-checker",
+ "uptimefish-core",
+ "uptimefish-engine",
+ "uptimefish-notify",
+ "uptimefish-storage",
+ "uptimefish-web",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-storage"
+name = "uptimefish-storage"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3177,12 +3177,12 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "uptimeworker-core",
+ "uptimefish-core",
  "url",
 ]
 
 [[package]]
-name = "uptimeworker-web"
+name = "uptimefish-web"
 version = "0.1.0"
 dependencies = [
  "askama",
@@ -3196,10 +3196,10 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "uptimeworker-api",
- "uptimeworker-core",
- "uptimeworker-notify",
- "uptimeworker-storage",
+ "uptimefish-api",
+ "uptimefish-core",
+ "uptimefish-notify",
+ "uptimefish-storage",
  "url",
 ]
 

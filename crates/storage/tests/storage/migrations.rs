@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use uptimeworker_storage::{
+use uptimefish_storage::{
     AccountId, DeliveryKey, EMAIL_KIND, NewDelivery, Page, PostgresStore, SqliteStore, Storage,
 };
 
@@ -115,7 +115,7 @@ async fn sqlite_delivery_keys_migrate_existing_rows() {
     let dir = tempfile::tempdir().unwrap();
     let migrations = dir.path().join("migrations");
     std::fs::create_dir(&migrations).unwrap();
-    let file = dir.path().join("uptimeworker.db");
+    let file = dir.path().join("uptimefish.db");
     let options = SqliteConnectOptions::new()
         .filename(&file)
         .create_if_missing(true)

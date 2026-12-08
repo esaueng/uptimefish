@@ -4,12 +4,12 @@
 //! [`router`] serves everything a browser sees: first-run setup, login, the
 //! dashboard and its management pages for signed-in users, public status
 //! pages, and the static assets they load. It shares the API's state, so the
-//! server merges it with [`uptimeworker_api::router`] over one
-//! [`ApiState`](uptimeworker_api::ApiState):
+//! server merges it with [`uptimefish_api::router`] over one
+//! [`ApiState`](uptimefish_api::ApiState):
 //!
 //! ```ignore
-//! let app = uptimeworker_api::router(api_state.clone())
-//!     .merge(uptimeworker_web::router(WebState::new(api_state)));
+//! let app = uptimefish_api::router(api_state.clone())
+//!     .merge(uptimefish_web::router(WebState::new(api_state)));
 //! ```
 //!
 //! # Rendering
@@ -35,15 +35,15 @@
 //! # Security
 //!
 //! - **Sign-in** reuses the API's session cookie, login rate limits and
-//!   password rules ([`uptimeworker_api::auth`]). Pages accept a session
+//!   password rules ([`uptimefish_api::auth`]). Pages accept a session
 //!   only, never an API token, and send signed-out visitors to the login
 //!   page.
-//! - **Writes** go through [`uptimeworker_api::actions`], the same functions
+//! - **Writes** go through [`uptimefish_api::actions`], the same functions
 //!   the JSON API's endpoints call, so validation, limits, roles and engine
 //!   notifications are identical. Viewers get pages without edit controls,
 //!   and their writes are refused by the server.
 //! - **CSRF**: every POST must pass the API's
-//!   [`check_csrf`](uptimeworker_api::auth::check_csrf). Forms are submitted
+//!   [`check_csrf`](uptimefish_api::auth::check_csrf). Forms are submitted
 //!   by htmx, which sends `HX-Request: true`, a header no cross-site form can
 //!   send, and the request's origin must be this site. The visitor routes
 //!   for status-page email subscriptions (the sign-up form and the

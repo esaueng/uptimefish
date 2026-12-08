@@ -20,8 +20,8 @@ use askama::Template;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
-use uptimeworker_core::{MonitorId, MonitorState, Status};
-use uptimeworker_storage::{AccountId, MonitorRecord, Storage};
+use uptimefish_core::{MonitorId, MonitorState, Status};
+use uptimefish_storage::{AccountId, MonitorRecord, Storage};
 
 use crate::error::WebError;
 use crate::layout::Layout;

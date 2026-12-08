@@ -4,7 +4,7 @@
 //! expected to fail. The engine keeps checking them but records those
 //! checks as maintenance: they never alert, never open an incident and do
 //! not count against uptime. See
-//! [`uptimeworker_storage::maintenance`] for the details. Anyone in the
+//! [`uptimefish_storage::maintenance`] for the details. Anyone in the
 //! account may read windows; owners and admins change them. Every change
 //! is passed on to the engine at once with
 //! [`MonitorEvents::maintenance_changed`](crate::MonitorEvents::maintenance_changed).
@@ -16,8 +16,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{
     MaintenanceFilter, MaintenanceId, MaintenanceInput, MaintenanceWindow, Role,
 };
 

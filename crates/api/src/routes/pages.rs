@@ -12,8 +12,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{
     BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId,
     SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection,
     Subscriber, SubscriberId, is_valid_slug,

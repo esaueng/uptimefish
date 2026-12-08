@@ -2,7 +2,7 @@
 //! every page.
 
 use axum::http::StatusCode;
-use uptimeworker_core::{
+use uptimefish_core::{
     Check, DnsCheck, DnsRecordType, HeartbeatCheck, MonitorState, Status, TcpCheck, TlsCheck,
 };
 
@@ -29,7 +29,7 @@ async fn seeded() -> (App, String, Vec<String>) {
         "/no-such-page".into(),
     ];
     let checks = [
-        Check::Http(uptimeworker_core::HttpCheck::get(
+        Check::Http(uptimefish_core::HttpCheck::get(
             url::Url::parse("https://example.com/").unwrap(),
         )),
         Check::Tcp(TcpCheck {

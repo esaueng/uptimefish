@@ -10,7 +10,7 @@ use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_resolver::{NameServerPool, PoolContext, TlsConfig, system_conf};
-use uptimeworker_core::{DnsCheck, DnsRecordType, Failure};
+use uptimefish_core::{DnsCheck, DnsRecordType, Failure};
 
 pub(crate) type Resolver = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
 

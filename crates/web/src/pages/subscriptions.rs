@@ -17,11 +17,11 @@ use axum::extract::{Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use uptimeworker_api::ApiError;
-use uptimeworker_api::actions::{self, PageRef};
-use uptimeworker_api::auth::client_ip;
-use uptimeworker_notify::MAX_LINK_TOKEN_BYTES;
-use uptimeworker_storage::StatusPage;
+use uptimefish_api::ApiError;
+use uptimefish_api::actions::{self, PageRef};
+use uptimefish_api::auth::client_ip;
+use uptimefish_notify::MAX_LINK_TOKEN_BYTES;
+use uptimefish_storage::StatusPage;
 
 use super::{html, html_with};
 use crate::assets;

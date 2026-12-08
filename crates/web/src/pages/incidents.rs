@@ -8,8 +8,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
-use uptimeworker_core::{MonitorId, Timestamp};
-use uptimeworker_storage::{IncidentId, IncidentRecord, Page};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_storage::{IncidentId, IncidentRecord, Page};
 
 use super::monitors::path_id;
 use super::{PageQuery, html, html_with};
@@ -192,7 +192,7 @@ pub(crate) async fn add_note(
             .await
         {
             Ok(_) => Ok(()),
-            Err(uptimeworker_storage::StorageError::Invalid(message)) => {
+            Err(uptimefish_storage::StorageError::Invalid(message)) => {
                 Err(FieldErrors::form(sentence(message)))
             }
             Err(error) => return Err(error.into()),

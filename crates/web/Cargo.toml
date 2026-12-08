@@ -1,5 +1,5 @@
 [package]
-name = "uptimeworker-web"
+name = "uptimefish-web"
 description = "Server-rendered dashboard and status pages: axum handlers and Askama templates."
 version.workspace = true
 edition.workspace = true
@@ -12,10 +12,10 @@ publish = false
 workspace = true
 
 [dependencies]
-uptimeworker-api.workspace = true
-uptimeworker-core.workspace = true
-uptimeworker-notify.workspace = true
-uptimeworker-storage.workspace = true
+uptimefish-api.workspace = true
+uptimefish-core.workspace = true
+uptimefish-notify.workspace = true
+uptimefish-storage.workspace = true
 askama.workspace = true
 # `form` reads urlencoded form posts.
 axum = { workspace = true, features = ["form"] }
