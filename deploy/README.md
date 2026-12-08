@@ -524,8 +524,8 @@ docker stop uptimeworker-postgres-1
 # 2. Rename the settings the new compose file reads. The URL keeps its
 #    password exactly as written, including any %-encoding.
 sed -i -E 's/^([[:space:]]*(export[[:space:]]+)?)UPTIMEWORKER_/\1UPTIMEFISH_/' deploy/.env
-sed -i -e 's#^postgres://uptimeworker:#postgres://uptimefish:#' \
-  -e 's#@postgres:5432/uptimeworker$#@postgres:5432/uptimefish#' \
+sed -i -E -e 's#^(postgres(ql)?://)uptimeworker:#\1uptimefish:#' \
+  -e 's#(@[^/]*/)uptimeworker([?]|$)#\1uptimefish\2#' \
   deploy/secrets/database_url
 cat deploy/secrets/database_url   # expect postgres://uptimefish:...@postgres:5432/uptimefish
 
