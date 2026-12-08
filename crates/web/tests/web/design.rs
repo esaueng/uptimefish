@@ -83,7 +83,7 @@ async fn every_page_renders_in_both_themes() {
             let page = app
                 .get(path)
                 .cookie(&owner)
-                .with_cookie(&format!("uw_theme={theme}"))
+                .with_cookie(&format!("uf_theme={theme}"))
                 .send()
                 .await;
             assert_eq!(page.status, system.status, "{path} {theme}");
@@ -108,14 +108,137 @@ async fn every_page_renders_in_both_themes() {
     let forged = app
         .get("/")
         .cookie(&owner)
-        .with_cookie("uw_theme=\"><script>alert(1)</script>")
+        .with_cookie("uf_theme=\"><script>alert(1)</script>")
         .send()
         .await;
     assert!(forged.text.contains("<html lang=\"en\">"));
     assert!(!forged.text.contains("<script>alert"));
     // Signed-out pages follow the cookie too.
-    let login = app.get("/login").with_cookie("uw_theme=light").send().await;
+    let login = app.get("/login").with_cookie("uf_theme=light").send().await;
     assert!(login.text.contains("data-theme=\"light\""));
+    // The cookie was renamed with the product: the old one is ignored.
+    let old = app
+        .get("/")
+        .cookie(&owner)
+        .with_cookie("uw_theme=light")
+        .send()
+        .await;
+    assert!(old.text.contains("<html lang=\"en\">"));
+}
+
+#[tokio::test]
+async fn every_page_renders_in_both_looks() {
+    let (app, owner, paths) = seeded().await;
+    for path in &paths {
+        let fish = app.get(path).cookie(&owner).send().await;
+        // The fish look is the default and needs no attribute.
+        assert!(!fish.text.contains("data-look="), "{path}: fish");
+        let plain = app
+            .get(path)
+            .cookie(&owner)
+            .with_cookie("uf_look=plain")
+            .send()
+            .await;
+        assert_eq!(plain.status, fish.status, "{path}");
+        assert!(
+            plain
+                .text
+                .contains("<html lang=\"en\" data-look=\"plain\">"),
+            "{path}: plain"
+        );
+        let both = app
+            .get(path)
+            .cookie(&owner)
+            .with_cookie("uf_theme=light; uf_look=plain")
+            .send()
+            .await;
+        assert!(
+            both.text
+                .contains("<html lang=\"en\" data-theme=\"light\" data-look=\"plain\">"),
+            "{path}: theme and look"
+        );
+        // The look menu marks the choice, and the favicon follows it.
+        if fish.status == StatusCode::OK {
+            assert!(
+                fish.text
+                    .contains("data-look-set=\"fish\" aria-checked=\"true\""),
+                "{path}"
+            );
+            assert!(
+                plain
+                    .text
+                    .contains("data-look-set=\"plain\" aria-checked=\"true\""),
+                "{path}"
+            );
+        }
+        assert!(fish.text.contains("/favicon"), "{path}");
+        assert!(!fish.text.contains("/favicon-plain"), "{path}");
+        assert!(plain.text.contains("/favicon-plain"), "{path}");
+    }
+    // A forged or unknown value is ignored, not echoed.
+    for forged in [
+        "uf_look=\"><script>alert(1)</script>",
+        "uf_look=fish",
+        "uf_look=PLAIN",
+    ] {
+        let page = app.get("/").cookie(&owner).with_cookie(forged).send().await;
+        assert!(page.text.contains("<html lang=\"en\">"), "{forged}");
+        assert!(!page.text.contains("<script>alert"), "{forged}");
+    }
+    // Signed-out pages have a toggle of their own and follow the cookie.
+    let login = app.get("/login").send().await;
+    assert!(
+        login
+            .text
+            .contains("data-look-toggle aria-pressed=\"false\"")
+    );
+    let plain = app.get("/login").with_cookie("uf_look=plain").send().await;
+    assert!(plain.text.contains("data-look=\"plain\""));
+    assert!(
+        plain
+            .text
+            .contains("data-look-toggle aria-pressed=\"true\"")
+    );
+}
+
+/// The favicon gains a red badge while a monitor is down, in either look.
+#[tokio::test]
+async fn the_dashboard_favicon_shows_a_monitor_down() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Website", "https://example.com/")
+        .await;
+    app.results(id, 10, true).await;
+    let calm = app.get("/").cookie(&owner).send().await;
+    assert!(calm.text.contains("/favicon.svg\""));
+    app.results(id, 10, false).await;
+    app.store
+        .save_state(
+            id,
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 10,
+                since: Some(app.now()),
+                outage_since: Some(app.now()),
+                last_failure_at: Some(app.now()),
+            },
+        )
+        .await
+        .unwrap();
+    let down = app.get("/").cookie(&owner).send().await;
+    assert!(down.text.contains("/favicon-down.svg\""));
+    let plain = app
+        .get("/")
+        .cookie(&owner)
+        .with_cookie("uf_look=plain")
+        .send()
+        .await;
+    assert!(plain.text.contains("/favicon-plain-down.svg\""));
+    // Only the dashboard counts monitors; other pages show the calm mark.
+    let other = app.get("/incidents").cookie(&owner).send().await;
+    assert!(other.text.contains("/favicon.svg\""));
 }
 
 #[tokio::test]
@@ -130,12 +253,19 @@ async fn status_pages_never_vary_by_cookie() {
     let plain = app.get("/status/acme").send().await;
     let themed = app
         .get("/status/acme")
-        .with_cookie("uw_theme=light")
+        .with_cookie("uf_theme=light; uf_look=plain")
         .send()
         .await;
     plain.ok();
     assert_eq!(plain.text, themed.text, "shared caches keep one copy");
-    assert!(plain.text.contains("<html lang=\"en\">"));
+    // Status pages are plain whatever the visitor's own look.
+    assert!(
+        plain
+            .text
+            .contains("<html lang=\"en\" data-look=\"plain\">")
+    );
+    assert!(plain.text.contains("/favicon-plain.svg\""));
+    assert!(!plain.text.contains("data-look-set"));
     assert!(plain.text.contains("/theme-init.js\"></script>"));
     assert!(plain.text.contains("data-theme-toggle"));
     assert!(plain.text.contains("data-relative"), "a live updated time");
@@ -377,4 +507,128 @@ fn list_scripts_keep_no_elements() {
             );
         }
     }
+}
+
+/// The custom properties set in the first `selector {` block of app.css.
+fn tokens(css: &str, selector: &str) -> std::collections::BTreeMap<String, String> {
+    let open = format!("{selector} {{\n");
+    let at = css
+        .find(&open)
+        .unwrap_or_else(|| panic!("app.css has no `{selector}` block"));
+    assert_eq!(
+        css.matches(&open).count(),
+        1,
+        "`{selector}` is defined once"
+    );
+    let body = &css[at + open.len()..];
+    let body = &body[..body.find('}').unwrap()];
+    body.lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().strip_suffix(';')?.split_once(": ")?;
+            name.starts_with("--")
+                .then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// The WCAG 2 contrast ratio of two `#rrggbb` colours.
+fn contrast(a: &str, b: &str) -> f64 {
+    fn luminance(hex: &str) -> f64 {
+        let hex = hex.strip_prefix('#').unwrap_or_else(|| panic!("{hex}"));
+        assert_eq!(hex.len(), 6, "{hex}");
+        let channel = |i: usize| {
+            let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Every text colour meets WCAG AA (4.5:1) on every background, in both
+/// looks and both themes, as app.css's header promises.
+#[test]
+fn text_colours_meet_wcag_aa() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let base = tokens(&css, ":root");
+    let light = tokens(&css, ":root[data-theme=\"light\"]");
+    let plain = tokens(&css, ":root[data-look=\"plain\"]");
+    let plain_light = tokens(&css, ":root[data-look=\"plain\"][data-theme=\"light\"]");
+    // The system-preference copies match the explicit theme blocks.
+    assert_eq!(
+        tokens(&css, "  :root:not([data-theme=\"dark\"])"),
+        light,
+        "fish light"
+    );
+    assert_eq!(
+        tokens(
+            &css,
+            "  :root[data-look=\"plain\"]:not([data-theme=\"dark\"])"
+        ),
+        plain_light,
+        "plain light"
+    );
+    let merged = |layers: &[&std::collections::BTreeMap<String, String>]| {
+        let mut all = std::collections::BTreeMap::new();
+        for layer in layers {
+            all.extend(layer.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        all
+    };
+    let combos = [
+        ("fish dark", merged(&[&base])),
+        ("fish light", merged(&[&base, &light])),
+        ("plain dark", merged(&[&base, &plain])),
+        ("plain light", merged(&[&base, &light, &plain_light])),
+    ];
+    let texts = [
+        "--text",
+        "--text-2",
+        "--muted",
+        "--accent",
+        "--up-text",
+        "--warn-text",
+        "--down-text",
+        "--paused-text",
+        "--maint-text",
+    ];
+    let backgrounds = ["--bg", "--bg-2", "--surface", "--surface-2", "--surface-3"];
+    for (combo, t) in &combos {
+        let get = |name: &str| {
+            t.get(name)
+                .unwrap_or_else(|| panic!("{combo}: {name} is not set"))
+                .as_str()
+        };
+        for text in texts {
+            for background in backgrounds {
+                let ratio = contrast(get(text), get(background));
+                assert!(
+                    ratio >= 4.5,
+                    "{combo}: {text} on {background} is {ratio:.2}:1"
+                );
+            }
+        }
+        for background in ["--primary-bg", "--primary-hover"] {
+            let ratio = contrast(get("--primary-text"), get(background));
+            assert!(ratio >= 4.5, "{combo}: --primary-text on {background}");
+        }
+        // Graphics: the focus ring and the logo's line (WCAG 1.4.11, 3:1).
+        for background in backgrounds {
+            assert!(
+                contrast(get("--focus"), get(background)) >= 3.0,
+                "{combo}: --focus on {background}"
+            );
+        }
+        assert!(
+            contrast(get("--logo-ink"), get("--logo-body")) >= 3.0,
+            "{combo}: the logo's line"
+        );
+    }
+    assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
 }

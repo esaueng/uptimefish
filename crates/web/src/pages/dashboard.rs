@@ -363,8 +363,10 @@ pub(crate) async fn home(
     };
     let filters = ListQuery::parse(parts.uri.query());
     let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
+    let mut layout = Layout::signed_in("Monitors", "monitors", &user);
+    layout.down = counts.down > 0;
     html(&Dashboard {
-        layout: Layout::signed_in("Monitors", "monitors", &user),
+        layout,
         counts,
         filters,
         tags,
@@ -723,7 +725,7 @@ fn sort(rows: &mut [Row], sort: Sort) {
     }
 }
 
-/// The groups remembered as collapsed, from the `uw_collapsed` cookie:
+/// The groups remembered as collapsed, from the `uf_collapsed` cookie:
 /// keys separated by dots.
 fn collapsed_groups(headers: &HeaderMap) -> HashSet<String> {
     theme::cookie(headers, theme::COLLAPSED_COOKIE)

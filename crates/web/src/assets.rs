@@ -40,6 +40,21 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/favicon.svg"),
     },
     Asset {
+        name: "favicon-down.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/favicon-down.svg"),
+    },
+    Asset {
+        name: "favicon-plain.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/favicon-plain.svg"),
+    },
+    Asset {
+        name: "favicon-plain-down.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/favicon-plain-down.svg"),
+    },
+    Asset {
         name: "theme-init.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/theme-init.js"),
@@ -53,6 +68,11 @@ pub const ASSETS: &[Asset] = &[
         name: "theme.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/theme.js"),
+    },
+    Asset {
+        name: "look.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/look.js"),
     },
     Asset {
         name: "menus.js",

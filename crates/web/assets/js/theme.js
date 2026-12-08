@@ -1,5 +1,5 @@
 // The theme toggle: light, dark or the system's, remembered for a year in
-// the uw_theme cookie, which the server and theme-init.js read back.
+// the uf_theme cookie, which the server and theme-init.js read back.
 //
 // [data-theme-set="light|dark|system"] buttons choose one;
 // [data-theme-toggle] switches between light and dark.
@@ -25,8 +25,8 @@ function remember(theme) {
   const secure = location.protocol === "https:" ? "; Secure" : "";
   document.cookie =
     theme === "system"
-      ? "uw_theme=; Path=/; Max-Age=0; SameSite=Lax" + secure
-      : "uw_theme=" + theme + "; Path=/; Max-Age=31536000; SameSite=Lax" + secure;
+      ? "uf_theme=; Path=/; Max-Age=0; SameSite=Lax" + secure
+      : "uf_theme=" + theme + "; Path=/; Max-Age=31536000; SameSite=Lax" + secure;
 }
 
 function sync() {
@@ -48,7 +48,7 @@ export function set(theme) {
   }
   remember(theme);
   sync();
-  document.dispatchEvent(new CustomEvent("uw:theme", { detail: { theme: effective() } }));
+  document.dispatchEvent(new CustomEvent("uf:theme", { detail: { theme: effective() } }));
 }
 
 document.addEventListener("click", (event) => {
@@ -65,7 +65,7 @@ document.addEventListener("click", (event) => {
 prefersLight.addEventListener("change", () => {
   if (chosen() === "system") {
     sync();
-    document.dispatchEvent(new CustomEvent("uw:theme", { detail: { theme: effective() } }));
+    document.dispatchEvent(new CustomEvent("uf:theme", { detail: { theme: effective() } }));
   }
 });
 

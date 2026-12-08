@@ -33,6 +33,19 @@ cut.
   setup (systemd, Docker Compose with SQLite, or Docker Compose with Postgres)
   in [deploy/README.md](deploy/README.md#upgrading-from-uptimeworker) from
   start to finish, and update webhook receivers to read the new header names.
+- The dashboard's theme and collapsed-group cookies are now `uf_theme` and
+  `uf_collapsed`, so everyone's light/dark choice and collapsed groups reset
+  once after upgrading.
+
+### Added
+
+- A new look for the dashboard: the Pulse Fish logo and favicons, an ocean
+  palette with rounded shapes and a wavy top bar, in light and dark. A
+  Fish/Plain switch next to the theme switch (and on the login page) turns it
+  off, remembered in the `uf_look` cookie; public status pages stay plain.
+  Status dots now have a shape and a mark as well as a colour (a check for
+  up, a cross for down, a diamond for maintenance, bars for paused), and the
+  dashboard's favicon shows a red badge while a monitor is down.
 
 ### Fixed
 

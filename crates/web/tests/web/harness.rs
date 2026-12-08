@@ -180,7 +180,7 @@ pub struct Call<'a> {
     method: Method,
     path: String,
     cookie: Option<String>,
-    /// Other cookies, such as `uw_theme=light`.
+    /// Other cookies, such as `uf_theme=light`.
     cookies: Vec<String>,
     form: Option<String>,
     headers: Vec<(String, String)>,
@@ -193,7 +193,7 @@ impl Call<'_> {
         self
     }
 
-    /// Adds a cookie besides the session's, such as `uw_theme=light`.
+    /// Adds a cookie besides the session's, such as `uf_theme=light`.
     pub fn with_cookie(mut self, cookie: &str) -> Self {
         self.cookies.push(cookie.to_owned());
         self

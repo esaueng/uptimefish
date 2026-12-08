@@ -12,15 +12,17 @@ There is no npm, Vite or other front-end build step.
 
 | File | Purpose |
 | --- | --- |
-| `app.css` | Hand-written styles: design tokens as CSS variables, dark and light themes, system fonts. |
-| `favicon.svg` | The logo mark. |
-| `theme-init.js` | A classic script that applies the `uw_theme` cookie before the first paint, for cached public pages. |
+| `app.css` | Hand-written styles: design tokens as CSS variables, the fish and plain looks in dark and light themes, system fonts. |
+| `favicon.svg`, `favicon-plain.svg` | The Pulse Fish logo for the fish and plain looks. Both brighten in a dark browser. |
+| `favicon-down.svg`, `favicon-plain-down.svg` | The same with a red badge, shown while a monitor is down. |
+| `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
-| `js/theme.js` | Theme toggle and menu choice, saved in the `uw_theme` cookie. |
+| `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
+| `js/look.js` | Look toggle and menu choice (fish or plain), saved in the `uf_look` cookie. |
 | `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
 | `js/time.js` | Keeps `<time data-relative>` text such as "5 minutes ago" current. |
 | `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
-| `js/groups.js` | Collapsible monitor groups, remembered in the `uw_collapsed` cookie. |
+| `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
 | `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
 | `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs. |
 | `js/public.js` | The public status pages' entry module: theme toggle and relative times. |

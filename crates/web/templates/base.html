@@ -1,6 +1,6 @@
 {% import "icons.html" as i -%}
 <!doctype html>
-<html lang="en"{% if let Some(theme) = layout.theme %} data-theme="{{ theme }}"{% endif %}>
+<html lang="en"{% if let Some(theme) = layout.theme %} data-theme="{{ theme }}"{% endif %}{% if let Some(look) = layout.look %} data-look="{{ look }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,7 +11,7 @@
     errors instead of ignoring them. -#}
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"(400|403|404|409|422|429)","swap":true},{"code":"...","swap":false,"error":true}]}'>
 <title>{{ layout.title }} · Uptime Fish</title>
-<link rel="icon" href="{{ layout.asset("favicon.svg") }}" type="image/svg+xml">
+<link rel="icon" href="{{ layout.favicon() }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ layout.asset("app.css") }}">
 {#- Runs before first paint so a theme chosen in another tab, or on a
     cached page, never flashes. -#}
@@ -66,6 +66,11 @@
             <button type="button" class="menu-item" role="radio" data-theme-set="dark" aria-checked="{{ layout.theme_is("dark") }}" title="Dark">{% call i::icon("moon") %}{% endcall %}<span class="visually-hidden">Dark</span></button>
             <button type="button" class="menu-item" role="radio" data-theme-set="light" aria-checked="{{ layout.theme_is("light") }}" title="Light">{% call i::icon("sun") %}{% endcall %}<span class="visually-hidden">Light</span></button>
           </div>
+          <div class="menu-label micro" id="look-label">Look</div>
+          <div class="theme-switch" role="radiogroup" aria-labelledby="look-label">
+            <button type="button" class="menu-item" role="radio" data-look-set="fish" aria-checked="{{ layout.look_is("fish") }}">{% call i::icon("fish") %}{% endcall %}Fish</button>
+            <button type="button" class="menu-item" role="radio" data-look-set="plain" aria-checked="{{ layout.look_is("plain") }}">{% call i::icon("layout") %}{% endcall %}Plain</button>
+          </div>
           <hr>
           <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
             <button type="submit" class="menu-item">{% call i::icon("logout") %}{% endcall %}Log out</button>
@@ -75,6 +80,7 @@
     </div>
     {% else %}
     <div class="topbar-tools">
+      <button type="button" class="icon-button" data-look-toggle aria-pressed="{{ layout.look_is("plain") }}" aria-label="Plain look" title="Plain look">{% call i::icon("layout") %}{% endcall %}</button>
       <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
     </div>
     {% endif %}

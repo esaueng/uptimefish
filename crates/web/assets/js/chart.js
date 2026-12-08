@@ -65,7 +65,8 @@ function draw(element) {
       };
       render();
       new ResizeObserver(() => chart.setSize({ width: element.clientWidth, height: HEIGHT })).observe(element);
-      document.addEventListener("uw:theme", render);
+      document.addEventListener("uf:theme", render);
+      document.addEventListener("uf:look", render);
     })
     .catch(() => {
       element.textContent = "The chart could not be loaded.";
