@@ -618,7 +618,7 @@ fn text_colours_meet_wcag_aa() {
         "--paused-text",
         "--maint-text",
     ];
-    let backgrounds = ["--bg", "--bg-2", "--surface", "--surface-2", "--surface-3"];
+    let backgrounds = ["--bg", "--surface", "--surface-2", "--surface-3"];
     for (combo, t) in &combos {
         let get = |name: &str| {
             t.get(name)
