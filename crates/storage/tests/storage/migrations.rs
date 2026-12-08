@@ -183,7 +183,7 @@ async fn old_pages_stay_plain(store: &dyn Storage) {
         published: page.published,
         custom_hostname: None,
         bar_window: page.bar_window,
-        look: PageLook::Fish,
+        look: Some(PageLook::Fish),
         subscriptions_enabled: page.subscriptions_enabled,
     };
     let fish = store
@@ -193,7 +193,17 @@ async fn old_pages_stay_plain(store: &dyn Storage) {
     assert_eq!(fish.look, PageLook::Fish);
     let read = store.status_page_by_slug("acme").await.unwrap().unwrap();
     assert_eq!(read.look, PageLook::Fish);
-    input.look = PageLook::Plain;
+    // An update made from a read taken before the switch to fish leaves
+    // the look out: the switch stands.
+    input.look = None;
+    input.title = "Acme Inc".into();
+    let kept = store
+        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
+        .await
+        .unwrap();
+    assert_eq!(kept.look, PageLook::Fish);
+    assert_eq!(kept.title, "Acme Inc");
+    input.look = Some(PageLook::Plain);
     let plain = store
         .update_status_page(AccountId(1), page.id, &input, ts(BASE))
         .await

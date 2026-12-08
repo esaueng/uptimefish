@@ -377,7 +377,7 @@ async fn status_pages_take_the_owners_look() {
         published: true,
         custom_hostname: None,
         bar_window: page.bar_window,
-        look: uptimefish_storage::PageLook::Fish,
+        look: Some(uptimefish_storage::PageLook::Fish),
         subscriptions_enabled: false,
     };
     app.store
@@ -747,6 +747,22 @@ fn text_colours_meet_wcag_aa() {
         "--maint-text",
     ];
     let backgrounds = ["--bg", "--surface", "--surface-2", "--surface-3"];
+    // The uptime squares are painted in those status colours, unmixed, so
+    // the 3:1 check below covers them.
+    for (at, _) in css.match_indices(".squares .q-") {
+        let rule = &css[at..at + css[at..].find('}').unwrap()];
+        let paint = rule.split("background:").nth(1).unwrap().trim();
+        assert!(
+            [
+                "var(--up);",
+                "var(--warn);",
+                "var(--down);",
+                "var(--maint);"
+            ]
+            .contains(&paint),
+            "{rule}"
+        );
+    }
     for (combo, t) in &combos {
         let get = |name: &str| {
             t.get(name)
@@ -773,8 +789,9 @@ fn text_colours_meet_wcag_aa() {
                 "{combo}: --focus on {background}"
             );
         }
-        // Status glyphs are graphics too (3:1): the shape against the page
-        // or card, and the mark cut out of it in the surface colour.
+        // Status glyphs and the status pages' uptime squares are graphics
+        // too (3:1): the shape against the page or card, and a glyph's mark
+        // cut out of it in the surface colour.
         for glyph in ["--up", "--warn", "--down", "--paused", "--maint"] {
             for background in backgrounds {
                 let ratio = contrast(get(glyph), get(background));

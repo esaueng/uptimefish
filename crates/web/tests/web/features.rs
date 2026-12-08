@@ -417,6 +417,36 @@ async fn the_status_page_editor_arranges_sections() {
     assert!(edit.text.contains("value=\"Websites\""));
     assert!(edit.text.contains("value=\"24h\" checked"));
 
+    // A look that is neither plain nor fish is a field error, not a silent
+    // switch to plain; the page keeps its look.
+    let mut bad = fields(None);
+    for (key, value) in &mut bad {
+        if *key == "look" {
+            *value = "Fish".to_owned();
+        }
+    }
+    let pairs: Vec<(&str, &str)> = bad.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let refused = app
+        .post(&format!("/status-pages/{}", page.id.get()))
+        .cookie(&owner)
+        .form(&pairs)
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("Choose Plain or Uptime Fish."));
+    assert!(
+        refused
+            .text
+            .contains("name=\"look\" value=\"fish\" checked")
+    );
+    let kept = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.look, uptimefish_storage::PageLook::Fish);
+
     let public = app.get("/status/acme").send().await;
     public.ok();
     assert!(public.text.contains("<span>Services</span>"));
@@ -464,7 +494,7 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         published: true,
         custom_hostname: None,
         bar_window: page.bar_window,
-        look: page.look,
+        look: Some(page.look),
         subscriptions_enabled: true,
     };
     app.store

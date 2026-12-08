@@ -560,7 +560,7 @@ async fn main() {
                 custom_hostname: None,
                 bar_window: BarWindow::Hours24,
                 // The owner opted this page into the fish look.
-                look: uptimefish_storage::PageLook::Fish,
+                look: Some(uptimefish_storage::PageLook::Fish),
                 subscriptions_enabled: true,
             },
             Timestamp::from_unix_millis(now),

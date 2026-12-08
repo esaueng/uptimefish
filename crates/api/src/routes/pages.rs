@@ -157,7 +157,8 @@ fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
 
 /// Checks the input and returns it in storage's form. Every monitor must
 /// be the caller's and appear once, so storing them cannot fail halfway.
-/// Settings the input leaves out come from `existing`, or the defaults
+/// Settings the input leaves out come from `existing` (the look is left to
+/// the write itself; see `StatusPageInput::look`), or the defaults
 /// for a new page.
 async fn checked(
     state: &ApiState,
@@ -249,7 +250,9 @@ async fn checked(
             .bar_window
             .or(existing.map(|p| p.bar_window))
             .unwrap_or_default(),
-        look: input.look.or(existing.map(|p| p.look)).unwrap_or_default(),
+        // Left out, the stored look stays as it is when the update is
+        // written (see `StatusPageInput::look`).
+        look: input.look,
         subscriptions_enabled: input
             .subscriptions_enabled
             .or(existing.map(|p| p.subscriptions_enabled))

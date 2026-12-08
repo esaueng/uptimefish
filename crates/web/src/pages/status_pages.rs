@@ -68,6 +68,9 @@ pub(crate) struct PageForm {
     /// A `listed_{id}` field named a monitor not on the form: deleted
     /// since, or another account's.
     pub unknown: bool,
+    /// The posted `look` was neither `plain` nor `fish`; `look` keeps the
+    /// page's.
+    pub bad_look: bool,
 }
 
 #[derive(Template)]
@@ -180,6 +183,7 @@ impl PageForm {
                 sections,
                 monitors: choices,
                 unknown: false,
+                bad_look: false,
             },
             None => Self {
                 slug: String::new(),
@@ -193,6 +197,7 @@ impl PageForm {
                 sections,
                 monitors: choices,
                 unknown: false,
+                bad_look: false,
             },
         }
     }
@@ -206,6 +211,7 @@ impl PageForm {
         self.published = false;
         self.subscriptions_enabled = false;
         self.unknown = false;
+        self.bad_look = false;
         for choice in &mut self.monitors {
             choice.listed = false;
         }
@@ -227,7 +233,10 @@ impl PageForm {
                 "bar_window" => {
                     self.bar_window = value.parse::<BarWindow>().unwrap_or_default().as_str();
                 }
-                "look" => self.look = value.parse::<PageLook>().unwrap_or_default().as_str(),
+                "look" => match value.parse::<PageLook>() {
+                    Ok(look) => self.look = look.as_str(),
+                    Err(_) => self.bad_look = true,
+                },
                 "subscriptions_enabled" => self.subscriptions_enabled = !value.is_empty(),
                 "op" => op = Op::parse(&value),
                 _ => {
@@ -333,6 +342,9 @@ impl PageForm {
     /// position, then by their order in the form.
     fn input(&self) -> Result<PageInput, FieldErrors> {
         let mut errors = FieldErrors::default();
+        if self.bad_look {
+            errors.add("look", "Choose Plain or Uptime Fish.");
+        }
         if self.unknown {
             errors.add(
                 "monitors",
@@ -685,6 +697,26 @@ mod tests {
         let errors = form.input().unwrap_err();
         assert!(errors.get("sections").is_some());
         assert!(errors.get("monitors").is_some());
+    }
+
+    #[test]
+    fn an_unknown_look_is_a_field_error() {
+        let mut form = form();
+        form.look = "fish";
+        form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("look", "Fish"),
+        ]));
+        assert!(form.input().unwrap_err().get("look").is_some());
+        // The form shows the page's look again, not plain.
+        assert_eq!(form.look, "fish");
+        form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
+            ("look", "plain"),
+        ]));
+        assert_eq!(form.input().unwrap().look, Some(PageLook::Plain));
     }
 
     #[test]

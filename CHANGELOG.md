@@ -70,6 +70,8 @@ cut.
   faint against white cards (the pending triangle was 2.6:1). They now reach
   at least 3:1, and the account menu's Theme and Look choices move with the
   arrow keys.
+- Healthy squares in a status page's uptime bars were too faint in the light
+  theme (2.5:1 against the card); they now use the full up colour.
 - An email whose delivery-log write was stored but whose reply was lost no
   longer counts twice toward the monthly email limit. Each delivery now has a
   unique key, and a failed log write is retried with it. The database gains a

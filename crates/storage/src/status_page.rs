@@ -55,7 +55,10 @@ pub struct StatusPageInput {
     pub published: bool,
     pub custom_hostname: Option<String>,
     pub bar_window: BarWindow,
-    pub look: PageLook,
+    /// The look to save, or `None` to leave it: plain for a new page, and
+    /// on an update whatever the stored page has when the write happens,
+    /// so leaving it out never undoes a concurrent change.
+    pub look: Option<PageLook>,
     pub subscriptions_enabled: bool,
 }
 
