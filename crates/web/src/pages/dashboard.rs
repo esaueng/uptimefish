@@ -323,6 +323,11 @@ pub(crate) struct Table {
     pub query: String,
     pub can_edit: bool,
     pub any: bool,
+    /// The monitors' state for the aquarium, see [`Layout::sea`]. Counted
+    /// over every monitor, whatever the filters.
+    pub sea: &'static str,
+    /// Whether the empty states use the fish look's words.
+    pub fish: bool,
 }
 
 impl Table {
@@ -373,7 +378,7 @@ pub(crate) async fn home(
     let filters = ListQuery::parse(parts.uri.query());
     let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
     let mut layout = Layout::signed_in("Monitors", "monitors", &user);
-    layout.down = counts.down > 0;
+    layout.sea = table.sea;
     html(&Dashboard {
         layout,
         counts,
@@ -648,6 +653,8 @@ async fn table(
             query: filters.encode(),
             can_edit: crate::layout::can_edit(user),
             any,
+            sea: crate::layout::sea(counts.down, counts.maintenance),
+            fish: crate::theme::current().look.is_none(),
         },
         counts,
         tags,

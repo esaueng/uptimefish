@@ -60,6 +60,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/favicon-plain-down.svg"),
     },
     Asset {
+        name: "aquarium-fish.svg",
+        content_type: "image/svg+xml",
+        bytes: include_bytes!("../assets/aquarium-fish.svg"),
+    },
+    Asset {
         name: "theme-init.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/theme-init.js"),
@@ -78,6 +83,11 @@ pub const ASSETS: &[Asset] = &[
         name: "look.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/look.js"),
+    },
+    Asset {
+        name: "fish.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/fish.js"),
     },
     Asset {
         name: "menus.js",

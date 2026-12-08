@@ -9,7 +9,7 @@
   {% if layout.can_edit() %}<a class="button primary" href="/status-pages/new">{% call i::icon("plus") %}{% endcall %}New status page</a>{% endif %}
 </div>
 {% if pages.is_empty() %}
-<section class="empty-state card"><span class="empty-icon">{% call i::icon("globe") %}{% endcall %}</span><h2>No status pages yet</h2><p>Share your uptime with customers on a page of your own.</p></section>
+<section class="empty-state card">{% call i::empty_art("globe", layout.look_is("fish")) %}{% endcall %}<h2>No status pages yet</h2><p>Share your uptime with customers on a page of your own.</p></section>
 {% else %}
 <ul class="card flush list">
   {% for page in pages %}

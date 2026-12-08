@@ -48,3 +48,33 @@
     look's monochrome mark (favicon-plain.svg) and CSS shows one, so the
     look switch needs no reload. -#}
 {% macro doodle(class) %}<svg class="doodle {{ class }}" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="df-body" d="M22 44c6-20 26-33 47-33 23 0 41 14 41 32 0 19-18 32-42 32-21 0-40-12-46-31z"/><path class="df-tail" d="M23 44 6 27c-2 9-2 25 0 33z"/><path d="M58 13c3-6 12-9 20-6M62 74c4 5 10 6 16 4"/><path class="df-thin" d="M54 30c6 8 6 22 0 30"/><path class="df-fin" d="M72 50c6 3 12 3 17-1"/><g class="df-eye"><circle class="df-white" cx="90" cy="35" r="7.5"/><circle class="df-pupil" cx="92" cy="35" r="3.6"/><circle class="df-shine" cx="93.4" cy="33.4" r="1.2"/></g><path class="df-thin df-asleep" d="M83 36c3 3 10 3 14 0"/><path class="df-thin df-brow" d="M82 25c4-3 10-4 15-2"/><path class="df-sweat" d="M106 14c-3 5-4 8-1.5 10s5.5-1 3.5-5z"/><path class="df-thin" d="M104 47c-2 2-5 2-7 1"/><ellipse class="df-blush" cx="82" cy="47" rx="4" ry="2.2"/></svg>{% endmacro %}
+
+{#- The sea along the bottom of the page: decorative, so hidden from
+    assistive technology. `fish` is the swimming fish's URL (see
+    Layout::aquarium_fish); signed-out pages pass "" and get only the sea
+    floor. The fish's mood (worried while a monitor is down, slow in
+    maintenance) is set by CSS from the page's data, see app.css. -#}
+{% macro aquarium(fish) %}<div class="aquarium fish-aquarium" id="aquarium" aria-hidden="true">
+{%- if !fish.is_empty() %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>{% endif -%}
+<svg class="weed w1" viewBox="0 0 26 64" focusable="false"><path d="M13 62C5 48 21 38 13 24S17 6 13 2"/></svg><svg class="weed w2" viewBox="0 0 26 64" focusable="false"><path d="M13 62C7 50 19 42 13 30S15 14 13 8"/></svg><svg class="weed w3" viewBox="0 0 26 64" focusable="false"><path d="M13 62C5 48 21 38 13 24S17 6 13 2"/></svg><div class="seabed"></div>
+{%- if !fish.is_empty() %}<div class="fish-track"><div class="fish-drift"><div class="fish-heading"><div class="fish-cover">
+<picture class="fish-normal"><source media="(prefers-reduced-motion: reduce)" srcset="{{ fish }}#still"><img src="{{ fish }}" alt=""></picture>
+<picture class="fish-worried"><source media="(prefers-reduced-motion: reduce)" srcset="{{ fish }}#still-worried"><img src="{{ fish }}#worried" alt=""></picture>
+<picture class="fish-maintenance"><source media="(prefers-reduced-motion: reduce)" srcset="{{ fish }}#still"><img src="{{ fish }}#maintenance" alt=""></picture>
+</div></div></div></div>{% endif -%}
+<svg class="rock" viewBox="0 0 92 40" preserveAspectRatio="none" focusable="false"><path d="M4 40C2 26 14 12 30 10c8-8 26-10 36 0 16 2 24 14 22 30z"/></svg></div>{% endmacro %}
+
+{#- An empty state's picture: an empty fishbowl in the fish look, or the
+    plain look's round icon. -#}
+{% macro empty_art(name, fish) %}{% if fish %}<svg class="fish-art" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="fa-bowl" d="M44 8h32M47 9C28 17 20 31 20 46c0 19 17 32 40 32s40-13 40-32c0-15-8-29-27-37"/><path class="fa-water" d="M24 40c6 3 12 3 18 0s12-3 18 0 12 3 18 0 12-3 18 0"/><circle class="fa-bubble" cx="54" cy="60" r="3"/><circle class="fa-bubble" cx="62" cy="52" r="2"/><path class="fa-weed" d="M30 74c4-6 8-6 10 0M78 74c3-8 6-8 9 0"/></svg>{% else %}<span class="empty-icon">{% call icon(name) %}{% endcall %}</span>{% endif %}{% endmacro %}
+
+{#- The fish peeking over the login and setup cards; still under reduced
+    motion. -#}
+{% macro peek_fish(src) %}<picture class="peek-fish" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="{{ src }}#still"><img src="{{ src }}" alt="" width="64" height="44"></picture>{% endmacro %}
+
+{#- The 404 page's puzzled fish: the logo artwork, tilted, with a "?". -#}
+{% macro lost_fish(src) %}<span class="lost-fish" aria-hidden="true"><img src="{{ src }}" alt="" width="100" height="72"></span>{% endmacro %}
+
+{#- Three bubbles rising while something loads; still dots in plain. The
+    text next to it says what is loading. -#}
+{% macro loader() %}<span class="loader" aria-hidden="true"><span></span><span></span><span></span></span>{% endmacro %}

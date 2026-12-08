@@ -12,4 +12,5 @@
   <li><a id="pc-users" role="option" href="/users">{% call i::icon("users") %}{% endcall %}Users</a></li>
   {% endif %}
   <li><a id="pc-account" role="option" href="/account">{% call i::icon("user") %}{% endcall %}Account and password</a></li>
+  {% if layout.look_is("fish") %}<li><a id="pc-feed" role="option" href="#" data-feed-fish>{% call i::icon("fish") %}{% endcall %}Feed the fish</a></li>{% endif %}
 </ul>

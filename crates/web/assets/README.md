@@ -16,10 +16,12 @@ There is no npm, Vite or other front-end build step.
 | `favicon.svg`, `favicon-plain.svg` | The tab's mark: the doodle fish on a paper badge, and its monochrome silhouette, which the plain look also shows in the top bar. The fish look draws the doodle inline (`icons.html`), coloured by app.css. |
 | `fonts/kalam-bold.woff2` | Kalam Bold (SIL Open Font License 1.1, `fonts/OFL.txt`), subset to the letters of the "Uptime Fish" wordmark, the only handwriting in the fish look. |
 | `favicon-down.svg`, `favicon-plain-down.svg` | The same with a red badge, shown while a monitor is down. |
+| `aquarium-fish.svg` | The aquarium's swimming fish, animated by its own styles; `#worried`, `#maintenance`, `#still` and `#still-worried` pick its moods. app.css places it (`.fish-aquarium`). |
 | `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
 | `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
 | `js/look.js` | Look toggle and menu choice (fish or plain), saved in the `uf_look` cookie. |
+| `js/fish.js` | The aquarium's extras: the favicon's down badge as data refreshes, pausing in a hidden tab, recovery bubbles and "Feed the fish". |
 | `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
 | `js/time.js` | Keeps `<time data-relative>` text such as "5 minutes ago" current. |
 | `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |

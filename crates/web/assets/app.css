@@ -1022,6 +1022,178 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .strip rect { rx: 1.5px; }
 :root:not([data-look="plain"]) .strip circle { stroke: var(--surface); stroke-width: 1.5px; }
 
+/* The aquarium: a band of sea along the bottom of signed-in pages, with
+   the swimming fish (assets/aquarium-fish.svg, see Layout::aquarium_fish).
+   Decorative (aria-hidden), behind the content and never clickable;
+   hidden in plain. The fish's mood follows the page's data with no script:
+   worried (it takes cover) while the dashboard's table says a monitor is
+   down, or elsewhere while the notifications menu shows an ongoing
+   incident; slow during maintenance. The rules between the BEGIN and END
+   markers are the artwork's own swim.css, with its .is-worried and
+   .is-maintenance hooks widened to those conditions. */
+/* BEGIN swim.css */
+.fish-aquarium {
+  --fish-width: clamp(88px, 21cqw, 200px);
+  --fish-cycle: 18s;
+  --fish-phase: 0s;
+  --fish-bottom: 7px;
+  position: relative;
+  container-type: inline-size;
+  overflow: hidden;
+}
+
+.fish-track {
+  position: absolute;
+  left: 8px;
+  bottom: var(--fish-bottom);
+  width: var(--fish-width);
+  pointer-events: none;
+  animation: fish-travel var(--fish-cycle) var(--fish-phase) linear infinite;
+}
+
+.fish-drift {
+  animation: fish-drift 5.9s ease-in-out infinite;
+}
+
+
+.fish-cover picture {
+  display: none;
+}
+
+.fish-cover img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.fish-cover .fish-normal {
+  display: block;
+}
+
+:is(.is-worried, body:has(#monitor-table[data-sea="down"]) .fish-aquarium, body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium) .fish-normal,
+:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .fish-normal {
+  display: none;
+}
+
+:is(.is-worried, body:has(#monitor-table[data-sea="down"]) .fish-aquarium, body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium) .fish-worried,
+:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .fish-maintenance {
+  display: block;
+}
+
+:is(.is-worried, body:has(#monitor-table[data-sea="down"]) .fish-aquarium, body:not(:has(#monitor-table)):has(#notif-indicator.indicator) .fish-aquarium) .fish-cover {
+  animation: fish-hide 3s ease-in-out forwards;
+}
+
+:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) {
+  --fish-cycle: 28s;
+}
+
+/* The cycle resets only while the fish is outside the clipped aquarium. */
+@keyframes fish-travel {
+  0% { transform: translateX(calc(-100% - 24px)); opacity: 0; }
+  4% { opacity: 1; }
+  83% { opacity: 1; }
+  84%, 100% { transform: translateX(calc(100cqw + 20px)); opacity: 0; }
+}
+
+@keyframes fish-drift {
+  0%, 100% { transform: translateY(0) rotate(-1deg); }
+  31% { transform: translateY(-12px) rotate(-2deg); }
+  57% { transform: translateY(-8px) rotate(1deg); }
+  79% { transform: translateY(-2px) rotate(1.6deg); }
+}
+
+@keyframes fish-hide {
+  0%, 30% { transform: translate(0, 0); opacity: 1; }
+  63% { transform: translate(24px, 12px) rotate(7deg); opacity: .89; }
+  100% { transform: translate(57px, 92px) rotate(15deg); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fish-track, .fish-drift, .fish-cover {
+    animation: none !important;
+  }
+}
+/* END swim.css */
+/* The band's height, and a fish (228:156 artwork) that fits it while it
+   drifts: about 140px wide on desktop, 86px on a 390px phone. */
+:root { --sea-band: 140px; }
+.aquarium { position: fixed; left: 0; right: 0; bottom: 0; height: var(--sea-band); z-index: 0; pointer-events: none; overflow: hidden; --fish-width: clamp(80px, 22cqw, 140px); --fish-bottom: 14px; }
+:root[data-look="plain"] .aquarium, :root[data-look="plain"] .peek-fish { display: none; }
+/* Content always paints over the sea, and the page ends clear of it. */
+body > main { position: relative; z-index: 1; }
+:root:not([data-look="plain"]) body:not(.public):not(.bare) > main { padding-bottom: var(--sea-band); }
+.seabed { position: absolute; left: 0; right: 0; bottom: 0; height: 22px; background: var(--sand); border-radius: 50% 50% 0 0 / 14px 14px 0 0; opacity: 0.9; }
+.weed { position: absolute; bottom: 12px; width: 26px; height: 64px; transform-origin: 50% 100%; animation: sway 5s ease-in-out infinite alternate; }
+.weed path { fill: none; stroke: var(--weed); stroke-width: 5; stroke-linecap: round; }
+.weed.w1 { left: 6%; }
+.weed.w2 { left: 9%; height: 44px; animation-delay: -2s; }
+.weed.w3 { right: 7%; height: 54px; animation-delay: -1s; }
+.rock { position: absolute; right: 3%; bottom: 10px; width: 92px; height: 40px; fill: var(--surface-3); stroke: var(--border-strong); stroke-width: 1.5; }
+.bubbles { position: absolute; inset: 0; display: none; }
+:is(.is-maintenance, body:has(#monitor-table[data-sea="maint"]) .fish-aquarium) .bubbles { display: block; }
+.bubbles span { position: absolute; bottom: 20px; width: 10px; height: 10px; border: 2px solid color-mix(in srgb, var(--maint) 70%, var(--fish)); border-radius: 50%; opacity: 0; animation: rise-up 4s ease-in infinite; }
+.bubbles .b1 { left: 12%; }
+.bubbles .b2 { left: 30%; width: 7px; height: 7px; animation-delay: 1.3s; }
+.bubbles .b3 { left: 55%; animation-delay: 0.6s; }
+.bubbles .b4 { left: 74%; width: 6px; height: 6px; animation-delay: 2.2s; }
+.bubbles .b5 { left: 90%; animation-delay: 3s; }
+.pellet { position: absolute; top: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--fish-2); animation: sink 1.4s ease-in forwards; }
+.fish-track.is-feeding { transition: transform 1.2s cubic-bezier(0.3, 0.7, 0.4, 1); }
+/* Paused while the tab is hidden (fish.js). */
+.aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
+@keyframes sway { from { transform: rotate(-6deg); } to { transform: rotate(6deg); } }
+@keyframes rise-up { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: 0.9; } 100% { opacity: 0; transform: translate(6px, -95px); } }
+@keyframes sink { from { transform: translateY(0); } to { transform: translateY(64px); } }
+
+/* Fish-look touches in quiet places: empty states, the 404 page, login,
+   loading, uptime cards and recovered rows. */
+.fish-art { display: block; width: 120px; height: 84px; margin: 0 auto var(--s3); }
+.fa-bowl { fill: color-mix(in srgb, var(--fish, var(--accent)) 10%, transparent); stroke: var(--border-strong); stroke-width: 3; stroke-linecap: round; }
+.fa-water { fill: none; stroke: var(--fish, var(--accent)); stroke-width: 2.5; stroke-linecap: round; }
+.fa-bubble { fill: none; stroke: var(--muted); stroke-width: 2; }
+.fa-weed { fill: none; stroke: var(--weed, var(--muted)); stroke-width: 3; stroke-linecap: round; }
+.auth-stack { position: relative; width: 100%; max-width: 360px; }
+.auth-stack .auth-card { position: relative; z-index: 1; }
+.peek-fish { position: absolute; right: 28px; top: -38px; width: 64px; animation: bob 2.6s ease-in-out infinite alternate; }
+.peek-fish img { display: block; width: 100%; height: auto; }
+@keyframes bob { to { transform: translateY(-5px); } }
+.lost-fish { position: relative; display: block; width: 100px; margin: 0 auto var(--s3); transform: rotate(-14deg); }
+.lost-fish img { display: block; width: 100%; height: auto; }
+.lost-fish::after { content: "?"; position: absolute; right: -16px; top: -14px; font: 700 22px var(--font-display); color: var(--muted); transform: rotate(14deg); }
+@keyframes wiggle { 25% { transform: rotate(-8deg); } 75% { transform: rotate(6deg); } }
+:root:not([data-look="plain"]) .brand:hover .brand-mark, :root:not([data-look="plain"]) .auth-logo:hover .brand-mark { animation: wiggle 0.5s ease-in-out; }
+.loader { display: inline-flex; gap: 5px; height: 20px; align-items: flex-end; vertical-align: middle; margin-right: var(--s2); }
+.loader span { width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--accent); animation: loader-rise 1.2s ease-in-out infinite; }
+.loader span:nth-child(2) { animation-delay: 0.15s; }
+.loader span:nth-child(3) { animation-delay: 0.3s; }
+:root[data-look="plain"] .loader span { width: 5px; height: 5px; border: 0; border-radius: 1px; background: var(--muted); animation: none; }
+@keyframes loader-rise { 50% { transform: translateY(-10px) scale(0.8); opacity: 0.6; } }
+.stat { position: relative; overflow: hidden; }
+.stat > :not(.water) { position: relative; }
+.water { display: none; }
+:root:not([data-look="plain"]) .water { display: block; position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--level) * 10%); background: color-mix(in srgb, var(--fish) 14%, transparent); }
+:root:not([data-look="plain"]) .water::before {
+  content: ""; position: absolute; left: 0; width: 200%; top: -6px; height: 7px; animation: drift 6s linear infinite;
+  background: radial-gradient(circle at 12px 7px, color-mix(in srgb, var(--fish) 14%, transparent) 7px, transparent 7.5px) 0 0 / 24px 7px repeat-x;
+}
+@keyframes drift { to { transform: translateX(-24px); } }
+.lvl-2 { --level: 2; } .lvl-3 { --level: 3; } .lvl-4 { --level: 4; } .lvl-5 { --level: 5; }
+.lvl-6 { --level: 6; } .lvl-7 { --level: 7; } .lvl-8 { --level: 8; } .lvl-9 { --level: 9; }
+:root:not([data-look="plain"]) .recovered::before, :root:not([data-look="plain"]) .recovered::after {
+  content: ""; position: absolute; left: 25px; top: 0; width: 6px; height: 6px; border: 1.5px solid var(--fish); border-radius: 50%;
+  opacity: 0; pointer-events: none; animation: burst 1.1s ease-out;
+}
+:root:not([data-look="plain"]) .recovered::after { left: 30px; width: 4px; height: 4px; animation-delay: 0.15s; }
+@keyframes burst { 0% { opacity: 1; transform: translateY(4px); } 100% { opacity: 0; transform: translateY(-16px); } }
+
+/* Reduced motion: the fish stay, still (their <picture> sources pick the
+   artwork's still frames and swim.css stops the swim); nothing else moves. */
+@media (prefers-reduced-motion: reduce) {
+  .aquarium *, .peek-fish, .brand-mark, .water::before, .loader span, .recovered::before, .recovered::after { animation: none !important; }
+  .bubbles, .pellet { display: none !important; }
+}
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 960px) {
@@ -1033,7 +1205,7 @@ ul.sp-card { list-style: none; margin: 0; }
 }
 
 @media (max-width: 720px) {
-  :root { --fs-base: 14px; }
+  :root { --fs-base: 14px; --sea-band: 112px; }
   /* The navigation moves to its own scrollable row under the brand. */
   .topbar { height: auto; }
   .topbar-inner { flex-wrap: wrap; row-gap: 0; gap: 0 var(--s2); padding: 0 var(--s2) 0 var(--s4); }

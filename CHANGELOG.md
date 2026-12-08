@@ -50,6 +50,12 @@ cut.
   plain. Status symbols now have a shape and a mark as well as a colour,
   the dashboard shows down monitors in an incident banner over the table,
   and its favicon gets a red badge while a monitor is down.
+- In the fish look, an aquarium along the bottom of signed-in pages: a fish
+  swims across, takes cover while a monitor is down and slows down during
+  maintenance. It never blocks clicks, pauses in a hidden tab and keeps
+  still when the system asks for reduced motion. Empty lists, the 404 page,
+  login, loading and uptime cards get small fish touches, and the command
+  palette can feed the fish. The plain look has none of it.
 
 ### Fixed
 

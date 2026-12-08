@@ -16,10 +16,12 @@ async fn served_with_types_and_long_caching() {
         ("favicon-down.svg", "image/svg+xml"),
         ("favicon-plain.svg", "image/svg+xml"),
         ("favicon-plain-down.svg", "image/svg+xml"),
+        ("aquarium-fish.svg", "image/svg+xml"),
         ("theme-init.js", "text/javascript; charset=utf-8"),
         ("app.js", "text/javascript; charset=utf-8"),
         ("theme.js", "text/javascript; charset=utf-8"),
         ("look.js", "text/javascript; charset=utf-8"),
+        ("fish.js", "text/javascript; charset=utf-8"),
         ("menus.js", "text/javascript; charset=utf-8"),
         ("time.js", "text/javascript; charset=utf-8"),
         ("palette.js", "text/javascript; charset=utf-8"),
@@ -63,16 +65,28 @@ async fn served_with_types_and_long_caching() {
 
 /// The logo and favicons are images under the page's CSP, and are served
 /// with it too: nothing in them may need inline styles or scripts, or load
-/// anything else.
+/// anything else. The aquarium's swimming fish alone animates itself with
+/// one style sheet of its own (an image's own styles are not the page's),
+/// which may not load anything either.
 #[test]
 fn images_are_self_contained() {
     for asset in ASSETS.iter().filter(|a| a.content_type == "image/svg+xml") {
-        let svg = std::str::from_utf8(asset.bytes).unwrap();
+        let mut svg = std::str::from_utf8(asset.bytes).unwrap().to_owned();
         assert!(
             svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""),
             "{}",
             asset.name
         );
+        if asset.name == "aquarium-fish.svg" {
+            let start = svg.find("<style>").expect("the fish's animation");
+            let end = svg.find("</style>").unwrap() + "</style>".len();
+            let sheet = svg[start..end].to_owned();
+            assert!(!sheet.contains("@import"), "{sheet}");
+            for (at, _) in sheet.match_indices("url(") {
+                assert_eq!(&sheet[at + 4..at + 5], "#", "the fish's styles load out");
+            }
+            svg.replace_range(start..end, "");
+        }
         for banned in [
             "<style",
             "style=",

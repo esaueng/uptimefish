@@ -2,8 +2,13 @@
 {% import "icons.html" as i %}
 {% block content %}
 <section class="message-page">
+  {% if not_found && layout.look_is("fish") %}
+  {% call i::lost_fish(layout.asset("logo.svg")) %}{% endcall %}
+  <h1>This page swam off</h1>
+  {% else %}
   <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>
   <h1>{{ heading }}</h1>
+  {% endif %}
   <p>{{ message }}</p>
   <p><a class="button" href="/">Go to the dashboard</a></p>
 </section>

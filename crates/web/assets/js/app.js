@@ -4,6 +4,7 @@
 // attributes and delegated listeners.
 import "./theme.js";
 import "./look.js";
+import "./fish.js";
 import "./menus.js";
 import "./time.js";
 import "./palette.js";

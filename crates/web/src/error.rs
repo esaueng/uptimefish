@@ -42,6 +42,8 @@ struct ErrorPage {
     layout: Layout,
     heading: &'static str,
     message: String,
+    /// A 404, which the fish look words its own way.
+    not_found: bool,
 }
 
 impl IntoResponse for WebError {
@@ -75,6 +77,7 @@ impl IntoResponse for WebError {
             layout: Layout::bare(heading),
             heading,
             message,
+            not_found: status == StatusCode::NOT_FOUND,
         };
         match page.render() {
             Ok(html) => (status, Html(html)).into_response(),
