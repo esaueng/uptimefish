@@ -59,6 +59,10 @@ cut.
   motion. Empty lists, the 404 page, login, loading and uptime cards get
   small fish touches, and the command palette can feed the fish. The plain
   look has none of it.
+- Status pages have a look setting, plain (the default, and what existing
+  pages keep) or Uptime Fish, in the page form and as `look` in the API.
+  Visitors' own theme and look choices never change it. The database gains
+  a `status_pages.look` column (migration 0004).
 
 ### Fixed
 

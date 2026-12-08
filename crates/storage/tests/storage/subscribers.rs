@@ -273,6 +273,7 @@ fn page_input(page: &StatusPage) -> uptimefish_storage::StatusPageInput {
         published: page.published,
         custom_hostname: page.custom_hostname.clone(),
         bar_window: page.bar_window,
+        look: page.look,
         subscriptions_enabled: page.subscriptions_enabled,
     }
 }

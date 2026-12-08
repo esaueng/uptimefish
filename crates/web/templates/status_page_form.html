@@ -26,6 +26,14 @@
   </fieldset>
 
   <fieldset class="group">
+    <legend>Look</legend>
+    <div class="segmented-choice" role="radiogroup" aria-label="Look">
+      <label class="check"><input type="radio" name="look" value="plain"{% if form.look == "plain" %} checked{% endif %}><span><strong>Plain</strong> <span class="hint">Neutral colours, no fish</span></span></label>
+      <label class="check"><input type="radio" name="look" value="fish"{% if form.look == "fish" %} checked{% endif %}><span><strong>Uptime Fish</strong> <span class="hint">The fish badge and the Uptime Fish colours</span></span></label>
+    </div>
+  </fieldset>
+
+  <fieldset class="group">
     <legend>Subscriptions</legend>
     {% call m::checkbox("subscriptions_enabled", "Let visitors subscribe by email", form.subscriptions_enabled, "They confirm their address first, then hear when a listed monitor goes down or recovers, and when maintenance starts.") %}{% endcall %}
     {% if !email %}<p class="notice warn">This server has no email (SMTP) set up, so the sign-up form stays hidden until it is.</p>{% endif %}

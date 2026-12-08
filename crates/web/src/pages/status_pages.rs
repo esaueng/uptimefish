@@ -12,8 +12,8 @@ use uptimefish_api::ApiError;
 use uptimefish_api::actions::{self, PageInput, PageMonitor, PageSection};
 use uptimefish_core::MonitorId;
 use uptimefish_storage::{
-    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId,
-    StatusPageSection,
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, PageLook, StatusPage,
+    StatusPageId, StatusPageSection,
 };
 
 use super::monitors::path_id;
@@ -60,6 +60,8 @@ pub(crate) struct PageForm {
     pub custom_hostname: String,
     /// `24h` or `90d`.
     pub bar_window: &'static str,
+    /// `plain` or `fish`.
+    pub look: &'static str,
     pub subscriptions_enabled: bool,
     pub sections: Vec<SectionChoice>,
     pub monitors: Vec<MonitorChoice>,
@@ -173,6 +175,7 @@ impl PageForm {
                 published: page.published,
                 custom_hostname: page.custom_hostname.clone().unwrap_or_default(),
                 bar_window: page.bar_window.as_str(),
+                look: page.look.as_str(),
                 subscriptions_enabled: page.subscriptions_enabled,
                 sections,
                 monitors: choices,
@@ -185,6 +188,7 @@ impl PageForm {
                 published: false,
                 custom_hostname: String::new(),
                 bar_window: BarWindow::default().as_str(),
+                look: PageLook::default().as_str(),
                 subscriptions_enabled: false,
                 sections,
                 monitors: choices,
@@ -195,7 +199,7 @@ impl PageForm {
 
     /// Reads posted fields over the choices: `slug`, `title`,
     /// `description`, `published`, `custom_hostname`, `bar_window`,
-    /// `subscriptions_enabled`, `section_name_{n}` for each section from 1,
+    /// `look`, `subscriptions_enabled`, `section_name_{n}` for each section from 1,
     /// and per monitor `listed_{id}`, `section_{id}`, `position_{id}` and
     /// `display_name_{id}`. Returns the `op` button pressed, if any.
     fn read(&mut self, fields: Vec<(String, String)>) -> Option<Op> {
@@ -223,6 +227,7 @@ impl PageForm {
                 "bar_window" => {
                     self.bar_window = value.parse::<BarWindow>().unwrap_or_default().as_str();
                 }
+                "look" => self.look = value.parse::<PageLook>().unwrap_or_default().as_str(),
                 "subscriptions_enabled" => self.subscriptions_enabled = !value.is_empty(),
                 "op" => op = Op::parse(&value),
                 _ => {
@@ -399,6 +404,7 @@ impl PageForm {
             monitors: Vec::new(),
             sections: Some(sections),
             bar_window: self.bar_window.parse().ok(),
+            look: self.look.parse().ok(),
             subscriptions_enabled: Some(self.subscriptions_enabled),
         })
     }
@@ -630,6 +636,7 @@ mod tests {
             ("title", "Acme"),
             ("published", "on"),
             ("bar_window", "90d"),
+            ("look", "fish"),
             ("listed_1", "on"),
             ("position_1", "2"),
             ("listed_3", "on"),
@@ -642,6 +649,7 @@ mod tests {
         let input = form.input().unwrap();
         assert!(input.published);
         assert_eq!(input.bar_window, Some(BarWindow::Days90));
+        assert_eq!(input.look, Some(PageLook::Fish));
         assert_eq!(input.subscriptions_enabled, Some(false));
         let sections = input.sections.unwrap();
         assert_eq!(sections.len(), 1);

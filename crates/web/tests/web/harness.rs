@@ -449,6 +449,7 @@ impl App {
                     published,
                     custom_hostname: hostname.map(str::to_owned),
                     bar_window: uptimefish_storage::BarWindow::Days90,
+                    look: Default::default(),
                     subscriptions_enabled: false,
                 },
                 self.now(),

@@ -21,13 +21,13 @@
     <div class="sp-axis" aria-hidden="true"><span></span><span></span><span><span>{{ axis_start }}</span><span>now</span></span></div>
 {% endmacro %}
 <!doctype html>
-<html lang="en" data-look="plain">
+<html lang="en" data-look="{{ look }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>{{ title }}</title>
-<link rel="icon" href="{{ asset("favicon-plain.svg") }}" type="image/svg+xml">
+<link rel="icon" href="{{ mark() }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ asset("app.css") }}">
 <script src="{{ asset("theme-init.js") }}"></script>
 <script type="module" src="{{ asset("public.js") }}"></script>
@@ -40,7 +40,7 @@
     <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
   </div>
   <header class="sp-head">
-    <img class="brand-mark" src="{{ asset("favicon-plain.svg") }}" alt="" width="40" height="40">
+    <img class="brand-mark" src="{{ mark() }}" alt="" width="40" height="40">
     <div>
       <h1>{{ title }}</h1>
       {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
@@ -107,7 +107,7 @@
   </section>
   {% endif %}
 
-  <footer class="sp-foot">Powered by Uptime Fish</footer>
+  <footer class="sp-foot">{% if look == "fish" %}<img class="sp-foot-mark" src="{{ mark() }}" alt="" width="16" height="16">{% endif %}Powered by Uptime Fish</footer>
 </main>
 </body>
 </html>

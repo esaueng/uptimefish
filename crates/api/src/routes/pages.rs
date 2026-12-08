@@ -14,9 +14,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimefish_core::{MonitorId, Timestamp};
 use uptimefish_storage::{
-    BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId,
-    SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection,
-    Subscriber, SubscriberId, is_valid_slug,
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, PageLook, Role,
+    SectionId, SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor,
+    StatusPageSection, Subscriber, SubscriberId, is_valid_slug,
 };
 
 use super::{List, Paging};
@@ -59,6 +59,10 @@ pub struct PageInput {
     /// New pages default to `24h`; an update without it keeps the setting.
     #[serde(default)]
     pub bar_window: Option<BarWindow>,
+    /// The page's look, `plain` or `fish`. New pages default to `plain`;
+    /// an update without it keeps the setting.
+    #[serde(default)]
+    pub look: Option<PageLook>,
     /// Whether visitors may subscribe to email updates. New pages default
     /// to off; an update without it keeps the setting.
     #[serde(default)]
@@ -85,6 +89,7 @@ struct PageView {
     published: bool,
     custom_hostname: Option<String>,
     bar_window: BarWindow,
+    look: PageLook,
     subscriptions_enabled: bool,
     /// Subscriptions are on and the server can send email.
     subscriptions_available: bool,
@@ -122,6 +127,7 @@ impl PageView {
             published: page.published,
             custom_hostname: page.custom_hostname,
             bar_window: page.bar_window,
+            look: page.look,
             subscriptions_enabled: page.subscriptions_enabled,
             subscriptions_available: page.subscriptions_enabled && email,
             created_at: page.created_at,
@@ -243,6 +249,7 @@ async fn checked(
             .bar_window
             .or(existing.map(|p| p.bar_window))
             .unwrap_or_default(),
+        look: input.look.or(existing.map(|p| p.look)).unwrap_or_default(),
         subscriptions_enabled: input
             .subscriptions_enabled
             .or(existing.map(|p| p.subscriptions_enabled))

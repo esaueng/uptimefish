@@ -341,6 +341,7 @@ async fn the_status_page_editor_arranges_sections() {
             ("title", "Acme".to_owned()),
             ("published", "on".to_owned()),
             ("bar_window", "24h".to_owned()),
+            ("look", "fish".to_owned()),
             ("subscriptions_enabled", "on".to_owned()),
             ("section_name_1", "Services".to_owned()),
             ("section_name_2", "Websites".to_owned()),
@@ -397,6 +398,7 @@ async fn the_status_page_editor_arranges_sections() {
         .unwrap()
         .unwrap();
     assert_eq!(page.bar_window, BarWindow::Hours24);
+    assert_eq!(page.look, uptimefish_storage::PageLook::Fish);
     assert!(page.subscriptions_enabled);
     let sections = app
         .store
@@ -462,6 +464,7 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         published: true,
         custom_hostname: None,
         bar_window: page.bar_window,
+        look: page.look,
         subscriptions_enabled: true,
     };
     app.store

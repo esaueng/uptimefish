@@ -26,6 +26,7 @@ pub fn page(slug: &str) -> StatusPageInput {
         published: true,
         custom_hostname: None,
         bar_window: BarWindow::Hours24,
+        look: Default::default(),
         subscriptions_enabled: false,
     }
 }
