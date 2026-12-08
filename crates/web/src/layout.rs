@@ -1,5 +1,5 @@
 //! What every page's frame needs: its title, the navigation, the theme and
-//! the signed-in user.
+//! look, and the signed-in user.
 
 use uptimefish_api::auth::CurrentUser;
 use uptimefish_storage::Role;
@@ -17,6 +17,11 @@ pub(crate) struct Layout {
     /// `light` or `dark` when the person chose one; `None` follows the
     /// system.
     pub theme: Option<&'static str>,
+    /// `plain` when the person turned the fish look off; `None` is the
+    /// default fish look.
+    pub look: Option<&'static str>,
+    /// Whether a monitor is down, which the favicon shows with a badge.
+    pub down: bool,
 }
 
 /// The signed-in user, as the frame shows them.
@@ -50,11 +55,14 @@ pub(crate) const SETTINGS: [(&str, &str, &str); 4] = [
 impl Layout {
     /// A frame without navigation, for signed-out pages and errors.
     pub(crate) fn bare(title: impl Into<String>) -> Self {
+        let prefs = theme::current();
         Self {
             title: title.into(),
             section: "",
             user: None,
-            theme: theme::current(),
+            theme: prefs.theme,
+            look: prefs.look,
+            down: false,
         }
     }
 
@@ -64,6 +72,7 @@ impl Layout {
         section: &'static str,
         current: &CurrentUser,
     ) -> Self {
+        let prefs = theme::current();
         Self {
             title: title.into(),
             section,
@@ -72,7 +81,9 @@ impl Layout {
                 role: current.role().as_str(),
                 can_edit: can_edit(current),
             }),
-            theme: theme::current(),
+            theme: prefs.theme,
+            look: prefs.look,
+            down: false,
         }
     }
 
@@ -114,6 +125,27 @@ impl Layout {
     /// Whether the person chose `theme`, or the system theme for `system`.
     pub(crate) fn theme_is(&self, theme: &str) -> bool {
         self.theme.unwrap_or("system") == theme
+    }
+
+    /// Whether the page uses `look`: `fish` (the default) or `plain`.
+    pub(crate) fn look_is(&self, look: &str) -> bool {
+        self.look.unwrap_or("fish") == look
+    }
+
+    /// The favicon's URL: the logo in the page's look, with a red badge
+    /// while a monitor is down.
+    pub(crate) fn favicon(&self) -> String {
+        assets::url(favicon(self.look_is("plain"), self.down))
+    }
+}
+
+/// The favicon for a look and status.
+pub(crate) fn favicon(plain: bool, down: bool) -> &'static str {
+    match (plain, down) {
+        (false, false) => "favicon.svg",
+        (false, true) => "favicon-down.svg",
+        (true, false) => "favicon-plain.svg",
+        (true, true) => "favicon-plain-down.svg",
     }
 }
 

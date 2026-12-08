@@ -1,0 +1,4 @@
+{#- The dashboard table's poll: the table, plus the incident banner out of band. -#}
+{% import "incident_banner.html" as b %}
+{% call b::incident_banner(table.down, true) %}{% endcall %}
+{% include "dashboard_table.html" %}

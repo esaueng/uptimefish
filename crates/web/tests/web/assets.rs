@@ -12,9 +12,14 @@ async fn served_with_types_and_long_caching() {
         ("app.css", "text/css; charset=utf-8"),
         ("uplot.min.css", "text/css; charset=utf-8"),
         ("favicon.svg", "image/svg+xml"),
+        ("kalam-bold.woff2", "font/woff2"),
+        ("favicon-down.svg", "image/svg+xml"),
+        ("favicon-plain.svg", "image/svg+xml"),
+        ("favicon-plain-down.svg", "image/svg+xml"),
         ("theme-init.js", "text/javascript; charset=utf-8"),
         ("app.js", "text/javascript; charset=utf-8"),
         ("theme.js", "text/javascript; charset=utf-8"),
+        ("look.js", "text/javascript; charset=utf-8"),
         ("menus.js", "text/javascript; charset=utf-8"),
         ("time.js", "text/javascript; charset=utf-8"),
         ("palette.js", "text/javascript; charset=utf-8"),
@@ -43,7 +48,7 @@ async fn served_with_types_and_long_caching() {
         let etag = response.header("etag").unwrap().to_owned();
         assert!(etag.starts_with('"') && etag.len() == 34, "{etag}");
         let asset = ASSETS.iter().find(|a| a.name == name).unwrap();
-        assert_eq!(response.text.len(), asset.bytes.len());
+        assert_eq!(response.bytes, asset.bytes, "{name}");
 
         let cached = app
             .get(&assets::url(name))
@@ -53,6 +58,41 @@ async fn served_with_types_and_long_caching() {
         assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
         assert!(cached.text.is_empty());
         assert_eq!(cached.header("etag"), Some(etag.as_str()));
+    }
+}
+
+/// The logo and favicons are images under the page's CSP, and are served
+/// with it too: nothing in them may need inline styles or scripts, or load
+/// anything else.
+#[test]
+fn images_are_self_contained() {
+    for asset in ASSETS.iter().filter(|a| a.content_type == "image/svg+xml") {
+        let svg = std::str::from_utf8(asset.bytes).unwrap();
+        assert!(
+            svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""),
+            "{}",
+            asset.name
+        );
+        for banned in [
+            "<style",
+            "style=",
+            "<script",
+            "<image",
+            "<foreignObject",
+            "javascript:",
+        ] {
+            assert!(!svg.contains(banned), "{} has {banned}", asset.name);
+        }
+        // Event handlers and links to anything but the file's own parts.
+        assert!(
+            !svg.split_whitespace()
+                .any(|word| word.starts_with("on") && word.contains('=')),
+            "{} has an event handler",
+            asset.name
+        );
+        for (at, _) in svg.match_indices("href=\"") {
+            assert_eq!(&svg[at + 6..at + 7], "#", "{} links out", asset.name);
+        }
     }
 }
 

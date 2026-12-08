@@ -36,8 +36,15 @@
 {%- else if name == "list" %}<path d="M9 6h11M9 12h11M9 18h11M4 6v.01M4 12v.01M4 18v.01"/>
 {%- else if name == "wrench" %}<path d="M15 3.5a5 5 0 0 0-4.6 6.8L3.5 17.2V20.5h3.3l6.9-6.9A5 5 0 0 0 20.5 9l-3 1.5-3-3z"/>
 {%- else if name == "copy" %}<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>
+{%- else if name == "fish" %}<path d="M20 12c-1.8 3-4.6 5-7.6 5S6.8 15 5 12c1.8-3 4.4-5 7.4-5s5.8 2 7.6 5zM5 12 2 9v6z"/><path d="M15.5 10.5v.01"/>
+{%- else if name == "layout" %}<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16"/>
 {%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {%- endif %}</svg>{% endmacro %}
 
-{#- The logo: a status dot with a pulse line through it. -#}
-{% macro logo() %}<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle class="bm-cloud" cx="16" cy="16" r="15"/><path class="bm-pulse" d="M5.5 17h5l2.5-6 4 11 2.5-5h7"/></svg>{% endmacro %}
+{#- The doodle fish: the logo in the fish look, the aquarium's swimmer and
+    the fish in quiet places. app.css colours it from the look's tokens.
+    Its mood parts (worried brows and a sweat drop, sleeping eyes) stay
+    hidden until the aquarium shows them. Each page also carries the plain
+    look's monochrome mark (favicon-plain.svg) and CSS shows one, so the
+    look switch needs no reload. -#}
+{% macro doodle(class) %}<svg class="doodle {{ class }}" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="df-body" d="M22 44c6-20 26-33 47-33 23 0 41 14 41 32 0 19-18 32-42 32-21 0-40-12-46-31z"/><path class="df-tail" d="M23 44 6 27c-2 9-2 25 0 33z"/><path d="M58 13c3-6 12-9 20-6M62 74c4 5 10 6 16 4"/><path class="df-thin" d="M54 30c6 8 6 22 0 30"/><path class="df-fin" d="M72 50c6 3 12 3 17-1"/><g class="df-eye"><circle class="df-white" cx="90" cy="35" r="7.5"/><circle class="df-pupil" cx="92" cy="35" r="3.6"/><circle class="df-shine" cx="93.4" cy="33.4" r="1.2"/></g><path class="df-thin df-asleep" d="M83 36c3 3 10 3 14 0"/><path class="df-thin df-brow" d="M82 25c4-3 10-4 15-2"/><path class="df-sweat" d="M106 14c-3 5-4 8-1.5 10s5.5-1 3.5-5z"/><path class="df-thin" d="M104 47c-2 2-5 2-7 1"/><ellipse class="df-blush" cx="82" cy="47" rx="4" ry="2.2"/></svg>{% endmacro %}

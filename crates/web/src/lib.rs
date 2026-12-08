@@ -27,10 +27,13 @@
 //! `include_bytes!` and served under a content-hashed path, see [`assets`].
 //!
 //! Pages are dark by default and light when the system prefers it. The
-//! theme toggle stores a choice in the `uw_theme` cookie: signed-in pages
+//! theme toggle stores a choice in the `uf_theme` cookie: signed-in pages
 //! are rendered with it, and public status pages, which may be cached,
-//! apply it before painting with `theme-init.js`. Collapsed dashboard
-//! groups are kept in the `uw_collapsed` cookie the same way.
+//! apply it before painting with `theme-init.js`. Signed-in pages use the
+//! fish look (ocean palette, rounded shapes) unless the look toggle stores
+//! `plain` in the `uf_look` cookie; public status pages are plain.
+//! Collapsed dashboard groups are kept in the `uf_collapsed` cookie the
+//! same way.
 //!
 //! # Security
 //!

@@ -33,9 +33,30 @@ cut.
   setup (systemd, Docker Compose with SQLite, or Docker Compose with Postgres)
   in [deploy/README.md](deploy/README.md#upgrading-from-uptimeworker) from
   start to finish, and update webhook receivers to read the new header names.
+- The dashboard's theme and collapsed-group cookies are now `uf_theme` and
+  `uf_collapsed`, so everyone's light/dark choice and collapsed groups reset
+  once after upgrading.
+
+### Added
+
+- A new look for the dashboard, the default: a formal, hand-drawn style on
+  warm paper with ink outlines, slightly uneven corners, a wavy line under
+  the top bar, a highlighter under the current page, dashed row dividers,
+  status pills with words, and a doodle fish as the logo and favicon. The
+  "Uptime Fish" wordmark uses Kalam Bold, bundled as a small subset under
+  the SIL Open Font License 1.1 (no font is fetched from elsewhere). A
+  Fish/Plain switch next to the theme switch (and on the login page) turns
+  it off, remembered in the `uf_look` cookie; public status pages stay
+  plain. Status symbols now have a shape and a mark as well as a colour,
+  the dashboard shows down monitors in an incident banner over the table,
+  and its favicon gets a red badge while a monitor is down.
 
 ### Fixed
 
+- In the light theme, the up, pending and paused status symbols were too
+  faint against white cards (the pending triangle was 2.6:1). They now reach
+  at least 3:1, and the account menu's Theme and Look choices move with the
+  arrow keys.
 - An email whose delivery-log write was stored but whose reply was lost no
   longer counts twice toward the monthly email limit. Each delivery now has a
   unique key, and a failed log write is retried with it. The database gains a

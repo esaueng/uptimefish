@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "incident_banner.html" as b %}
 {% block content %}
 <div id="monitors">
 <div class="page-head">
@@ -12,7 +13,7 @@
     <a class="chip" href="{{ filters.chip_href(None) }}" aria-current="{{ filters.chip_current(None) }}">All <span class="n">{{ counts.all }}</span></a>
     <a class="chip" href="{{ filters.chip_href(Some("down")) }}" aria-current="{{ filters.chip_current(Some("down")) }}"><span class="dot dot-sm dot-down" aria-hidden="true"></span>Down <span class="n">{{ counts.down }}</span></a>
     <a class="chip" href="{{ filters.chip_href(Some("pending")) }}" aria-current="{{ filters.chip_current(Some("pending")) }}"><span class="dot dot-sm dot-pending" aria-hidden="true"></span>Pending <span class="n">{{ counts.pending }}</span></a>
-    <a class="chip" href="{{ filters.chip_href(Some("paused")) }}" aria-current="{{ filters.chip_current(Some("paused")) }}">Paused <span class="n">{{ counts.paused }}</span></a>
+    <a class="chip" href="{{ filters.chip_href(Some("paused")) }}" aria-current="{{ filters.chip_current(Some("paused")) }}"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Paused <span class="n">{{ counts.paused }}</span></a>
     {% if counts.maintenance > 0 %}<a class="chip" href="{{ filters.chip_href(Some("maint")) }}" aria-current="{{ filters.chip_current(Some("maint")) }}"><span class="dot dot-sm dot-maint" aria-hidden="true"></span>Maintenance <span class="n">{{ counts.maintenance }}</span></a>{% endif %}
   </nav>
   <form id="filters" class="toolbar-form" method="get" action="/" role="search" aria-label="Filter monitors"
@@ -85,6 +86,7 @@
 </form>
 {% endif %}
 {% endif %}
+{% call b::incident_banner(table.down, false) %}{% endcall %}
 {% include "dashboard_table.html" %}
 </div>
 {% endblock %}

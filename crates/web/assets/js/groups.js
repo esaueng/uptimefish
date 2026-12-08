@@ -1,12 +1,12 @@
 // Collapsible monitor groups on the dashboard. A group header's button
 // toggles its rows and aria-expanded; collapsed groups are remembered in
-// the uw_collapsed cookie, so the server renders them collapsed on the
+// the uf_collapsed cookie, so the server renders them collapsed on the
 // next load and on every refresh, without a flash.
 
-const COOKIE = "uw_collapsed";
+const COOKIE = "uf_collapsed";
 
 function collapsed() {
-  const match = document.cookie.match(/(?:^|;\s*)uw_collapsed=([^;]*)/);
+  const match = document.cookie.match(/(?:^|;\s*)uf_collapsed=([^;]*)/);
   return new Set(match && match[1] ? decodeURIComponent(match[1]).split(".") : []);
 }
 

@@ -3,6 +3,7 @@
 // styles or event-handler attributes, so behaviour hangs off data
 // attributes and delegated listeners.
 import "./theme.js";
+import "./look.js";
 import "./menus.js";
 import "./time.js";
 import "./palette.js";

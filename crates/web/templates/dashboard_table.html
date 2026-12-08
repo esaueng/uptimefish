@@ -1,6 +1,6 @@
 {% import "icons.html" as i %}
 {% import "strip.html" as s %}
-<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
+<div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" data-down="{{ !table.down.is_empty() }}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
 {% if !table.any %}
 <section class="empty-state">
   <span class="empty-icon">{% call i::icon("activity") %}{% endcall %}</span>
@@ -50,6 +50,7 @@
         <a class="row-link" href="/monitors/{{ row.id }}">{{ row.name }}</a>
         {% if row.alerts %}<span class="bell" role="img" aria-label="Alerts on" title="Alerts on">{% call i::icon("bell") %}{% endcall %}</span>{% endif %}
         {% for tag in row.tags %}<span class="tag">{{ tag }}</span>{% endfor %}
+        <span class="badge badge-{{ row.status.class }} row-pill"><span class="dot dot-sm dot-{{ row.status.class }}" aria-hidden="true"></span>{{ row.status.label }}</span>
       </div></td>
       <td class="strip-cell">{% call s::strip(row.strip) %}{% endcall %}</td>
       <td class="num col-24h"><span class="n-pct {{ row.day.class }}">{{ row.day.text }}</span></td>

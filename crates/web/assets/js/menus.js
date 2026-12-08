@@ -46,3 +46,53 @@ document.addEventListener("keydown", (event) => {
     }
   });
 });
+
+// Radio groups made of buttons (the account menu's Theme and Look) follow
+// the ARIA radio-group pattern: one tab stop, on the checked radio, and the
+// arrow keys (or Home and End) move to the next radio and choose it.
+
+const RADIO = '[role="radiogroup"] [role="radio"]';
+
+function rove(group) {
+  const radios = [...group.querySelectorAll('[role="radio"]')];
+  const checked = radios.find((radio) => radio.getAttribute("aria-checked") === "true") || radios[0];
+  radios.forEach((radio) => {
+    radio.tabIndex = radio === checked ? 0 : -1;
+  });
+}
+
+function roveAll() {
+  document.querySelectorAll('[role="radiogroup"]').forEach(rove);
+}
+
+const STEPS = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+
+document.addEventListener("keydown", (event) => {
+  const radio = event.target instanceof Element ? event.target.closest(RADIO) : null;
+  if (!radio) {
+    return;
+  }
+  const radios = [...radio.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]')];
+  const at = radios.indexOf(radio);
+  let next;
+  if (event.key in STEPS) {
+    next = radios[(at + STEPS[event.key] + radios.length) % radios.length];
+  } else if (event.key === "Home") {
+    next = radios[0];
+  } else if (event.key === "End") {
+    next = radios[radios.length - 1];
+  } else {
+    return;
+  }
+  event.preventDefault();
+  next.focus();
+  next.click();
+});
+
+// The theme and look scripts set aria-checked; keep the tab stop on it.
+new MutationObserver(roveAll).observe(document.body, {
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["aria-checked"],
+});
+roveAll();

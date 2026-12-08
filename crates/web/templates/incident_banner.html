@@ -1,0 +1,8 @@
+{#- The banner over the dashboard table naming the monitors that are down.
+    The page renders it in place; the table's poll carries it out of band
+    (`oob`), so a filter, which swaps the whole #monitors, never strands it. -#}
+{% macro incident_banner(down, oob) -%}
+<div id="incident-banner"{% if oob %} hx-swap-oob="true"{% endif %}>{% if !down.is_empty() %}<p class="notice error incident-note"><strong>Incident</strong>
+{%- for monitor in down.iter().take(3) %}{% if loop.index0 > 0 %};{% endif %} <a href="/monitors/{{ monitor.id }}">{{ monitor.name }}</a> is down{% if let Some(since) = monitor.since %} · since <time datetime="{{ since.iso }}" data-relative title="{{ since.exact }}">{{ since.words }}</time>{% endif %}{% endfor %}
+{%- if down.len() > 3 %}; and {{ down.len() - 3 }} more{% endif %}</p>{% endif %}</div>
+{%- endmacro %}

@@ -1,15 +1,18 @@
-//! The person's chosen theme and other small display preferences, read
-//! from cookies the page scripts set.
+//! The person's chosen theme, look and other small display preferences,
+//! read from cookies the page scripts set.
 //!
-//! `uw_theme` is `light` or `dark`; without it pages follow the system's
-//! preference. Signed-in pages render `data-theme` on `<html>` from it, so
-//! there is no flash of the wrong theme and no inline script. Public status
-//! pages are cached by shared caches, so they never vary by cookie: their
-//! `theme-init.js` applies the cookie before first paint instead.
+//! `uf_theme` is `light` or `dark`; without it pages follow the system's
+//! preference. `uf_look` is `plain` to turn the fish look off; without it
+//! signed-in pages use the fish look. Signed-in pages render `data-theme`
+//! and `data-look` on `<html>` from them, so there is no flash of the wrong
+//! theme and no inline script. Public status pages are cached by shared
+//! caches, so they never vary by cookie: their `theme-init.js` applies the
+//! theme cookie before first paint instead, and their look is a setting of
+//! the page, not the visitor's cookie.
 //!
-//! The cookie is read once per request by [`layer`], which makes it
+//! The cookies are read once per request by [`layer`], which makes them
 //! available to [`Layout`](crate::layout::Layout) through a task-local, so
-//! handlers do not pass it around.
+//! handlers do not pass them around.
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, header};
@@ -17,34 +20,50 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 /// The theme cookie's name.
-pub const THEME_COOKIE: &str = "uw_theme";
+pub const THEME_COOKIE: &str = "uf_theme";
+/// The look cookie's name.
+pub const LOOK_COOKIE: &str = "uf_look";
 /// The cookie listing collapsed dashboard groups.
-pub const COLLAPSED_COOKIE: &str = "uw_collapsed";
+pub const COLLAPSED_COOKIE: &str = "uf_collapsed";
+
+/// The display preferences of one request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Prefs {
+    /// `Some("light")`, `Some("dark")`, or `None` to follow the system.
+    pub theme: Option<&'static str>,
+    /// `Some("plain")`, or `None` for the default fish look.
+    pub look: Option<&'static str>,
+}
 
 tokio::task_local! {
-    static THEME: Option<&'static str>;
+    static PREFS: Prefs;
 }
 
-/// Makes the request's theme available to [`current`] while the request
-/// is handled.
+/// Makes the request's preferences available to [`current`] while the
+/// request is handled.
 pub(crate) async fn layer(request: Request, next: Next) -> Response {
-    let theme = from_headers(request.headers());
-    THEME.scope(theme, next.run(request)).await
+    let prefs = from_headers(request.headers());
+    PREFS.scope(prefs, next.run(request)).await
 }
 
-/// The theme of the request being handled: `Some("light")`,
-/// `Some("dark")`, or `None` to follow the system.
-pub(crate) fn current() -> Option<&'static str> {
-    THEME.try_with(|theme| *theme).ok().flatten()
+/// The preferences of the request being handled; the defaults outside one.
+pub(crate) fn current() -> Prefs {
+    PREFS.try_with(|prefs| *prefs).unwrap_or_default()
 }
 
-/// The theme a request's cookies choose.
-pub(crate) fn from_headers(headers: &HeaderMap) -> Option<&'static str> {
-    match cookie(headers, THEME_COOKIE)? {
-        "light" => Some("light"),
-        "dark" => Some("dark"),
+/// The preferences a request's cookies choose. Only known values are
+/// accepted, so a cookie's text is never echoed into a page.
+pub(crate) fn from_headers(headers: &HeaderMap) -> Prefs {
+    let theme = match cookie(headers, THEME_COOKIE) {
+        Some("light") => Some("light"),
+        Some("dark") => Some("dark"),
         _ => None,
-    }
+    };
+    let look = match cookie(headers, LOOK_COOKIE) {
+        Some("plain") => Some("plain"),
+        _ => None,
+    };
+    Prefs { theme, look }
 }
 
 /// The value of the first cookie called `name`.
@@ -71,16 +90,38 @@ mod tests {
         headers
     }
 
+    fn theme(cookie: &str) -> Option<&'static str> {
+        from_headers(&headers(cookie)).theme
+    }
+
+    fn look(cookie: &str) -> Option<&'static str> {
+        from_headers(&headers(cookie)).look
+    }
+
     #[test]
     fn themes_from_cookies() {
-        assert_eq!(from_headers(&headers("uw_theme=light")), Some("light"));
+        assert_eq!(theme("uf_theme=light"), Some("light"));
+        assert_eq!(theme("a=b; uf_theme=dark; c=d"), Some("dark"));
+        assert_eq!(theme("uf_theme=\"><script>"), None);
+        assert_eq!(theme("xuf_theme=light"), None);
+        assert_eq!(theme("uw_theme=light"), None, "the old name is gone");
+        assert_eq!(from_headers(&HeaderMap::new()), Prefs::default());
+        assert_eq!(current(), Prefs::default(), "outside a request");
+    }
+
+    #[test]
+    fn looks_from_cookies() {
+        assert_eq!(look("uf_look=plain"), Some("plain"));
         assert_eq!(
-            from_headers(&headers("a=b; uw_theme=dark; c=d")),
-            Some("dark")
+            from_headers(&headers("uf_theme=light; uf_look=plain")),
+            Prefs {
+                theme: Some("light"),
+                look: Some("plain"),
+            }
         );
-        assert_eq!(from_headers(&headers("uw_theme=\"><script>")), None);
-        assert_eq!(from_headers(&headers("xuw_theme=light")), None);
-        assert_eq!(from_headers(&HeaderMap::new()), None);
-        assert_eq!(current(), None, "outside a request");
+        // Fish is the default, so only `plain` is ever stored.
+        assert_eq!(look("uf_look=fish"), None);
+        assert_eq!(look("uf_look=\"><script>"), None);
+        assert_eq!(look("xuf_look=plain"), None);
     }
 }
