@@ -484,8 +484,62 @@ async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
     assert_eq!(api.status().as_u16(), 200);
     assert!(!api.headers().contains_key("content-encoding"));
 
+    // A request that refuses every encoding still gets the handler's real
+    // answer outside the assets, never a 406 after the handler ran.
+    for refusal in [
+        "identity;q=0",
+        "*;q=0",
+        "gzip;q=0.0001, identity;q=0",
+        "gzip;q=0, x-gzip;q=1, *;q=0",
+    ] {
+        for (path, status) in [("/api/v1/setup", 200), ("/setup", 200), ("/assets/", 404)] {
+            let response = http
+                .get(format!("{}{path}", app.base))
+                .header("accept-encoding", refusal)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{path} {refusal}");
+            assert!(!response.headers().contains_key("content-encoding"));
+        }
+    }
+
     // Unknown paths outside the API get the dashboard's 404.
     let missing = get("/no-such-page".into()).await.unwrap();
     assert_eq!(missing.status().as_u16(), 404);
+
+    // A delete that refuses every encoding reports the success it had.
+    let mut app = app;
+    app.set_up_owner().await;
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            json!({
+                "name": "Backup",
+                "check": {"type": "heartbeat", "grace": 300000},
+                "interval": 3600
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    let delete = http
+        .delete(format!("{}/api/v1/monitors/{id}", app.base))
+        .header("x-uptimefish-csrf", "1")
+        .header(COOKIE, app.cookie.as_deref().unwrap())
+        .header("accept-encoding", "identity;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status().as_u16(), 204);
+    let (status, _) = app
+        .send(
+            reqwest::Method::GET,
+            &format!("/api/v1/monitors/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     app.running.shutdown().await.unwrap();
 }

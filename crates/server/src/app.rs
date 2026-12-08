@@ -7,7 +7,9 @@
 //! token. Panics in handlers become 500s. Only static assets (scripts,
 //! styles, SVG) are compressed: API and page responses can hold secrets
 //! next to text an attacker controls, which compression would leak
-//! (BREACH).
+//! (BREACH). Compression negotiation only sees asset requests, so a request
+//! that refuses every encoding can't turn a handled API or page response into
+//! a 406.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,7 @@ pub fn router(api: ApiState, health: Health) -> Router {
         .merge(web)
         .merge(readyz)
         .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
+        .layer(axum::middleware::map_request(negotiate_assets_only))
         .layer(CatchPanicLayer::new())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http().make_span_with(span_for))
@@ -126,6 +129,25 @@ fn is_asset(
         essence.as_str(),
         "text/css" | "text/javascript" | "application/javascript" | "image/svg+xml"
     )
+}
+
+/// Drops `Accept-Encoding` from every request that didn't match the asset
+/// route, so the compression layer negotiates only for assets. tower-http
+/// 0.7 answers 406 when a request refuses every encoding offered, and does
+/// so after the handler has run: without this, a delete sent with
+/// `Accept-Encoding: identity;q=0` would succeed but report failure. Paths
+/// under `/assets/` that fall through to the dashboard's 404 page have no
+/// matched route, so they keep their 404. For an asset, a 406 to a GET is
+/// harmless.
+async fn negotiate_assets_only<B>(mut request: Request<B>) -> Request<B> {
+    let asset = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str() == uptimefish_web::assets::ROUTE);
+    if !asset {
+        request.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+    request
 }
 
 /// 128 random bits, as hex.

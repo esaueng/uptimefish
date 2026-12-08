@@ -178,7 +178,7 @@ pub fn router(state: WebState) -> Router {
             "/subscriptions/unsubscribe/{token}",
             get(subscriptions::unsubscribe_form).post(subscriptions::unsubscribe),
         )
-        .route("/assets/{version}/{*path}", get(assets::serve))
+        .route(assets::ROUTE, get(assets::serve))
         .fallback(error::not_found)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
