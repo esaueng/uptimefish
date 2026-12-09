@@ -8,7 +8,8 @@
 //!
 //! Hosted nodes use [`Network::Public`], which refuses private, loopback,
 //! link-local and other special addresses at every redirect hop and after
-//! DNS resolution for HTTP, TCP and TLS. Agents use [`Network::Any`]. DNS
+//! DNS resolution for HTTP, TCP and TLS. Agents use [`Network::Any`], and a
+//! self-hosted server may use [`Network::Listed`] to add private ranges. DNS
 //! checks send questions to the node's resolver and compare the answers.
 
 use std::error::Error;
@@ -30,7 +31,7 @@ mod verify_cache;
 
 pub use classify::classify as classify_request_error;
 pub use http::{DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
-pub use network::{Network, is_public};
+pub use network::{Cidr, CidrError, Network, Ranges, is_public};
 pub use resolve::PolicyResolver;
 
 /// How a [`Checker`] behaves.
@@ -99,7 +100,7 @@ enum Measurement {
 
 impl Checker {
     pub fn new(config: Config) -> Result<Self, BuildError> {
-        let targets = resolve::Targets::new(config.network);
+        let targets = resolve::Targets::new(config.network.clone());
         let (client, caches_chains) = http::client(&config, targets.clone()).map_err(BuildError)?;
         let tls = tls::connector().map_err(|err| BuildError(Box::new(err)))?;
         let dns = match dns::resolver(config.dns_upstream) {

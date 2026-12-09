@@ -40,6 +40,10 @@ impl Http {
             .connection_verbose(false)
             // HTTP/2 frame diagnostics can log the path, which may contain a token.
             .http1_only()
+            // Every delivery resolves and connects afresh, so a range removed
+            // from the network at run time stops deliveries at once instead
+            // of living on in a pooled connection.
+            .pool_max_idle_per_host(0)
     }
 
     #[cfg(test)]
@@ -259,6 +263,54 @@ fn sensitive_value(value: &str) -> Result<HeaderValue, DeliveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers every request with 200 and keeps the connection open, as a
+    /// keep-alive server would, counting connections.
+    async fn keep_alive_server() -> (u16, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                        if stream.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_removed_range_stops_the_next_delivery() {
+        let (port, accepted) = keep_alive_server().await;
+        let network = Network::listed(Vec::new());
+        let client = Http::client_builder(network.clone()).build().unwrap();
+        let url = format!("http://localhost:{port}/hook");
+        assert!(network.set_extra(vec!["127.0.0.1/32".parse().unwrap()]));
+        let response = client.post(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        drop(response);
+        // Revoked: the next delivery must not reuse the open connection.
+        assert!(network.set_extra(Vec::new()));
+        assert!(client.post(&url).send().await.is_err());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn retry_after_accepts_seconds_or_http_date() {

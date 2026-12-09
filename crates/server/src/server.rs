@@ -139,7 +139,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
 
     let checker = Checker::new(config.checker_config())?;
     let dispatcher = Arc::new(Dispatcher::new(
-        config.checks.network,
+        config.checks.network.clone(),
         NOTIFICATION_TIMEOUT,
         config.smtp.as_ref(),
     )?);

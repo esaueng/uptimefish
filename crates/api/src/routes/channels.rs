@@ -74,7 +74,7 @@ fn checked(state: &ApiState, value: Value) -> Result<(ChannelConfig, StoredConfi
         )
     })?;
     config
-        .validate_for(state.config().network)
+        .validate_for(&state.config().network)
         .map_err(|error| ApiError::invalid(error.to_string()))?;
     let stored = serde_json::to_value(&config)
         .map_err(|error| ApiError::log("channel serialisation failed", error))?;

@@ -13,6 +13,10 @@ cut.
 
 ### Added
 
+- `[checks] allow_cidrs` lists private ranges, such as a Tailscale or
+  Twingate mesh, that checks and alerts may reach with `network = "public"`.
+  Loopback, link-local and cloud metadata addresses stay refused unless a
+  range lies wholly inside them.
 - `/readyz` reports more about each part: when the server started, how
   long the database took to answer, when the last check finished, when a
   notification was last delivered or last failed, and whether email is set

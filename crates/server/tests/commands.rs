@@ -235,8 +235,11 @@ fn the_deploy_example_config_is_valid() {
 "
         })
         .collect();
+    // allow_cidrs only works with a public network.
+    let full = full.replacen("network = \"any\"\n", "network = \"public\"\n", 1);
     let config = load(&full).unwrap();
     uptimefish_server::commands::check_config(&config).unwrap();
+    assert!(!config.checks.network.configured().is_empty());
     assert!(config.smtp.is_some());
     assert!(config.server.trusted_proxy_header.is_some());
     assert!(config.checks.dns_upstream.is_some());

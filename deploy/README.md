@@ -203,6 +203,7 @@ uptimefish check-config
 | `server.trusted_proxy_header` | unset | `UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER` |
 | `database.url` | see below | `UPTIMEFISH_DATABASE_URL` |
 | `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
+| `checks.allow_cidrs` | none | `UPTIMEFISH_CHECKS_ALLOW_CIDRS` (comma-separated) |
 | `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
@@ -277,6 +278,25 @@ and the service user.
   monitors, such as with `allow_signup = true`. Otherwise a monitor can probe
   your internal network, or read cloud credentials from the metadata
   service, and report what it finds through its results.
+
+With `public`, `checks.allow_cidrs` lists private ranges checks may reach as
+well, such as a VPN mesh or one office subnet:
+
+```toml
+[checks]
+network = "public"
+# Tailscale's addresses, and a subnet behind a router.
+allow_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48", "10.20.0.0/24"]
+```
+
+Each entry is a range such as `10.0.0.0/8`, or one address. Keep the list
+as small as what you monitor. Some addresses stay refused even when a listed
+range covers them: loopback, link-local and cloud metadata addresses,
+`0.0.0.0/8`, multicast, reserved space, `100.100.100.0/24` (Tailscale's
+resolver and Alibaba Cloud's metadata service) and the matching IPv6
+addresses. A range opens one of those only when it lies wholly inside it,
+such as `127.0.0.1/32`. The same rules apply to webhook and chat alert
+addresses, which still need https.
 
 ### TLS certificates
 

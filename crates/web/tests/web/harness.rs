@@ -107,7 +107,7 @@ pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     configure(&mut config);
     let outbox = Arc::new(Outbox::default());
     let dispatcher = Dispatcher::with_mail_transport(
-        config.network,
+        config.network.clone(),
         Duration::from_secs(5),
         "status@example.com",
         outbox.clone(),
