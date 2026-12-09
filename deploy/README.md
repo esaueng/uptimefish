@@ -436,8 +436,10 @@ Some things to know:
   outside Tailscale's ranges and the guarded addresses listed above.
 - **The login link is a secret.** Whoever opens it first joins this node to
   their own tailnet. Uptime Fish shows it to owners only and never logs it,
-  and the Compose file hides it from the tailscale container's log. After
-  connecting, check that the page names your tailnet.
+  and the Compose file hides it from the tailscale container's log.
+  Tailscale's own diagnostic log keeps a copy while the login is pending,
+  in the `tailscale-state` volume next to the node's key; keep that volume
+  private. After connecting, check that the page names your tailnet.
 - **Disconnecting.** Remove the device in the Tailscale admin console, or
   run `docker compose exec tailscale tailscale logout`. The container then
   starts a new login, and the page offers a new link. To stay disconnected,
