@@ -1,8 +1,8 @@
 //! The config file's shape, before validation.
 //!
 //! Every field is optional, so a missing file and an empty file give the
-//! defaults, and unknown keys are rejected. Numbers and booleans also accept
-//! strings, because environment variables are strings.
+//! defaults, and unknown keys are rejected. Numbers, booleans and lists also
+//! accept strings, because environment variables are strings.
 
 use std::fmt;
 use std::str::FromStr;
@@ -42,6 +42,7 @@ pub(super) struct RawDatabase {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RawChecks {
     pub network: Option<String>,
+    pub allow_cidrs: Option<List>,
     pub max_concurrent: Option<Num<usize>>,
     pub dns_upstream: Option<String>,
     pub location_name: Option<String>,
@@ -103,6 +104,34 @@ where
                 .map(Num)
                 .map_err(|_| out_of_range(&format_args!("{s:?}"))),
             _ => Err(de::Error::custom("expected a whole number")),
+        }
+    }
+}
+
+/// Strings, written as an array or as one comma-separated string. Blank
+/// items in a string are skipped, so a trailing comma does no harm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct List(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for List {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(s) => Ok(List(
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            toml::Value::Array(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    toml::Value::String(s) => Ok(s),
+                    _ => Err(de::Error::custom("expected a list of strings")),
+                })
+                .collect::<Result<_, _>>()
+                .map(List),
+            _ => Err(de::Error::custom("expected a list of strings")),
         }
     }
 }

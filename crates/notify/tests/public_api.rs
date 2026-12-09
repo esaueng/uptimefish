@@ -16,6 +16,26 @@ fn channel(value: Value) -> ChannelConfig {
 }
 
 #[test]
+fn listed_ranges_reach_webhooks_but_not_plain_http() {
+    let network = Network::listed(vec!["10.0.0.0/8".parse().unwrap()]);
+    let webhook = |url: &str| channel(json!({"kind":"webhook", "url":url}));
+    webhook("https://10.1.2.3/hook")
+        .validate_for(&network)
+        .unwrap();
+    for (url, error) in [
+        ("https://192.168.1.1/hook", ValidationError::BlockedAddress),
+        (
+            "https://169.254.169.254/hook",
+            ValidationError::BlockedAddress,
+        ),
+        // Plain HTTP stays limited to network = "any".
+        ("http://10.1.2.3/hook", ValidationError::UrlScheme),
+    ] {
+        assert_eq!(webhook(url).validate_for(&network), Err(error), "{url}");
+    }
+}
+
+#[test]
 fn channel_json_defaults_validate_and_redact() {
     let cases = [
         json!({"kind":"email", "recipients":["fixture@example.com"]}),
@@ -29,7 +49,7 @@ fn channel_json_defaults_validate_and_redact() {
     ];
     for value in cases {
         let config = channel(value.clone());
-        config.validate_for(Network::Public).unwrap();
+        config.validate_for(&Network::Public).unwrap();
         assert_eq!(channel(serde_json::to_value(&config).unwrap()), config);
         let repr = format!(
             "{config:?} {}",

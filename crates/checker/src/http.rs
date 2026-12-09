@@ -300,6 +300,30 @@ mod tests {
             );
             assert_eq!(any.allow_host(&url), Ok(()), "{url}");
         }
+        let listed = Checker::new(Config::new(
+            LocationId(1),
+            Network::listed(vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "169.0.0.0/8".parse().unwrap(),
+            ]),
+        ))
+        .unwrap();
+        assert_eq!(
+            listed.allow_host(&"http://10.0.0.1/".parse().unwrap()),
+            Ok(())
+        );
+        for url in [
+            "http://169.254.169.254/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://192.168.1.1/",
+            "http://127.0.0.1/",
+        ] {
+            assert_eq!(
+                listed.allow_host(&url.parse().unwrap()),
+                Err(Failure::BlockedAddress),
+                "{url}"
+            );
+        }
         // Names are left to the resolver, which applies the same policy.
         assert_eq!(
             public.allow_host(&"https://example.com/".parse().unwrap()),

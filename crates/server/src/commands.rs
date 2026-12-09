@@ -90,7 +90,7 @@ pub async fn create_user(config: &Config, email: &str, role: Role) -> Result<Use
 pub fn check_config(config: &Config) -> Result<String, CommandError> {
     Checker::new(config.checker_config())?;
     Dispatcher::new(
-        config.checks.network,
+        config.checks.network.clone(),
         NOTIFICATION_TIMEOUT,
         config.smtp.as_ref(),
     )?;

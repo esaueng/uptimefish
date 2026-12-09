@@ -162,9 +162,9 @@ impl Dispatcher {
             return Err(BuildError::InvalidTimeout);
         }
         Ok(Self {
+            http: Http::new(network.clone())?,
             network,
             timeout,
-            http: Http::new(network)?,
             email,
         })
     }
@@ -187,7 +187,7 @@ impl Dispatcher {
     /// attempt, including DNS, TLS, and any provider acknowledgement.
     /// The caller decides if and when to retry.
     pub async fn send(&self, channel: &ChannelConfig, event: &Event) -> Result<(), DeliveryError> {
-        channel.validate_for(self.network)?;
+        channel.validate_for(&self.network)?;
         tokio::time::timeout(self.timeout, async {
             match channel {
                 ChannelConfig::Email { recipients } => {

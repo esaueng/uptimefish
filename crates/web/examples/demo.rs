@@ -679,7 +679,7 @@ async fn main() {
     config.network = Network::Any;
     // Emails are printed, not sent, so subscribing works.
     let dispatcher = Dispatcher::with_mail_transport(
-        config.network,
+        config.network.clone(),
         Duration::from_secs(5),
         "status@acme.test",
         Arc::new(PrintMail),

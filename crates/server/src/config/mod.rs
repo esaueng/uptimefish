@@ -26,6 +26,7 @@ use axum::http::HeaderName;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 use uptimefish_api::ApiConfig;
+use uptimefish_checker::Cidr;
 use uptimefish_core::{Limits, LocationId};
 use uptimefish_engine::{EngineConfig, Retention};
 use uptimefish_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
@@ -42,6 +43,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// The most `checks.max_concurrent` may be. Far above what one node can
 /// run, and well inside what the engine's semaphore accepts.
 pub const MAX_CONCURRENT_CHECKS: usize = 100_000;
+/// Most ranges in `[checks] allow_cidrs`.
+pub const MAX_ALLOW_CIDRS: usize = 256;
 /// Longest one notification delivery attempt may take.
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,7 +76,8 @@ pub struct ServerConfig {
 /// `[checks]`.
 #[derive(Debug, Clone)]
 pub struct ChecksConfig {
-    /// Where checks and notifications may connect. Default [`Network::Any`].
+    /// Where checks and notifications may connect. Default [`Network::Any`];
+    /// `public` with `allow_cidrs` gives [`Network::Listed`].
     pub network: Network,
     /// Most checks running at once. Default 256.
     pub max_concurrent: usize,
@@ -143,6 +147,25 @@ pub enum ConfigError {
     },
     #[error("{key}: {reason}")]
     Invalid { key: &'static str, reason: String },
+}
+
+/// The private ranges a public network also allows.
+fn parse_allow_cidrs(entries: Option<Vec<String>>) -> Result<Vec<Cidr>, ConfigError> {
+    let entries = entries.unwrap_or_default();
+    if entries.len() > MAX_ALLOW_CIDRS {
+        return Err(invalid(
+            "checks.allow_cidrs",
+            format!("must list at most {MAX_ALLOW_CIDRS} ranges"),
+        ));
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .parse::<Cidr>()
+                .map_err(|error| invalid("checks.allow_cidrs", format!("{entry:?}: {error}")))
+        })
+        .collect()
 }
 
 fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
@@ -263,10 +286,20 @@ impl Config {
         };
 
         let checks = ChecksConfig {
-            network: match raw.checks.network.as_deref().map(str::trim) {
-                None | Some("any") => Network::Any,
-                Some("public") => Network::Public,
-                Some(_) => return Err(invalid("checks.network", "expected public or any")),
+            network: {
+                let ranges = parse_allow_cidrs(raw.checks.allow_cidrs.map(|list| list.0))?;
+                match raw.checks.network.as_deref().map(str::trim) {
+                    None | Some("any") if !ranges.is_empty() => {
+                        return Err(invalid(
+                            "checks.allow_cidrs",
+                            "needs network = \"public\"; \"any\" already allows every address",
+                        ));
+                    }
+                    None | Some("any") => Network::Any,
+                    Some("public") if ranges.is_empty() => Network::Public,
+                    Some("public") => Network::listed(ranges),
+                    Some(_) => return Err(invalid("checks.network", "expected public or any")),
+                }
             },
             max_concurrent: {
                 let max = at_least_one("checks.max_concurrent", raw.checks.max_concurrent, 256)?;
@@ -371,7 +404,7 @@ impl Config {
     pub fn api_config(&self) -> ApiConfig {
         let mut config = ApiConfig::new(self.server.base_url.clone());
         config.limits = Limits::UNLIMITED;
-        config.network = self.checks.network;
+        config.network = self.checks.network.clone();
         config.allow_signup = self.auth.allow_signup;
         config.session_idle = self.auth.session_idle;
         config.session_absolute = self.auth.session_absolute;
@@ -394,7 +427,8 @@ impl Config {
 
     /// Settings for the checker.
     pub fn checker_config(&self) -> uptimefish_checker::Config {
-        let mut config = uptimefish_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network);
+        let mut config =
+            uptimefish_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network.clone());
         config.dns_upstream = self.checks.dns_upstream;
         config
     }
@@ -524,9 +558,14 @@ impl fmt::Display for Redacted<'_> {
         writeln!(f, "\n[checks]")?;
         let network = match c.checks.network {
             Network::Any => "any",
-            Network::Public => "public",
+            Network::Public | Network::Listed(_) => "public",
         };
         writeln!(f, "network = {}", quote(network))?;
+        let ranges = c.checks.network.configured();
+        if !ranges.is_empty() {
+            let ranges: Vec<_> = ranges.iter().map(|r| quote(&r.to_string())).collect();
+            writeln!(f, "allow_cidrs = [{}]", ranges.join(", "))?;
+        }
         writeln!(f, "max_concurrent = {}", c.checks.max_concurrent)?;
         if let Some(dns) = c.checks.dns_upstream {
             writeln!(f, "dns_upstream = {}", quote(&dns.to_string()))?;

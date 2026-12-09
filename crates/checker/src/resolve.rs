@@ -402,7 +402,7 @@ async fn system_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, Resolve
 ///
 /// Uses getaddrinfo on a blocking thread, with no cache of its own, which
 /// suits clients that reach few hosts, such as alert webhooks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PolicyResolver {
     network: Network,
 }
@@ -417,7 +417,7 @@ impl PolicyResolver {
 
 impl Resolve for PolicyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> Resolving {
-        Targets::uncached(self.network).resolve(name)
+        Targets::uncached(self.network.clone()).resolve(name)
     }
 }
 
@@ -678,6 +678,29 @@ mod tests {
         // Both of these answers are documentation addresses.
         let addrs = public.addrs("dual.test", 80).await;
         assert_eq!(addrs, Err(ResolveError::Blocked));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn listed_ranges_apply_to_cached_answers_as_they_change() {
+        let (upstream, questions, server) = upstream().await;
+        let network = Network::listed(Vec::new());
+        let listed = capped(upstream, network.clone());
+        assert_eq!(
+            listed.addrs("private.test", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        // A range added at run time applies to the cached answer at once.
+        assert!(network.set_extra(vec!["10.0.0.0/8".parse().unwrap()]));
+        let addrs = listed.addrs("private.test", 80).await.unwrap();
+        assert_eq!(ips(&addrs), ["10.0.0.1".parse::<IpAddr>().unwrap()]);
+        // And so does its removal.
+        assert!(network.set_extra(Vec::new()));
+        assert_eq!(
+            listed.addrs("private.test", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        assert_eq!(questions.count("private.test.", RecordType::A), 1);
         server.abort();
     }
 
