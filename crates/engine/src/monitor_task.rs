@@ -359,6 +359,7 @@ impl MonitorTask {
         };
         drop(permit);
         Counters::add(&shared.counters.checks_completed, 1);
+        Counters::stamp(&shared.counters.last_check_at, shared.clock.now());
         tracing::debug!(
             up = result.outcome.is_up(),
             elapsed_ms = result.elapsed.as_millis(),

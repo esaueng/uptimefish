@@ -203,6 +203,7 @@ uptimefish check-config
 | `server.trusted_proxy_header` | unset | `UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER` |
 | `database.url` | see below | `UPTIMEFISH_DATABASE_URL` |
 | `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
+| `checks.allow_cidrs` | none | `UPTIMEFISH_CHECKS_ALLOW_CIDRS` (comma-separated) |
 | `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
@@ -358,6 +359,25 @@ never appears in logs, errors or `check-config` output.
   monitors, such as with `allow_signup = true`. Otherwise a monitor can probe
   your internal network, or read cloud credentials from the metadata
   service, and report what it finds through its results.
+
+With `public`, `checks.allow_cidrs` lists private ranges checks may reach as
+well, such as a VPN mesh or one office subnet:
+
+```toml
+[checks]
+network = "public"
+# Tailscale's addresses, and a subnet behind a router.
+allow_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48", "10.20.0.0/24"]
+```
+
+Each entry is a range such as `10.0.0.0/8`, or one address. Keep the list
+as small as what you monitor. Some addresses stay refused even when a listed
+range covers them: loopback, link-local and cloud metadata addresses,
+`0.0.0.0/8`, multicast, reserved space, `100.100.100.0/24` (Tailscale's
+resolver and Alibaba Cloud's metadata service) and the matching IPv6
+addresses. A range opens one of those only when it lies wholly inside it,
+such as `127.0.0.1/32`. The same rules apply to webhook and chat alert
+addresses, which still need https.
 
 ### TLS certificates
 
@@ -645,19 +665,31 @@ journalctl -u uptimefish -f
 
 `GET /healthz` answers `200 {"status":"ok"}` while the process serves
 requests: use it for liveness. `GET /readyz` also checks that the database
-answers and the check engine runs, and reports the engine's counters:
+answers and the check engine runs, and reports how each part is doing:
 
 ```json
-{"status":"ready","version":"0.2.0","storage":{"reachable":true},
+{"status":"ready","version":"0.2.0","started_at":1796800000000,"uptime_seconds":86400,
+ "storage":{"reachable":true,"latency_ms":2},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
- "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
- "check_results_stored":3455}}}
+  "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
+  "check_results_stored":3455,"emails_sent":1,"email_failures":0,"last_check_at":1796886399000,
+  "last_notification_at":1796880000000,"last_notification_failure_at":null,
+  "last_email_at":1796880000000,"last_email_failure_at":null}},
+ "email":{"configured":true,"sent":1,"failures":0,
+  "last_sent_at":1796880000000,"last_failure_at":null}}
 ```
+
+Times are Unix milliseconds, and `null` when it has not happened since the
+server started. `last_check_at` falling behind while monitors are scheduled
+means checks have stalled; a recent `email.last_failure_at` means alert
+emails are failing, and `email.configured` is false when no `[smtp]` server
+is set.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the database
 does not answer within 2 seconds, the engine has stopped, or shutdown has
-begun. Use it for readiness and for load balancer health checks. Neither
-endpoint needs authentication or shows secrets.
+begun; the other details never change the status code. Use it for
+readiness and for load balancer health checks. Neither endpoint needs
+authentication or shows secrets, settings or error messages.
 
 The image has no shell or HTTP client, so it has no Docker `HEALTHCHECK`,
 and a Compose `healthcheck` has nothing to run inside the container. Probe

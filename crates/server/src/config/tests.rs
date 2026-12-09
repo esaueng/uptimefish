@@ -286,6 +286,27 @@ fn bad_values_name_their_key() {
         ),
         ("[database]\nurl = \"mysql://x\"", "database.url"),
         ("[checks]\nnetwork = \"private\"", "checks.network"),
+        ("[checks]\nallow_cidrs = []", "checks.allow_cidrs"),
+        (
+            "[checks]\nallow_cidrs = [\"10.0.0.0/8\"]",
+            "checks.allow_cidrs",
+        ),
+        (
+            "[checks]\nnetwork = \"any\"\nallow_cidrs = \"10.0.0.0/8\"",
+            "checks.allow_cidrs",
+        ),
+        (
+            "[checks]\nnetwork = \"public\"\nallow_cidrs = [\"10.0.0.1/8\"]",
+            "checks.allow_cidrs",
+        ),
+        (
+            "[checks]\nnetwork = \"public\"\nallow_cidrs = [\"0.0.0.0/0\"]",
+            "checks.allow_cidrs",
+        ),
+        (
+            "[checks]\nnetwork = \"public\"\nallow_cidrs = [10]",
+            "checks.allow_cidrs",
+        ),
         ("[checks]\nmax_concurrent = 0", "checks.max_concurrent"),
         ("[checks]\nmax_concurrent = -1", "checks.max_concurrent"),
         (
@@ -366,12 +387,63 @@ fn secrets_never_show() {
 }
 
 #[test]
+fn allow_cidrs_list_private_ranges_for_a_public_network() {
+    let config = load(
+        r#"
+        [checks]
+        network = "public"
+        allow_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+        "#,
+    )
+    .unwrap();
+    let ranges: Vec<Cidr> = vec![
+        "100.64.0.0/10".parse().unwrap(),
+        "fd7a:115c:a1e0::/48".parse().unwrap(),
+    ];
+    assert_eq!(config.checks.network, Network::listed(ranges.clone()));
+    assert!(config.checks.network.allows("100.101.1.1".parse().unwrap()));
+    assert!(!config.checks.network.allows("10.0.0.1".parse().unwrap()));
+    // The checker and the API get the same ranges.
+    assert_eq!(config.checker_config().network, config.checks.network);
+    assert_eq!(config.api_config().network, config.checks.network);
+
+    let from_env = load_with(
+        None,
+        &[
+            ("UPTIMEFISH_CHECKS_NETWORK", "public"),
+            (
+                "UPTIMEFISH_CHECKS_ALLOW_CIDRS",
+                " 100.64.0.0/10 ,fd7a:115c:a1e0::/48,",
+            ),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(from_env.checks.network, Network::listed(ranges));
+
+    let empty = load("[checks]\nnetwork = \"public\"\nallow_cidrs = []").unwrap();
+    assert_eq!(empty.checks.network, Network::Public);
+
+    let too_many: Vec<String> = (0..=MAX_ALLOW_CIDRS)
+        .map(|i| format!("\"10.{}.{}.0/24\"", i / 256, i % 256))
+        .collect();
+    let error = load(&format!(
+        "[checks]\nnetwork = \"public\"\nallow_cidrs = [{}]",
+        too_many.join(", ")
+    ))
+    .unwrap_err();
+    assert!(error.to_string().contains("at most 256"), "{error}");
+}
+
+#[test]
 fn the_redacted_toml_loads_back() {
     let config = load(
         r#"
         [server]
         trusted_proxy_header = "x-real-ip"
         [checks]
+        network = "public"
+        allow_cidrs = ["10.0.0.0/8", "fd7a:115c:a1e0::/48"]
         dns_upstream = "[2606:4700:4700::1111]:53"
         [smtp]
         host = "smtp.example.com"

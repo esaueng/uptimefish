@@ -32,6 +32,10 @@ url = "sqlite:///var/lib/uptimefish/uptimefish.db"
 # cloud metadata addresses. Use "public" if people you don't fully trust can
 # create monitors.
 network = "any"
+# With network = "public", private ranges checks may reach as well, such as
+# a VPN mesh. Loopback and cloud metadata addresses stay refused unless a
+# range lies wholly inside them. At most 256 ranges.
+# allow_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
 # Most checks in flight at once, 1 to 100000.
 max_concurrent = 256
 # DNS server for DNS checks, as "ip" or "ip:port" (port 53 by default).

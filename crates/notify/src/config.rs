@@ -124,12 +124,12 @@ impl ChannelConfig {
     /// Checks lengths and formats for storage. Use [`Self::validate_for`] to
     /// apply the destination policy of a dispatcher as well.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_for(Network::Any)
+        self.validate_for(&Network::Any)
     }
 
     /// Validates settings and checks IP literals. The dispatcher checks DNS
     /// answers at connection time.
-    pub fn validate_for(&self, network: Network) -> Result<(), ValidationError> {
+    pub fn validate_for(&self, network: &Network) -> Result<(), ValidationError> {
         match self {
             Self::Email { recipients } => validate_recipients(recipients),
             Self::Slack { url } | Self::Discord { url } | Self::Teams { url } => {
@@ -230,9 +230,10 @@ fn validate_recipients(recipients: &[String]) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn validate_url(url: &Url, network: Network, allow_http: bool) -> Result<(), ValidationError> {
+fn validate_url(url: &Url, network: &Network, allow_http: bool) -> Result<(), ValidationError> {
     length(url.as_str(), MAX_URL_BYTES, "URL")?;
-    if url.scheme() != "https" && !(allow_http && network == Network::Any && url.scheme() == "http")
+    if url.scheme() != "https"
+        && !(allow_http && matches!(network, Network::Any) && url.scheme() == "http")
     {
         return Err(ValidationError::UrlScheme);
     }

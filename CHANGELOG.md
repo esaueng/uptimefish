@@ -16,12 +16,22 @@ cut.
 - An optional `[witness]` section (`url`, and the token from
   `UPTIMEFISH_WITNESS_TOKEN_FILE`) makes the server hold an alert lease at
   an outside witness, polling it every 20 s, and release it on shutdown.
-  Each request reports the check results the node stored per minute and
-  the number its schedule called for, over the same 5 minutes, for an
-  outside watchdog. Alerts do not depend on the lease yet. `migrate` and
+  Each request reports, for an outside watchdog, how many check slots the
+  node's schedule called for per minute and how many of their results it
+  stored, over the 5 minutes of slots that ended 90 s ago. Alerts do not depend on the lease yet. `migrate` and
   `create-user` ignore the section. Without it nothing changes.
 - `/readyz` reports `check_results_stored`, the results of active checks
   written to the database since the process started.
+- `[checks] allow_cidrs` lists private ranges, such as a Tailscale or
+  Twingate mesh, that checks and alerts may reach with `network = "public"`.
+  Loopback, link-local and cloud metadata addresses stay refused unless a
+  range lies wholly inside them.
+- `/readyz` reports more about each part: when the server started, how
+  long the database took to answer, when the last check finished, when a
+  notification was last delivered or last failed, and whether email is set
+  up, with its own sent and failed counts and times. Nothing in it is
+  secret, and the status code still depends only on the database, the
+  engine and shutdown.
 
 ### Fixed
 

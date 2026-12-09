@@ -184,13 +184,13 @@ async fn build(
     configure(&mut config);
     let dispatcher = match mail {
         Some(mail) => Dispatcher::with_mail_transport(
-            config.network,
+            config.network.clone(),
             Duration::from_secs(5),
             "status@uptime.example",
             mail,
         )
         .unwrap(),
-        None => Dispatcher::new(config.network, Duration::from_secs(5), None).unwrap(),
+        None => Dispatcher::new(config.network.clone(), Duration::from_secs(5), None).unwrap(),
     };
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
     let database_clock = Arc::new(DatabaseClock {

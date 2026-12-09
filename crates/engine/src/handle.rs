@@ -105,7 +105,24 @@ pub struct EngineStats {
     /// those in maintenance windows. Overdue heartbeats, which are stored
     /// too, are not counted, and neither is a result whose write failed.
     pub check_results_stored: u64,
+    /// The subset of `notifications_sent` that went by email.
+    pub emails_sent: u64,
+    /// The subset of `notification_failures` that were emails.
+    pub email_failures: u64,
+    /// When the last check finished, if one has since start.
+    pub last_check_at: Option<Timestamp>,
+    /// When the last notification was delivered, if one has since start.
+    pub last_notification_at: Option<Timestamp>,
+    /// When a notification last failed for good, if one has since start.
+    pub last_notification_failure_at: Option<Timestamp>,
+    /// When the last email was delivered, if one has since start.
+    pub last_email_at: Option<Timestamp>,
+    /// When an email last failed for good, if one has since start.
+    pub last_email_failure_at: Option<Timestamp>,
 }
+
+/// The sign bit, flipped to keep signed times in unsigned order.
+const SIGN: u64 = 1 << 63;
 
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
@@ -116,11 +133,24 @@ pub(crate) struct Counters {
     pub notifications_sent: AtomicU64,
     pub notification_failures: AtomicU64,
     pub check_results_stored: AtomicU64,
+    pub emails_sent: AtomicU64,
+    pub email_failures: AtomicU64,
+    /// Times as [`Counters::stamp`] keeps them; 0 for never.
+    pub last_check_at: AtomicU64,
+    pub last_notification_at: AtomicU64,
+    pub last_notification_failure_at: AtomicU64,
+    pub last_email_at: AtomicU64,
+    pub last_email_failure_at: AtomicU64,
 }
 
 impl Counters {
-    fn snapshot(&self) -> EngineStats {
+    pub(crate) fn snapshot(&self) -> EngineStats {
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let at = |n: &AtomicU64| match n.load(Ordering::Relaxed) {
+            0 => None,
+            #[allow(clippy::cast_possible_wrap)]
+            kept => Some(Timestamp::from_unix_millis((kept ^ SIGN) as i64)),
+        };
         EngineStats {
             monitors_scheduled: get(&self.monitors_scheduled),
             checks_in_flight: get(&self.checks_in_flight),
@@ -129,6 +159,43 @@ impl Counters {
             notifications_sent: get(&self.notifications_sent),
             notification_failures: get(&self.notification_failures),
             check_results_stored: get(&self.check_results_stored),
+            emails_sent: get(&self.emails_sent),
+            email_failures: get(&self.email_failures),
+            last_check_at: at(&self.last_check_at),
+            last_notification_at: at(&self.last_notification_at),
+            last_notification_failure_at: at(&self.last_notification_failure_at),
+            last_email_at: at(&self.last_email_at),
+            last_email_failure_at: at(&self.last_email_failure_at),
+        }
+    }
+
+    /// Records `now` in `slot`, unless a later time is already there:
+    /// deliveries finish out of order. Times are kept as unsigned numbers in
+    /// the same order (the sign bit flipped), so 0 can mean never while the
+    /// epoch and earlier times stay representable.
+    pub fn stamp(slot: &AtomicU64, now: Timestamp) {
+        #[allow(clippy::cast_sign_loss)]
+        let kept = now.as_unix_millis() as u64 ^ SIGN;
+        slot.fetch_max(kept, Ordering::Relaxed);
+    }
+
+    /// A notification delivered at `now`.
+    pub fn delivered(&self, email: bool, now: Timestamp) {
+        Self::add(&self.notifications_sent, 1);
+        Self::stamp(&self.last_notification_at, now);
+        if email {
+            Self::add(&self.emails_sent, 1);
+            Self::stamp(&self.last_email_at, now);
+        }
+    }
+
+    /// A notification that failed for good at `now`.
+    pub fn failed(&self, email: bool, now: Timestamp) {
+        Self::add(&self.notification_failures, 1);
+        Self::stamp(&self.last_notification_failure_at, now);
+        if email {
+            Self::add(&self.email_failures, 1);
+            Self::stamp(&self.last_email_failure_at, now);
         }
     }
 
