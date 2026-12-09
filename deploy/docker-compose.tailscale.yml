@@ -14,13 +14,33 @@ services:
     image: tailscale/tailscale:v1.104.7
     hostname: uptimefish
     restart: unless-stopped
-    environment:
-      TS_STATE_DIR: /var/lib/tailscale
-      TS_SOCKET: /var/run/tailscale/tailscaled.sock
-      TS_USERSPACE: "false"
-      # Joins as a tagged device, not as whoever signs in.
-      TS_EXTRA_ARGS: --advertise-tags=tag:uptimefish
-      TS_AUTH_ONCE: "true"
+    # Starts tailscaled directly rather than through the image's startup
+    # program, which gives up on a login that takes over a minute and logs
+    # the login link. The link lets whoever opens it join this node to their
+    # tailnet, so it is hidden from the log here; owners see it in Uptime
+    # Fish. The node joins as tag:uptimefish, not as whoever signs in, and
+    # --shields-up refuses every connection from the tailnet, so its devices
+    # cannot reach the dashboard; checks' own connections still work.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        sock=/var/run/tailscale/tailscaled.sock
+        logs=/tmp/tailscaled.log
+        rm -f "$$logs"; mkfifo "$$logs"
+        while IFS= read -r line; do
+          case "$$line" in
+            *://*/a/*) printf '%s\n' "login link hidden" ;;
+            *[Aa]uth[Uu][Rr][Ll]*) printf '%s\n' "$${line%%[Aa]uth[Uu][Rr][Ll]*}login link hidden" ;;
+            *) printf '%s\n' "$$line" ;;
+          esac
+        done < "$$logs" &
+        (
+          while [ ! -S "$$sock" ]; do sleep 1; done
+          tailscale --socket="$$sock" up --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 || true
+        ) &
+        exec tailscaled --statedir=/var/lib/tailscale --socket="$$sock" > "$$logs" 2>&1
     volumes:
       # Keeps the node's identity across restarts, so it stays one device.
       - tailscale-state:/var/lib/tailscale

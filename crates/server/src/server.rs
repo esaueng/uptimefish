@@ -170,19 +170,20 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .with_clock(api_clock.clone())
         .with_events(Arc::new(EngineEvents(handle.clone())));
     let shutdown = CancellationToken::new();
-    if let Some(socket) = &config.checks.tailscale_socket {
+    // Ends at shutdown, closing the network to the tailnet; shutdown waits
+    // for it.
+    let tailscale_watch = config.checks.tailscale_socket.as_ref().map(|socket| {
         let tailscale = Tailscale::new();
-        api = api.with_tailscale(tailscale.clone());
+        api = api.clone().with_tailscale(tailscale.clone());
         tracing::info!(socket = %socket.display(), "watching tailscaled");
-        // Ends at shutdown, closing the network to the tailnet.
         tokio::spawn(crate::tailscale::watch(
             socket.clone(),
             config.checks.network.clone(),
             tailscale,
             api_clock,
             shutdown.clone(),
-        ));
-    }
+        ))
+    });
     let engine_running = Arc::new(AtomicBool::new(true));
     let app = app::router(
         api,
@@ -241,6 +242,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let task = tokio::spawn(supervise(
         tokio::spawn(http),
         tokio::spawn(engine_task),
+        tailscale_watch,
         shutdown.clone(),
         witness,
         database,
@@ -261,6 +263,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
 async fn supervise(
     mut http: JoinHandle<io::Result<()>>,
     mut engine: JoinHandle<Result<(), EngineError>>,
+    tailscale_watch: Option<JoinHandle<()>>,
     shutdown: CancellationToken,
     witness: Option<Witness>,
     database: Database,
@@ -285,6 +288,12 @@ async fn supervise(
     // The engine has stopped, so alerts have too; the lease can go.
     if let Some(witness) = witness {
         witness.shut_down().await;
+    }
+    if let Some(watch) = tailscale_watch {
+        // It stops at once on cancellation, clearing the tailnet's ranges.
+        if let Err(error) = watch.await {
+            tracing::error!(%error, "the tailscale watcher panicked");
+        }
     }
     close_within(database.close(), CLOSE_TIMEOUT).await;
 
@@ -370,7 +379,8 @@ mod tests {
             let store = uptimefish_storage::SqliteStore::open_in_memory()
                 .await
                 .unwrap();
-            let result = supervise(http, engine, shutdown, None, Database::Sqlite(store)).await;
+            let result =
+                supervise(http, engine, None, shutdown, None, Database::Sqlite(store)).await;
             assert!(result.is_ok(), "{result:?}");
         }
     }
@@ -392,6 +402,7 @@ mod tests {
         let result = supervise(
             http,
             engine,
+            None,
             shutdown.clone(),
             None,
             Database::Sqlite(store),

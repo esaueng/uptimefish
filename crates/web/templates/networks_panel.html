@@ -17,7 +17,7 @@
       <p><a class="button primary" href="{{ url }}" target="_blank" rel="noopener noreferrer">Connect Tailscale</a></p>
       <p class="meta">Sign in and approve the device. It joins as <code>tag:uptimefish</code>, not as you. This page updates by itself.</p>
       {% else %}
-      <p>Waiting for Tailscale to start the sign-in. If this stays, start it with <code>tailscale up --advertise-tags=tag:uptimefish</code>.</p>
+      <p>Waiting for Tailscale to start the sign-in. If this stays, start it with <code>tailscale up --advertise-tags=tag:uptimefish --shields-up</code>.</p>
       {% endif %}
     </li>
   </ol>
@@ -42,11 +42,11 @@
   </div>
   {% endif %}
 {% else if panel.kind == "untagged" %}
-  <p class="notice warn" role="alert">Connected to <strong>{{ panel.tailnet }}</strong> as a person rather than as a tagged device, so it could reach everything that person can. Uptime Fish uses none of it. Sign the device out with <code>tailscale logout</code> and connect again with <code>--advertise-tags=tag:uptimefish</code>.</p>
+  <p class="notice warn" role="alert">Connected to <strong>{{ panel.tailnet }}</strong> as a person rather than as a tagged device, so it could reach everything that person can. Uptime Fish uses none of it. Sign the device out with <code>tailscale logout</code> and connect again with <code>--advertise-tags=tag:uptimefish --shields-up</code>.</p>
 {% else if panel.kind == "needs_approval" %}
   <p class="notice info">Signed in. An admin of your tailnet still has to approve the device in the Tailscale admin console.</p>
 {% else if panel.kind == "stopped" %}
-  <p class="notice warn">Tailscale is turned off on this server. Start it with <code>tailscale up --advertise-tags=tag:uptimefish</code>.</p>
+  <p class="notice warn">Tailscale is turned off on this server. Start it with <code>tailscale up --advertise-tags=tag:uptimefish --shields-up</code>.</p>
 {% else if panel.kind == "unreachable" %}
   <p class="notice error">Uptime Fish cannot read Tailscale's status. Check that Tailscale is running and that Uptime Fish can open its socket.</p>
 {% else %}

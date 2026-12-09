@@ -289,7 +289,11 @@ pub async fn watch(
     let mut last_error = String::new();
     loop {
         let looked = Instant::now();
-        let (state, ranges) = match fetch(&socket).await {
+        let fetched = tokio::select! {
+            fetched = fetch(&socket) => fetched,
+            () = shutdown.cancelled() => break,
+        };
+        let (state, ranges) = match fetched {
             Ok(status) => {
                 last_error.clear();
                 read(status)
@@ -560,6 +564,42 @@ mod tests {
         if let TailscaleState::NeedsLogin { login_url } = &state {
             println!("login link present: {}", login_url.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_the_network_without_waiting_for_a_stalled_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stalled.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        // Accepts and never answers.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let network = Network::listed(Vec::new());
+        network.set_extra(vec!["100.101.1.2/32".parse().unwrap()]);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(watch(
+            path,
+            network.clone(),
+            Tailscale::new(),
+            Arc::new(uptimefish_api::SystemClock),
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            network.allows("100.101.1.2".parse().unwrap()),
+            "still reading"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stops well before the read times out")
+            .unwrap();
+        assert!(!network.allows("100.101.1.2".parse().unwrap()));
+        server.abort();
     }
 
     #[tokio::test]

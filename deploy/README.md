@@ -410,6 +410,9 @@ Tailscale's settings.
    This runs the official `tailscale/tailscale` image, which alone gets
    `NET_ADMIN` and `/dev/net/tun`. Uptime Fish shares its network, reads its
    socket through a read-only mount, and switches to `network = "public"`.
+   The node runs with `--shields-up`, so no device on the tailnet can
+   connect to it, the dashboard included, whatever the access rules say;
+   checks' own connections still work.
 
 3. As an owner, open **Settings → Private networks** and click **Connect
    Tailscale**. Sign in and approve the device; it joins as
@@ -430,15 +433,29 @@ Some things to know:
 - **Only what the rules allow.** Devices the access rules hide are not in
   the status and stay out of reach. Uptime Fish also ignores any address
   outside Tailscale's ranges and the guarded addresses listed above.
+- **The login link is a secret.** Whoever opens it first joins this node to
+  their own tailnet. Uptime Fish shows it to owners only and never logs it,
+  and the Compose file hides it from the tailscale container's log. After
+  connecting, check that the page names your tailnet.
 - **Disconnecting.** Remove the device in the Tailscale admin console, or
   run `docker compose exec tailscale tailscale logout`.
 - **Updating Tailscale.** The local status Uptime Fish reads is not a
   stable API, so the Compose file pins the image. After changing it, check
   that the page still shows the right state.
 
-On a host install, run `tailscale up --advertise-tags=tag:uptimefish`, sign
-in with the link it prints, and set `checks.tailscale_socket` to
-`/var/run/tailscale/tailscaled.sock`. The systemd unit needs no change.
+On a host install, set both of these, or checks keep the default
+`network = "any"` and reach everything whatever Tailscale's state:
+
+```toml
+[checks]
+network = "public"
+tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+```
+
+Then run `sudo tailscale up --advertise-tags=tag:uptimefish --shields-up`
+and sign in with the link it prints. tailscaled also writes that link to
+its journal while the login is pending, so keep the journal private. The
+systemd unit needs no change.
 
 Tailscale is a trademark of Tailscale Inc. Uptime Fish is not affiliated
 with or endorsed by Tailscale.
