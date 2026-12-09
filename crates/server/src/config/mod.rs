@@ -287,9 +287,10 @@ impl Config {
 
         let checks = ChecksConfig {
             network: {
+                let listed = raw.checks.allow_cidrs.is_some();
                 let ranges = parse_allow_cidrs(raw.checks.allow_cidrs.map(|list| list.0))?;
                 match raw.checks.network.as_deref().map(str::trim) {
-                    None | Some("any") if !ranges.is_empty() => {
+                    None | Some("any") if listed => {
                         return Err(invalid(
                             "checks.allow_cidrs",
                             "needs network = \"public\"; \"any\" already allows every address",

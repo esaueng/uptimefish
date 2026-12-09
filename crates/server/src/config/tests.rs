@@ -285,6 +285,7 @@ fn bad_values_name_their_key() {
         ),
         ("[database]\nurl = \"mysql://x\"", "database.url"),
         ("[checks]\nnetwork = \"private\"", "checks.network"),
+        ("[checks]\nallow_cidrs = []", "checks.allow_cidrs"),
         (
             "[checks]\nallow_cidrs = [\"10.0.0.0/8\"]",
             "checks.allow_cidrs",

@@ -108,6 +108,11 @@ impl Ranges {
         // An IPv6 address carrying an IPv4 one is judged as that IPv4 address,
         // as `is_public` does, so ::ffff:169.254.169.254 stays guarded.
         let ip = unwrap_v4(ip);
+        // Where a local-use NAT64 prefix puts its IPv4 address depends on
+        // the translator, so it cannot be judged; no listed range opens it.
+        if NAT64_LOCAL.contains(ip) {
+            return false;
+        }
         let guard = GUARDED.iter().find(|guard| guard.contains(ip));
         let extra = self.extra();
         self.configured
@@ -233,7 +238,7 @@ impl FromStr for Cidr {
         if cidr.network != address {
             return Err(CidrError::HostBits(cidr));
         }
-        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) {
+        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) || NAT64_LOCAL.covers(&cidr) {
             return Err(CidrError::Embedded);
         }
         Ok(cidr)
@@ -246,6 +251,10 @@ const EMBEDDING_V4: &[Cidr] = &[
     Cidr::v6(0x0064_ff9b << 96, 96), // 64:ff9b::/96 NAT64
     Cidr::v6(0x2002 << 112, 16),     // 2002::/16 6to4
 ];
+
+/// 64:ff9b:1::/48, local-use NAT64 (RFC 8215). Its translators may put the
+/// IPv4 address anywhere after a prefix of their choosing.
+const NAT64_LOCAL: Cidr = Cidr::v6(0x0064_ff9b_0001 << 80, 48);
 
 /// The IPv4 address `ip` carries, if any, else `ip`.
 fn unwrap_v4(ip: IpAddr) -> IpAddr {
@@ -497,6 +506,16 @@ mod tests {
             // 126.0.0.1 is public anyway; everything else here is guarded.
             assert!(!opened, "{ip}");
         }
+        // Local-use NAT64 carries an IPv4 address that cannot be judged.
+        let wide = listed(&["::/8"]);
+        for ip in [
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:ffff::1",
+            "64:ff9b:1::a00:1",
+        ] {
+            assert!(!allows(&wide, ip), "{ip}");
+        }
+        assert!(allows(&wide, "64:ff9b:2::1"));
         // Unguarded neighbours inside the same ranges are opened.
         for ip in [
             "100.100.101.1",
@@ -588,6 +607,8 @@ mod tests {
             "::ffff:0:0/96",
             "64:ff9b::/96",
             "2002:a00::/24",
+            "64:ff9b:1::/48",
+            "64:ff9b:1:2::/64",
         ] {
             assert_eq!(input.parse::<Cidr>(), Err(CidrError::Embedded), "{input}");
         }
