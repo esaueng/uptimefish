@@ -2880,3 +2880,121 @@ async fn read_failures_do_not_stretch_a_refused_claims_retries() {
     );
     engine.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// Throughput figures
+
+fn expected(engine: &Running) -> f64 {
+    engine.handle.expected_results_per_minute()
+}
+
+fn assert_rate(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expected_results_count_the_active_checks_booked() {
+    let h = Harness::new();
+    h.probe
+        .no_dns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.add(http_monitor(1, 20, 1)); // 3 a minute
+    h.add(http_monitor(2, 300, 1)); // 0.2 a minute
+    // None of these store results on a schedule.
+    h.add(heartbeat_monitor(3, 60, 5 * SEC, 1));
+    h.add(Monitor {
+        paused: true,
+        ..http_monitor(4, 20, 1)
+    });
+    h.add(Monitor {
+        check: Check::Dns(uptimefish_core::DnsCheck {
+            name: "example.com".into(),
+            record_type: uptimefish_core::DnsRecordType::A,
+            expected_values: vec![],
+        }),
+        ..http_monitor(5, 20, 1)
+    });
+    // In maintenance, checks still run and are stored, so it counts.
+    h.add(http_monitor(6, 60, 1)); // 1 a minute
+    h.window(1, ts(T0), ts(T0 + 3_600_000), &[6]);
+    let engine = h.start();
+    settle().await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 4);
+    assert_rate(expected(&engine), 4.2);
+
+    // A new interval replaces the old rate.
+    h.store.edit(1, |m| m.interval = interval(60));
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_rate(expected(&engine), 2.2);
+
+    // Pausing, resuming and removing move it in step.
+    h.store.edit(2, |m| m.paused = true);
+    engine.handle.monitor_changed(MonitorId(2));
+    settle().await;
+    assert_rate(expected(&engine), 2.0);
+    h.store.edit(4, |m| m.paused = false);
+    engine.handle.monitor_changed(MonitorId(4));
+    settle().await;
+    assert_rate(expected(&engine), 5.0);
+    h.store.with(|s| s.monitors.remove(&MonitorId(1)));
+    engine.handle.monitor_removed(MonitorId(1));
+    settle().await;
+    assert_rate(expected(&engine), 4.0);
+
+    // Over time, a healthy node stores what it expects, plus one overdue
+    // heartbeat a minute from monitor 3, which never gets a ping.
+    let before = engine.handle.stats().results_stored;
+    tokio::time::sleep(600 * SEC).await;
+    let per_minute = (engine.handle.stats().results_stored - before) as f64 / 10.0;
+    assert!((per_minute - 5.0).abs() <= 0.2, "{per_minute}");
+
+    let handle = engine.handle.clone();
+    engine.stop().await;
+    // Stopped tasks give back what they counted.
+    assert_rate(handle.expected_results_per_minute(), 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_stored_counts_only_successful_writes() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 2));
+    h.add(http_monitor(2, 20, 1));
+    h.add(heartbeat_monitor(3, 30, 5 * SEC, 1));
+    h.window(1, ts(T0), ts(T0 + 3_600_000), &[2]);
+    h.probe.set(1, down());
+    let engine = h.start();
+    tokio::time::sleep(100 * SEC).await;
+
+    // Monitor 1 went down (a transition, appended after the incident),
+    // monitor 2's results were stored as maintenance, and monitor 3's
+    // overdue pings were stored too.
+    let stored = |h: &Harness| {
+        h.store
+            .with(|s| s.results.len() + s.maintenance_results.len()) as u64
+    };
+    assert!(!h.store.results(1).is_empty());
+    assert!(!h.store.results(3).is_empty());
+    assert!(h.store.with(|s| !s.maintenance_results.is_empty()));
+    assert!(
+        h.store
+            .incidents()
+            .iter()
+            .any(|i| i.monitor == MonitorId(1))
+    );
+    assert_eq!(engine.handle.stats().results_stored, stored(&h));
+
+    // Failed writes store nothing and count nothing.
+    h.store.with(|s| {
+        s.fail_record = 100;
+        s.fail_append = 100;
+    });
+    let results = h.store.with(|s| s.results.len());
+    let checks = h.probe.calls(1).len();
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.probe.calls(1).len() > checks);
+    assert_eq!(h.store.with(|s| s.results.len()), results);
+    // Only monitor 2's maintenance results still go through.
+    assert_eq!(engine.handle.stats().results_stored, stored(&h));
+    engine.stop().await;
+}

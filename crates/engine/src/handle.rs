@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
-use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_core::{Interval, MonitorId, Timestamp};
 
 /// A change the API reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +60,22 @@ impl EngineHandle {
         self.counters.snapshot()
     }
 
+    /// Check results this node should store per minute, from what it has
+    /// scheduled now: the sum of `60 / interval` over every monitor with an
+    /// active check booked.
+    ///
+    /// That is the monitors that are not paused and whose check type this
+    /// node can run. Monitors in a maintenance window count, because their
+    /// results are still stored. Heartbeat monitors do not: they store a
+    /// result only when a ping is overdue. A monitor whose reload is waiting
+    /// to be retried still counts, as storage failing should show as a drop
+    /// in [`EngineStats::results_stored`] rather than a lower expectation.
+    pub fn expected_results_per_minute(&self) -> f64 {
+        // Exact as an f64 up to 2^53 / RATE_SCALE, far above any real total.
+        let scaled = self.counters.expected_rate.load(Ordering::Relaxed) as f64;
+        scaled / RATE_SCALE as f64
+    }
+
     fn send(&self, command: Command) {
         if self.commands.send(command).is_err() {
             tracing::debug!(?command, "engine stopped; change ignored");
@@ -82,6 +98,10 @@ pub struct EngineStats {
     pub notifications_sent: u64,
     /// Notifications that failed for good, after any retries, since start.
     pub notification_failures: u64,
+    /// Check results written to storage since start: active checks,
+    /// including those in maintenance windows, and overdue heartbeats. A
+    /// result whose write failed is not counted.
+    pub results_stored: u64,
 }
 
 #[derive(Debug, Default)]
@@ -92,6 +112,19 @@ pub(crate) struct Counters {
     pub skipped_slots: AtomicU64,
     pub notifications_sent: AtomicU64,
     pub notification_failures: AtomicU64,
+    pub results_stored: AtomicU64,
+    /// Sum of [`rate_per_minute`] over the active checks booked now.
+    pub expected_rate: AtomicU64,
+}
+
+/// [`Counters::expected_rate`] counts checks per minute in units of
+/// 1 / `RATE_SCALE`.
+const RATE_SCALE: u64 = 1_000_000_000;
+
+/// One monitor's checks per minute, `60 / interval`, in units of
+/// 1 / [`RATE_SCALE`], rounded down by less than one unit.
+pub(crate) fn rate_per_minute(interval: Interval) -> u64 {
+    60 * RATE_SCALE / u64::from(interval.as_secs())
 }
 
 impl Counters {
@@ -104,6 +137,7 @@ impl Counters {
             skipped_slots: get(&self.skipped_slots),
             notifications_sent: get(&self.notifications_sent),
             notification_failures: get(&self.notification_failures),
+            results_stored: get(&self.results_stored),
         }
     }
 
@@ -137,6 +171,19 @@ impl Drop for InFlight {
 mod tests {
     use super::*;
 
+    fn interval(secs: u32) -> Interval {
+        Interval::from_secs(secs).unwrap()
+    }
+
+    #[test]
+    fn rates_are_checks_per_minute() {
+        assert_eq!(rate_per_minute(interval(20)), 3 * RATE_SCALE);
+        assert_eq!(rate_per_minute(interval(60)), RATE_SCALE);
+        assert_eq!(rate_per_minute(Interval::MAX), 694_444);
+        // 60 / 7 rounds down by less than one unit.
+        assert_eq!(rate_per_minute(interval(70)), 857_142_857);
+    }
+
     #[test]
     fn forwards_commands_and_reports_counters() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -154,6 +201,12 @@ mod tests {
                 Timestamp::from_unix_millis(5)
             ))
         );
+
+        Counters::add(&counters.expected_rate, rate_per_minute(interval(20)));
+        Counters::add(&counters.expected_rate, rate_per_minute(interval(300)));
+        assert!((handle.expected_results_per_minute() - 3.2).abs() < 1e-9);
+        Counters::add(&counters.results_stored, 2);
+        assert_eq!(handle.stats().results_stored, 2);
 
         let guard = InFlight::start(&counters);
         Counters::add(&counters.skipped_slots, 3);
