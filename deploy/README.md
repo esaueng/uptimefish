@@ -412,7 +412,8 @@ Tailscale's settings.
    socket through a read-only mount, and switches to `network = "public"`.
    The node runs with `--shields-up`, so no device on the tailnet can
    connect to it, the dashboard included, whatever the access rules say;
-   checks' own connections still work.
+   checks' own connections still work. If the shields are turned off, the
+   container turns them back on within about ten seconds.
 
 3. As an owner, open **Settings → Private networks** and click **Connect
    Tailscale**. Sign in and approve the device; it joins as
@@ -438,7 +439,10 @@ Some things to know:
   and the Compose file hides it from the tailscale container's log. After
   connecting, check that the page names your tailnet.
 - **Disconnecting.** Remove the device in the Tailscale admin console, or
-  run `docker compose exec tailscale tailscale logout`.
+  run `docker compose exec tailscale tailscale logout`. The container then
+  starts a new login, and the page offers a new link. To stay disconnected,
+  run Uptime Fish without `docker-compose.tailscale.yml`; stopping only the
+  `tailscale` service also takes Uptime Fish off the network.
 - **Updating Tailscale.** The local status Uptime Fish reads is not a
   stable API, so the Compose file pins the image. After changing it, check
   that the page still shows the right state.
