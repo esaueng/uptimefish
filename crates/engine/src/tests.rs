@@ -66,6 +66,10 @@ struct StoreInner {
     fail_channels: u32,
     /// Upcoming `monitor` calls to fail with a backend error.
     fail_monitor: u32,
+    /// How long each `monitor` call takes, after reading the monitor.
+    monitor_delay: Duration,
+    /// `monitor` calls so far.
+    monitor_reads: u32,
     /// Upcoming `resolve_incident` calls to fail with a backend error.
     fail_resolve: u32,
     /// Upcoming `append_result` calls to fail with a backend error.
@@ -185,16 +189,22 @@ impl Store for FakeStore {
         account: Option<AccountId>,
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>> {
-        self.with(|s| {
-            if s.fail_monitor > 0 {
+        let (read, delay) = self.with(|s| {
+            s.monitor_reads += 1;
+            let read = if s.fail_monitor > 0 {
                 s.fail_monitor -= 1;
-                return Err(backend());
-            }
-            Ok(s.monitors.get(&id).cloned().filter(|r| match account {
-                Some(account) => r.account == account,
-                None => !r.monitor.paused,
-            }))
-        })
+                Err(backend())
+            } else {
+                Ok(s.monitors.get(&id).cloned().filter(|r| match account {
+                    Some(account) => r.account == account,
+                    None => !r.monitor.paused,
+                }))
+            };
+            (read, s.monitor_delay)
+        });
+        // A snapshot taken at the start, as a database read is.
+        tokio::time::sleep(delay).await;
+        read
     }
 
     async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
@@ -3336,18 +3346,20 @@ async fn a_pause_during_a_long_stalled_resume_owes_nothing_meanwhile() {
     let engine = h.start();
     h.sleep_past(resume_at).await;
     // A lock holds the resume writes for 5 minutes, and 2 s in, a bulk
-    // pause commits.
+    // pause commits. Reads take a while too.
     h.store.with(|s| s.save_delay = 300 * SEC);
     for &id in &ids {
         h.store.edit(id, |m| m.paused = false);
         engine.handle.monitor_changed(MonitorId(id));
     }
+    settle().await;
+    h.store.with(|s| s.monitor_delay = 2 * SEC);
     tokio::time::sleep(2 * SEC).await;
     for &id in &ids {
         h.store.edit(id, |m| m.paused = true);
         engine.handle.monitor_changed(MonitorId(id));
     }
-    settle().await;
+    tokio::time::sleep(3 * SEC).await;
     assert_near(rate(&engine), 0.0, 1e-9);
     // Minutes 1 to 4 after the pause, with the writes still held.
     for _ in 1..=4 {
@@ -3359,9 +3371,16 @@ async fn a_pause_during_a_long_stalled_resume_owes_nothing_meanwhile() {
     assert!(ids.iter().all(|&id| h.probe.calls(id).is_empty()));
     // Once the writes are done, the pause is applied in full, and a later
     // resume counts from its own first slot.
-    h.store.with(|s| s.save_delay = Duration::ZERO);
+    h.store.with(|s| {
+        s.save_delay = Duration::ZERO;
+        s.monitor_delay = Duration::ZERO;
+    });
     tokio::time::sleep(60 * SEC).await;
     assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    assert!(
+        ids.iter()
+            .all(|&id| h.store.with(|s| s.states[&MonitorId(id)].status) == Status::Paused)
+    );
     for &id in &ids {
         h.store.edit(id, |m| m.paused = false);
         engine.handle.monitor_changed(MonitorId(id));
@@ -3374,41 +3393,199 @@ async fn a_pause_during_a_long_stalled_resume_owes_nothing_meanwhile() {
     engine.stop().await;
 }
 
-/// A pause and then a resume, both read while the resume's write is held
-/// up: the booking ends at once and is booked again, so a write that
-/// never finishes still shows as missing results.
-#[tokio::test(start_paused = true)]
-async fn a_pause_and_resume_during_a_stalled_write_keep_the_booking() {
-    let h = Harness::new();
+/// Adds a paused monitor checked every `secs`, saved as paused.
+fn add_paused(h: &Harness, id: u64, secs: u32) {
     h.add(Monitor {
         paused: true,
-        ..http_monitor(1, 20, 1)
+        ..http_monitor(id, secs, 1)
     });
     h.store.with(|s| {
         let mut state = MonitorState::new();
         state.pause(ts(T0 - 60_000));
-        s.states.insert(MonitorId(1), state);
+        s.states.insert(MonitorId(id), state);
     });
+}
+
+fn set_paused(h: &Harness, engine: &Running, id: u64, paused: bool) {
+    h.store.edit(id, |m| m.paused = paused);
+    engine.handle.monitor_changed(MonitorId(id));
+}
+
+/// Waits for full windows of slots after a write held up until `done`,
+/// and checks that each reads every result.
+async fn reconciled_after(h: &Harness, engine: &Running, done: Timestamp) {
+    h.sleep_past(done).await;
+    wait_out_the_window().await;
+    let seen = sample_figures(engine, 20, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert!(seen.iter().all(|now| now.expected >= 1), "{seen:?}");
+}
+
+/// A pause and then a resume, both read while the resume's write is held
+/// up: the booking ends at once and is booked again, so the stalled write
+/// still shows as missing results, and all is in step once it is done.
+#[tokio::test(start_paused = true)]
+async fn a_pause_and_resume_during_a_stalled_write_keep_the_booking() {
+    let h = Harness::new();
+    add_paused(&h, 1, 20);
     let engine = h.start();
-    h.sleep_past(ts(T0 + 600_000)).await;
-    h.store.with(|s| s.save_delay = 3600 * SEC);
-    h.store.edit(1, |m| m.paused = false);
-    engine.handle.monitor_changed(MonitorId(1));
+    let resume_at = ts(T0 + 600_000);
+    h.sleep_past(resume_at).await;
+    h.store.with(|s| s.save_delay = 900 * SEC);
+    set_paused(&h, &engine, 1, false);
     settle().await;
     assert_near(rate(&engine), 3.0, 1e-9);
-    h.store.edit(1, |m| m.paused = true);
-    engine.handle.monitor_changed(MonitorId(1));
-    settle().await;
+    h.store.with(|s| s.monitor_delay = SEC);
+    set_paused(&h, &engine, 1, true);
+    tokio::time::sleep(2 * SEC).await;
     assert_near(rate(&engine), 0.0, 1e-9);
-    h.store.edit(1, |m| m.paused = false);
-    engine.handle.monitor_changed(MonitorId(1));
-    settle().await;
+    set_paused(&h, &engine, 1, false);
+    tokio::time::sleep(2 * SEC).await;
     assert_near(rate(&engine), 3.0, 1e-9);
-    // The write never finishes: 15 slots a window, none stored.
+    // While the write is held: 15 slots a window, none stored.
     wait_out_the_window().await;
     let now = figures(&engine);
     assert_eq!((now.expected, now.stored), (15, 0));
+    h.store.with(|s| {
+        s.save_delay = Duration::ZERO;
+        s.monitor_delay = Duration::ZERO;
+    });
+    reconciled_after(&h, &engine, ts(resume_at.as_unix_millis() + 900_000)).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
     engine.stop().await;
+}
+
+/// Regression: a re-read that failed while a resume's write was held up
+/// was dropped and not tried again, so a pause committed meanwhile left
+/// the never-run slots counted until the write was done.
+#[tokio::test(start_paused = true)]
+async fn failed_rereads_during_a_stalled_write_are_retried() {
+    let h = Harness::new();
+    let ids: Vec<u64> = (1..=6).collect();
+    for &id in &ids {
+        add_paused(&h, id, 20);
+    }
+    let engine = h.start();
+    let resume_at = ts(T0 + 600_000);
+    h.sleep_past(resume_at).await;
+    h.store.with(|s| s.save_delay = 300 * SEC);
+    for &id in &ids {
+        set_paused(&h, &engine, id, false);
+    }
+    settle().await;
+    let reads = h.store.with(|s| s.monitor_reads);
+    // Every re-read fails three times, as on a pool timeout, then works.
+    h.store.with(|s| s.fail_monitor = 18);
+    tokio::time::sleep(2 * SEC).await;
+    for &id in &ids {
+        set_paused(&h, &engine, id, true);
+    }
+    // Retried after 1, 2 and 4 s.
+    tokio::time::sleep(10 * SEC).await;
+    assert_eq!(h.store.with(|s| s.monitor_reads) - reads, 24);
+    assert_near(rate(&engine), 0.0, 1e-9);
+    for _ in 1..=4 {
+        tokio::time::sleep(60 * SEC).await;
+        let now = figures(&engine);
+        assert_eq!((now.expected, now.stored), (0, 0), "{now:?}");
+    }
+    h.store.with(|s| s.save_delay = Duration::ZERO);
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    assert!(
+        ids.iter()
+            .all(|&id| h.store.with(|s| s.states[&MonitorId(id)].status) == Status::Paused)
+    );
+    engine.stop().await;
+}
+
+/// Regression: a slow re-read that began before a newer reload was
+/// applied anyway, so a pause read just before a resume ended the booking
+/// and dropped the slots in between.
+#[tokio::test(start_paused = true)]
+async fn an_older_reread_is_not_applied_over_a_newer_reload() {
+    let h = Harness::new();
+    add_paused(&h, 1, 20);
+    let engine = h.start();
+    let resume_at = ts(T0 + 600_000);
+    h.sleep_past(resume_at).await;
+    h.store.with(|s| s.save_delay = 600 * SEC);
+    set_paused(&h, &engine, 1, false);
+    settle().await;
+    // Reads take a minute. One sees the pause; the resume comes after it
+    // started.
+    h.store.with(|s| s.monitor_delay = 60 * SEC);
+    set_paused(&h, &engine, 1, true);
+    tokio::time::sleep(SEC).await;
+    set_paused(&h, &engine, 1, false);
+    // The older read, done at a minute, is set aside; the newer one finds
+    // the monitor active, so the booking never ended.
+    tokio::time::sleep(130 * SEC).await;
+    assert_near(rate(&engine), 3.0, 1e-9);
+    h.store.with(|s| s.monitor_delay = Duration::ZERO);
+    h.sleep_past(ts(resume_at.as_unix_millis() + 395_000)).await;
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (15, 0), "{now:?}");
+    reconciled_after(&h, &engine, ts(resume_at.as_unix_millis() + 600_000)).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    engine.stop().await;
+}
+
+/// Regression: a monitor paused during its stalled resume write, then set
+/// to a new interval and resumed, was booked again at its old interval,
+/// so most of its missing results went uncounted.
+#[tokio::test(start_paused = true)]
+async fn a_new_interval_read_during_a_stalled_write_is_booked() {
+    let h = Harness::new();
+    add_paused(&h, 1, 300);
+    let engine = h.start();
+    let resume_at = ts(T0 + 600_000);
+    h.sleep_past(resume_at).await;
+    h.store.with(|s| s.save_delay = 600 * SEC);
+    set_paused(&h, &engine, 1, false);
+    settle().await;
+    assert_near(rate(&engine), 0.2, 1e-9);
+    tokio::time::sleep(2 * SEC).await;
+    set_paused(&h, &engine, 1, true);
+    tokio::time::sleep(2 * SEC).await;
+    h.store.edit(1, |m| m.interval = interval(20));
+    set_paused(&h, &engine, 1, false);
+    settle().await;
+    assert_near(rate(&engine), 3.0, 1e-9);
+    // While the write is held: 15 slots a window at 20 s, none stored.
+    h.sleep_past(ts(resume_at.as_unix_millis() + 395_000)).await;
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (15, 0), "{now:?}");
+    h.store.with(|s| s.save_delay = Duration::ZERO);
+    reconciled_after(&h, &engine, ts(resume_at.as_unix_millis() + 600_000)).await;
+    assert_near(rate(&engine), 3.0, 1e-9);
+    engine.stop().await;
+}
+
+/// Messages queued during a held-up write are not handled once shutdown
+/// is requested: no more reads or state writes start.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_held_up_write_replays_nothing() {
+    let h = Harness::new();
+    add_paused(&h, 1, 20);
+    let engine = h.start();
+    h.sleep_past(ts(T0 + 600_000)).await;
+    h.store.with(|s| s.save_delay = 5 * SEC);
+    set_paused(&h, &engine, 1, false);
+    settle().await;
+    set_paused(&h, &engine, 1, true);
+    settle().await;
+    let reads = h.store.with(|s| s.monitor_reads);
+    engine.shutdown.cancel();
+    engine.task.await.unwrap().unwrap();
+    assert_eq!(h.store.with(|s| s.monitor_reads), reads);
+    // The resumed state was saved, and the queued pause never applied.
+    assert_ne!(
+        h.store.with(|s| s.states[&MonitorId(1)].status),
+        Status::Paused
+    );
 }
 
 /// Regression (item D): an interval change from 40 s to 20 s, read at a

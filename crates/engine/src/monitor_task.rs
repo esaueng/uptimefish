@@ -26,6 +26,10 @@ use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
+/// While a resume's write is held up, the first wait before reading the
+/// monitor again after a failed read, doubling up to the second.
+const REREAD_RETRY: Duration = Duration::from_secs(1);
+const REREAD_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +75,8 @@ pub(crate) struct MonitorTask {
     /// Whether a pause or removal read while a resume's write was held up
     /// ended the booking early, before the messages are handled in full.
     ended_early: bool,
+    /// The engine's shutdown, once [`MonitorTask::run`] starts.
+    stop: CancellationToken,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
     /// The active check booked in the ledger, if any.
@@ -95,6 +101,7 @@ impl MonitorTask {
             retry_reload: None,
             deferred: VecDeque::new(),
             ended_early: false,
+            stop: CancellationToken::new(),
             counted: false,
             booking: None,
         }
@@ -105,16 +112,26 @@ impl MonitorTask {
         mut messages: mpsc::UnboundedReceiver<Msg>,
         stop: CancellationToken,
     ) {
+        self.stop = stop.clone();
         match self.record.take() {
             Some(record) => self.apply(record, &mut messages).await,
             None => self.reload(&mut messages).await,
         }
         loop {
+            // Messages queued during a write wait for nothing else, so
+            // shutdown is checked before each.
+            if stop.is_cancelled() {
+                return;
+            }
             if let Some(msg) = self.deferred.pop_front() {
                 if !self.handle(msg, &mut messages).await {
                     return;
                 }
                 continue;
+            }
+            // A long hold-up may have queued many: give the space back.
+            if self.deferred.capacity() > 0 {
+                self.deferred = VecDeque::new();
             }
             let wake = self.wake_at();
             tokio::select! {
@@ -496,40 +513,52 @@ impl MonitorTask {
     }
 
     /// Saves a resumed state. The write can be held up, by a row lock for
-    /// example, and meanwhile the monitor may be paused or removed. So the
-    /// task keeps reading its messages while the write runs, and reads the
-    /// monitor again on a reload: if it is no longer active, the booking
-    /// ends at once, at the slot that was next and has not started, rather
-    /// than counting never-run slots until the write is done. Everything
-    /// else waits: the messages are queued and handled in full after the
-    /// write, which is never cut short.
+    /// example, and meanwhile the monitor may be paused, edited or removed.
+    /// So the task keeps reading its messages while the write runs, and
+    /// reads the monitor again on each reload, retrying a failed read with
+    /// a backoff and applying only the read issued after the latest reload.
+    /// A monitor no longer active has its booking ended at once, at the
+    /// slot that was next and has not started, rather than counting
+    /// never-run slots until the write is done, and one active again, or
+    /// with a new interval, is booked by its new settings (see
+    /// [`MonitorTask::look_ahead`]). Everything else waits: the messages
+    /// are queued and handled in full after the write, which is never cut
+    /// short. Once shutdown is requested, no more reads start.
     async fn save_resumed_state(&mut self, messages: &mut mpsc::UnboundedReceiver<Msg>) {
         enum Event {
             Saved(uptimefish_storage::Result<()>),
-            /// Whether the monitor is still active.
-            Read(uptimefish_storage::Result<bool>),
+            Read(u64, uptimefish_storage::Result<Option<Box<MonitorRecord>>>),
+            Retry,
             Message(Option<Msg>),
         }
         let shared = self.shared.clone();
         let state = self.state;
         let account = self.record.as_ref().map(|r| r.account);
         let mut write = shared.store.save_state(self.id, &state);
+        // Reloads seen during the write, numbered, and the last applied.
+        let mut wanted = 0_u64;
+        let mut applied = 0_u64;
         let mut reading = None;
-        // A reload arrived since the last read started.
-        let mut stale = false;
+        let mut retry_at = None;
+        let mut backoff = REREAD_RETRY;
         let mut open = true;
         self.ended_early = false;
         loop {
-            if reading.is_none() && stale {
-                stale = false;
-                reading = Some(shared.store.monitor(account, self.id));
+            if reading.is_none()
+                && retry_at.is_none()
+                && applied < wanted
+                && !self.stop.is_cancelled()
+            {
+                reading = Some((wanted, shared.store.monitor(account, self.id)));
             }
             let event = tokio::select! {
                 biased;
                 saved = &mut write => Event::Saved(saved),
-                read = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
-                    Event::Read(read.map(|record| record.is_some_and(|r| !r.monitor.paused)))
-                }
+                (seq, read) = async {
+                    let (seq, read) = reading.as_mut().expect("guarded");
+                    (*seq, read.await)
+                }, if reading.is_some() => Event::Read(seq, read.map(|r| r.map(Box::new))),
+                () = sleep_until(retry_at), if retry_at.is_some() => Event::Retry,
                 msg = messages.recv(), if open => Event::Message(msg),
             };
             match event {
@@ -539,19 +568,38 @@ impl MonitorTask {
                     }
                     return;
                 }
-                Event::Read(read) => {
+                Event::Read(seq, read) => {
                     reading = None;
-                    // On an error, the queued reload tries again later.
-                    if let Ok(active) = read {
-                        self.look_ahead(active);
+                    // A reload came since this read started, so it may
+                    // predate the change: read again instead.
+                    if seq < wanted {
+                        continue;
+                    }
+                    match read {
+                        Ok(record) => {
+                            applied = seq;
+                            backoff = REREAD_RETRY;
+                            self.look_ahead(record.map(|r| *r));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not read the monitor; will retry");
+                            retry_at = Some(Instant::now() + backoff);
+                            backoff = (backoff * 2).min(REREAD_RETRY_MAX);
+                        }
                     }
                 }
+                Event::Retry => retry_at = None,
                 Event::Message(msg) => {
                     open = msg.is_some();
                     self.deferred.push_back(msg);
                     match msg {
-                        Some(Msg::Reload) => stale = true,
-                        Some(Msg::Remove) => self.look_ahead(false),
+                        Some(Msg::Reload) => wanted += 1,
+                        // Final: no read can bring the monitor back.
+                        Some(Msg::Remove) => {
+                            wanted += 1;
+                            applied = wanted;
+                            self.look_ahead(None);
+                        }
                         Some(Msg::Heartbeat(_)) | None => {}
                     }
                 }
@@ -560,19 +608,29 @@ impl MonitorTask {
     }
 
     /// While a write holds the task up, keeps the booking in step with
-    /// whether the monitor is `active`: ends it at once when it is not,
-    /// and books again if it was ended so and the monitor is active again.
-    /// The queued messages then reconcile the rest.
-    fn look_ahead(&mut self, active: bool) {
-        if !active && self.booking.is_some() {
-            self.set_next(None);
-            self.ended_early = true;
-        } else if active && self.ended_early && self.next.is_none() {
-            self.ended_early = false;
-            if let Some(record) = &self.record {
+    /// `record`, the monitor as just read, `None` if it is gone. When it is
+    /// gone or paused, the booking ends at once. When it is active, and was
+    /// booked or ended so, it is scheduled by `record`'s settings, as a
+    /// reload would: a new interval hands over at the slot that was next,
+    /// and a booking ended early is booked again from the next slot. The
+    /// queued messages then reconcile the rest.
+    fn look_ahead(&mut self, record: Option<MonitorRecord>) {
+        match record {
+            Some(record) if !record.monitor.paused => {
+                if self.booking.is_none() && !self.ended_early {
+                    return;
+                }
+                self.ended_early = false;
                 let now = self.shared.clock.now();
-                let due = first_due(self.id, record.monitor.interval, now);
-                self.set_next(Some(Next::Check(due)));
+                let previous = self.record.replace(record);
+                let next = self.schedule(previous.as_ref(), now);
+                self.set_next(next);
+            }
+            _ => {
+                if self.booking.is_some() {
+                    self.set_next(None);
+                    self.ended_early = true;
+                }
             }
         }
     }
