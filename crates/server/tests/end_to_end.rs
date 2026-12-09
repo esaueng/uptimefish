@@ -568,3 +568,62 @@ async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     app.running.shutdown().await.unwrap();
 }
+
+/// A witness that grants every lease request and records what it gets.
+#[derive(Clone, Default)]
+struct MockWitness {
+    requests: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl MockWitness {
+    async fn lease(State(mock): State<Self>, body: axum::Json<Value>) -> axum::Json<Value> {
+        let epoch = body.0["epoch"].as_u64().unwrap_or(5);
+        mock.requests.lock().unwrap().push(("lease".into(), body.0));
+        axum::Json(json!({"held": true, "holder": "a", "epoch": epoch, "ttl_ms": 60_000}))
+    }
+
+    async fn release(State(mock): State<Self>, body: axum::Json<Value>) -> axum::Json<Value> {
+        mock.requests
+            .lock()
+            .unwrap()
+            .push(("release".into(), body.0));
+        axum::Json(json!({"released": true}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_witness_lease_is_taken_at_start_and_released_at_shutdown() {
+    let mock = MockWitness::default();
+    let app = Router::new()
+        .route("/v1/lease", post(MockWitness::lease))
+        .route("/v1/lease/release", post(MockWitness::release))
+        .with_state(mock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    // The config allows only https; the mock speaks plain HTTP.
+    config.witness = Some(uptimefish_server::config::WitnessConfig {
+        url: url::Url::parse(&format!("http://{addr}/")).unwrap(),
+        token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+    });
+    let running = server::start(&config, Hooks::default()).await.unwrap();
+    let mut state = running.witness().expect("a witness client");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|s| s.held_epoch() == Some(5)),
+    )
+    .await
+    .expect("the lease is acquired")
+    .unwrap();
+
+    running.shutdown().await.unwrap();
+    let requests = mock.requests.lock().unwrap().clone();
+    assert_eq!(requests[0], ("lease".into(), json!({})));
+    assert_eq!(
+        requests.last().unwrap(),
+        &("release".into(), json!({"epoch": 5}))
+    );
+}

@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::mpsc;
 use uptimefish_core::{MonitorId, Timestamp};
+
+use crate::ledger::{Ledger, Throughput};
 
 /// A change the API reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,11 +28,20 @@ pub(crate) enum Command {
 pub struct EngineHandle {
     commands: mpsc::UnboundedSender<Command>,
     counters: Arc<Counters>,
+    ledger: Arc<Ledger>,
 }
 
 impl EngineHandle {
-    pub(crate) fn new(commands: mpsc::UnboundedSender<Command>, counters: Arc<Counters>) -> Self {
-        Self { commands, counters }
+    pub(crate) fn new(
+        commands: mpsc::UnboundedSender<Command>,
+        counters: Arc<Counters>,
+        ledger: Arc<Ledger>,
+    ) -> Self {
+        Self {
+            commands,
+            counters,
+            ledger,
+        }
     }
 
     /// A monitor was created or edited, including paused or resumed. The
@@ -60,6 +72,13 @@ impl EngineHandle {
         self.counters.snapshot()
     }
 
+    /// Check results the schedule called for and those stored, for the
+    /// slots in the `window` (at most 15 minutes) that ended
+    /// [`SETTLE`](crate::SETTLE) ago. See [`Throughput`].
+    pub fn throughput(&self, window: Duration) -> Throughput {
+        self.ledger.throughput(window)
+    }
+
     fn send(&self, command: Command) {
         if self.commands.send(command).is_err() {
             tracing::debug!(?command, "engine stopped; change ignored");
@@ -82,6 +101,10 @@ pub struct EngineStats {
     pub notifications_sent: u64,
     /// Notifications that failed for good, after any retries, since start.
     pub notification_failures: u64,
+    /// Results of active checks written to storage since start, including
+    /// those in maintenance windows. Overdue heartbeats, which are stored
+    /// too, are not counted, and neither is a result whose write failed.
+    pub check_results_stored: u64,
     /// The subset of `notifications_sent` that went by email.
     pub emails_sent: u64,
     /// The subset of `notification_failures` that were emails.
@@ -109,6 +132,7 @@ pub(crate) struct Counters {
     pub skipped_slots: AtomicU64,
     pub notifications_sent: AtomicU64,
     pub notification_failures: AtomicU64,
+    pub check_results_stored: AtomicU64,
     pub emails_sent: AtomicU64,
     pub email_failures: AtomicU64,
     /// Times as [`Counters::stamp`] keeps them; 0 for never.
@@ -134,6 +158,7 @@ impl Counters {
             skipped_slots: get(&self.skipped_slots),
             notifications_sent: get(&self.notifications_sent),
             notification_failures: get(&self.notification_failures),
+            check_results_stored: get(&self.check_results_stored),
             emails_sent: get(&self.emails_sent),
             email_failures: get(&self.email_failures),
             last_check_at: at(&self.last_check_at),
@@ -203,12 +228,14 @@ impl Drop for InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Clock;
 
     #[test]
     fn forwards_commands_and_reports_counters() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let counters = Arc::new(Counters::default());
-        let handle = EngineHandle::new(tx, counters.clone());
+        let ledger = Arc::new(Ledger::new(Arc::new(crate::SystemClock)));
+        let handle = EngineHandle::new(tx, counters.clone(), ledger.clone());
         handle.monitor_changed(MonitorId(1));
         handle.monitor_removed(MonitorId(2));
         handle.heartbeat(MonitorId(3), Timestamp::from_unix_millis(5));
@@ -221,6 +248,19 @@ mod tests {
                 Timestamp::from_unix_millis(5)
             ))
         );
+
+        let window = Duration::from_secs(300);
+        assert!(!handle.throughput(window).started);
+        ledger.start();
+        let now = crate::SystemClock.now();
+        let interval = |secs| uptimefish_core::Interval::from_secs(secs).unwrap();
+        ledger.book(MonitorId(1), interval(20), now);
+        ledger.book(MonitorId(2), interval(300), now);
+        let throughput = handle.throughput(window);
+        assert!((throughput.booked_per_minute - 3.2).abs() < 1e-9);
+        assert!(throughput.started);
+        Counters::add(&counters.check_results_stored, 2);
+        assert_eq!(handle.stats().check_results_stored, 2);
 
         let guard = InFlight::start(&counters);
         Counters::add(&counters.skipped_slots, 3);

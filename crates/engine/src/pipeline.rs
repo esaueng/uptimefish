@@ -36,12 +36,16 @@ pub(crate) struct Applied {
     /// Whether a transition committed whose check result still has to be
     /// appended, with [`append`], once the alert is on its way.
     pub append_result: bool,
+    /// Whether the check result was stored, for the
+    /// `check_results_stored` counter. A result still to be appended is not stored yet.
+    pub stored: bool,
 }
 
 impl Applied {
     const NOTHING: Self = Self {
         alert: None,
         append_result: false,
+        stored: false,
     };
 }
 
@@ -68,12 +72,20 @@ pub(crate) async fn observe(
                 Ok(())
             };
             match saved {
-                Ok(()) => *state = next,
+                Ok(()) => {
+                    *state = next;
+                    Applied {
+                        stored: result.is_some(),
+                        ..Applied::NOTHING
+                    }
+                }
                 // Neither the result nor the state was stored, so the
                 // observation is not counted; the next one retries.
-                Err(error) => tracing::warn!(%error, "could not store the observation"),
+                Err(error) => {
+                    tracing::warn!(%error, "could not store the observation");
+                    Applied::NOTHING
+                }
             }
-            Applied::NOTHING
         }
         Some(Transition::Down { at, cause }) => {
             let incident = Incident {
@@ -96,6 +108,7 @@ pub(crate) async fn observe(
                             },
                         )),
                         append_result: result.is_some(),
+                        stored: false,
                     }
                 }
                 Err(StorageError::Conflict(ConflictKind::OpenIncident)) => {
@@ -105,12 +118,16 @@ pub(crate) async fn observe(
                         Ok(()) => {
                             *state = next;
                             tracing::info!("monitor down; incident already open");
+                            Applied {
+                                stored: result.is_some(),
+                                ..Applied::NOTHING
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(%error, "could not store the observation");
+                            Applied::NOTHING
                         }
                     }
-                    Applied::NOTHING
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not open an incident; will retry");
@@ -137,6 +154,7 @@ pub(crate) async fn observe(
                             },
                         )),
                         append_result: result.is_some(),
+                        stored: false,
                     }
                 }
                 Err(error) => {
@@ -163,11 +181,16 @@ async fn save(
 
 /// Appends the result of a transition whose write has committed. If this
 /// fails, the result is missing from history but the saved state still
-/// counts it.
-pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) {
-    if let Some(result) = result
-        && let Err(error) = store.append_result(result).await
-    {
-        tracing::warn!(%error, "could not store the check result");
+/// counts it. Returns whether a result was stored.
+pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) -> bool {
+    let Some(result) = result else {
+        return false;
+    };
+    match store.append_result(result).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "could not store the check result");
+            false
+        }
     }
 }

@@ -20,6 +20,7 @@ use uptimefish_storage::MonitorRecord;
 use crate::clock::instant_at;
 use crate::engine::Shared;
 use crate::handle::{Counters, InFlight};
+use crate::ledger::{Booking, End};
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -67,6 +68,8 @@ pub(crate) struct MonitorTask {
     deferred: Option<Option<Msg>>,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
+    /// The active check booked in the ledger, if any.
+    booking: Option<Booking>,
 }
 
 impl MonitorTask {
@@ -87,6 +90,7 @@ impl MonitorTask {
             retry_reload: None,
             deferred: None,
             counted: false,
+            booking: None,
         }
     }
 
@@ -125,6 +129,8 @@ impl MonitorTask {
             Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
             Some(Msg::Remove) | None => {
                 tracing::debug!("monitor removed");
+                // A deliberate end: the slots not started were never owed.
+                self.set_next(None);
                 return false;
             }
         }
@@ -194,25 +200,30 @@ impl MonitorTask {
     /// Takes on `record`'s settings: pauses, resumes and reschedules.
     async fn apply(&mut self, record: MonitorRecord) {
         let now = self.shared.clock.now();
+        // The schedule changes before any write, so a write that hangs
+        // cannot leave the expected results out of step with it.
         if record.monitor.paused {
+            self.record = Some(record);
+            self.set_next(None);
             if self.state.status != Status::Paused {
                 self.state.pause(now);
                 self.save_state().await;
             }
-            self.record = Some(record);
-            self.set_next(None);
             tracing::debug!("monitor paused");
             return;
         }
-        if self.state.status == Status::Paused {
+        let resuming = self.state.status == Status::Paused;
+        if resuming {
             self.state.resume(now);
             self.resumed_at = Some(now);
-            self.save_state().await;
-            tracing::debug!("monitor resumed");
         }
         let previous = self.record.replace(record);
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
+        if resuming {
+            self.save_state().await;
+            tracing::debug!("monitor resumed");
+        }
         self.apply_stored_ping().await;
     }
 
@@ -263,6 +274,7 @@ impl MonitorTask {
         if self
             .process(&record, None, &Outcome::Up { status: None }, ping)
             .await
+            .applied
         {
             self.retry_if_not_up();
         }
@@ -353,8 +365,12 @@ impl MonitorTask {
             elapsed_ms = result.elapsed.as_millis(),
             "check finished"
         );
-        self.process(&record, Some(&result), &result.outcome, started_at)
+        let processed = self
+            .process(&record, Some(&result), &result.outcome, started_at)
             .await;
+        if processed.stored {
+            shared.ledger.credit(self.id, due);
+        }
 
         let interval = record.monitor.interval;
         let next = next_due(self.id, interval, due, shared.clock.now());
@@ -410,6 +426,7 @@ impl MonitorTask {
         if self
             .process(&record, None, &Outcome::Up { status: None }, at)
             .await
+            .applied
         {
             self.retry_if_not_up();
         }
@@ -420,34 +437,53 @@ impl MonitorTask {
     /// Applies `outcome`, stores it with `result`, if any, and sends any
     /// alert. A transition's alert is handed off before its result is
     /// appended, so a stuck append, cut short at shutdown, cannot lose it.
-    /// In a maintenance window, only stores `result`, flagged, and returns
-    /// `false`: the state stays as it was.
+    /// In a maintenance window, only stores `result`, flagged, and the
+    /// state stays as it was.
     async fn process(
         &mut self,
         record: &MonitorRecord,
         result: Option<&CheckResult>,
         outcome: &Outcome,
         at: Timestamp,
-    ) -> bool {
+    ) -> Processed {
+        let counters = &self.shared.counters;
+        // Only active checks count, as only they count in the expectation.
+        let counted = &counters.check_results_stored;
+        let active = !matches!(record.monitor.check, Check::Heartbeat(_));
         if self.shared.windows.covers(self.id, at) {
-            if let Some(result) = result
-                && let Err(error) = self.shared.store.append_maintenance_result(result).await
-            {
-                tracing::warn!(%error, "could not store the check result");
+            let mut stored = false;
+            if let Some(result) = result {
+                match self.shared.store.append_maintenance_result(result).await {
+                    Ok(()) => stored = true,
+                    Err(error) => tracing::warn!(%error, "could not store the check result"),
+                }
+            }
+            if stored && active {
+                Counters::add(counted, 1);
             }
             tracing::debug!("in maintenance; result not applied");
-            return false;
+            return Processed {
+                applied: false,
+                stored,
+            };
         }
         let store = &*self.shared.store;
         let state = &mut self.state;
         let applied = pipeline::observe(store, record, state, result, outcome, at).await;
+        let mut stored = applied.stored;
         if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
         }
-        if applied.append_result {
-            pipeline::append(store, result).await;
+        if applied.append_result && pipeline::append(store, result).await {
+            stored = true;
         }
-        true
+        if stored && active {
+            Counters::add(counted, 1);
+        }
+        Processed {
+            applied: true,
+            stored,
+        }
     }
 
     async fn save_state(&self) {
@@ -456,7 +492,18 @@ impl MonitorTask {
         }
     }
 
+    /// Books `next` and keeps the gauges in step: `monitors_scheduled`
+    /// counts any booking, and the ledger each active check. Rebooking at
+    /// the same interval, as after every check, keeps the booking, whose
+    /// slots stay on the monitor's grid. A booking replaced or dropped here
+    /// ends at the slot that was next, which has not started: it and any
+    /// after it were never owed. Heartbeat deadlines are not booked in the
+    /// ledger: a heartbeat stores a result only when a ping is overdue.
     fn set_next(&mut self, next: Option<Next>) {
+        let pending = match self.next {
+            Some(Next::Check(due)) => Some(due),
+            _ => None,
+        };
         self.next = next;
         let scheduled = next.is_some();
         if scheduled != self.counted {
@@ -468,13 +515,39 @@ impl MonitorTask {
             }
             self.counted = scheduled;
         }
+        let booked = match (next, &self.record) {
+            (Some(Next::Check(due)), Some(record)) => Some((record.monitor.interval, due)),
+            _ => None,
+        };
+        if self.booking.map(Booking::interval) == booked.map(|(interval, _)| interval) {
+            return;
+        }
+        let ledger = &self.shared.ledger;
+        if let Some(booking) = self.booking.take() {
+            let pending = pending.unwrap_or_else(|| self.shared.clock.now());
+            ledger.end(booking, End::Changed { pending });
+        }
+        self.booking = booked.map(|(interval, due)| ledger.book(self.id, interval, due));
     }
+}
+
+/// What [`MonitorTask::process`] did.
+struct Processed {
+    /// Whether the outcome was applied to the state: not in maintenance.
+    applied: bool,
+    /// Whether the check result, if any, was stored.
+    stored: bool,
 }
 
 impl Drop for MonitorTask {
     fn drop(&mut self) {
         if self.counted {
             Counters::sub(&self.shared.counters.monitors_scheduled, 1);
+        }
+        // Ended without a change, such as by a panic: every slot due so
+        // far stays owed.
+        if let Some(booking) = self.booking.take() {
+            self.shared.ledger.end(booking, End::Abandoned);
         }
     }
 }

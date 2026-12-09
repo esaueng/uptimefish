@@ -54,6 +54,40 @@ async fn migrate_creates_the_database() {
     assert!(run(uptimefish(dir.path()).arg("migrate")).status.success());
 }
 
+/// `migrate` and `create-user` run without the service's witness token;
+/// `serve` and `check-config` need it.
+#[test]
+fn admin_commands_run_without_the_witness_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("uptimefish.toml");
+    std::fs::write(
+        &config,
+        "[witness]\nurl = \"https://witness.example.workers.dev\"\n",
+    )
+    .unwrap();
+    let missing = dir.path().join("no-such-credential");
+    let with_witness = |command: &str| {
+        let mut c = uptimefish(dir.path());
+        c.arg(command)
+            .arg("--config")
+            .arg(&config)
+            .env("UPTIMEFISH_WITNESS_TOKEN_FILE", &missing);
+        c
+    };
+    assert!(run(&mut with_witness("migrate")).status.success());
+    let output = run(with_witness("create-user")
+        .args(["--email", "admin@example.com", "--role", "owner"])
+        .env("UPTIMEFISH_PASSWORD", "a-long-enough-password"));
+    assert!(output.status.success());
+    let output = run(&mut with_witness("check-config"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("UPTIMEFISH_WITNESS_TOKEN_FILE"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[tokio::test]
 async fn create_user_adds_a_user_with_its_role() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,24 +243,24 @@ fn the_deploy_example_config_is_valid() {
     let config = load(&example).unwrap();
     uptimefish_server::commands::check_config(&config).unwrap();
 
-    // Uncomment every key, including the optional ones.
-    let mut in_smtp = false;
+    // Uncomment every key, including the optional sections.
+    let mut in_optional = false;
     let full: String = example
         .lines()
         .map(|line| {
-            if line == "# [smtp]" {
-                in_smtp = true;
-                return "[smtp]".to_owned();
+            if line == "# [smtp]" || line == "# [witness]" {
+                in_optional = true;
+                return line.trim_start_matches("# ").to_owned();
             }
             if line.starts_with('[') {
-                in_smtp = false;
+                in_optional = false;
             }
             let key = line.strip_prefix("# ").filter(|rest| {
                 rest.split_once(" = ")
                     .is_some_and(|(key, _)| !key.contains(' ') && !key.starts_with('#'))
             });
             match key {
-                Some(rest) if in_smtp || !line.starts_with("# [") => rest.to_owned(),
+                Some(rest) if in_optional || !line.starts_with("# [") => rest.to_owned(),
                 _ => line.to_owned(),
             }
         })
@@ -241,6 +275,7 @@ fn the_deploy_example_config_is_valid() {
     uptimefish_server::commands::check_config(&config).unwrap();
     assert!(!config.checks.network.configured().is_empty());
     assert!(config.smtp.is_some());
+    assert!(config.witness.is_some());
     assert!(config.server.trusted_proxy_header.is_some());
     assert!(config.checks.dns_upstream.is_some());
 }

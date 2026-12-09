@@ -105,6 +105,10 @@ struct StoreInner {
     /// Confirmed subscribers and the monitors their pages list.
     subscribers: Vec<(Vec<MonitorId>, SubscriberTarget)>,
     secret: Option<Vec<u8>>,
+    /// How long loading the monitors at startup takes.
+    startup_delay: Duration,
+    /// How long each `save_state` call takes.
+    save_delay: Duration,
 }
 
 #[derive(Default)]
@@ -166,6 +170,8 @@ fn backend() -> StorageError {
 #[async_trait]
 impl Store for FakeStore {
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
+        let delay = self.with(|s| s.startup_delay);
+        tokio::time::sleep(delay).await;
         Ok(self.with(|s| {
             s.monitors
                 .values()
@@ -216,6 +222,8 @@ impl Store for FakeStore {
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
+        let delay = self.with(|s| s.save_delay);
+        tokio::time::sleep(delay).await;
         self.with(|s| Self::save(s, id, state));
         Ok(())
     }
@@ -475,6 +483,8 @@ struct FakeProbe {
     calls: Mutex<Vec<(MonitorId, Timestamp)>>,
     /// Whether DNS checks can run, like a checker with a resolver.
     no_dns: std::sync::atomic::AtomicBool,
+    /// Monitors whose checks panic.
+    panics: Mutex<Vec<MonitorId>>,
 }
 
 impl FakeProbe {
@@ -516,6 +526,8 @@ impl Probe for FakeProbe {
             .copied()
             .unwrap_or(*self.delay.lock().unwrap());
         tokio::time::sleep(delay).await;
+        let panics = self.panics.lock().unwrap().contains(&monitor.id);
+        assert!(!panics, "check of {} panicked", monitor.id);
         let scripted = self
             .script
             .lock()
@@ -2954,5 +2966,474 @@ async fn read_failures_do_not_stretch_a_refused_claims_retries() {
             "[Acme] Maintenance started: window 1".to_owned()
         )]
     );
+    engine.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Throughput figures
+
+const WINDOW: Duration = Duration::from_secs(300);
+
+fn figures(engine: &Running) -> crate::Throughput {
+    engine.handle.throughput(WINDOW)
+}
+
+fn rate(engine: &Running) -> f64 {
+    figures(engine).booked_per_minute
+}
+
+fn assert_near(actual: f64, expected: f64, within: f64) {
+    assert!(
+        (actual - expected).abs() <= within,
+        "{actual} != {expected}"
+    );
+}
+
+/// Samples the figures every 21 s, as the witness client does, for
+/// `samples` times, once the window is full, and checks each.
+async fn sample_figures(
+    engine: &Running,
+    samples: usize,
+    mut check: impl FnMut(crate::Throughput),
+) -> Vec<crate::Throughput> {
+    let mut seen = Vec::new();
+    while seen.len() < samples {
+        tokio::time::sleep(21 * SEC).await;
+        let now = figures(engine);
+        assert!(now.started);
+        if now.span == WINDOW {
+            check(now);
+            seen.push(now);
+        }
+    }
+    seen
+}
+
+/// Waits until the figures cover a full window of slots after now.
+async fn wait_out_the_window() {
+    tokio::time::sleep(crate::SETTLE + WINDOW + SEC).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_expected_rate_counts_the_active_checks_booked() {
+    let h = Harness::new();
+    h.probe
+        .no_dns
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.add(http_monitor(1, 20, 1)); // 3 a minute
+    h.add(http_monitor(2, 300, 1)); // 0.2 a minute
+    // None of these store results on a schedule.
+    h.add(heartbeat_monitor(3, 60, 5 * SEC, 1));
+    h.add(Monitor {
+        paused: true,
+        ..http_monitor(4, 20, 1)
+    });
+    h.add(Monitor {
+        check: Check::Dns(uptimefish_core::DnsCheck {
+            name: "example.com".into(),
+            record_type: uptimefish_core::DnsRecordType::A,
+            expected_values: vec![],
+        }),
+        ..http_monitor(5, 20, 1)
+    });
+    // In maintenance, checks still run and are stored, so it counts.
+    h.add(http_monitor(6, 60, 1)); // 1 a minute
+    h.window(1, ts(T0), ts(T0 + 3_600_000), &[6]);
+    let engine = h.start();
+    settle().await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 4);
+    assert_near(rate(&engine), 4.2, 1e-6);
+
+    // A new interval replaces the old rate.
+    h.store.edit(1, |m| m.interval = interval(60));
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 2.2, 1e-6);
+
+    // Pausing, resuming and removing move it in step.
+    h.store.edit(2, |m| m.paused = true);
+    engine.handle.monitor_changed(MonitorId(2));
+    settle().await;
+    assert_near(rate(&engine), 2.0, 1e-6);
+    h.store.edit(4, |m| m.paused = false);
+    engine.handle.monitor_changed(MonitorId(4));
+    settle().await;
+    assert_near(rate(&engine), 5.0, 1e-6);
+    h.store.with(|s| s.monitors.remove(&MonitorId(1)));
+    engine.handle.monitor_removed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 4.0, 1e-6);
+
+    // Over a window, a healthy node stores what it expects: 4 a minute
+    // for 5 minutes. Monitor 3's overdue heartbeats, stored once a minute,
+    // count in neither.
+    wait_out_the_window().await;
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (20, 20));
+    assert!(!h.store.results(3).is_empty());
+
+    let handle = engine.handle.clone();
+    engine.stop().await;
+    // Stopped tasks give back what they booked.
+    let stopped = handle.throughput(WINDOW);
+    assert_near(stopped.booked_per_minute, 0.0, 1e-9);
+    assert!(!stopped.started);
+}
+
+/// Regression: an instantaneous expected rate against a 5-minute average
+/// of results paged on every batch resume. Both now cover the same slots.
+#[tokio::test(start_paused = true)]
+async fn after_a_batch_resume_stored_keeps_pace_with_expected() {
+    let h = Harness::new();
+    for id in 1..=30 {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 20, 1)
+        });
+    }
+    let engine = h.start();
+    tokio::time::sleep(840 * SEC).await;
+    assert_eq!(figures(&engine).expected, 0);
+
+    for id in 1..=30 {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    let seen = sample_figures(&engine, 30, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert_eq!(seen.last().unwrap().expected, 450);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_engine_reports_started_only_once_it_schedules() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.store.with(|s| s.startup_delay = 600 * SEC);
+    let engine = h.start();
+    // Stuck loading the monitors: not started, nothing expected.
+    tokio::time::sleep(300 * SEC).await;
+    let throughput = figures(&engine);
+    assert!(!throughput.started);
+    assert_eq!(throughput.expected, 0);
+
+    tokio::time::sleep(301 * SEC).await;
+    let throughput = figures(&engine);
+    assert!(throughput.started);
+    // Started, but no slot has settled yet.
+    assert_eq!(throughput.span, Duration::ZERO);
+    assert_near(rate(&engine), 3.0, 1e-6);
+    let handle = engine.handle.clone();
+    engine.stop().await;
+    assert!(!handle.throughput(WINDOW).started);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_results_stored_counts_only_stored_active_checks() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 2));
+    h.add(http_monitor(2, 20, 1));
+    h.add(heartbeat_monitor(3, 30, 5 * SEC, 1));
+    h.window(1, ts(T0), ts(T0 + 3_600_000), &[2]);
+    h.probe.set(1, down());
+    let engine = h.start();
+    tokio::time::sleep(100 * SEC).await;
+
+    // Monitor 1 went down (a transition, appended after the incident) and
+    // monitor 2's results were stored as maintenance. Monitor 3's overdue
+    // pings were stored too, but are not counted.
+    let counted = |h: &Harness| {
+        (h.store.results(1).len() + h.store.with(|s| s.maintenance_results.len())) as u64
+    };
+    assert!(!h.store.results(1).is_empty());
+    assert!(!h.store.results(3).is_empty());
+    assert!(h.store.with(|s| !s.maintenance_results.is_empty()));
+    assert!(
+        h.store
+            .incidents()
+            .iter()
+            .any(|i| i.monitor == MonitorId(1))
+    );
+    assert_eq!(engine.handle.stats().check_results_stored, counted(&h));
+
+    // Failed writes store nothing and count nothing.
+    h.store.with(|s| {
+        s.fail_record = 100;
+        s.fail_append = 100;
+    });
+    let results = h.store.results(1).len();
+    let checks = h.probe.calls(1).len();
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.probe.calls(1).len() > checks);
+    assert_eq!(h.store.results(1).len(), results);
+    // Only monitor 2's maintenance results still go through.
+    assert_eq!(engine.handle.stats().check_results_stored, counted(&h));
+    engine.stop().await;
+}
+
+/// Regression: expected results accrued from when a check was booked, and
+/// then counted slots against results by when each was stored, so
+/// monitors with long intervals, resumed with their first slots minutes
+/// away, looked like a node storing nothing.
+#[tokio::test(start_paused = true)]
+async fn a_slow_resume_expects_nothing_before_its_first_slot() {
+    let h = Harness::new();
+    // Ten 10-minute monitors whose first slot after the resume is at least
+    // 8 minutes away.
+    let resume_at = ts(T0 + 60_000);
+    let ids: Vec<u64> = (1..)
+        .filter(|&id| {
+            let due = first_due(MonitorId(id), interval(600), resume_at);
+            due.duration_since(resume_at).unwrap() >= 481 * SEC
+        })
+        .take(10)
+        .collect();
+    for &id in &ids {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 600, 1)
+        });
+    }
+    let engine = h.start();
+    h.sleep_past(resume_at).await;
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    settle().await;
+    assert_near(rate(&engine), 1.0, 1e-6);
+    // Every check runs on schedule, so every window has every result.
+    let seen = sample_figures(&engine, 120, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert!(seen.iter().any(|now| now.expected >= 1));
+    engine.stop().await;
+}
+
+/// Regression: a slot counted only while its task was alive, so a monitor
+/// whose check panicked every time, and whose task restarted every time,
+/// expected next to nothing and its total loss went unseen.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_always_panics_still_counts_as_expected() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.probe.panics.lock().unwrap().push(MonitorId(1));
+    // A real check takes a while before it fails, so the restarted task
+    // books the next slot rather than the one that just panicked.
+    h.probe.delays.lock().unwrap().insert(MonitorId(1), SEC);
+    let engine = h.start();
+    wait_out_the_window().await;
+    assert!(h.probe.calls(1).len() >= 15, "{}", h.probe.calls(1).len());
+    // A slot every 20 s for 5 minutes, and nothing stored.
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (15, 0));
+    assert_near(rate(&engine), 3.0, 1e-6);
+    engine.stop().await;
+}
+
+/// Regression: a task booked its check only after saving its resumed
+/// state, so a write that hung left it out of the expectation, and the
+/// node reported a healthy 0 / 0.
+#[tokio::test(start_paused = true)]
+async fn a_task_stuck_on_its_first_write_still_counts_as_expected() {
+    let h = Harness::new();
+    // Resumed while the engine was down: active, but saved as paused.
+    h.add(http_monitor(1, 20, 1));
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.pause(ts(T0 - 60_000));
+        s.states.insert(MonitorId(1), state);
+        s.save_delay = 3600 * SEC;
+    });
+    let engine = h.start();
+    wait_out_the_window().await;
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (15, 0));
+    assert!(h.probe.calls(1).is_empty());
+    engine.stop().await;
+}
+
+/// Regression: one 60 s monitor read 0.95 expected a minute over the
+/// client's 315 s window, below the watchdog's floor of 1, so a node whose
+/// every write failed never paged.
+#[tokio::test(start_paused = true)]
+async fn a_minutely_monitor_whose_writes_fail_reads_none_of_one_a_minute() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.store.with(|s| {
+        s.fail_record = u32::MAX;
+        s.fail_append = u32::MAX;
+    });
+    let engine = h.start();
+    sample_figures(&engine, 60, |now| {
+        let minutes = now.span.as_secs_f64() / 60.0;
+        assert_near(now.expected as f64 / minutes, 1.0, 1e-9);
+        assert_eq!(now.stored, 0);
+    })
+    .await;
+    assert!(h.probe.calls(1).len() >= 20);
+    engine.stop().await;
+}
+
+/// Regression: results counted when stored and slots when due, so slow
+/// checks on long intervals put a slot in one window and its result in
+/// the next, and a healthy node read 2 of 5 and paged.
+#[tokio::test(start_paused = true)]
+async fn slow_checks_on_long_intervals_read_all_their_results() {
+    let h = Harness::new();
+    // Seventeen 16-minute monitors, with phases that read 1 in 3 before.
+    for id in 1301..=1317 {
+        h.add(http_monitor(id, 960, 1));
+        h.probe
+            .delays
+            .lock()
+            .unwrap()
+            .insert(MonitorId(id), 59 * SEC);
+    }
+    let engine = h.start();
+    let seen = sample_figures(&engine, 200, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert!(seen.iter().filter(|now| now.expected >= 1).count() > 100);
+    engine.stop().await;
+}
+
+/// Random intervals, phases and check durations, all succeeding: every
+/// window reads every result.
+#[tokio::test(start_paused = true)]
+async fn any_healthy_schedule_reads_every_result() {
+    let h = Harness::new();
+    let mut seed = 0x5eed_u64;
+    let mut random = move |below: u64| {
+        // SplitMix64, as for the phases.
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % below
+    };
+    for _ in 0..60 {
+        let id = 1 + random(1_000_000);
+        let secs = 20 + random(1_200) as u32;
+        // Up to the longest timeout, and below the interval, as validation
+        // requires.
+        let longest = u64::from(secs.min(61) - 1) * 1000;
+        let delay = Duration::from_millis(random(longest));
+        h.add(http_monitor(id, secs, 1));
+        h.probe.delays.lock().unwrap().insert(MonitorId(id), delay);
+    }
+    let engine = h.start();
+    let seen = sample_figures(&engine, 300, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert!(seen.iter().all(|now| now.expected >= 1));
+    engine.stop().await;
+}
+
+/// Regression (item C): a pause committed while a resume's write was held
+/// up retired the slots that came due meanwhile, never run, into the
+/// expected results, and a node with no other monitors read 0 against
+/// more than 1 a minute.
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_a_stalled_resume_owes_nothing() {
+    let h = Harness::new();
+    // Six 20 s monitors whose first slot after the resume comes during
+    // the stalled write.
+    let resume_at = ts(T0 + 60_000);
+    let ids: Vec<u64> = (1..)
+        .filter(|&id| {
+            let due = first_due(MonitorId(id), interval(20), resume_at);
+            due.duration_since(resume_at).unwrap() < 4 * SEC
+        })
+        .take(6)
+        .collect();
+    for &id in &ids {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 20, 1)
+        });
+        h.store.with(|s| {
+            let mut state = MonitorState::new();
+            state.pause(ts(T0 - 60_000));
+            s.states.insert(MonitorId(id), state);
+        });
+    }
+    let engine = h.start();
+    h.sleep_past(resume_at).await;
+    // A row lock holds the resume writes for 5 s, and meanwhile a bulk
+    // pause commits.
+    h.store.with(|s| s.save_delay = 5 * SEC);
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    tokio::time::sleep(2 * SEC).await;
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = true);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    tokio::time::sleep(10 * SEC).await;
+    h.store.with(|s| s.save_delay = Duration::ZERO);
+    assert!(ids.iter().all(|&id| h.probe.calls(id).is_empty()));
+    assert_near(rate(&engine), 0.0, 1e-9);
+    sample_figures(&engine, 30, |now| {
+        assert_eq!((now.expected, now.stored), (0, 0), "{now:?}");
+    })
+    .await;
+    engine.stop().await;
+}
+
+/// Regression (item D): an interval change from 40 s to 20 s, read at a
+/// slot both grids share before that slot's check started, counted the
+/// slot in the old booking and again in the new one.
+#[tokio::test(start_paused = true)]
+async fn an_interval_change_at_a_shared_slot_counts_it_once() {
+    let mut h = Harness::new();
+    // One check at a time, and a slow neighbour holding it, so the slot's
+    // check waits and the change is read first.
+    h.config.max_concurrent_checks = 1;
+    h.add(http_monitor(1, 40, 1));
+    // The change lands on the third slot, which every 20 s grid of this
+    // monitor shares with its 40 s one.
+    let shared = first_due(MonitorId(1), interval(40), ts(T0 + 100_000));
+    assert_eq!(first_due(MonitorId(1), interval(20), shared), shared);
+    let hog = (2..)
+        .find(|&id| {
+            let slot = first_due(
+                MonitorId(id),
+                interval(20),
+                ts(shared.as_unix_millis() - 20_000),
+            );
+            let start = shared.duration_since(slot).unwrap_or_default();
+            slot < shared && start >= SEC && start <= 14 * SEC
+        })
+        .unwrap();
+    h.add(http_monitor(hog, 20, 1));
+    h.probe
+        .delays
+        .lock()
+        .unwrap()
+        .insert(MonitorId(hog), 15 * SEC);
+    let engine = h.start();
+    // Exactly at the shared slot, while its check waits for the permit.
+    let wait = shared.duration_since(h.clock.now()).unwrap();
+    tokio::time::sleep(wait).await;
+    h.store.edit(1, |m| m.interval = interval(20));
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 6.0, 1e-6);
+    let seen = sample_figures(&engine, 30, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert!(seen.iter().any(|now| now.expected >= 30));
+    // The shared slot's check waited for the permit, and ran once.
+    let late = |at: &Timestamp| *at > shared && *at <= ts(shared.as_unix_millis() + 15_000);
+    assert_eq!(h.probe.calls(1).iter().filter(|at| late(at)).count(), 1);
     engine.stop().await;
 }

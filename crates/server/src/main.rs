@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use uptimefish_server::config::Purpose;
 use uptimefish_server::config::env::CONFIG_VAR;
 use uptimefish_server::server::{self, Hooks};
 use uptimefish_server::{Config, VERSION, commands, logging, report};
@@ -66,7 +67,13 @@ fn main() -> ExitCode {
         println!("uptimefish {VERSION}");
         return ExitCode::SUCCESS;
     }
-    let config = match Config::load(cli.config.as_deref()) {
+    // Commands that only use the database skip `[witness]`, whose token is
+    // often readable by the service alone.
+    let purpose = match command {
+        Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
+        Command::Serve | Command::CheckConfig | Command::Version => Purpose::Serve,
+    };
+    let config = match Config::load_for(purpose, cli.config.as_deref()) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("error: invalid configuration: {}", report(&error));

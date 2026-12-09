@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
@@ -21,6 +22,7 @@ use crate::app::{self, Health};
 use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
 use crate::database::Database;
 use crate::events::EngineEvents;
+use crate::witness::{self, Witness, WitnessState};
 
 /// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
 /// the engine and open connections.
@@ -51,6 +53,8 @@ pub enum StartError {
     Dispatcher(#[from] uptimefish_notify::BuildError),
     #[error("invalid engine settings")]
     Engine(#[from] uptimefish_engine::ConfigError),
+    #[error("could not build the witness client")]
+    Witness(#[from] witness::BuildError),
     #[error("could not listen on {addr}")]
     Listen {
         addr: SocketAddr,
@@ -78,6 +82,7 @@ pub struct Running {
     addr: SocketAddr,
     shutdown: CancellationToken,
     engine: EngineHandle,
+    witness: Option<watch::Receiver<WitnessState>>,
     task: JoinHandle<Result<(), ServeError>>,
 }
 
@@ -95,6 +100,12 @@ impl Running {
     /// The engine's handle, for its stats.
     pub fn engine(&self) -> &EngineHandle {
         &self.engine
+    }
+
+    /// The alert lease as the witness client last saw it, when a
+    /// `[witness]` section is configured.
+    pub fn witness(&self) -> Option<watch::Receiver<WitnessState>> {
+        self.witness.clone()
     }
 
     /// Waits until the service has stopped, after a shutdown or a failure,
@@ -190,6 +201,15 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         "listening"
     );
 
+    let witness = match &config.witness {
+        Some(witness) => {
+            tracing::info!(url = %witness.url, "polling the witness for the alert lease");
+            Some(Witness::spawn(witness, Arc::new(handle.clone()))?)
+        }
+        None => None,
+    };
+    let witness_state = witness.as_ref().map(Witness::state);
+
     let http = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -208,23 +228,27 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         tokio::spawn(http),
         tokio::spawn(engine_task),
         shutdown.clone(),
+        witness,
         database,
     ));
     Ok(Running {
         addr,
         shutdown,
         engine: handle,
+        witness: witness_state,
         task,
     })
 }
 
 /// Runs until shutdown or a failure, then stops everything: the listener
 /// closes, requests and checks in flight get [`SHUTDOWN_GRACE`] to finish,
-/// and the database is closed.
+/// the witness client releases the alert lease once no more alerts can go
+/// out, and the database is closed.
 async fn supervise(
     mut http: JoinHandle<io::Result<()>>,
     mut engine: JoinHandle<Result<(), EngineError>>,
     shutdown: CancellationToken,
+    witness: Option<Witness>,
     database: Database,
 ) -> Result<(), ServeError> {
     let mut http_done = None;
@@ -244,6 +268,10 @@ async fn supervise(
         finish(http, http_done, deadline, "HTTP connections"),
         finish(engine, engine_done, deadline, "engine"),
     );
+    // The engine has stopped, so alerts have too; the lease can go.
+    if let Some(witness) = witness {
+        witness.shut_down().await;
+    }
     close_within(database.close(), CLOSE_TIMEOUT).await;
 
     let http_result = match http_done {
@@ -328,7 +356,7 @@ mod tests {
             let store = uptimefish_storage::SqliteStore::open_in_memory()
                 .await
                 .unwrap();
-            let result = supervise(http, engine, shutdown, Database::Sqlite(store)).await;
+            let result = supervise(http, engine, shutdown, None, Database::Sqlite(store)).await;
             assert!(result.is_ok(), "{result:?}");
         }
     }
@@ -347,7 +375,14 @@ mod tests {
         let store = uptimefish_storage::SqliteStore::open_in_memory()
             .await
             .unwrap();
-        let result = supervise(http, engine, shutdown.clone(), Database::Sqlite(store)).await;
+        let result = supervise(
+            http,
+            engine,
+            shutdown.clone(),
+            None,
+            Database::Sqlite(store),
+        )
+        .await;
         assert!(
             matches!(result, Err(ServeError::EngineStopped)),
             "{result:?}"

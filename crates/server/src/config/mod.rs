@@ -7,9 +7,9 @@
 //! rather than being ignored. With no file and no variables, the defaults
 //! run a working local instance.
 //!
-//! Secrets, the database URL and the SMTP password, are held as
-//! [`Secret`]s and [`DatabaseUrl`]s, whose `Debug` and `Display` never show
-//! them, and errors never repeat a value that could be one.
+//! Secrets, the database URL, the SMTP password and the witness token, are
+//! held as [`Secret`]s and [`DatabaseUrl`]s, whose `Debug` and `Display`
+//! never show them, and errors never repeat a value that could be one.
 
 mod database;
 pub mod env;
@@ -36,6 +36,8 @@ pub use database::{DATA_DIR, DatabaseUrl, LOCAL_DATABASE, SERVICE_DATABASE};
 
 use raw::{Num, Raw};
 
+use crate::secret::Secret;
+
 /// The location id of a self-hosted node's checks.
 pub const SELF_HOSTED_LOCATION: LocationId = LocationId(1);
 /// How long shutdown waits for checks, notifications and requests in flight.
@@ -59,6 +61,21 @@ pub struct Config {
     pub smtp: Option<SmtpConfig>,
     pub auth: AuthConfig,
     pub log: LogConfig,
+    /// `None` when no `[witness]` section is given: the node then runs no
+    /// witness client, as a self-hosted node never needs one.
+    pub witness: Option<WitnessConfig>,
+}
+
+/// `[witness]`: the alert-lease witness this node polls. See
+/// [`crate::witness`].
+#[derive(Debug, Clone)]
+pub struct WitnessConfig {
+    /// The witness's base URL; https only. Requests go to `v1/lease` and
+    /// `v1/lease/release` under it.
+    pub url: Url,
+    /// This node's bearer token. The witness tells the nodes apart by it.
+    /// Usually read from a file named by `UPTIMEFISH_WITNESS_TOKEN_FILE`.
+    pub token: Secret,
 }
 
 /// `[server]`.
@@ -149,6 +166,19 @@ pub enum ConfigError {
     Invalid { key: &'static str, reason: String },
 }
 
+/// What the configuration is loaded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Serving, or checking the config: every section is read and
+    /// validated.
+    Serve,
+    /// A command that only uses the database, such as `migrate` or
+    /// `create-user`. `[witness]` and its `UPTIMEFISH_WITNESS_*` variables
+    /// are skipped, so an admin without the service's witness token, often
+    /// a systemd credential only the service can read, can still run it.
+    Admin,
+}
+
 /// The private ranges a public network also allows.
 fn parse_allow_cidrs(entries: Option<Vec<String>>) -> Result<Vec<Cidr>, ConfigError> {
     let entries = entries.unwrap_or_default();
@@ -176,8 +206,15 @@ fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
 }
 
 impl Config {
-    /// Loads the file at `path`, if given, and the environment.
+    /// Loads the file at `path`, if given, and the environment, for
+    /// serving.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_for(Purpose::Serve, path)
+    }
+
+    /// Loads the file at `path`, if given, and the environment, for
+    /// `purpose`.
+    pub fn load_for(purpose: Purpose, path: Option<&Path>) -> Result<Self, ConfigError> {
         let file = match path {
             Some(path) => {
                 let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -188,7 +225,8 @@ impl Config {
             }
             None => None,
         };
-        Self::from_sources(
+        Self::from_sources_for(
+            purpose,
             file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
             std::env::vars_os(),
             |p| std::fs::read_to_string(p),
@@ -205,6 +243,23 @@ impl Config {
         read_file: impl Fn(&Path) -> io::Result<String>,
         default_database: impl FnOnce() -> DatabaseUrl,
     ) -> Result<Self, ConfigError> {
+        Self::from_sources_for(Purpose::Serve, file, vars, read_file, default_database)
+    }
+
+    /// [`Config::from_sources`] for `purpose`.
+    pub fn from_sources_for(
+        purpose: Purpose,
+        file: Option<(&Path, &str)>,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        read_file: impl Fn(&Path) -> io::Result<String>,
+        default_database: impl FnOnce() -> DatabaseUrl,
+    ) -> Result<Self, ConfigError> {
+        let skip_witness = purpose == Purpose::Admin;
+        // Before reading any `_FILE` variable, so an unreadable token file
+        // does not matter either.
+        let vars = vars
+            .into_iter()
+            .filter(|(name, _)| !(skip_witness && env::is_witness_var(name)));
         let mut table = match file {
             Some((path, text)) => text.parse::<toml::Table>().map_err(|error| {
                 let line = error
@@ -218,6 +273,9 @@ impl Config {
             })?,
             None => toml::Table::new(),
         };
+        if skip_witness {
+            table.remove("witness");
+        }
         let file_name = file.map_or_else(|| "config".to_owned(), |(p, _)| p.display().to_string());
 
         let overrides = env::overrides(vars, read_file)?;
@@ -231,7 +289,10 @@ impl Config {
                     message: format!("{} must be a [{}] table", o.section, o.section),
                 });
             };
-            section.insert(o.key.clone(), toml::Value::String(o.value.clone()));
+            section.insert(
+                o.key.clone(),
+                toml::Value::String(o.value.expose().to_owned()),
+            );
         }
 
         let raw: Raw =
@@ -352,6 +413,7 @@ impl Config {
         };
 
         let smtp = raw.smtp.map(validate_smtp).transpose()?;
+        let witness = raw.witness.map(validate_witness).transpose()?;
 
         let auth = AuthConfig {
             allow_signup: raw.auth.allow_signup.is_some_and(|f| f.0),
@@ -398,6 +460,7 @@ impl Config {
             smtp,
             auth,
             log,
+            witness,
         })
     }
 
@@ -539,6 +602,47 @@ fn validate_smtp(raw: raw::RawSmtp) -> Result<SmtpConfig, ConfigError> {
     })
 }
 
+fn validate_witness(raw: raw::RawWitness) -> Result<WitnessConfig, ConfigError> {
+    const URL_KEY: &str = "witness.url";
+    const TOKEN_KEY: &str = "witness.token";
+    let url = raw
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| invalid(URL_KEY, "required when [witness] is set"))?;
+    let url = Url::parse(url).map_err(|_| {
+        invalid(
+            URL_KEY,
+            "not a valid URL, such as https://witness.example.workers.dev",
+        )
+    })?;
+    if url.scheme() != "https" || url.cannot_be_a_base() || url.host().is_none() {
+        return Err(invalid(URL_KEY, "must be an https:// URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(URL_KEY, "must not contain a user name or password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(URL_KEY, "must not have a query string or fragment"));
+    }
+    let token = raw.token.ok_or_else(|| {
+        invalid(
+            TOKEN_KEY,
+            "required when [witness] is set; set UPTIMEFISH_WITNESS_TOKEN_FILE to a file holding it",
+        )
+    })?;
+    if token.expose().is_empty() {
+        return Err(invalid(TOKEN_KEY, "must not be empty"));
+    }
+    // It goes in an `Authorization: Bearer` header, which the witness
+    // matches as one run of non-space characters.
+    if !token.expose().bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid(TOKEN_KEY, "must be printable ASCII without spaces"));
+    }
+    Ok(WitnessConfig { url, token })
+}
+
 /// Formats a [`Config`] as TOML with secrets replaced.
 struct Redacted<'a>(&'a Config);
 
@@ -620,7 +724,13 @@ impl fmt::Display for Redacted<'_> {
             LogFormat::Text => "text",
             LogFormat::Json => "json",
         };
-        write!(f, "format = {}", quote(format))
+        write!(f, "format = {}", quote(format))?;
+        if let Some(witness) = &c.witness {
+            writeln!(f, "\n\n[witness]")?;
+            writeln!(f, "url = {}", quote(witness.url.as_str()))?;
+            write!(f, "token = {}", quote("[redacted]"))?;
+        }
+        Ok(())
     }
 }
 

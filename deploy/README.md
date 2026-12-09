@@ -223,6 +223,8 @@ uptimefish check-config
 | `auth.subscription_link_hours` | `48` | `UPTIMEFISH_AUTH_SUBSCRIPTION_LINK_HOURS` |
 | `log.level` | `info` | `UPTIMEFISH_LOG_LEVEL` |
 | `log.format` | `text` | `UPTIMEFISH_LOG_FORMAT` |
+| `witness.url` | unset, no witness client | `UPTIMEFISH_WITNESS_URL` |
+| `witness.token` | unset; required with `url` | `UPTIMEFISH_WITNESS_TOKEN` |
 
 `database.url` is either `sqlite:///var/lib/uptimefish/uptimefish.db`
 (three slashes, then an absolute path) or
@@ -247,14 +249,16 @@ as unset.
 
 ### Secrets
 
-Two settings usually hold secrets: the database URL, when it carries a
-Postgres password, and the SMTP password. Each can be read from a file
-instead of the environment, by adding `_FILE` to the variable's name:
+Three settings usually hold secrets: the database URL, when it carries a
+Postgres password, the SMTP password and the witness token. Each can be
+read from a file instead of the environment, by adding `_FILE` to the
+variable's name:
 
 | Variable | File variant |
 | --- | --- |
 | `UPTIMEFISH_DATABASE_URL` | `UPTIMEFISH_DATABASE_URL_FILE` |
 | `UPTIMEFISH_SMTP_PASSWORD` | `UPTIMEFISH_SMTP_PASSWORD_FILE` |
+| `UPTIMEFISH_WITNESS_TOKEN` | `UPTIMEFISH_WITNESS_TOKEN_FILE` |
 
 The file holds the value alone; one trailing newline is ignored. Any other
 setting takes a `_FILE` variant the same way. Use the file
@@ -263,6 +267,83 @@ secrets, so the value stays out of `docker inspect` and process listings.
 
 Keep secrets out of `config.toml` unless the file is readable only by root
 and the service user.
+
+### Alert-lease witness
+
+A self-hosted node needs none of this; leave `[witness]` out. It is for a
+node that runs alongside a second one, where a small outside service, the
+witness, decides which of them sends alerts by granting an alert lease.
+Each node has its own bearer token, and the token tells the witness which
+node is calling. With `witness.url` set, the server:
+
+- calls `POST <url>/v1/lease` every third of the lease length (every 20 s
+  until the witness first grants it), renewing with its epoch while it
+  holds the lease and acquiring otherwise, one request at a time with a
+  10-second timeout;
+- treats any `409` as not holding the lease as soon as the status arrives,
+  whatever its body. A timeout, network error, other status, or a `200`
+  that is not a complete grant leaves the lease as it was, and is logged once as the witness being unreachable, and
+  once more when it answers again. Acquiring and losing the lease are
+  logged once each, with the epoch;
+- on a graceful shutdown, after alerts have stopped, starts no new lease
+  request and lets one in flight finish for up to 3 seconds, then releases the lease, waiting at
+  most 3 seconds more, so another node can take it at once.
+
+Alerts do not depend on the lease yet: every node sends them as before.
+Because each node polls every 20 s, the witness also records when it last
+heard from each node, which an outside watchdog reads as the node's
+heartbeat. Each lease request carries two figures for it,
+`"stats": {"results_per_minute": r, "expected_per_minute": e}`:
+
+- Both count the same slots of the schedule: those of the monitors with
+  an active check scheduled on the node, which are the monitors that are
+  not paused and have a check type the node can run. Monitors in a
+  maintenance window count, as their results are still stored. Heartbeat
+  monitors count in neither, as they store a result only when a ping is
+  overdue.
+- The window is the 5 minutes of slot times that ended 90 s ago, so that
+  every check in it, at up to the 60 s timeout, has had time to run and
+  store its result. While the check engine has been scheduling for less
+  than that, the window starts when it did. Both figures are left out
+  until the engine has loaded its monitors and the window is a minute
+  long, about 2½ minutes after it starts, so an engine stuck at startup
+  sends no figures rather than a healthy-looking `0 / 0`.
+- `expected_per_minute` is the number of slots in the window, per minute.
+  A slot counts whether or not its check runs, so a stuck or crashing
+  check still counts. A slot not yet started when its monitor was paused,
+  edited or deleted was never owed, and does not count.
+- `results_per_minute` is the number of those slots whose result was
+  written to the database, per minute. A result counts for the slot it
+  ran for, whenever its write succeeds; results whose write failed are not
+  counted, so a failing database shows as a drop.
+
+So a healthy node reports `r` equal to `e`, however few monitors it has
+and however long their checks take: one monitor checked every minute
+reads exactly `e = 1`. The watchdog pages when `r` is below half of `e`
+while `e` is at least its floor.
+
+Known limit: if a monitor's state write stalls for minutes, for example
+behind a database lock, while that monitor is paused, its checks still
+count as expected until the write finishes. The witness figures then show
+them missing, and the watchdog can page falsely. It clears once the write
+completes.
+
+`witness.url` must be `https://`. Read the token from a file with
+`UPTIMEFISH_WITNESS_TOKEN_FILE`. With systemd, pass it as a credential:
+
+```ini
+# systemctl edit uptimefish
+[Service]
+LoadCredential=witness-token:/etc/uptimefish/witness-token
+Environment=UPTIMEFISH_WITNESS_URL=https://witness.example.workers.dev
+Environment=UPTIMEFISH_WITNESS_TOKEN_FILE=%d/witness-token
+```
+
+A `url` without a token, a token file that cannot be read or is empty, or a
+token alone without a `url` stops the server, and `check-config`, at
+startup. `migrate` and `create-user` skip `[witness]` and its variables, so
+an admin who cannot read the service's token can still run them. The token
+never appears in logs, errors or `check-config` output.
 
 ### Which addresses checks may reach
 
@@ -591,7 +672,7 @@ answers and the check engine runs, and reports how each part is doing:
  "storage":{"reachable":true,"latency_ms":2},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
   "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
-  "emails_sent":1,"email_failures":0,"last_check_at":1796886399000,
+  "check_results_stored":3455,"emails_sent":1,"email_failures":0,"last_check_at":1796886399000,
   "last_notification_at":1796880000000,"last_notification_failure_at":null,
   "last_email_at":1796880000000,"last_email_failure_at":null}},
  "email":{"configured":true,"sent":1,"failures":0,
@@ -623,9 +704,11 @@ readinessProbe:
 
 The server shuts down gracefully on `SIGTERM` or Ctrl-C: it stops accepting
 connections and gives checks and alerts in flight 10 seconds, and open
-requests 12, to finish. It then closes the database, waiting at most 3
-seconds for connections a stuck request still holds, and exits 0: at most
-about 15 seconds in all.
+requests 12, to finish. With a witness configured, it then gives a lease
+request in flight up to 3 seconds and releases the alert lease, waiting at
+most 3 seconds more. It then closes the database, waiting at most 3 seconds
+for connections a stuck request still holds, and exits 0: at most about 15
+seconds in all, or 22 with a witness.
 `docker stop`, Compose (`stop_grace_period: 30s`) and the systemd unit
 (`TimeoutStopSec=30s`) give it 30 seconds before killing it.
 
