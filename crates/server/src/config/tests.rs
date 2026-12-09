@@ -532,3 +532,42 @@ fn the_witness_token_never_shows() {
         .to_string();
     assert!(!error.contains("123456789"), "{error}");
 }
+
+/// Admin commands that only use the database skip `[witness]`, whose token
+/// the admin often cannot read.
+#[test]
+fn admin_commands_skip_the_witness() {
+    let file = "[witness]\nurl = \"https://witness.example.workers.dev\"";
+    let vars = [(
+        "UPTIMEFISH_WITNESS_TOKEN_FILE",
+        "/run/credentials/unreadable",
+    )];
+    let load_for = |purpose| {
+        Config::from_sources_for(
+            purpose,
+            Some((Path::new(FILE), file)),
+            vars.iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            || DatabaseUrl::default_given(false),
+        )
+    };
+    let error = load_for(Purpose::Serve).unwrap_err();
+    assert!(matches!(error, ConfigError::SecretFile { .. }), "{error}");
+    let config = load_for(Purpose::Admin).unwrap();
+    assert!(config.witness.is_none());
+    // Other sections still count.
+    let error = Config::from_sources_for(
+        Purpose::Admin,
+        Some((
+            Path::new(FILE),
+            "[witness]\nurl = 1\n[checks]\nnetwork = \"x\"",
+        )),
+        Vec::new(),
+        |_| unreachable!(),
+        || DatabaseUrl::default_given(false),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("checks.network"), "{error}");
+}

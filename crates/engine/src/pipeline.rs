@@ -36,8 +36,8 @@ pub(crate) struct Applied {
     /// Whether a transition committed whose check result still has to be
     /// appended, with [`append`], once the alert is on its way.
     pub append_result: bool,
-    /// Whether the check result was stored, for the `results_stored`
-    /// counter. A result still to be appended is not stored yet.
+    /// Whether the check result was stored, for the
+    /// `check_results_stored` counter. A result still to be appended is not stored yet.
     pub stored: bool,
 }
 

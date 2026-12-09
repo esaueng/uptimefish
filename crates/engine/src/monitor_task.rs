@@ -67,7 +67,7 @@ pub(crate) struct MonitorTask {
     deferred: Option<Option<Msg>>,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
-    /// What this task adds to `expected_rate`: its check rate while an
+    /// What this task adds to the expected rate: its check rate while an
     /// active check is booked, else 0.
     rate_counted: u64,
 }
@@ -433,10 +433,14 @@ impl MonitorTask {
         at: Timestamp,
     ) -> bool {
         let counters = &self.shared.counters;
+        // Only active checks count, as only they count in the expectation.
+        let counted = &counters.check_results_stored;
+        let active = !matches!(record.monitor.check, Check::Heartbeat(_));
         if self.shared.windows.covers(self.id, at) {
             if let Some(result) = result {
                 match self.shared.store.append_maintenance_result(result).await {
-                    Ok(()) => Counters::add(&counters.results_stored, 1),
+                    Ok(()) if active => Counters::add(counted, 1),
+                    Ok(()) => {}
                     Err(error) => tracing::warn!(%error, "could not store the check result"),
                 }
             }
@@ -446,14 +450,14 @@ impl MonitorTask {
         let store = &*self.shared.store;
         let state = &mut self.state;
         let applied = pipeline::observe(store, record, state, result, outcome, at).await;
-        if applied.stored {
-            Counters::add(&counters.results_stored, 1);
+        if applied.stored && active {
+            Counters::add(counted, 1);
         }
         if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
         }
-        if applied.append_result && pipeline::append(store, result).await {
-            Counters::add(&counters.results_stored, 1);
+        if applied.append_result && pipeline::append(store, result).await && active {
+            Counters::add(counted, 1);
         }
         true
     }
@@ -465,7 +469,7 @@ impl MonitorTask {
     }
 
     /// Books `next` and keeps the gauges in step: `monitors_scheduled`
-    /// counts any booking, and `expected_rate` the check rate of a booked
+    /// counts any booking, and the expected rate the check rate of a booked
     /// active check. Heartbeat deadlines add no rate: a heartbeat stores a
     /// result only when a ping is overdue.
     fn set_next(&mut self, next: Option<Next>) {
@@ -484,12 +488,8 @@ impl MonitorTask {
             (Some(Next::Check(_)), Some(record)) => rate_per_minute(record.monitor.interval),
             _ => 0,
         };
-        if rate != self.rate_counted {
-            let gauge = &self.shared.counters.expected_rate;
-            Counters::sub(gauge, self.rate_counted);
-            Counters::add(gauge, rate);
-            self.rate_counted = rate;
-        }
+        self.shared.counters.change_rate(self.rate_counted, rate);
+        self.rate_counted = rate;
     }
 }
 
@@ -498,7 +498,7 @@ impl Drop for MonitorTask {
         if self.counted {
             Counters::sub(&self.shared.counters.monitors_scheduled, 1);
         }
-        Counters::sub(&self.shared.counters.expected_rate, self.rate_counted);
+        self.shared.counters.change_rate(self.rate_counted, 0);
     }
 }
 

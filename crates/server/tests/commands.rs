@@ -54,6 +54,40 @@ async fn migrate_creates_the_database() {
     assert!(run(uptimefish(dir.path()).arg("migrate")).status.success());
 }
 
+/// `migrate` and `create-user` run without the service's witness token;
+/// `serve` and `check-config` need it.
+#[test]
+fn admin_commands_run_without_the_witness_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("uptimefish.toml");
+    std::fs::write(
+        &config,
+        "[witness]\nurl = \"https://witness.example.workers.dev\"\n",
+    )
+    .unwrap();
+    let missing = dir.path().join("no-such-credential");
+    let with_witness = |command: &str| {
+        let mut c = uptimefish(dir.path());
+        c.arg(command)
+            .arg("--config")
+            .arg(&config)
+            .env("UPTIMEFISH_WITNESS_TOKEN_FILE", &missing);
+        c
+    };
+    assert!(run(&mut with_witness("migrate")).status.success());
+    let output = run(with_witness("create-user")
+        .args(["--email", "admin@example.com", "--role", "owner"])
+        .env("UPTIMEFISH_PASSWORD", "a-long-enough-password"));
+    assert!(output.status.success());
+    let output = run(&mut with_witness("check-config"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("UPTIMEFISH_WITNESS_TOKEN_FILE"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[tokio::test]
 async fn create_user_adds_a_user_with_its_role() {
     let dir = tempfile::tempdir().unwrap();

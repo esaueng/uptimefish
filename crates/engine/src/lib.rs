@@ -119,7 +119,7 @@ mod windows;
 pub use clock::{Clock, MonotonicClock, SystemClock};
 pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
 pub use engine::{Engine, EngineError};
-pub use handle::{EngineHandle, EngineStats};
+pub use handle::{EngineHandle, EngineStats, Throughput};
 pub use retry::RetryPolicy;
 pub use tokio_util::sync::CancellationToken;
 

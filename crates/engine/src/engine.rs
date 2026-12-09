@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
@@ -158,6 +159,7 @@ impl Engine {
             let state = states.remove(&id).unwrap_or_default();
             tasks.spawn(id, Some(Loaded { record, state }));
         }
+        shared.counters.started.store(true, Ordering::Relaxed);
         let maintenance =
             tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
         let windows =
@@ -177,6 +179,7 @@ impl Engine {
         }
 
         tracing::info!("engine stopping");
+        shared.counters.started.store(false, Ordering::Relaxed);
         let deadline = Instant::now() + shared.config.shutdown_grace;
         tasks.drain(deadline).await;
         shared.alerts.shut_down(deadline).await;

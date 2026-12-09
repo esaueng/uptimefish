@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -30,7 +30,7 @@ const FAST: Timing = Timing {
     deadline_margin: Duration::from_millis(50),
     stats_window: Duration::from_secs(5),
     // Figures off unless a test turns them on.
-    stats_min_age: Duration::from_secs(3600),
+    stats_min_span: Duration::from_secs(3600),
 };
 
 /// One scripted answer.
@@ -48,6 +48,13 @@ enum Answer {
     Hang,
     /// `200` with a body that is not a grant.
     Garbage,
+    /// `409` with a body that is not JSON.
+    RefuseGarbage,
+    /// A grant that takes this long to arrive.
+    Slow {
+        epoch: u64,
+        delay: Duration,
+    },
 }
 
 /// A request the mock received.
@@ -171,23 +178,40 @@ async fn handle(
             StatusCode::GATEWAY_TIMEOUT.into_response()
         }
         Some(Answer::Garbage) => Json(json!({"held": "maybe"})).into_response(),
+        Some(Answer::RefuseGarbage) => (StatusCode::CONFLICT, "{\"held\": fa").into_response(),
+        Some(Answer::Slow { epoch, delay }) => {
+            tokio::time::sleep(delay).await;
+            Json(json!({"held": true, "holder": "a", "epoch": epoch, "ttl_ms": 300}))
+                .into_response()
+        }
     }
 }
 
-/// Figures that only change when a test says so.
+/// Engine totals that only change when a test says so.
 #[derive(Default)]
 struct Fixed {
+    started: AtomicBool,
     stored: AtomicU64,
+    /// The running expected total, in thousandths.
     expected_millis: AtomicU64,
 }
 
-impl Figures for Fixed {
-    fn results_stored(&self) -> u64 {
-        self.stored.load(Ordering::Relaxed)
+impl Fixed {
+    fn set(&self, stored: u64, expected_millis: u64) {
+        self.stored.store(stored, Ordering::SeqCst);
+        self.expected_millis
+            .store(expected_millis, Ordering::SeqCst);
     }
+}
 
-    fn expected_per_minute(&self) -> f64 {
-        self.expected_millis.load(Ordering::Relaxed) as f64 / 1000.0
+impl Figures for Fixed {
+    fn throughput(&self) -> Throughput {
+        Throughput {
+            started: self.started.load(Ordering::SeqCst),
+            stored: self.stored.load(Ordering::SeqCst),
+            expected: self.expected_millis.load(Ordering::SeqCst) as f64 / 1000.0,
+            expected_per_minute: 0.0,
+        }
     }
 }
 
@@ -380,44 +404,112 @@ async fn a_witness_that_cannot_be_reached_at_all_leaves_the_lease_unknown() {
 }
 
 #[tokio::test]
-async fn requests_carry_the_figures_once_the_process_is_old_enough() {
-    let mock = Mock::start((0..8).map(|_| grant(3))).await;
+async fn requests_carry_the_figures_once_the_engine_has_started() {
+    let mock = Mock::start((0..30).map(|_| grant(3))).await;
     let figures = Arc::new(Fixed::default());
-    figures.stored.store(100, Ordering::Relaxed);
-    figures.expected_millis.store(4_200, Ordering::Relaxed);
     let timing = Timing {
-        stats_min_age: 150 * MS,
+        stats_min_span: 150 * MS,
         ..FAST
     };
     let witness = Witness::spawn_with(&mock.config("/"), figures.clone(), timing).unwrap();
-    // Results stored after the start count; the 100 before it do not.
-    figures.stored.store(130, Ordering::Relaxed);
-    let seen = mock.wait_for(5).await;
+    // An engine stuck loading its monitors: no figures, however long.
+    mock.wait_for(4).await;
+    let started_at = std::time::Instant::now();
+    figures.set(100, 100_000);
+    figures.started.store(true, Ordering::SeqCst);
+    // A first sample at these totals, then the engine stores 30 results
+    // while its schedule calls for 34.2.
+    let before = mock.seen().len();
+    mock.wait_for(before + 2).await;
+    figures.set(130, 134_200);
+    let seen = mock.wait_for(before + 6).await;
     witness.shut_down().await;
 
-    // Too young at first: no figures at all.
-    assert_eq!(seen[0].body, json!({}));
+    for s in seen.iter().filter(|s| s.at < started_at) {
+        assert!(s.body.get("stats").is_none(), "{s:?}");
+    }
     let with_stats: Vec<_> = seen
         .iter()
         .filter(|s| s.body.get("stats").is_some())
         .collect();
-    assert!(with_stats.len() >= 2, "{seen:?}");
-    let start = seen[0].at;
-    for s in with_stats {
+    let mut moved = 0;
+    for s in &with_stats {
         // The witness ignores fields it does not know, and still reads the
         // epoch next to them.
         let body = s.body.as_object().unwrap();
         assert_eq!(body["epoch"], 3);
         let stats = body["stats"].as_object().unwrap();
         assert_eq!(stats.len(), 2, "{stats:?}");
-        assert_eq!(stats["expected_per_minute"], 4.2);
-        // 30 results since the start, per minute of age.
-        let rate = stats["results_per_minute"].as_f64().unwrap();
-        let age = (s.at - start).as_secs_f64();
-        let max = 30.0 * 60.0 / (age - 0.05);
-        assert!(rate > 0.0 && rate <= max, "{rate} at {age} s");
-        assert!(s.at - start >= timing.stats_min_age, "{s:?}");
+        let results = stats["results_per_minute"].as_f64().unwrap();
+        let expected = stats["expected_per_minute"].as_f64().unwrap();
+        if results == 0.0 && expected == 0.0 {
+            continue;
+        }
+        // Both over the same window, so in the same proportion.
+        moved += 1;
+        assert!(
+            (results / expected - 30.0 / 34.2).abs() < 0.01,
+            "{results} / {expected}"
+        );
     }
+    assert!(moved >= 2, "{seen:?}");
+}
+
+/// Regression: a `409` whose body could not be read counted as the witness
+/// being unreachable, so the client kept renewing a lease it had lost.
+#[tokio::test]
+async fn a_conflict_with_a_bad_body_still_means_not_held() {
+    let mock = Mock::start([grant(7), Answer::RefuseGarbage, grant(8), grant(8)]).await;
+    let witness = mock.spawn(FAST);
+    let states = record_states(&witness);
+    mock.wait_for(4).await;
+    assert_eq!(
+        mock.bodies()[..4],
+        [
+            json!({}),
+            json!({"epoch": 7}),
+            json!({}),
+            json!({"epoch": 8})
+        ]
+    );
+    witness.shut_down().await;
+    let states = states.await.unwrap();
+    assert_eq!(states[1].lease, Lease::NotHeld, "{states:?}");
+    assert!(
+        states.iter().all(|s| s.reachable == Some(true)),
+        "{states:?}"
+    );
+}
+
+/// Regression: shutdown dropped an acquire in flight, so a grant it
+/// brought was never released and a restart waited for it to lapse.
+#[tokio::test]
+async fn shutdown_lets_an_acquire_in_flight_finish_and_releases_its_grant() {
+    let slow = Answer::Slow {
+        epoch: 7,
+        delay: 150 * MS,
+    };
+    let mock = Mock::start([slow]).await;
+    let witness = mock.spawn(FAST);
+    mock.wait_for(1).await;
+    witness.shut_down().await;
+    let seen = mock.seen();
+    let released = releases(&seen);
+    assert_eq!(released.len(), 1, "{seen:?}");
+    assert_eq!(released[0].body, json!({"epoch": 7}));
+    // Nothing was polled after the stop.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_on_a_request_that_takes_too_long() {
+    let mock = Mock::start([Answer::Hang]).await;
+    let witness = mock.spawn(FAST);
+    mock.wait_for(1).await;
+    let started = std::time::Instant::now();
+    witness.shut_down().await;
+    assert!(started.elapsed() < FAST.release_timeout + 200 * MS);
+    assert!(releases(&mock.seen()).is_empty());
 }
 
 #[tokio::test]

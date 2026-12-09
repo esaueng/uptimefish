@@ -16,12 +16,12 @@ cut.
 - An optional `[witness]` section (`url`, and the token from
   `UPTIMEFISH_WITNESS_TOKEN_FILE`) makes the server hold an alert lease at
   an outside witness, polling it every 20 s, and release it on shutdown.
-  Each request reports the check results the node stored per minute over
-  the last 5 minutes and the number its schedule expects, for an outside
-  watchdog. Alerts do not depend on the lease yet. Without the section
-  nothing changes.
-- `/readyz` reports `results_stored`, the check results written to the
-  database since the process started.
+  Each request reports the check results the node stored per minute and
+  the number its schedule called for, over the same 5 minutes, for an
+  outside watchdog. Alerts do not depend on the lease yet. `migrate` and
+  `create-user` ignore the section. Without it nothing changes.
+- `/readyz` reports `check_results_stored`, the results of active checks
+  written to the database since the process started.
 
 ### Fixed
 

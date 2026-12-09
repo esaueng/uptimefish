@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::ConfigError;
+use crate::secret::Secret;
 
 /// Every environment variable this binary reads starts with this.
 pub const PREFIX: &str = "UPTIMEFISH_";
@@ -40,14 +41,22 @@ pub(super) const SECTIONS: [&str; 8] = [
 /// Prefixed variables that are not settings.
 const NOT_SETTINGS: [&str; 3] = ["CONFIG", "PASSWORD", "PASSWORD_FILE"];
 
-/// One setting from the environment.
+/// Whether `name` sets something in `[witness]`.
+pub(super) fn is_witness_var(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(PREFIX))
+        .is_some_and(|rest| rest.to_ascii_lowercase().starts_with("witness_"))
+}
+
+/// One setting from the environment. Any value may be a secret, so its
+/// `Debug` never shows one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Override {
     /// The variable it came from, for error messages.
     pub var: String,
     pub section: String,
     pub key: String,
-    pub value: String,
+    pub value: Secret,
 }
 
 /// The settings in `vars`. `read_file` reads `_FILE` variables.
@@ -106,7 +115,7 @@ pub(super) fn overrides(
             var: name.to_owned(),
             section: section.to_owned(),
             key: key.to_owned(),
-            value,
+            value: Secret::new(value),
         });
     }
     Ok(found)
@@ -155,7 +164,7 @@ mod tests {
         .unwrap();
         let keys: Vec<_> = found
             .iter()
-            .map(|o| format!("{}.{}={}", o.section, o.key, o.value))
+            .map(|o| format!("{}.{}={}", o.section, o.key, o.value.expose()))
             .collect();
         assert_eq!(
             keys,
@@ -178,7 +187,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found[0].key, "url");
-        assert_eq!(found[0].value, "postgres://u:p@db/uw");
+        assert_eq!(found[0].value.expose(), "postgres://u:p@db/uw");
 
         let found = overrides(
             vars(&[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/run/credentials/witness")]),
@@ -189,7 +198,7 @@ mod tests {
             (found[0].section.as_str(), found[0].key.as_str()),
             ("witness", "token")
         );
-        assert_eq!(found[0].value, "node-token");
+        assert_eq!(found[0].value.expose(), "node-token");
 
         let error = overrides(
             vars(&[("UPTIMEFISH_SMTP_PASSWORD_FILE", "/missing")]),
@@ -197,6 +206,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ConfigError::SecretFile { .. }), "{error}");
+    }
+
+    /// Regression: values, which `_FILE` variables read from secret
+    /// files, showed in `Debug`.
+    #[test]
+    fn debug_never_shows_a_value() {
+        let found = overrides(
+            vars(&[
+                ("UPTIMEFISH_WITNESS_TOKEN_FILE", "/run/credentials/witness"),
+                ("UPTIMEFISH_SMTP_PASSWORD", "smtp-s3cret"),
+            ]),
+            |_| Ok("witness-s3cret".into()),
+        )
+        .unwrap();
+        let debug = format!("{found:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(debug.contains("UPTIMEFISH_WITNESS_TOKEN_FILE"), "{debug}");
     }
 
     #[test]

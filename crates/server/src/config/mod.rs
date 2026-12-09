@@ -162,6 +162,19 @@ pub enum ConfigError {
     Invalid { key: &'static str, reason: String },
 }
 
+/// What the configuration is loaded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Serving, or checking the config: every section is read and
+    /// validated.
+    Serve,
+    /// A command that only uses the database, such as `migrate` or
+    /// `create-user`. `[witness]` and its `UPTIMEFISH_WITNESS_*` variables
+    /// are skipped, so an admin without the service's witness token, often
+    /// a systemd credential only the service can read, can still run it.
+    Admin,
+}
+
 fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
         key,
@@ -170,8 +183,15 @@ fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
 }
 
 impl Config {
-    /// Loads the file at `path`, if given, and the environment.
+    /// Loads the file at `path`, if given, and the environment, for
+    /// serving.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_for(Purpose::Serve, path)
+    }
+
+    /// Loads the file at `path`, if given, and the environment, for
+    /// `purpose`.
+    pub fn load_for(purpose: Purpose, path: Option<&Path>) -> Result<Self, ConfigError> {
         let file = match path {
             Some(path) => {
                 let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -182,7 +202,8 @@ impl Config {
             }
             None => None,
         };
-        Self::from_sources(
+        Self::from_sources_for(
+            purpose,
             file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
             std::env::vars_os(),
             |p| std::fs::read_to_string(p),
@@ -199,6 +220,23 @@ impl Config {
         read_file: impl Fn(&Path) -> io::Result<String>,
         default_database: impl FnOnce() -> DatabaseUrl,
     ) -> Result<Self, ConfigError> {
+        Self::from_sources_for(Purpose::Serve, file, vars, read_file, default_database)
+    }
+
+    /// [`Config::from_sources`] for `purpose`.
+    pub fn from_sources_for(
+        purpose: Purpose,
+        file: Option<(&Path, &str)>,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        read_file: impl Fn(&Path) -> io::Result<String>,
+        default_database: impl FnOnce() -> DatabaseUrl,
+    ) -> Result<Self, ConfigError> {
+        let skip_witness = purpose == Purpose::Admin;
+        // Before reading any `_FILE` variable, so an unreadable token file
+        // does not matter either.
+        let vars = vars
+            .into_iter()
+            .filter(|(name, _)| !(skip_witness && env::is_witness_var(name)));
         let mut table = match file {
             Some((path, text)) => text.parse::<toml::Table>().map_err(|error| {
                 let line = error
@@ -212,6 +250,9 @@ impl Config {
             })?,
             None => toml::Table::new(),
         };
+        if skip_witness {
+            table.remove("witness");
+        }
         let file_name = file.map_or_else(|| "config".to_owned(), |(p, _)| p.display().to_string());
 
         let overrides = env::overrides(vars, read_file)?;
@@ -225,7 +266,10 @@ impl Config {
                     message: format!("{} must be a [{}] table", o.section, o.section),
                 });
             };
-            section.insert(o.key.clone(), toml::Value::String(o.value.clone()));
+            section.insert(
+                o.key.clone(),
+                toml::Value::String(o.value.expose().to_owned()),
+            );
         }
 
         let raw: Raw =

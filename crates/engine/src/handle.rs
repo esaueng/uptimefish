@@ -1,10 +1,11 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use uptimefish_core::{Interval, MonitorId, Timestamp};
 
 /// A change the API reports.
@@ -60,20 +61,16 @@ impl EngineHandle {
         self.counters.snapshot()
     }
 
-    /// Check results this node should store per minute, from what it has
-    /// scheduled now: the sum of `60 / interval` over every monitor with an
-    /// active check booked.
-    ///
-    /// That is the monitors that are not paused and whose check type this
-    /// node can run. Monitors in a maintenance window count, because their
-    /// results are still stored. Heartbeat monitors do not: they store a
-    /// result only when a ping is overdue. A monitor whose reload is waiting
-    /// to be retried still counts, as storage failing should show as a drop
-    /// in [`EngineStats::results_stored`] rather than a lower expectation.
-    pub fn expected_results_per_minute(&self) -> f64 {
-        // Exact as an f64 up to 2^53 / RATE_SCALE, far above any real total.
-        let scaled = self.counters.expected_rate.load(Ordering::Relaxed) as f64;
-        scaled / RATE_SCALE as f64
+    /// Running totals of the check results stored and the check results
+    /// the schedule called for, for comparing the two over any window.
+    pub fn throughput(&self) -> Throughput {
+        let (expected, rate) = self.counters.expected();
+        Throughput {
+            started: self.counters.started.load(Ordering::Relaxed),
+            stored: self.counters.check_results_stored.load(Ordering::Relaxed),
+            expected,
+            expected_per_minute: rate as f64 / RATE_SCALE as f64,
+        }
     }
 
     fn send(&self, command: Command) {
@@ -81,6 +78,34 @@ impl EngineHandle {
             tracing::debug!(?command, "engine stopped; change ignored");
         }
     }
+}
+
+/// What the engine stored, against what its schedule called for.
+///
+/// Both totals cover the same monitors: those with an active check booked,
+/// which are the monitors that are not paused and whose check type this
+/// node can run. Monitors in a maintenance window count, because their
+/// results are still stored. Heartbeat monitors count in neither: they
+/// store a result only when a ping is overdue. So over any window, a healthy
+/// node's growth in `stored` is close to its growth in `expected`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Throughput {
+    /// Whether the engine has loaded its monitors and is scheduling them.
+    /// Before that, both totals stay at 0.
+    pub started: bool,
+    /// [`EngineStats::check_results_stored`].
+    pub stored: u64,
+    /// Check results the schedule called for since start: the time
+    /// integral of `expected_per_minute`. A monitor counts from when its
+    /// check is booked, and its first slot falls anywhere in its first
+    /// interval, so `stored` keeps pace even right after a batch of
+    /// monitors is added or resumed. A monitor whose reload waits to be
+    /// retried still counts, so storage failing shows as a drop in
+    /// `stored` rather than a lower expectation.
+    pub expected: f64,
+    /// Check results the schedule calls for per minute now: the sum of
+    /// `60 / interval` over the active checks booked.
+    pub expected_per_minute: f64,
 }
 
 /// A snapshot of what the engine is doing.
@@ -98,27 +123,56 @@ pub struct EngineStats {
     pub notifications_sent: u64,
     /// Notifications that failed for good, after any retries, since start.
     pub notification_failures: u64,
-    /// Check results written to storage since start: active checks,
-    /// including those in maintenance windows, and overdue heartbeats. A
-    /// result whose write failed is not counted.
-    pub results_stored: u64,
+    /// Results of active checks written to storage since start, including
+    /// those in maintenance windows. Overdue heartbeats, which are stored
+    /// too, are not counted, and neither is a result whose write failed.
+    pub check_results_stored: u64,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
+    /// Set once the monitors are loaded and scheduled, until shutdown.
+    pub started: AtomicBool,
     pub monitors_scheduled: AtomicU64,
     pub checks_in_flight: AtomicU64,
     pub checks_completed: AtomicU64,
     pub skipped_slots: AtomicU64,
     pub notifications_sent: AtomicU64,
     pub notification_failures: AtomicU64,
-    pub results_stored: AtomicU64,
-    /// Sum of [`rate_per_minute`] over the active checks booked now.
-    pub expected_rate: AtomicU64,
+    pub check_results_stored: AtomicU64,
+    expected: Mutex<Expected>,
 }
 
-/// [`Counters::expected_rate`] counts checks per minute in units of
-/// 1 / `RATE_SCALE`.
+/// The expected rate and its running total. Rates count checks per minute
+/// in units of 1 / [`RATE_SCALE`].
+#[derive(Debug)]
+struct Expected {
+    /// Sum of [`rate_per_minute`] over the active checks booked now.
+    rate: u64,
+    /// Check results called for up to `since`.
+    total: f64,
+    since: Instant,
+}
+
+impl Default for Expected {
+    fn default() -> Self {
+        Self {
+            rate: 0,
+            total: 0.0,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl Expected {
+    /// Adds what the current rate called for since `since`, up to `now`.
+    fn accrue(&mut self, now: Instant) {
+        let minutes = now.saturating_duration_since(self.since).as_secs_f64() / 60.0;
+        self.total += self.rate as f64 / RATE_SCALE as f64 * minutes;
+        self.since = now;
+    }
+}
+
 const RATE_SCALE: u64 = 1_000_000_000;
 
 /// One monitor's checks per minute, `60 / interval`, in units of
@@ -137,8 +191,25 @@ impl Counters {
             skipped_slots: get(&self.skipped_slots),
             notifications_sent: get(&self.notifications_sent),
             notification_failures: get(&self.notification_failures),
-            results_stored: get(&self.results_stored),
+            check_results_stored: get(&self.check_results_stored),
         }
+    }
+
+    /// Replaces a task's share of the expected rate, `from`, with `to`.
+    pub fn change_rate(&self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
+        expected.accrue(Instant::now());
+        expected.rate = expected.rate - from + to;
+    }
+
+    /// The expected total up to now, and the rate.
+    fn expected(&self) -> (f64, u64) {
+        let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
+        expected.accrue(Instant::now());
+        (expected.total, expected.rate)
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
@@ -202,11 +273,15 @@ mod tests {
             ))
         );
 
-        Counters::add(&counters.expected_rate, rate_per_minute(interval(20)));
-        Counters::add(&counters.expected_rate, rate_per_minute(interval(300)));
-        assert!((handle.expected_results_per_minute() - 3.2).abs() < 1e-9);
-        Counters::add(&counters.results_stored, 2);
-        assert_eq!(handle.stats().results_stored, 2);
+        assert!(!handle.throughput().started);
+        counters.started.store(true, Ordering::Relaxed);
+        counters.change_rate(0, rate_per_minute(interval(20)));
+        counters.change_rate(0, rate_per_minute(interval(300)));
+        assert!((handle.throughput().expected_per_minute - 3.2).abs() < 1e-9);
+        Counters::add(&counters.check_results_stored, 2);
+        assert_eq!(handle.stats().check_results_stored, 2);
+        assert_eq!(handle.throughput().stored, 2);
+        assert!(handle.throughput().started);
 
         let guard = InFlight::start(&counters);
         Counters::add(&counters.skipped_slots, 3);

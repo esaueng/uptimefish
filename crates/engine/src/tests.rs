@@ -104,6 +104,8 @@ struct StoreInner {
     /// Confirmed subscribers and the monitors their pages list.
     subscribers: Vec<(Vec<MonitorId>, SubscriberTarget)>,
     secret: Option<Vec<u8>>,
+    /// How long loading the monitors at startup takes.
+    startup_delay: Duration,
 }
 
 #[derive(Default)]
@@ -165,6 +167,8 @@ fn backend() -> StorageError {
 #[async_trait]
 impl Store for FakeStore {
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
+        let delay = self.with(|s| s.startup_delay);
+        tokio::time::sleep(delay).await;
         Ok(self.with(|s| {
             s.monitors
                 .values()
@@ -2884,16 +2888,19 @@ async fn read_failures_do_not_stretch_a_refused_claims_retries() {
 // ---------------------------------------------------------------------------
 // Throughput figures
 
-fn expected(engine: &Running) -> f64 {
-    engine.handle.expected_results_per_minute()
+fn rate(engine: &Running) -> f64 {
+    engine.handle.throughput().expected_per_minute
 }
 
-fn assert_rate(actual: f64, expected: f64) {
-    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+fn assert_near(actual: f64, expected: f64, within: f64) {
+    assert!(
+        (actual - expected).abs() <= within,
+        "{actual} != {expected}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn expected_results_count_the_active_checks_booked() {
+async fn the_expected_rate_counts_the_active_checks_booked() {
     let h = Harness::new();
     h.probe
         .no_dns
@@ -2920,43 +2927,106 @@ async fn expected_results_count_the_active_checks_booked() {
     let engine = h.start();
     settle().await;
     assert_eq!(engine.handle.stats().monitors_scheduled, 4);
-    assert_rate(expected(&engine), 4.2);
+    assert_near(rate(&engine), 4.2, 1e-6);
 
     // A new interval replaces the old rate.
     h.store.edit(1, |m| m.interval = interval(60));
     engine.handle.monitor_changed(MonitorId(1));
     settle().await;
-    assert_rate(expected(&engine), 2.2);
+    assert_near(rate(&engine), 2.2, 1e-6);
 
     // Pausing, resuming and removing move it in step.
     h.store.edit(2, |m| m.paused = true);
     engine.handle.monitor_changed(MonitorId(2));
     settle().await;
-    assert_rate(expected(&engine), 2.0);
+    assert_near(rate(&engine), 2.0, 1e-6);
     h.store.edit(4, |m| m.paused = false);
     engine.handle.monitor_changed(MonitorId(4));
     settle().await;
-    assert_rate(expected(&engine), 5.0);
+    assert_near(rate(&engine), 5.0, 1e-6);
     h.store.with(|s| s.monitors.remove(&MonitorId(1)));
     engine.handle.monitor_removed(MonitorId(1));
     settle().await;
-    assert_rate(expected(&engine), 4.0);
+    assert_near(rate(&engine), 4.0, 1e-6);
 
-    // Over time, a healthy node stores what it expects, plus one overdue
-    // heartbeat a minute from monitor 3, which never gets a ping.
-    let before = engine.handle.stats().results_stored;
+    // Over time, a healthy node stores what it expects: monitor 3's
+    // overdue heartbeats, stored once a minute, count in neither.
+    let before = engine.handle.throughput();
     tokio::time::sleep(600 * SEC).await;
-    let per_minute = (engine.handle.stats().results_stored - before) as f64 / 10.0;
-    assert!((per_minute - 5.0).abs() <= 0.2, "{per_minute}");
+    let after = engine.handle.throughput();
+    assert_near(after.expected - before.expected, 40.0, 1e-6);
+    let stored = (after.stored - before.stored) as f64;
+    assert_near(stored, 40.0, 2.0);
+    assert!(!h.store.results(3).is_empty());
 
     let handle = engine.handle.clone();
     engine.stop().await;
     // Stopped tasks give back what they counted.
-    assert_rate(handle.expected_results_per_minute(), 0.0);
+    assert_near(handle.throughput().expected_per_minute, 0.0, 1e-9);
+}
+
+/// Regression: an instantaneous expected rate against a 5-minute average
+/// of results paged on every batch resume. Both now cover the same window.
+#[tokio::test(start_paused = true)]
+async fn after_a_batch_resume_stored_keeps_pace_with_expected() {
+    let h = Harness::new();
+    for id in 1..=30 {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 20, 1)
+        });
+    }
+    let engine = h.start();
+    tokio::time::sleep(600 * SEC).await;
+    let window_start = engine.handle.throughput();
+    assert_eq!(window_start.expected, 0.0);
+    tokio::time::sleep(240 * SEC).await;
+
+    for id in 1..=30 {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    for _ in 0..6 {
+        tokio::time::sleep(10 * SEC).await;
+        let now = engine.handle.throughput();
+        let expected = now.expected - window_start.expected;
+        let stored = (now.stored - window_start.stored) as f64;
+        // Each monitor's first slot falls somewhere in its first interval,
+        // so they differ by at most one result a monitor.
+        assert!((stored - expected).abs() <= 30.0, "{stored} vs {expected}");
+        assert!(stored >= 0.5 * expected, "{stored} vs {expected}");
+    }
+    let now = engine.handle.throughput();
+    assert_near(
+        (now.stored - window_start.stored) as f64,
+        now.expected - window_start.expected,
+        15.0,
+    );
+    engine.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn results_stored_counts_only_successful_writes() {
+async fn the_engine_reports_started_only_once_it_schedules() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.store.with(|s| s.startup_delay = 600 * SEC);
+    let engine = h.start();
+    // Stuck loading the monitors: not started, nothing expected.
+    tokio::time::sleep(300 * SEC).await;
+    let throughput = engine.handle.throughput();
+    assert!(!throughput.started);
+    assert_eq!(throughput.expected, 0.0);
+
+    tokio::time::sleep(301 * SEC).await;
+    assert!(engine.handle.throughput().started);
+    assert_near(rate(&engine), 3.0, 1e-6);
+    let handle = engine.handle.clone();
+    engine.stop().await;
+    assert!(!handle.throughput().started);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_results_stored_counts_only_stored_active_checks() {
     let h = Harness::new();
     h.add(http_monitor(1, 20, 2));
     h.add(http_monitor(2, 20, 1));
@@ -2966,12 +3036,11 @@ async fn results_stored_counts_only_successful_writes() {
     let engine = h.start();
     tokio::time::sleep(100 * SEC).await;
 
-    // Monitor 1 went down (a transition, appended after the incident),
-    // monitor 2's results were stored as maintenance, and monitor 3's
-    // overdue pings were stored too.
-    let stored = |h: &Harness| {
-        h.store
-            .with(|s| s.results.len() + s.maintenance_results.len()) as u64
+    // Monitor 1 went down (a transition, appended after the incident) and
+    // monitor 2's results were stored as maintenance. Monitor 3's overdue
+    // pings were stored too, but are not counted.
+    let counted = |h: &Harness| {
+        (h.store.results(1).len() + h.store.with(|s| s.maintenance_results.len())) as u64
     };
     assert!(!h.store.results(1).is_empty());
     assert!(!h.store.results(3).is_empty());
@@ -2982,19 +3051,19 @@ async fn results_stored_counts_only_successful_writes() {
             .iter()
             .any(|i| i.monitor == MonitorId(1))
     );
-    assert_eq!(engine.handle.stats().results_stored, stored(&h));
+    assert_eq!(engine.handle.stats().check_results_stored, counted(&h));
 
     // Failed writes store nothing and count nothing.
     h.store.with(|s| {
         s.fail_record = 100;
         s.fail_append = 100;
     });
-    let results = h.store.with(|s| s.results.len());
+    let results = h.store.results(1).len();
     let checks = h.probe.calls(1).len();
     tokio::time::sleep(60 * SEC).await;
     assert!(h.probe.calls(1).len() > checks);
-    assert_eq!(h.store.with(|s| s.results.len()), results);
+    assert_eq!(h.store.results(1).len(), results);
     // Only monitor 2's maintenance results still go through.
-    assert_eq!(engine.handle.stats().results_stored, stored(&h));
+    assert_eq!(engine.handle.stats().check_results_stored, counted(&h));
     engine.stop().await;
 }
