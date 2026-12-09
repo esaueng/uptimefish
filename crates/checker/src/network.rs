@@ -122,6 +122,15 @@ impl Ranges {
     }
 }
 
+/// Whether `ip` is an address a listed range opens only by lying wholly
+/// inside its guarded range, such as loopback or a cloud metadata address,
+/// or one no listed range opens at all. IPv6 forms of an IPv4 address are
+/// judged as that address.
+pub fn is_guarded(ip: IpAddr) -> bool {
+    let ip = unwrap_v4(ip);
+    NAT64_LOCAL.contains(ip) || GUARDED.iter().any(|guard| guard.contains(ip))
+}
+
 /// Addresses a listed range opens only when it lies wholly inside one of
 /// these: the host itself, cloud metadata services, mesh resolvers and
 /// addresses no check should need.
@@ -159,6 +168,20 @@ impl Cidr {
         Self {
             network: IpAddr::V6(Ipv6Addr::from_bits(bits)),
             len,
+        }
+    }
+
+    /// The range holding just `ip`: a /32 or a /128.
+    pub const fn host(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self {
+                network: ip,
+                len: 32,
+            },
+            IpAddr::V6(_) => Self {
+                network: ip,
+                len: 128,
+            },
         }
     }
 
@@ -548,6 +571,30 @@ mod tests {
         for ip in ["127.0.0.2", "169.254.169.253", "fd7a:115c:a1e0::52"] {
             assert!(!allows(&exact, ip), "{ip}");
         }
+    }
+
+    #[test]
+    fn guarded_addresses_are_named() {
+        for ip in [
+            "127.0.0.1",
+            "::ffff:169.254.169.254",
+            "100.100.100.100",
+            "fd7a:115c:a1e0::53",
+            "64:ff9b:1::1",
+        ] {
+            assert!(is_guarded(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["100.101.1.1", "fd7a:115c:a1e0::54", "10.0.0.1", "1.1.1.1"] {
+            assert!(!is_guarded(ip.parse().unwrap()), "{ip}");
+        }
+        assert_eq!(
+            Cidr::host("10.1.2.3".parse().unwrap()).to_string(),
+            "10.1.2.3/32"
+        );
+        assert_eq!(
+            Cidr::host("fd00::1".parse().unwrap()).to_string(),
+            "fd00::1/128"
+        );
     }
 
     #[test]

@@ -1,0 +1,56 @@
+{#- The Tailscale card's body, refreshed while the page is open. -#}
+<div id="tailscale-panel" hx-get="/settings/networks/panel" hx-trigger="{{ panel.poll }}" hx-swap="outerHTML" aria-live="polite">
+{% if panel.network_any %}<p class="notice info">Checks on this server may already reach any address (<code>network = "any"</code>), so Tailscale changes nothing for them.</p>{% endif %}
+{% if panel.kind == "needs_login" %}
+  <ol class="steps">
+    <li>
+      <p><strong>Once:</strong> in your tailnet's access controls, let the <code>tag:uptimefish</code> tag exist and reach only what you monitor. For example, tag the devices you monitor <code>tag:monitored</code> and add:</p>
+<pre class="snippet"><code>"tagOwners": {
+  "tag:uptimefish": ["autogroup:admin"],
+},
+"grants": [
+  {"src": ["tag:uptimefish"], "dst": ["tag:monitored"], "ip": ["*"]},
+],</code></pre>
+    </li>
+    <li>
+      {% if let Some(url) = panel.login_url %}
+      <p><a class="button primary" href="{{ url }}" target="_blank" rel="noopener noreferrer">Connect Tailscale</a></p>
+      <p class="meta">Sign in and approve the device. It joins as <code>tag:uptimefish</code>, not as you. This page updates by itself.</p>
+      {% else %}
+      <p>Waiting for Tailscale to start the sign-in. If this stays, start it with <code>tailscale up --advertise-tags=tag:uptimefish</code>.</p>
+      {% endif %}
+    </li>
+  </ol>
+{% else if panel.kind == "connected" %}
+  <p class="notice success" role="status">Connected to <strong>{{ panel.tailnet }}</strong> as <strong>{{ panel.host_name }}</strong> ({{ panel.addresses }}), tagged {{ panel.tags }}.</p>
+  <p>Checks may reach {{ panel.peers.len() }} {% if panel.peers.len() == 1 %}device{% else %}devices{% endif %}. A device the access rules hide is not listed and stays out of reach. To disconnect, remove this device in the Tailscale admin console.</p>
+  {% if !panel.peers.is_empty() %}
+  <div class="table-wrap">
+  <table class="stacked">
+    <thead><tr><th scope="col">Device</th><th scope="col">Addresses</th><th scope="col">Online</th><th scope="col">System</th></tr></thead>
+    <tbody>
+    {% for peer in panel.peers %}
+    <tr>
+      <td data-label="Device">{{ peer.name }}</td>
+      <td data-label="Addresses" class="mono">{{ peer.addresses }}</td>
+      <td data-label="Online">{% if peer.online %}Yes{% else %}No{% endif %}</td>
+      <td data-label="System">{{ peer.os }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+{% else if panel.kind == "untagged" %}
+  <p class="notice warn" role="alert">Connected to <strong>{{ panel.tailnet }}</strong> as a person rather than as a tagged device, so it could reach everything that person can. Uptime Fish uses none of it. Sign the device out with <code>tailscale logout</code> and connect again with <code>--advertise-tags=tag:uptimefish</code>.</p>
+{% else if panel.kind == "needs_approval" %}
+  <p class="notice info">Signed in. An admin of your tailnet still has to approve the device in the Tailscale admin console.</p>
+{% else if panel.kind == "stopped" %}
+  <p class="notice warn">Tailscale is turned off on this server. Start it with <code>tailscale up --advertise-tags=tag:uptimefish</code>.</p>
+{% else if panel.kind == "unreachable" %}
+  <p class="notice error">Uptime Fish cannot read Tailscale's status. Check that Tailscale is running and that Uptime Fish can open its socket.</p>
+{% else %}
+  <p>Looking at Tailscale…</p>
+{% endif %}
+{% if !panel.checked.is_empty() %}<p class="meta">Checked {{ panel.checked }}.</p>{% endif %}
+</div>

@@ -11,6 +11,14 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- Tailscale: with `[checks] tailscale_socket` set, checks may reach the
+  devices on your tailnet that its access rules allow, while the node is
+  connected as a tagged device. Owners connect it from **Settings → Private
+  networks**, and `GET /api/v1/networks` shows its state.
+  `deploy/docker-compose.tailscale.yml` runs Tailscale beside Uptime Fish.
+
 ## 0.3.0 - 2026-12-09
 
 ### Added

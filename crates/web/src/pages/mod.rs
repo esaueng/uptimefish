@@ -7,6 +7,7 @@ pub(crate) mod dashboard;
 pub(crate) mod incidents;
 pub(crate) mod maintenance;
 pub(crate) mod monitors;
+pub(crate) mod networks;
 pub(crate) mod public;
 pub(crate) mod shell;
 pub(crate) mod status_pages;

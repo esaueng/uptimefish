@@ -1,0 +1,53 @@
+# Adds Tailscale to docker-compose.yml, so checks can reach devices on your
+# tailnet that its access rules allow:
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d
+#
+# Then open Settings → Private networks in Uptime Fish and connect. The
+# tailscale container holds the node's key and joins as tag:uptimefish;
+# Uptime Fish only reads its status. See "Tailscale" in deploy/README.md.
+
+services:
+  tailscale:
+    # Pinned: Uptime Fish reads tailscaled's local status, which Tailscale
+    # does not promise to keep stable. See deploy/README.md before updating.
+    image: tailscale/tailscale:v1.104.7
+    hostname: uptimefish
+    restart: unless-stopped
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      TS_USERSPACE: "false"
+      # Joins as a tagged device, not as whoever signs in.
+      TS_EXTRA_ARGS: --advertise-tags=tag:uptimefish
+      TS_AUTH_ONCE: "true"
+    volumes:
+      # Keeps the node's identity across restarts, so it stays one device.
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-socket:/var/run/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # Uptime Fish shares this container's network, so its port is
+      # published here. Loopback only, as in docker-compose.yml.
+      - "127.0.0.1:8080:8080"
+
+  uptimefish:
+    network_mode: service:tailscale
+    ports: !reset []
+    depends_on:
+      - tailscale
+    environment:
+      # Public addresses plus the tailnet devices Tailscale allows. Add
+      # UPTIMEFISH_CHECKS_ALLOW_CIDRS for other private ranges you monitor.
+      UPTIMEFISH_CHECKS_NETWORK: public
+      UPTIMEFISH_CHECKS_TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
+    volumes:
+      # Read-only: Uptime Fish only reads the status.
+      - tailscale-socket:/var/run/tailscale:ro
+
+volumes:
+  tailscale-state:
+  tailscale-socket:

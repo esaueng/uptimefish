@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uptimefish_api::mesh::Tailscale;
 use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
 use uptimefish_checker::Checker;
 use uptimefish_engine::{Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock};
@@ -165,10 +166,23 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?;
     let handle = engine.handle();
 
-    let api = ApiState::new(storage.clone(), dispatcher, config.api_config())
-        .with_clock(api_clock)
+    let mut api = ApiState::new(storage.clone(), dispatcher, config.api_config())
+        .with_clock(api_clock.clone())
         .with_events(Arc::new(EngineEvents(handle.clone())));
     let shutdown = CancellationToken::new();
+    if let Some(socket) = &config.checks.tailscale_socket {
+        let tailscale = Tailscale::new();
+        api = api.with_tailscale(tailscale.clone());
+        tracing::info!(socket = %socket.display(), "watching tailscaled");
+        // Ends at shutdown, closing the network to the tailnet.
+        tokio::spawn(crate::tailscale::watch(
+            socket.clone(),
+            config.checks.network.clone(),
+            tailscale,
+            api_clock,
+            shutdown.clone(),
+        ));
+    }
     let engine_running = Arc::new(AtomicBool::new(true));
     let app = app::router(
         api,

@@ -90,7 +90,7 @@ use axum::routing::{get, post};
 /// see the crate docs.
 pub fn router(state: WebState) -> Router {
     use pages::{account, auth as login, channels, dashboard, incidents, monitors, public};
-    use pages::{maintenance, shell, status_pages, subscriptions, tokens, users};
+    use pages::{maintenance, networks, shell, status_pages, subscriptions, tokens, users};
 
     Router::new()
         .route("/", get(dashboard::home))
@@ -103,6 +103,11 @@ pub fn router(state: WebState) -> Router {
         )
         .route("/fragments/search", get(shell::search))
         .route("/settings", get(shell::settings))
+        .route("/settings/networks", get(networks::show))
+        .route(
+            "/settings/networks/panel",
+            get(networks::panel).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
         .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))
         .route("/login", get(login::login_form).post(login::login))

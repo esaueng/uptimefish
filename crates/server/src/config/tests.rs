@@ -288,6 +288,10 @@ fn bad_values_name_their_key() {
         ("[checks]\nnetwork = \"private\"", "checks.network"),
         ("[checks]\nallow_cidrs = []", "checks.allow_cidrs"),
         (
+            "[checks]\ntailscale_socket = \"tailscaled.sock\"",
+            "checks.tailscale_socket",
+        ),
+        (
             "[checks]\nallow_cidrs = [\"10.0.0.0/8\"]",
             "checks.allow_cidrs",
         ),
@@ -436,6 +440,41 @@ fn allow_cidrs_list_private_ranges_for_a_public_network() {
 }
 
 #[test]
+fn a_tailscale_socket_gives_a_network_tailscale_can_add_to() {
+    let config = load(
+        "[checks]\nnetwork = \"public\"\ntailscale_socket = \"/var/run/tailscale/tailscaled.sock\"",
+    )
+    .unwrap();
+    assert_eq!(
+        config.checks.tailscale_socket.as_deref(),
+        Some(Path::new("/var/run/tailscale/tailscaled.sock"))
+    );
+    // Listed with no ranges of its own, so the watcher's ranges apply.
+    assert!(matches!(config.checks.network, Network::Listed(_)));
+    assert!(config.checks.network.configured().is_empty());
+    assert!(
+        config
+            .checks
+            .network
+            .set_extra(vec!["100.101.1.2/32".parse().unwrap()])
+    );
+    assert!(
+        config
+            .checker_config()
+            .network
+            .allows("100.101.1.2".parse().unwrap())
+    );
+
+    // With "any" there is nothing to add, and the network stays as it was.
+    let any = load("[checks]\ntailscale_socket = \"/run/ts.sock\"").unwrap();
+    assert_eq!(any.checks.network, Network::Any);
+
+    let plain = load("[checks]\nnetwork = \"public\"").unwrap();
+    assert_eq!(plain.checks.network, Network::Public);
+    assert_eq!(plain.checks.tailscale_socket, None);
+}
+
+#[test]
 fn the_redacted_toml_loads_back() {
     let config = load(
         r#"
@@ -444,6 +483,7 @@ fn the_redacted_toml_loads_back() {
         [checks]
         network = "public"
         allow_cidrs = ["10.0.0.0/8", "fd7a:115c:a1e0::/48"]
+        tailscale_socket = "/var/run/tailscale/tailscaled.sock"
         dns_upstream = "[2606:4700:4700::1111]:53"
         [smtp]
         host = "smtp.example.com"

@@ -9,6 +9,7 @@ mod design;
 mod features;
 mod forms;
 mod lists;
+mod networks;
 mod roles;
 mod security;
 mod status_pages;

@@ -64,6 +64,7 @@ mod email_quota;
 mod error;
 mod events;
 mod extract;
+pub mod mesh;
 mod routes;
 mod state;
 

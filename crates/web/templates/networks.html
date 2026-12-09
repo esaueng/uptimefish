@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card form-grid" aria-labelledby="tailscale-heading">
+  <header>
+    <h2 id="tailscale-heading">Tailscale</h2>
+    <p>Lets checks reach the devices on your tailnet that its access rules allow, and nothing else of it. Uptime Fish only reads Tailscale's status; it never changes Tailscale's settings.</p>
+  </header>
+  <div class="fields">
+  {% if let Some(panel) = panel %}
+    {% include "networks_panel.html" %}
+  {% else %}
+    <p>This server is not set up to use Tailscale. Whoever runs it turns it on by running Tailscale next to Uptime Fish and setting <code>checks.tailscale_socket</code>; the deployment guide's Tailscale section explains how.</p>
+  {% endif %}
+  </div>
+</section>
+{% endblock %}

@@ -31,7 +31,7 @@ mod verify_cache;
 
 pub use classify::classify as classify_request_error;
 pub use http::{DEFAULT_MAX_BODY_BYTES, MAX_REDIRECTS};
-pub use network::{Cidr, CidrError, Network, Ranges, is_public};
+pub use network::{Cidr, CidrError, Network, Ranges, is_guarded, is_public};
 pub use resolve::PolicyResolver;
 
 /// How a [`Checker`] behaves.

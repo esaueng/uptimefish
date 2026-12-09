@@ -13,6 +13,7 @@ use crate::config::ApiConfig;
 use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
+use crate::mesh::Tailscale;
 
 /// Everything the API needs. Cheap to clone; clones share one storage
 /// handle, dispatcher and set of rate limiters.
@@ -41,6 +42,8 @@ struct Inner {
     /// Claim confirmation emails on this clock rather than the database's.
     claim_clock: Option<Arc<dyn Clock>>,
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
+    /// Set when the server watches a tailscaled.
+    tailscale: Option<Arc<Tailscale>>,
 }
 
 impl ApiState {
@@ -59,6 +62,7 @@ impl ApiState {
                 email_pauses: EmailPauses::default(),
                 claim_clock: None,
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
+                tailscale: None,
             }),
         }
     }
@@ -97,6 +101,16 @@ impl ApiState {
 
     pub(crate) fn email_pauses(&self) -> &EmailPauses {
         &self.inner.email_pauses
+    }
+
+    /// Connects the server's view of Tailscale, which it keeps current.
+    pub fn with_tailscale(self, tailscale: Arc<Tailscale>) -> Self {
+        self.map(|inner| inner.tailscale = Some(tailscale))
+    }
+
+    /// The server's view of Tailscale, if it watches one.
+    pub fn tailscale(&self) -> Option<&Arc<Tailscale>> {
+        self.inner.tailscale.as_ref()
     }
 
     /// Connects the check engine.

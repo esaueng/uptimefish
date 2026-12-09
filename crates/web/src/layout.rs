@@ -49,10 +49,11 @@ impl NavUser {
 }
 
 /// The settings pages, shown as tabs under Settings.
-pub(crate) const SETTINGS: [(&str, &str, &str); 4] = [
+pub(crate) const SETTINGS: [(&str, &str, &str); 5] = [
     ("channels", "/channels", "Notification channels"),
     ("tokens", "/tokens", "API tokens"),
     ("users", "/users", "Users"),
+    ("networks", "/settings/networks", "Private networks"),
     ("account", "/account", "Account"),
 ];
 
@@ -117,12 +118,17 @@ impl Layout {
     }
 
     /// Settings tabs the user may open: viewers see their account and the
-    /// channels list only.
+    /// channels list only, and private networks are for owners.
     pub(crate) fn settings_tabs(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let admin = self.can_edit();
+        let owner = self.user.as_ref().is_some_and(|user| user.role == "owner");
         SETTINGS
             .into_iter()
-            .filter(|(key, _, _)| admin || matches!(*key, "channels" | "account"))
+            .filter(|(key, _, _)| match *key {
+                "channels" | "account" => true,
+                "networks" => owner,
+                _ => admin,
+            })
             .collect()
     }
 
