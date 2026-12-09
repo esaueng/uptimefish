@@ -69,6 +69,13 @@
 //!   drop, and a slow check does not move its result into another window.
 //!
 //! One monitor checked every minute reads exactly `1` expected a minute.
+//!
+//! Known limit: if a monitor's state write stalls for minutes, for example
+//! behind a database lock, while that monitor is paused, its checks still
+//! count as expected until the write finishes. The figures then show them
+//! missing, and the watchdog can page falsely. It clears once the write
+//! completes: the pause is then applied, and the slots it left unrun are
+//! no longer counted.
 
 use std::fmt;
 use std::sync::Arc;

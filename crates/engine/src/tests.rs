@@ -25,7 +25,6 @@ use uptimefish_storage::{
 };
 use url::Url;
 
-use crate::monitor_task::STATE_WRITE_TIMEOUT;
 use crate::ports::{Notifier, Probe};
 use crate::store::Store;
 use crate::{
@@ -109,12 +108,6 @@ struct StoreInner {
     startup_delay: Duration,
     /// How long each `save_state` call takes.
     save_delay: Duration,
-    /// Whether a `save_state` given up on still lands when its delay is
-    /// over, as a statement queued on a row lock does. Otherwise it never
-    /// lands.
-    late_saves: bool,
-    /// State saves queued to land at an engine instant, in order.
-    queued_saves: VecDeque<(tokio::time::Instant, MonitorId, MonitorState)>,
 }
 
 #[derive(Default)]
@@ -122,18 +115,7 @@ struct FakeStore(Mutex<StoreInner>);
 
 impl FakeStore {
     fn with<T>(&self, f: impl FnOnce(&mut StoreInner) -> T) -> T {
-        let mut inner = self.0.lock().unwrap();
-        // Queued saves land, in order, once their time comes.
-        let now = tokio::time::Instant::now();
-        while inner
-            .queued_saves
-            .front()
-            .is_some_and(|(at, _, _)| *at <= now)
-        {
-            let (_, id, state) = inner.queued_saves.pop_front().unwrap();
-            Self::save(&mut inner, id, &state);
-        }
-        f(&mut inner)
+        f(&mut self.0.lock().unwrap())
     }
 
     fn save(inner: &mut StoreInner, id: MonitorId, state: &MonitorState) {
@@ -239,15 +221,7 @@ impl Store for FakeStore {
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
-        let (delay, late) = self.with(|s| (s.save_delay, s.late_saves));
-        if late {
-            let at = tokio::time::Instant::now() + delay;
-            self.with(|s| s.queued_saves.push_back((at, id, *state)));
-            tokio::time::sleep(delay).await;
-            // Landed by now, even if this call was given up on.
-            self.with(|_| ());
-            return Ok(());
-        }
+        let delay = self.with(|s| s.save_delay);
         tokio::time::sleep(delay).await;
         self.with(|s| Self::save(s, id, state));
         Ok(())
@@ -3186,8 +3160,7 @@ async fn a_check_that_always_panics_still_counts_as_expected() {
 
 /// Regression: a task booked its check only after saving its resumed
 /// state, so a write that hung left it out of the expectation, and the
-/// node reported a healthy 0 / 0. The write is now given up on after
-/// [`STATE_WRITE_TIMEOUT`]; until then, the check is booked and counts.
+/// node reported a healthy 0 / 0.
 #[tokio::test(start_paused = true)]
 async fn a_task_stuck_on_its_first_write_still_counts_as_expected() {
     let h = Harness::new();
@@ -3200,17 +3173,10 @@ async fn a_task_stuck_on_its_first_write_still_counts_as_expected() {
         s.save_delay = 3600 * SEC;
     });
     let engine = h.start();
-    tokio::time::sleep(STATE_WRITE_TIMEOUT - SEC).await;
-    assert!(h.probe.calls(1).is_empty());
-    assert_near(rate(&engine), 3.0, 1e-6);
-    // Given up on, the write holds nothing back: the checks run, and the
-    // slots passed over while stuck show as missing, in the window of
-    // slots from the start.
-    h.sleep_past(ts(T0 + 390_000)).await;
-    assert!(!h.probe.calls(1).is_empty());
+    wait_out_the_window().await;
     let now = figures(&engine);
-    let skipped = engine.handle.stats().skipped_slots;
-    assert_eq!((now.expected, now.stored + skipped), (15, 15), "{now:?}");
+    assert_eq!((now.expected, now.stored), (15, 0));
+    assert!(h.probe.calls(1).is_empty());
     engine.stop().await;
 }
 
@@ -3344,104 +3310,6 @@ async fn a_pause_during_a_stalled_resume_owes_nothing() {
     })
     .await;
     engine.stop().await;
-}
-
-/// Adds a paused monitor checked every `secs`, saved as paused.
-fn add_paused(h: &Harness, id: u64, secs: u32) {
-    h.add(Monitor {
-        paused: true,
-        ..http_monitor(id, secs, 1)
-    });
-    h.store.with(|s| {
-        let mut state = MonitorState::new();
-        state.pause(ts(T0 - 60_000));
-        s.states.insert(MonitorId(id), state);
-    });
-}
-
-fn set_paused(h: &Harness, engine: &Running, id: u64, paused: bool) {
-    h.store.edit(id, |m| m.paused = paused);
-    engine.handle.monitor_changed(MonitorId(id));
-}
-
-/// Regression: a pause committed while a resume's write was held up for
-/// minutes took effect only once the write was done, so meanwhile the
-/// figures counted the never-run slots, read 0 stored against them, and
-/// paged. `late` says whether the writes given up on land when the lock
-/// is released, or never.
-async fn a_pause_during_a_long_stalled_resume(late: bool) {
-    let h = Harness::new();
-    // Six 20 s monitors, resumed once the figures cover a full window.
-    let ids: Vec<u64> = (1..=6).collect();
-    for &id in &ids {
-        add_paused(&h, id, 20);
-    }
-    let engine = h.start();
-    let resume_at = ts(T0 + 600_000);
-    h.sleep_past(resume_at).await;
-    // A lock holds the state writes for 5 minutes, and 2 s in, a bulk
-    // pause commits.
-    h.store.with(|s| {
-        s.save_delay = 300 * SEC;
-        s.late_saves = late;
-    });
-    for &id in &ids {
-        set_paused(&h, &engine, id, false);
-    }
-    settle().await;
-    assert_near(rate(&engine), 18.0, 1e-6);
-    tokio::time::sleep(2 * SEC).await;
-    for &id in &ids {
-        set_paused(&h, &engine, id, true);
-    }
-    // The resume writes are given up on 30 s after they started, and the
-    // pause is applied at once.
-    tokio::time::sleep(STATE_WRITE_TIMEOUT - 2 * SEC + SEC).await;
-    assert_near(rate(&engine), 0.0, 1e-9);
-    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
-    // Minutes 1 to 4 after the pause, with the lock still held.
-    let paused_at = resume_at.as_unix_millis() + 2_000;
-    for minute in 1..=4 {
-        h.sleep_past(ts(paused_at + minute * 60_000)).await;
-        let now = figures(&engine);
-        assert_eq!(now.span, WINDOW);
-        assert_eq!((now.expected, now.stored), (0, 0), "{now:?}");
-    }
-    assert!(ids.iter().all(|&id| h.probe.calls(id).is_empty()));
-
-    // Once the lock is released, the saves that land leave every monitor
-    // saved as paused: the pause's own save, given up on too, lands after
-    // the resume's, or neither lands and the saved pause stands.
-    h.sleep_past(ts(resume_at.as_unix_millis() + 400_000)).await;
-    h.store.with(|s| s.save_delay = Duration::ZERO);
-    for &id in &ids {
-        assert_eq!(h.store.state(id).status, Status::Paused, "monitor {id}");
-    }
-    // Resumed again, every monitor counts from its own first slot, and
-    // every result is read.
-    for &id in &ids {
-        set_paused(&h, &engine, id, false);
-    }
-    wait_out_the_window().await;
-    let seen = sample_figures(&engine, 20, |now| {
-        assert_eq!(now.stored, now.expected, "{now:?}");
-    })
-    .await;
-    assert!(seen.iter().all(|now| now.expected == 90), "{seen:?}");
-    for &id in &ids {
-        assert_ne!(h.store.state(id).status, Status::Paused, "monitor {id}");
-    }
-    engine.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_pause_during_a_long_stalled_resume_owes_nothing() {
-    a_pause_during_a_long_stalled_resume(false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_pause_during_a_long_stalled_resume_owes_nothing_when_writes_land_late() {
-    a_pause_during_a_long_stalled_resume(true).await;
 }
 
 /// Regression (item D): an interval change from 40 s to 20 s, read at a

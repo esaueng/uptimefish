@@ -25,11 +25,6 @@ use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
-/// The longest a pause's or resume's state write may hold the task up.
-/// Messages wait meanwhile, so a pause committed during a stalled resume
-/// write takes effect within this, well inside the figures' 90 s settle
-/// lag: its never-run slots are dropped before they ever show.
-pub(crate) const STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,35 +485,9 @@ impl MonitorTask {
         }
     }
 
-    /// Saves the state after a pause or resume, giving up after
-    /// [`STATE_WRITE_TIMEOUT`], like any failed write: the state in memory
-    /// stands, and the engine goes on.
-    ///
-    /// Giving up drops the write, which is safe here. It is one statement
-    /// on its own, an upsert of the whole saved state, not part of a
-    /// transaction, and nothing else waits on its outcome: it either
-    /// applied or did not, and sqlx discards a connection whose statement
-    /// was cut off. If it was sent and waits on a row lock, any later write
-    /// of the same row queues behind it, so it cannot land after one. And
-    /// every later save of this monitor's state, here or with an
-    /// observation, replaces the whole row. Until then, the saved state may
-    /// lag the one in memory, which is what a failed write leaves too: a
-    /// restart takes the pause or resume from the monitor's settings and
-    /// saves the state again.
-    ///
-    /// The writes that go with check results are not bounded so: an
-    /// incident or observation that committed but looked like it failed
-    /// would lose or repeat its alert, and a result write that hangs is
-    /// what the figures exist to show.
     async fn save_state(&self) {
-        let write = self.shared.store.save_state(self.id, &self.state);
-        match tokio::time::timeout(STATE_WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "could not save the monitor state"),
-            Err(_) => tracing::warn!(
-                timeout_secs = STATE_WRITE_TIMEOUT.as_secs(),
-                "saving the monitor state took too long; going on without it"
-            ),
+        if let Err(error) = self.shared.store.save_state(self.id, &self.state).await {
+            tracing::warn!(%error, "could not save the monitor state");
         }
     }
 

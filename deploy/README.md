@@ -321,6 +321,12 @@ and however long their checks take: one monitor checked every minute
 reads exactly `e = 1`. The watchdog pages when `r` is below half of `e`
 while `e` is at least its floor.
 
+Known limit: if a monitor's state write stalls for minutes, for example
+behind a database lock, while that monitor is paused, its checks still
+count as expected until the write finishes. The witness figures then show
+them missing, and the watchdog can page falsely. It clears once the write
+completes.
+
 `witness.url` must be `https://`. Read the token from a file with
 `UPTIMEFISH_WITNESS_TOKEN_FILE`. With systemd, pass it as a credential:
 
