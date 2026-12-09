@@ -67,6 +67,7 @@ fn defaults_alone_give_a_local_instance() {
     );
     assert_eq!(config.log.level, "info");
     assert_eq!(config.log.format, LogFormat::Text);
+    assert!(config.witness.is_none());
 
     // An empty file is the same as none.
     assert_eq!(format!("{:?}", load("").unwrap()), format!("{config:?}"));
@@ -375,9 +376,159 @@ fn the_redacted_toml_loads_back() {
         [smtp]
         host = "smtp.example.com"
         from = "alerts@example.com"
+        [witness]
+        url = "https://witness.example.workers.dev"
+        token = "node-a-token"
         "#,
     )
     .unwrap();
     let again = load(&config.to_redacted_toml()).unwrap();
     assert_eq!(format!("{again:?}"), format!("{config:?}"));
+}
+
+const WITNESS_TOKEN: &str = "witness-s3cret-0123456789abcdef0123456789";
+
+#[test]
+fn the_witness_token_comes_from_a_credential_file() {
+    let config = load_with(
+        Some("[witness]\nurl = \"https://witness.example.workers.dev\""),
+        &[(
+            "UPTIMEFISH_WITNESS_TOKEN_FILE",
+            "/run/credentials/uptimefish.service/witness-token",
+        )],
+        &[(
+            "/run/credentials/uptimefish.service/witness-token",
+            &format!("{WITNESS_TOKEN}\n"),
+        )],
+    )
+    .unwrap();
+    let witness = config.witness.as_ref().expect("a witness");
+    assert_eq!(witness.url.as_str(), "https://witness.example.workers.dev/");
+    assert_eq!(witness.token.expose(), WITNESS_TOKEN);
+
+    // Both keys can come from the environment alone.
+    let config = load_with(
+        None,
+        &[
+            ("UPTIMEFISH_WITNESS_URL", "https://w.example/base/"),
+            ("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token"),
+        ],
+        &[("/token", WITNESS_TOKEN)],
+    )
+    .unwrap();
+    assert_eq!(
+        config.witness.unwrap().url.as_str(),
+        "https://w.example/base/"
+    );
+}
+
+#[test]
+fn a_witness_url_needs_a_readable_non_empty_token() {
+    let url = "[witness]\nurl = \"https://witness.example.workers.dev\"";
+    let error = load(url).unwrap_err().to_string();
+    assert!(error.contains("witness.token"), "{error}");
+    assert!(error.contains("UPTIMEFISH_WITNESS_TOKEN_FILE"), "{error}");
+
+    // A file that cannot be read stops startup.
+    let error = load_with(
+        Some(url),
+        &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/missing")],
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::SecretFile { .. }), "{error}");
+    assert!(
+        error.to_string().contains("UPTIMEFISH_WITNESS_TOKEN_FILE"),
+        "{error}"
+    );
+
+    // So does an empty one, even with just its newline.
+    for contents in ["", "\n"] {
+        let error = load_with(
+            Some(url),
+            &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/empty")],
+            &[("/empty", contents)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("witness.token: must not be empty"),
+            "{error}"
+        );
+    }
+
+    // A token alone, without a URL, is an error too.
+    let error = load_with(
+        None,
+        &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token")],
+        &[("/token", WITNESS_TOKEN)],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("witness.url: required"), "{error}");
+}
+
+#[test]
+fn the_witness_url_must_be_https() {
+    for url in [
+        "http://witness.example.workers.dev",
+        "witness.example.workers.dev",
+        "ftp://witness.example",
+        "https://user:pass@witness.example",
+        "https://witness.example/?node=a",
+        "https://witness.example/#a",
+        "",
+    ] {
+        let error = load_with(
+            Some(&format!("[witness]\nurl = {url:?}\ntoken = \"t\"")),
+            &[],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("witness.url"), "{url}: {error}");
+    }
+    let error = load("[witness]\nurl = \"https://w.example\"\ntoken = \"two words\"")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("witness.token"), "{error}");
+    assert!(!error.contains("two words"), "{error}");
+    let error = load("[witness]\nurl = \"https://w.example\"\nnode = \"a\"")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("node"), "{error}");
+}
+
+#[test]
+fn the_witness_token_never_shows() {
+    let config = load_with(
+        Some("[witness]\nurl = \"https://witness.example.workers.dev\""),
+        &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token")],
+        &[("/token", WITNESS_TOKEN)],
+    )
+    .unwrap();
+    let debug = format!("{config:?}");
+    let witness_debug = format!("{:?}", config.witness.as_ref().unwrap());
+    let toml = config.to_redacted_toml();
+    for shown in [&debug, &witness_debug, &toml] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+    assert!(
+        witness_debug.contains("Secret([redacted])"),
+        "{witness_debug}"
+    );
+    assert!(toml.contains("[witness]"), "{toml}");
+    assert!(toml.contains("token = \"[redacted]\""), "{toml}");
+
+    // Nor in errors, whatever else is wrong.
+    let error = load(&format!(
+        "[witness]\nurl = \"http://w.example\"\ntoken = \"{WITNESS_TOKEN}\""
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(!error.contains("s3cret"), "{error}");
+    let error = load("[witness]\ntoken = 123456789\n")
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("123456789"), "{error}");
 }

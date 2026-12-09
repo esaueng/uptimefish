@@ -209,24 +209,24 @@ fn the_deploy_example_config_is_valid() {
     let config = load(&example).unwrap();
     uptimefish_server::commands::check_config(&config).unwrap();
 
-    // Uncomment every key, including the optional ones.
-    let mut in_smtp = false;
+    // Uncomment every key, including the optional sections.
+    let mut in_optional = false;
     let full: String = example
         .lines()
         .map(|line| {
-            if line == "# [smtp]" {
-                in_smtp = true;
-                return "[smtp]".to_owned();
+            if line == "# [smtp]" || line == "# [witness]" {
+                in_optional = true;
+                return line.trim_start_matches("# ").to_owned();
             }
             if line.starts_with('[') {
-                in_smtp = false;
+                in_optional = false;
             }
             let key = line.strip_prefix("# ").filter(|rest| {
                 rest.split_once(" = ")
                     .is_some_and(|(key, _)| !key.contains(' ') && !key.starts_with('#'))
             });
             match key {
-                Some(rest) if in_smtp || !line.starts_with("# [") => rest.to_owned(),
+                Some(rest) if in_optional || !line.starts_with("# [") => rest.to_owned(),
                 _ => line.to_owned(),
             }
         })
@@ -238,6 +238,7 @@ fn the_deploy_example_config_is_valid() {
     let config = load(&full).unwrap();
     uptimefish_server::commands::check_config(&config).unwrap();
     assert!(config.smtp.is_some());
+    assert!(config.witness.is_some());
     assert!(config.server.trusted_proxy_header.is_some());
     assert!(config.checks.dns_upstream.is_some());
 }

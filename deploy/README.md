@@ -222,6 +222,8 @@ uptimefish check-config
 | `auth.subscription_link_hours` | `48` | `UPTIMEFISH_AUTH_SUBSCRIPTION_LINK_HOURS` |
 | `log.level` | `info` | `UPTIMEFISH_LOG_LEVEL` |
 | `log.format` | `text` | `UPTIMEFISH_LOG_FORMAT` |
+| `witness.url` | unset, no witness client | `UPTIMEFISH_WITNESS_URL` |
+| `witness.token` | unset; required with `url` | `UPTIMEFISH_WITNESS_TOKEN` |
 
 `database.url` is either `sqlite:///var/lib/uptimefish/uptimefish.db`
 (three slashes, then an absolute path) or
@@ -246,14 +248,16 @@ as unset.
 
 ### Secrets
 
-Two settings usually hold secrets: the database URL, when it carries a
-Postgres password, and the SMTP password. Each can be read from a file
-instead of the environment, by adding `_FILE` to the variable's name:
+Three settings usually hold secrets: the database URL, when it carries a
+Postgres password, the SMTP password and the witness token. Each can be
+read from a file instead of the environment, by adding `_FILE` to the
+variable's name:
 
 | Variable | File variant |
 | --- | --- |
 | `UPTIMEFISH_DATABASE_URL` | `UPTIMEFISH_DATABASE_URL_FILE` |
 | `UPTIMEFISH_SMTP_PASSWORD` | `UPTIMEFISH_SMTP_PASSWORD_FILE` |
+| `UPTIMEFISH_WITNESS_TOKEN` | `UPTIMEFISH_WITNESS_TOKEN_FILE` |
 
 The file holds the value alone; one trailing newline is ignored. Any other
 setting takes a `_FILE` variant the same way. Use the file
@@ -262,6 +266,61 @@ secrets, so the value stays out of `docker inspect` and process listings.
 
 Keep secrets out of `config.toml` unless the file is readable only by root
 and the service user.
+
+### Alert-lease witness
+
+A self-hosted node needs none of this; leave `[witness]` out. It is for a
+node that runs alongside a second one, where a small outside service, the
+witness, decides which of them sends alerts by granting an alert lease.
+Each node has its own bearer token, and the token tells the witness which
+node is calling. With `witness.url` set, the server:
+
+- calls `POST <url>/v1/lease` every third of the lease length (every 20 s
+  until the witness first grants it), renewing with its epoch while it
+  holds the lease and acquiring otherwise, one request at a time with a
+  10-second timeout;
+- treats a `409` as not holding the lease. A timeout, network error or other
+  status leaves the lease as it was, and is logged once as the witness being
+  unreachable, and once more when it answers again. Acquiring and losing
+  the lease are logged once each, with the epoch;
+- releases the lease on a graceful shutdown, after alerts have stopped,
+  waiting at most 3 seconds, so another node can take it at once.
+
+Alerts do not depend on the lease yet: every node sends them as before.
+Because each node polls every 20 s, the witness also records when it last
+heard from each node, which an outside watchdog reads as the node's
+heartbeat. Each lease request carries two figures for it,
+`"stats": {"results_per_minute": r, "expected_per_minute": e}`:
+
+- `results_per_minute` is the number of check results the node wrote to
+  the database over the last 5 minutes, divided by 5; while the process is
+  younger than 5 minutes, over its age instead. Results whose write failed
+  are not counted, so a failing database shows as a drop. Both figures are
+  left out until the process is a minute old.
+- `expected_per_minute` is the sum of `60 / interval` over the monitors
+  with an active check scheduled on the node: monitors that are not paused,
+  with a check type the node can run. Monitors in a maintenance window
+  count, as their results are still stored. Heartbeat monitors do not, as
+  they store a result only when a ping is overdue; those overdue results
+  count in `results_per_minute`.
+
+So a healthy node reports `r` close to `e`. The watchdog pages when `r` is
+below half of `e` while `e` is at least 1.
+
+`witness.url` must be `https://`. Read the token from a file with
+`UPTIMEFISH_WITNESS_TOKEN_FILE`. With systemd, pass it as a credential:
+
+```ini
+# systemctl edit uptimefish
+[Service]
+LoadCredential=witness-token:/etc/uptimefish/witness-token
+Environment=UPTIMEFISH_WITNESS_URL=https://witness.example.workers.dev
+Environment=UPTIMEFISH_WITNESS_TOKEN_FILE=%d/witness-token
+```
+
+A `url` without a token, a token file that cannot be read or is empty, or a
+token alone without a `url` stops the server at startup. The token never
+appears in logs, errors or `check-config` output.
 
 ### Which addresses checks may reach
 
@@ -569,7 +628,8 @@ answers and the check engine runs, and reports the engine's counters:
 ```json
 {"status":"ready","version":"0.2.0","storage":{"reachable":true},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
- "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0}}}
+ "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
+ "results_stored":3455}}}
 ```
 
 It answers 503, with `status` `unavailable` or `stopping`, when the database
@@ -590,9 +650,10 @@ readinessProbe:
 
 The server shuts down gracefully on `SIGTERM` or Ctrl-C: it stops accepting
 connections and gives checks and alerts in flight 10 seconds, and open
-requests 12, to finish. It then closes the database, waiting at most 3
-seconds for connections a stuck request still holds, and exits 0: at most
-about 15 seconds in all.
+requests 12, to finish. With a witness configured, it then releases the
+alert lease, waiting at most 3 seconds. It then closes the database, waiting
+at most 3 seconds for connections a stuck request still holds, and exits 0:
+at most about 15 seconds in all, or 19 with a witness.
 `docker stop`, Compose (`stop_grace_period: 30s`) and the systemd unit
 (`TimeoutStopSec=30s`) give it 30 seconds before killing it.
 

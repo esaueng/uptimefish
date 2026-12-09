@@ -19,14 +19,17 @@
 //! 4. builds the HTTP application ([`app::router`]): the API, the web UI,
 //!    `/readyz`, request ids, request spans, panic recovery and asset
 //!    compression;
-//! 5. listens, and runs the server and engine until shutdown.
+//! 5. listens, and runs the server and engine until shutdown;
+//! 6. with a `[witness]` section, starts the [`witness`] client, which
+//!    holds the alert lease and reports the node's figures.
 //!
 //! # Shutdown
 //!
 //! Cancelling [`server::Running::shutdown_token`] (the binary does on
 //! SIGTERM or Ctrl-C) stops accepting connections and cancels the engine.
 //! Requests, checks and notifications in flight get
-//! [`config::SHUTDOWN_GRACE`] to finish; then the database is closed. If the
+//! [`config::SHUTDOWN_GRACE`] to finish; then the witness client releases
+//! the alert lease, if it holds it, and the database is closed. If the
 //! engine or the HTTP server fails on its own, the other is stopped the same
 //! way and the failure is returned.
 //!
@@ -44,6 +47,7 @@ pub mod events;
 pub mod logging;
 mod secret;
 pub mod server;
+pub mod witness;
 
 pub use config::Config;
 pub use secret::Secret;

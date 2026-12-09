@@ -26,7 +26,7 @@ pub const PASSWORD_VAR: &str = "UPTIMEFISH_PASSWORD";
 pub const PASSWORD_FILE_VAR: &str = "UPTIMEFISH_PASSWORD_FILE";
 
 /// The config file's sections.
-pub(super) const SECTIONS: [&str; 7] = [
+pub(super) const SECTIONS: [&str; 8] = [
     "server",
     "database",
     "checks",
@@ -34,6 +34,7 @@ pub(super) const SECTIONS: [&str; 7] = [
     "smtp",
     "auth",
     "log",
+    "witness",
 ];
 
 /// Prefixed variables that are not settings.
@@ -178,6 +179,17 @@ mod tests {
         .unwrap();
         assert_eq!(found[0].key, "url");
         assert_eq!(found[0].value, "postgres://u:p@db/uw");
+
+        let found = overrides(
+            vars(&[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/run/credentials/witness")]),
+            |_| Ok("node-token\n".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            (found[0].section.as_str(), found[0].key.as_str()),
+            ("witness", "token")
+        );
+        assert_eq!(found[0].value, "node-token");
 
         let error = overrides(
             vars(&[("UPTIMEFISH_SMTP_PASSWORD_FILE", "/missing")]),

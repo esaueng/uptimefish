@@ -11,6 +11,18 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- An optional `[witness]` section (`url`, and the token from
+  `UPTIMEFISH_WITNESS_TOKEN_FILE`) makes the server hold an alert lease at
+  an outside witness, polling it every 20 s, and release it on shutdown.
+  Each request reports the check results the node stored per minute over
+  the last 5 minutes and the number its schedule expects, for an outside
+  watchdog. Alerts do not depend on the lease yet. Without the section
+  nothing changes.
+- `/readyz` reports `results_stored`, the check results written to the
+  database since the process started.
+
 ### Fixed
 
 - Saving a status page through the API without `bar_window` or

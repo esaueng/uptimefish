@@ -84,3 +84,14 @@ subscription_link_hours = 48
 level = "info"
 # "text" for people, "json" for log collectors.
 format = "text"
+
+# The alert-lease witness, for a node that runs alongside another one.
+# Optional, and a single self-hosted node never needs it: leave the whole
+# section out to run no witness client.
+# [witness]
+# # The witness's https URL. Requests go to v1/lease under it.
+# url = "https://witness.example.workers.dev"
+# # This node's bearer token. Required with url. Keep it out of this file:
+# # set UPTIMEFISH_WITNESS_TOKEN_FILE to a file holding it, such as a
+# # systemd credential.
+# token = "change-me"
