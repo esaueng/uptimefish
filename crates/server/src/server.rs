@@ -143,6 +143,8 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         NOTIFICATION_TIMEOUT,
         config.smtp.as_ref(),
     )?);
+    // The engine's clock, so the start and the engine's times compare.
+    let started_at = engine_clock.now();
     let engine = Engine::new(
         config.engine_config(),
         storage.clone(),
@@ -164,6 +166,9 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             engine: handle.clone(),
             engine_running: engine_running.clone(),
             shutdown: shutdown.clone(),
+            email_configured: config.smtp.is_some(),
+            started_at,
+            started: tokio::time::Instant::now(),
         },
     );
 

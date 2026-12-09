@@ -251,7 +251,7 @@ impl Alerts {
     /// in the monitor's lane, so deliveries are queued in alert order.
     async fn fan_out(self: &Arc<Self>, alert: Alert) {
         let Some(channels) = self.channels(&alert).await else {
-            Counters::add(&self.counters.notification_failures, 1);
+            self.counters.failed(false, self.clock.now());
             return;
         };
         let event = Arc::new(self.event(&alert));
@@ -326,6 +326,7 @@ impl Alerts {
             Err(_) => {
                 // The parse error could quote the settings, so it is not logged.
                 tracing::warn!("channel settings are invalid; skipping");
+                let at = self.clock.now();
                 self.log(
                     channel,
                     alert,
@@ -334,18 +335,20 @@ impl Alerts {
                     Reserved::Nothing,
                 )
                 .await;
-                Counters::add(&self.counters.notification_failures, 1);
+                self.counters.failed(channel.kind == "email", at);
                 return;
             }
         };
-        let reserved = if matches!(config, ChannelConfig::Email { .. }) {
+        let email = matches!(config, ChannelConfig::Email { .. });
+        let reserved = if email {
             match self.reserve_email(alert.account).await {
                 Some(reserved) => reserved,
                 None => {
                     tracing::warn!("monthly alert email limit reached; skipping");
+                    let at = self.clock.now();
                     self.log(channel, alert, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                         .await;
-                    Counters::add(&self.counters.notification_failures, 1);
+                    self.counters.failed(true, at);
                     return;
                 }
             }
@@ -361,6 +364,8 @@ impl Alerts {
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
+            // When the server answered, not when the log write finished.
+            let at = self.clock.now();
             self.log(
                 channel,
                 alert,
@@ -372,7 +377,7 @@ impl Alerts {
             let error = match result {
                 Ok(()) => {
                     tracing::info!(attempt, "notification delivered");
-                    Counters::add(&self.counters.notifications_sent, 1);
+                    self.counters.delivered(email, at);
                     break;
                 }
                 Err(error) => error,
@@ -390,7 +395,7 @@ impl Alerts {
                 }
                 None => {
                     tracing::warn!(attempt, code = error.code(), "delivery failed; giving up");
-                    Counters::add(&self.counters.notification_failures, 1);
+                    self.counters.failed(email, at);
                     self.release_email(alert.account, reserved).await;
                     break;
                 }
@@ -648,9 +653,10 @@ impl Alerts {
     async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
         let Some(reserved) = self.reserve_email(run.account).await else {
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
+            let at = self.clock.now();
             self.log_notice(run, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                 .await;
-            Counters::add(&self.counters.notification_failures, 1);
+            self.counters.failed(true, at);
             return;
         };
         let retry: RetryPolicy = self.config.retry;
@@ -662,6 +668,8 @@ impl Alerts {
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
+            // When the server answered, not when the log write finished.
+            let at = self.clock.now();
             self.log_notice(
                 run,
                 result.is_ok(),
@@ -671,7 +679,7 @@ impl Alerts {
             .await;
             let error = match result {
                 Ok(()) => {
-                    Counters::add(&self.counters.notifications_sent, 1);
+                    self.counters.delivered(true, at);
                     break;
                 }
                 Err(error) => error,
@@ -687,7 +695,7 @@ impl Alerts {
                         code = error.code(),
                         "subscriber notice failed; giving up"
                     );
-                    Counters::add(&self.counters.notification_failures, 1);
+                    self.counters.failed(true, at);
                     self.release_email(run.account, reserved).await;
                     break;
                 }

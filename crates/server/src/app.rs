@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use axum::extract::{MatchedPath, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +32,7 @@ use tower_http::request_id::{
 };
 use tower_http::trace::TraceLayer;
 use uptimefish_api::ApiState;
+use uptimefish_core::Timestamp;
 use uptimefish_engine::EngineHandle;
 use uptimefish_storage::Storage;
 use uptimefish_web::WebState;
@@ -46,6 +49,12 @@ pub struct Health {
     pub engine_running: Arc<AtomicBool>,
     /// Cancelled once shutdown starts.
     pub shutdown: CancellationToken,
+    /// Whether an `[smtp]` server is configured, so email channels can send.
+    pub email_configured: bool,
+    /// When the server started, by the wall clock.
+    pub started_at: Timestamp,
+    /// When the server started, for its uptime.
+    pub started: Instant,
 }
 
 /// The whole application.
@@ -66,10 +75,16 @@ pub fn router(api: ApiState, health: Health) -> Router {
 }
 
 /// `GET /readyz`: 200 when storage answers and the engine runs, else 503.
-/// Reports no secrets.
+/// Also reports how the parts are doing: the database's response time, the
+/// engine's counters and when checks and notifications last ran, and
+/// whether email is set up. Reports no secrets, settings or error text, so
+/// it is safe to leave public.
 async fn readyz(State(health): State<Health>) -> Response {
+    let probe = Instant::now();
     let storage = tokio::time::timeout(STORAGE_PROBE_TIMEOUT, health.storage.count_users()).await;
     let storage_ok = matches!(storage, Ok(Ok(_)));
+    let latency_ms =
+        storage_ok.then(|| u64::try_from(probe.elapsed().as_millis()).unwrap_or(u64::MAX));
     let engine_running = health.engine_running.load(Ordering::Relaxed);
     let stopping = health.shutdown.is_cancelled();
     let ready = storage_ok && engine_running && !stopping;
@@ -78,11 +93,21 @@ async fn readyz(State(health): State<Health>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    let stats = health.engine.stats();
     let body = json!({
         "status": if ready { "ready" } else if stopping { "stopping" } else { "unavailable" },
         "version": env!("CARGO_PKG_VERSION"),
-        "storage": { "reachable": storage_ok },
-        "engine": { "running": engine_running, "stats": health.engine.stats() },
+        "started_at": health.started_at,
+        "uptime_seconds": health.started.elapsed().as_secs(),
+        "storage": { "reachable": storage_ok, "latency_ms": latency_ms },
+        "engine": { "running": engine_running, "stats": stats },
+        "email": {
+            "configured": health.email_configured,
+            "sent": stats.emails_sent,
+            "failures": stats.email_failures,
+            "last_sent_at": stats.last_email_at,
+            "last_failure_at": stats.last_email_failure_at,
+        },
     });
     (
         status,

@@ -25,6 +25,7 @@ use uptimefish_storage::{
 };
 use url::Url;
 
+use crate::handle::Counters;
 use crate::ports::{Notifier, Probe};
 use crate::store::Store;
 use crate::{
@@ -882,7 +883,38 @@ async fn down_after_threshold_opens_one_incident_and_alerts_once() {
     assert_eq!(stats.monitors_scheduled, 1);
     assert_eq!(stats.notifications_sent, 1);
     assert_eq!(stats.checks_completed as usize, h.probe.calls(1).len());
+    assert!(stats.last_check_at.is_some());
+    assert!(stats.last_notification_at.is_some());
+    assert_eq!(stats.last_notification_failure_at, None);
+    assert_eq!((stats.emails_sent, stats.email_failures), (0, 0));
+    assert_eq!(
+        (stats.last_email_at, stats.last_email_failure_at),
+        (None, None)
+    );
     engine.stop().await;
+}
+
+#[test]
+fn a_later_time_is_never_overwritten_by_an_earlier_one() {
+    let counters = Counters::default();
+    let (early, late) = (
+        Timestamp::from_unix_millis(1_000),
+        Timestamp::from_unix_millis(2_000),
+    );
+    counters.delivered(true, late);
+    counters.delivered(true, early);
+    counters.failed(false, late);
+    counters.failed(false, early);
+    let stats = counters.snapshot();
+    assert_eq!(stats.last_email_at, Some(late));
+    assert_eq!(stats.last_notification_at, Some(late));
+    assert_eq!(stats.last_notification_failure_at, Some(late));
+    assert_eq!(
+        stats.last_email_failure_at, None,
+        "the failures were not emails"
+    );
+    assert_eq!((stats.notifications_sent, stats.emails_sent), (2, 2));
+    assert_eq!((stats.notification_failures, stats.email_failures), (2, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1389,7 +1421,51 @@ async fn the_monthly_email_limit_skips_emails_but_not_other_channels() {
         .filter(|(_, _, ok, code)| !ok && code.as_deref() == Some("email_limit"))
         .collect();
     assert_eq!(skipped.len(), 1);
+    let stats = engine.handle.stats();
+    assert_eq!((stats.emails_sent, stats.email_failures), (1, 1));
+    assert_eq!(stats.notifications_sent, 3);
+    assert!(stats.last_email_at.is_some());
+    assert!(stats.last_email_failure_at.is_some());
     engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_email_counts_as_sent_when_the_server_takes_it_not_when_it_is_logged() {
+    let h = Harness::new();
+    let first = h.first_slot(1, 20);
+    let slow = 30 * SEC;
+    h.store.with(|s| s.slow_email_log = Some(slow));
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "email", "ops@example.com");
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(first.saturating_add(slow)).await;
+    settle().await;
+
+    assert_eq!(h.notifier.events("ops@example.com"), vec!["down"]);
+    let sent = engine
+        .handle
+        .stats()
+        .last_email_at
+        .expect("an email was sent");
+    assert!(first <= sent, "{sent} is before the check at {first}");
+    assert!(
+        sent < first.saturating_add(slow),
+        "{sent} waited for the log write that finished at {}",
+        first.saturating_add(slow)
+    );
+    engine.stop().await;
+}
+
+#[test]
+fn times_at_and_before_the_epoch_are_kept() {
+    let counters = Counters::default();
+    assert_eq!(counters.snapshot().last_check_at, None);
+    Counters::stamp(&counters.last_check_at, Timestamp::EPOCH);
+    assert_eq!(counters.snapshot().last_check_at, Some(Timestamp::EPOCH));
+    let before = Timestamp::from_unix_millis(-5);
+    counters.failed(true, before);
+    assert_eq!(counters.snapshot().last_email_failure_at, Some(before));
 }
 
 #[tokio::test(start_paused = true)]
