@@ -3047,7 +3047,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "uptimefish-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-checker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hickory-resolver",
  "hyper",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustls-pki-types",
  "serde",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-notify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "httpdate",
  "lettre",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "uptimefish-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "askama",
  "axum",
