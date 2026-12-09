@@ -294,28 +294,32 @@ heard from each node, which an outside watchdog reads as the node's
 heartbeat. Each lease request carries two figures for it,
 `"stats": {"results_per_minute": r, "expected_per_minute": e}`:
 
-- Both cover the same monitors: those with an active check scheduled on
-  the node, which are the monitors that are not paused and have a check
-  type the node can run. Monitors in a maintenance window count, as their
-  results are still stored. Heartbeat monitors count in neither, as they
-  store a result only when a ping is overdue.
-- Both cover the same window: the last 5 minutes, or the time since the
-  check engine started scheduling while that is shorter. Both figures are
-  left out until the engine has loaded its monitors and the window is a
-  minute long, so an engine stuck at startup sends no figures rather than
-  a healthy-looking `0 / 0`.
-- `results_per_minute` is the number of check results written to the
-  database in the window, per minute. Results whose write failed are not
+- Both count the same slots of the schedule: those of the monitors with
+  an active check scheduled on the node, which are the monitors that are
+  not paused and have a check type the node can run. Monitors in a
+  maintenance window count, as their results are still stored. Heartbeat
+  monitors count in neither, as they store a result only when a ping is
+  overdue.
+- The window is the 5 minutes of slot times that ended 90 s ago, so that
+  every check in it, at up to the 60 s timeout, has had time to run and
+  store its result. While the check engine has been scheduling for less
+  than that, the window starts when it did. Both figures are left out
+  until the engine has loaded its monitors and the window is a minute
+  long, about 2½ minutes after it starts, so an engine stuck at startup
+  sends no figures rather than a healthy-looking `0 / 0`.
+- `expected_per_minute` is the number of slots in the window, per minute.
+  A slot counts whether or not its check runs, so a stuck or crashing
+  check still counts. A slot not yet started when its monitor was paused,
+  edited or deleted was never owed, and does not count.
+- `results_per_minute` is the number of those slots whose result was
+  written to the database, per minute. A result counts for the slot it
+  ran for, whenever its write succeeds; results whose write failed are not
   counted, so a failing database shows as a drop.
-- `expected_per_minute` is the number of results the schedule called for
-  in the window, per minute. Each scheduled check adds 1 each time one of
-  its checks is due, whether or not it runs. So the two figures keep step
-  in any window, even for long intervals and when many monitors are added
-  or resumed at once, and a monitor just added or resumed adds nothing
-  until its first check is due.
 
-So a healthy node reports `r` close to `e`. The watchdog pages when `r` is
-below half of `e` while `e` is at least 1.
+So a healthy node reports `r` equal to `e`, however few monitors it has
+and however long their checks take: one monitor checked every minute
+reads exactly `e = 1`. The watchdog pages when `r` is below half of `e`
+while `e` is at least its floor.
 
 `witness.url` must be `https://`. Read the token from a file with
 `UPTIMEFISH_WITNESS_TOKEN_FILE`. With systemd, pass it as a credential:

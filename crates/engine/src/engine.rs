@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
@@ -20,6 +19,7 @@ use crate::alert::Alerts;
 use crate::clock::Clock;
 use crate::config::{ConfigError, EngineConfig};
 use crate::handle::{Command, Counters, EngineHandle};
+use crate::ledger::Ledger;
 use crate::maintenance;
 use crate::monitor_task::{Loaded, MonitorTask, Msg};
 use crate::ports::{Notifier, Probe};
@@ -41,6 +41,7 @@ pub(crate) struct Shared {
     pub probe: Arc<dyn Probe>,
     pub clock: Arc<dyn Clock>,
     pub counters: Arc<Counters>,
+    pub ledger: Arc<Ledger>,
     pub permits: Arc<Semaphore>,
     pub alerts: Arc<Alerts>,
     pub windows: Arc<Windows>,
@@ -92,6 +93,7 @@ impl Engine {
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let counters = Arc::new(Counters::default());
+        let ledger = Arc::new(Ledger::new(clock.clone()));
         let alerts = Arc::new(Alerts::new(
             store.clone(),
             notifier,
@@ -107,13 +109,14 @@ impl Engine {
             probe,
             clock,
             counters: counters.clone(),
+            ledger: ledger.clone(),
             alerts,
             windows: Arc::new(Windows::default()),
         });
         Ok(Self {
             shared,
             commands,
-            handle: EngineHandle::new(tx, counters),
+            handle: EngineHandle::new(tx, counters, ledger),
         })
     }
 
@@ -159,7 +162,7 @@ impl Engine {
             let state = states.remove(&id).unwrap_or_default();
             tasks.spawn(id, Some(Loaded { record, state }));
         }
-        shared.counters.started.store(true, Ordering::Relaxed);
+        shared.ledger.start();
         let maintenance =
             tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
         let windows =
@@ -179,7 +182,7 @@ impl Engine {
         }
 
         tracing::info!("engine stopping");
-        shared.counters.started.store(false, Ordering::Relaxed);
+        shared.ledger.stop();
         let deadline = Instant::now() + shared.config.shutdown_grace;
         tasks.drain(deadline).await;
         shared.alerts.shut_down(deadline).await;

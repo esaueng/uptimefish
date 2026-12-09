@@ -41,34 +41,34 @@
 //! `"stats": {"results_per_minute": r, "expected_per_minute": e}`, which the
 //! watchdog compares: it pages when `r < 0.5 * e` while `e >= 1`.
 //!
-//! Both cover the same monitors and the same window, so that a healthy
-//! node reports `r` close to `e` even while monitors are being added,
-//! paused or resumed (see [`FiguresWindow`]):
+//! Both count the same slots of the schedule, so that a healthy node
+//! reports `r` equal to `e` however many monitors it has, however long
+//! their checks take, and while monitors are being added, paused or
+//! resumed (see [`Throughput`]):
 //!
-//! - the monitors are those with an active check booked: not paused, with a
-//!   check type the node can run, in a maintenance window or not. Heartbeat
-//!   monitors count in neither figure, as they store a result only when a
-//!   ping is overdue (see [`Throughput`]);
-//! - the window is the last 5 minutes, or the time since the engine started
-//!   scheduling while that is shorter. Until the engine has loaded its
-//!   monitors and the window is a minute long, the figures are left out, so
-//!   an engine stuck at startup shows as a node sending no figures rather
-//!   than a healthy `0 / 0`;
-//! - `results_per_minute` is the number of check results stored in the
-//!   window, divided by its length in minutes. A result counts only once
-//!   its write succeeds, so a failing database shows as a drop;
-//! - `expected_per_minute` is the number of results the schedule called for
-//!   in the window, divided the same way. Each booked check adds 1 as each
-//!   of its slots comes due, the same moment its check runs, so the two
-//!   figures keep step in any window: a monitor just resumed adds nothing
-//!   until its first check is due, while one whose task is stuck, or whose
-//!   checks panic, still adds its slots.
+//! - the slots are those of the monitors with an active check booked: not
+//!   paused, with a check type the node can run, in a maintenance window or
+//!   not. Heartbeat monitors count in neither figure, as they store a
+//!   result only when a ping is overdue;
+//! - the window is the 5 minutes of slot times that ended
+//!   [`SETTLE`](uptimefish_engine::SETTLE), 90 s, ago: long enough for a
+//!   check at the longest timeout to have run and stored its result. While
+//!   the engine has been scheduling for less than that, the window starts
+//!   when it did. Until the engine has loaded its monitors and the window
+//!   is a minute long, 2½ minutes after it starts, the figures are left
+//!   out, so an engine stuck at startup shows as a node sending no figures
+//!   rather than a healthy `0 / 0`;
+//! - `expected_per_minute` is the number of slots in the window, divided by
+//!   its length in minutes. A slot counts whether or not its check runs, so
+//!   a task that is stuck, or whose checks panic, still adds its slots. A
+//!   slot never started because the monitor was paused, edited or removed
+//!   first was never owed, and does not count;
+//! - `results_per_minute` is the number of those slots whose result was
+//!   stored, divided the same way. A result counts for the slot its check
+//!   ran for, whenever its write succeeds, so a failing database shows as a
+//!   drop, and a slow check does not move its result into another window.
 //!
-//! Monitors with intervals near the 5-minute window or longer make both
-//! figures lumpy; the watchdog's 0.5 factor and its `expected >= 1` floor
-//! allow for that.
-
-mod rate;
+//! One monitor checked every minute reads exactly `1` expected a minute.
 
 use std::fmt;
 use std::sync::Arc;
@@ -87,8 +87,6 @@ use url::Url;
 
 use crate::config::WitnessConfig;
 
-pub use rate::FiguresWindow;
-
 /// How often to poll before the witness has said how long a lease lasts.
 pub const FIRST_POLL_EVERY: Duration = Duration::from_secs(20);
 /// Longest one lease request may take.
@@ -99,7 +97,8 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long before the lease ends a holder stops sending alerts, so its
 /// deadline always passes before the witness lets another node in.
 pub const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
-/// The figures cover this much of the recent past.
+/// The figures cover this much of the schedule, ending
+/// [`SETTLE`](uptimefish_engine::SETTLE) ago.
 pub const STATS_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// The figures are left out until their window is this long.
 pub const STATS_MIN_SPAN: Duration = Duration::from_secs(60);
@@ -153,13 +152,13 @@ impl WitnessState {
 
 /// Where the figures come from: the engine, or a fake in tests.
 pub trait Figures: Send + Sync + 'static {
-    /// The engine's running totals, now.
-    fn throughput(&self) -> Throughput;
+    /// The engine's counts over `window` of settled slots.
+    fn throughput(&self, window: Duration) -> Throughput;
 }
 
 impl Figures for EngineHandle {
-    fn throughput(&self) -> Throughput {
-        EngineHandle::throughput(self)
+    fn throughput(&self, window: Duration) -> Throughput {
+        EngineHandle::throughput(self, window)
     }
 }
 
@@ -168,6 +167,21 @@ impl Figures for EngineHandle {
 pub struct Stats {
     pub results_per_minute: f64,
     pub expected_per_minute: f64,
+}
+
+impl Stats {
+    /// Both counts per minute of the window, once the engine has started
+    /// and the window is at least `min_span` long.
+    pub fn from_counts(counts: Throughput, min_span: Duration) -> Option<Self> {
+        if !counts.started || counts.span < min_span || counts.span.is_zero() {
+            return None;
+        }
+        let minutes = counts.span.as_secs_f64() / 60.0;
+        Some(Self {
+            results_per_minute: round(counts.stored as f64 / minutes),
+            expected_per_minute: round(counts.expected as f64 / minutes),
+        })
+    }
 }
 
 /// The client could not be built.
@@ -465,7 +479,6 @@ async fn run(
     stop: CancellationToken,
     timing: Timing,
 ) {
-    let mut window = FiguresWindow::new(timing.stats_window, timing.stats_min_span);
     let mut poll_every = timing.first_poll_every;
     let mut current = WitnessState::START;
     loop {
@@ -475,10 +488,8 @@ async fn run(
             break;
         }
         let t0 = Instant::now();
-        let stats = window.sample(t0, figures.throughput()).map(|stats| Stats {
-            results_per_minute: round(stats.results_per_minute),
-            expected_per_minute: round(stats.expected_per_minute),
-        });
+        let counts = figures.throughput(timing.stats_window);
+        let stats = Stats::from_counts(counts, timing.stats_min_span);
         let held = current.held_epoch();
         // Reading the figures may have taken a while: check again, and once
         // more when the request first runs, so nothing is sent after it.

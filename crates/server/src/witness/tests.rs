@@ -187,32 +187,78 @@ async fn handle(
     }
 }
 
-/// Engine totals that only change when a test says so.
+/// Engine counts that only change when a test says so.
 #[derive(Default)]
 struct Fixed {
     started: AtomicBool,
+    span_secs: AtomicU64,
     stored: AtomicU64,
-    /// The running expected total, in thousandths.
-    expected_millis: AtomicU64,
+    expected: AtomicU64,
+    /// The window last asked for, in seconds.
+    asked_secs: AtomicU64,
 }
 
 impl Fixed {
-    fn set(&self, stored: u64, expected_millis: u64) {
+    fn set(&self, span_secs: u64, stored: u64, expected: u64) {
+        self.span_secs.store(span_secs, Ordering::SeqCst);
         self.stored.store(stored, Ordering::SeqCst);
-        self.expected_millis
-            .store(expected_millis, Ordering::SeqCst);
+        self.expected.store(expected, Ordering::SeqCst);
     }
 }
 
 impl Figures for Fixed {
-    fn throughput(&self) -> Throughput {
+    fn throughput(&self, window: Duration) -> Throughput {
+        self.asked_secs.store(window.as_secs(), Ordering::SeqCst);
         Throughput {
             started: self.started.load(Ordering::SeqCst),
+            span: Duration::from_secs(self.span_secs.load(Ordering::SeqCst)),
             stored: self.stored.load(Ordering::SeqCst),
-            expected: self.expected_millis.load(Ordering::SeqCst) as f64 / 1000.0,
-            expected_per_minute: 0.0,
+            expected: self.expected.load(Ordering::SeqCst),
+            booked_per_minute: 0.0,
         }
     }
+}
+
+fn counts(started: bool, span_secs: u64, stored: u64, expected: u64) -> Throughput {
+    Throughput {
+        started,
+        span: Duration::from_secs(span_secs),
+        stored,
+        expected,
+        booked_per_minute: 0.0,
+    }
+}
+
+#[test]
+fn figures_are_counts_per_minute_of_the_window() {
+    let min_span = Duration::from_secs(60);
+    // An engine stuck loading its monitors reports no figures, rather than
+    // a healthy-looking 0 / 0, and neither does a window under a minute.
+    assert_eq!(Stats::from_counts(counts(false, 300, 0, 0), min_span), None);
+    assert_eq!(Stats::from_counts(counts(true, 0, 0, 0), min_span), None);
+    assert_eq!(Stats::from_counts(counts(true, 59, 1, 1), min_span), None);
+    assert_eq!(
+        Stats::from_counts(counts(true, 60, 3, 3), min_span),
+        Some(Stats {
+            results_per_minute: 3.0,
+            expected_per_minute: 3.0
+        })
+    );
+    // One minutely monitor whose writes all fail: 0 against exactly 1.
+    assert_eq!(
+        Stats::from_counts(counts(true, 300, 0, 5), min_span),
+        Some(Stats {
+            results_per_minute: 0.0,
+            expected_per_minute: 1.0
+        })
+    );
+    assert_eq!(
+        Stats::from_counts(counts(true, 300, 30, 34), min_span),
+        Some(Stats {
+            results_per_minute: 6.0,
+            expected_per_minute: 6.8
+        })
+    );
 }
 
 fn grant(epoch: u64) -> Answer {
@@ -408,51 +454,40 @@ async fn requests_carry_the_figures_once_the_engine_has_started() {
     let mock = Mock::start((0..30).map(|_| grant(3))).await;
     let figures = Arc::new(Fixed::default());
     let timing = Timing {
-        stats_min_span: 150 * MS,
+        stats_window: Duration::from_secs(300),
+        stats_min_span: Duration::from_secs(60),
         ..FAST
     };
     let witness = Witness::spawn_with(&mock.config("/"), figures.clone(), timing).unwrap();
     // An engine stuck loading its monitors: no figures, however long.
     mock.wait_for(4).await;
-    let started_at = std::time::Instant::now();
-    figures.set(100, 100_000);
+    // Started, but its window is still too short.
+    figures.set(30, 9, 9);
     figures.started.store(true, Ordering::SeqCst);
-    // A first sample at these totals, then the engine stores 30 results
-    // while its schedule calls for 34.2.
     let before = mock.seen().len();
     mock.wait_for(before + 2).await;
-    figures.set(130, 134_200);
+    let full_at = std::time::Instant::now();
+    figures.set(300, 30, 34);
     let seen = mock.wait_for(before + 6).await;
     witness.shut_down().await;
+    assert_eq!(figures.asked_secs.load(Ordering::SeqCst), 300);
 
-    for s in seen.iter().filter(|s| s.at < started_at) {
-        assert!(s.body.get("stats").is_none(), "{s:?}");
-    }
     let with_stats: Vec<_> = seen
         .iter()
         .filter(|s| s.body.get("stats").is_some())
         .collect();
-    let mut moved = 0;
+    assert!(with_stats.len() >= 2, "{seen:?}");
     for s in &with_stats {
+        assert!(s.at >= full_at, "{s:?}");
         // The witness ignores fields it does not know, and still reads the
         // epoch next to them.
         let body = s.body.as_object().unwrap();
         assert_eq!(body["epoch"], 3);
-        let stats = body["stats"].as_object().unwrap();
-        assert_eq!(stats.len(), 2, "{stats:?}");
-        let results = stats["results_per_minute"].as_f64().unwrap();
-        let expected = stats["expected_per_minute"].as_f64().unwrap();
-        if results == 0.0 && expected == 0.0 {
-            continue;
-        }
-        // Both over the same window, so in the same proportion.
-        moved += 1;
-        assert!(
-            (results / expected - 30.0 / 34.2).abs() < 0.01,
-            "{results} / {expected}"
+        assert_eq!(
+            body["stats"],
+            json!({"results_per_minute": 6.0, "expected_per_minute": 6.8})
         );
     }
-    assert!(moved >= 2, "{seen:?}");
 }
 
 /// Regression: a `409` whose body could not be read counted as the witness
@@ -538,10 +573,10 @@ struct Blocking {
 }
 
 impl Figures for Blocking {
-    fn throughput(&self) -> Throughput {
+    fn throughput(&self, window: Duration) -> Throughput {
         self.entered.lock().unwrap().send(()).unwrap();
         self.release.lock().unwrap().recv().unwrap();
-        Fixed::default().throughput()
+        Fixed::default().throughput(window)
     }
 }
 
