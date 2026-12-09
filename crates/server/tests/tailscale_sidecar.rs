@@ -42,7 +42,7 @@ echo "$2" >> "$stub/calls"
 case "$2" in
   status) exit "$(cat "$stub/status_rc")" ;;
   debug) printf '{\n\t"WantRunning": true,\n\t"ShieldsUp": %s\n}\n' "$(cat "$stub/shields")" ;;
-  up) echo "To authenticate, visit: https://login.tailscale.com/a/stub-secret"; exit "$(cat "$stub/up_rc")" ;;
+  up) echo "To authenticate, visit: https://login.tailscale.com/a/stub-secret"; echo "To authenticate, visit: https://login.tailscale.com/a/stub-secret" >&2; exit "$(cat "$stub/up_rc")" ;;
 esac
 "#;
 
