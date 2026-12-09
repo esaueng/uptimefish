@@ -668,7 +668,7 @@ requests: use it for liveness. `GET /readyz` also checks that the database
 answers and the check engine runs, and reports how each part is doing:
 
 ```json
-{"status":"ready","version":"0.2.0","started_at":1796800000000,"uptime_seconds":86400,
+{"status":"ready","version":"0.3.0","started_at":1796800000000,"uptime_seconds":86400,
  "storage":{"reachable":true,"latency_ms":2},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
   "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
