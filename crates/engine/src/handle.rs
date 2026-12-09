@@ -1,7 +1,7 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -98,6 +98,9 @@ pub struct EngineStats {
     pub last_email_failure_at: Option<Timestamp>,
 }
 
+/// The sign bit, flipped to keep signed times in unsigned order.
+const SIGN: u64 = 1 << 63;
+
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     pub monitors_scheduled: AtomicU64,
@@ -108,20 +111,21 @@ pub(crate) struct Counters {
     pub notification_failures: AtomicU64,
     pub emails_sent: AtomicU64,
     pub email_failures: AtomicU64,
-    /// Unix milliseconds; 0 for never.
-    pub last_check_at: AtomicI64,
-    pub last_notification_at: AtomicI64,
-    pub last_notification_failure_at: AtomicI64,
-    pub last_email_at: AtomicI64,
-    pub last_email_failure_at: AtomicI64,
+    /// Times as [`Counters::stamp`] keeps them; 0 for never.
+    pub last_check_at: AtomicU64,
+    pub last_notification_at: AtomicU64,
+    pub last_notification_failure_at: AtomicU64,
+    pub last_email_at: AtomicU64,
+    pub last_email_failure_at: AtomicU64,
 }
 
 impl Counters {
     pub(crate) fn snapshot(&self) -> EngineStats {
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
-        let at = |n: &AtomicI64| match n.load(Ordering::Relaxed) {
+        let at = |n: &AtomicU64| match n.load(Ordering::Relaxed) {
             0 => None,
-            millis => Some(Timestamp::from_unix_millis(millis)),
+            #[allow(clippy::cast_possible_wrap)]
+            kept => Some(Timestamp::from_unix_millis((kept ^ SIGN) as i64)),
         };
         EngineStats {
             monitors_scheduled: get(&self.monitors_scheduled),
@@ -141,9 +145,13 @@ impl Counters {
     }
 
     /// Records `now` in `slot`, unless a later time is already there:
-    /// deliveries finish out of order.
-    pub fn stamp(slot: &AtomicI64, now: Timestamp) {
-        slot.fetch_max(now.as_unix_millis(), Ordering::Relaxed);
+    /// deliveries finish out of order. Times are kept as unsigned numbers in
+    /// the same order (the sign bit flipped), so 0 can mean never while the
+    /// epoch and earlier times stay representable.
+    pub fn stamp(slot: &AtomicU64, now: Timestamp) {
+        #[allow(clippy::cast_sign_loss)]
+        let kept = now.as_unix_millis() as u64 ^ SIGN;
+        slot.fetch_max(kept, Ordering::Relaxed);
     }
 
     /// A notification delivered at `now`.

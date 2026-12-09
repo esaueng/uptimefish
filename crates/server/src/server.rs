@@ -143,6 +143,8 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         NOTIFICATION_TIMEOUT,
         config.smtp.as_ref(),
     )?);
+    // The engine's clock, so the start and the engine's times compare.
+    let started_at = engine_clock.now();
     let engine = Engine::new(
         config.engine_config(),
         storage.clone(),
@@ -152,7 +154,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?;
     let handle = engine.handle();
 
-    let started_at = api_clock.now();
     let api = ApiState::new(storage.clone(), dispatcher, config.api_config())
         .with_clock(api_clock)
         .with_events(Arc::new(EngineEvents(handle.clone())));

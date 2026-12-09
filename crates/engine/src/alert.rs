@@ -326,6 +326,7 @@ impl Alerts {
             Err(_) => {
                 // The parse error could quote the settings, so it is not logged.
                 tracing::warn!("channel settings are invalid; skipping");
+                let at = self.clock.now();
                 self.log(
                     channel,
                     alert,
@@ -334,8 +335,7 @@ impl Alerts {
                     Reserved::Nothing,
                 )
                 .await;
-                self.counters
-                    .failed(channel.kind == "email", self.clock.now());
+                self.counters.failed(channel.kind == "email", at);
                 return;
             }
         };
@@ -345,9 +345,10 @@ impl Alerts {
                 Some(reserved) => reserved,
                 None => {
                     tracing::warn!("monthly alert email limit reached; skipping");
+                    let at = self.clock.now();
                     self.log(channel, alert, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                         .await;
-                    self.counters.failed(true, self.clock.now());
+                    self.counters.failed(true, at);
                     return;
                 }
             }
@@ -363,6 +364,8 @@ impl Alerts {
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
+            // When the server answered, not when the log write finished.
+            let at = self.clock.now();
             self.log(
                 channel,
                 alert,
@@ -374,7 +377,7 @@ impl Alerts {
             let error = match result {
                 Ok(()) => {
                     tracing::info!(attempt, "notification delivered");
-                    self.counters.delivered(email, self.clock.now());
+                    self.counters.delivered(email, at);
                     break;
                 }
                 Err(error) => error,
@@ -392,7 +395,7 @@ impl Alerts {
                 }
                 None => {
                     tracing::warn!(attempt, code = error.code(), "delivery failed; giving up");
-                    self.counters.failed(email, self.clock.now());
+                    self.counters.failed(email, at);
                     self.release_email(alert.account, reserved).await;
                     break;
                 }
@@ -650,9 +653,10 @@ impl Alerts {
     async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
         let Some(reserved) = self.reserve_email(run.account).await else {
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
+            let at = self.clock.now();
             self.log_notice(run, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                 .await;
-            self.counters.failed(true, self.clock.now());
+            self.counters.failed(true, at);
             return;
         };
         let retry: RetryPolicy = self.config.retry;
@@ -664,6 +668,8 @@ impl Alerts {
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
+            // When the server answered, not when the log write finished.
+            let at = self.clock.now();
             self.log_notice(
                 run,
                 result.is_ok(),
@@ -673,7 +679,7 @@ impl Alerts {
             .await;
             let error = match result {
                 Ok(()) => {
-                    self.counters.delivered(true, self.clock.now());
+                    self.counters.delivered(true, at);
                     break;
                 }
                 Err(error) => error,
@@ -689,7 +695,7 @@ impl Alerts {
                         code = error.code(),
                         "subscriber notice failed; giving up"
                     );
-                    self.counters.failed(true, self.clock.now());
+                    self.counters.failed(true, at);
                     self.release_email(run.account, reserved).await;
                     break;
                 }

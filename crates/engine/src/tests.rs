@@ -1430,6 +1430,45 @@ async fn the_monthly_email_limit_skips_emails_but_not_other_channels() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_email_counts_as_sent_when_the_server_takes_it_not_when_it_is_logged() {
+    let h = Harness::new();
+    let first = h.first_slot(1, 20);
+    let slow = 30 * SEC;
+    h.store.with(|s| s.slow_email_log = Some(slow));
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "email", "ops@example.com");
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(first.saturating_add(slow)).await;
+    settle().await;
+
+    assert_eq!(h.notifier.events("ops@example.com"), vec!["down"]);
+    let sent = engine
+        .handle
+        .stats()
+        .last_email_at
+        .expect("an email was sent");
+    assert!(first <= sent, "{sent} is before the check at {first}");
+    assert!(
+        sent < first.saturating_add(slow),
+        "{sent} waited for the log write that finished at {}",
+        first.saturating_add(slow)
+    );
+    engine.stop().await;
+}
+
+#[test]
+fn times_at_and_before_the_epoch_are_kept() {
+    let counters = Counters::default();
+    assert_eq!(counters.snapshot().last_check_at, None);
+    Counters::stamp(&counters.last_check_at, Timestamp::EPOCH);
+    assert_eq!(counters.snapshot().last_check_at, Some(Timestamp::EPOCH));
+    let before = Timestamp::from_unix_millis(-5);
+    counters.failed(true, before);
+    assert_eq!(counters.snapshot().last_email_failure_at, Some(before));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_email_being_logged_counts_once_toward_the_limit() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
