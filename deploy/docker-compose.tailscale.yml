@@ -36,9 +36,19 @@ services:
             *) printf '%s\n' "$$line" ;;
           esac
         done < "$$logs" &
+        # Whenever the node is not connected, as after a logout, start the
+        # tagged login again. --reset applies exactly these settings, so a
+        # setting saved earlier cannot turn the shields down. The command's
+        # output holds the login link, so only its failure is reported.
         (
           while [ ! -S "$$sock" ]; do sleep 1; done
-          tailscale --socket="$$sock" up --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 || true
+          while :; do
+            if ! tailscale --socket="$$sock" status >/dev/null 2>&1; then
+              tailscale --socket="$$sock" up --reset --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 \
+                || echo "tailscale up failed with exit status $$?" >&2
+            fi
+            sleep 10
+          done
         ) &
         exec tailscaled --statedir=/var/lib/tailscale --socket="$$sock" > "$$logs" 2>&1
     volumes:
