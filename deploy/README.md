@@ -279,13 +279,13 @@ node is calling. With `witness.url` set, the server:
   until the witness first grants it), renewing with its epoch while it
   holds the lease and acquiring otherwise, one request at a time with a
   10-second timeout;
-- treats any `409` as not holding the lease, whatever its body. A timeout,
-  network error, other status or a `200` that is not a grant leaves the
-  lease as it was, and is logged once as the witness being unreachable, and
+- treats any `409` as not holding the lease as soon as the status arrives,
+  whatever its body. A timeout, network error, other status, or a `200`
+  that is not a complete grant leaves the lease as it was, and is logged once as the witness being unreachable, and
   once more when it answers again. Acquiring and losing the lease are
   logged once each, with the epoch;
-- on a graceful shutdown, after alerts have stopped, lets a lease request
-  in flight finish for up to 3 seconds, then releases the lease, waiting at
+- on a graceful shutdown, after alerts have stopped, starts no new lease
+  request and lets one in flight finish for up to 3 seconds, then releases the lease, waiting at
   most 3 seconds more, so another node can take it at once.
 
 Alerts do not depend on the lease yet: every node sends them as before.
@@ -308,10 +308,10 @@ heartbeat. Each lease request carries two figures for it,
   database in the window, per minute. Results whose write failed are not
   counted, so a failing database shows as a drop.
 - `expected_per_minute` is the number of results the schedule called for
-  in the window, per minute: the average over the window of the sum of
-  `60 / interval` over the scheduled checks. Because a resumed monitor's
-  first check falls anywhere in its first interval, the two move together
-  even when many monitors are added or resumed at once.
+  in the window, per minute. Each scheduled check adds `60 / interval` a
+  minute from the time its first check is due. So a monitor just added or
+  resumed adds nothing until then, even with a long interval, and the two
+  figures move together when many monitors are added or resumed at once.
 
 So a healthy node reports `r` close to `e`. The watchdog pages when `r` is
 below half of `e` while `e` is at least 1.

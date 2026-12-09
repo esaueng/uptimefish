@@ -19,7 +19,7 @@ use uptimefish_storage::MonitorRecord;
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
-use crate::handle::{Counters, InFlight, rate_per_minute};
+use crate::handle::{Booking, Counters, InFlight, rate_per_minute};
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -67,9 +67,9 @@ pub(crate) struct MonitorTask {
     deferred: Option<Option<Msg>>,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
-    /// What this task adds to the expected rate: its check rate while an
-    /// active check is booked, else 0.
-    rate_counted: u64,
+    /// This task's share of the expected results while an active check is
+    /// booked.
+    booking: Option<Booking>,
 }
 
 impl MonitorTask {
@@ -90,7 +90,7 @@ impl MonitorTask {
             retry_reload: None,
             deferred: None,
             counted: false,
-            rate_counted: 0,
+            booking: None,
         }
     }
 
@@ -198,25 +198,30 @@ impl MonitorTask {
     /// Takes on `record`'s settings: pauses, resumes and reschedules.
     async fn apply(&mut self, record: MonitorRecord) {
         let now = self.shared.clock.now();
+        // The schedule changes before any write, so a write that hangs
+        // cannot leave the expected results out of step with it.
         if record.monitor.paused {
+            self.record = Some(record);
+            self.set_next(None);
             if self.state.status != Status::Paused {
                 self.state.pause(now);
                 self.save_state().await;
             }
-            self.record = Some(record);
-            self.set_next(None);
             tracing::debug!("monitor paused");
             return;
         }
-        if self.state.status == Status::Paused {
+        let resuming = self.state.status == Status::Paused;
+        if resuming {
             self.state.resume(now);
             self.resumed_at = Some(now);
-            self.save_state().await;
-            tracing::debug!("monitor resumed");
         }
         let previous = self.record.replace(record);
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
+        if resuming {
+            self.save_state().await;
+            tracing::debug!("monitor resumed");
+        }
         self.apply_stored_ping().await;
     }
 
@@ -469,9 +474,11 @@ impl MonitorTask {
     }
 
     /// Books `next` and keeps the gauges in step: `monitors_scheduled`
-    /// counts any booking, and the expected rate the check rate of a booked
-    /// active check. Heartbeat deadlines add no rate: a heartbeat stores a
-    /// result only when a ping is overdue.
+    /// counts any booking, and the expected results the check rate of a
+    /// booked active check, from its first slot on. Rebooking at the same
+    /// rate, as after every check, keeps the booking. Heartbeat deadlines
+    /// add no rate: a heartbeat stores a result only when a ping is
+    /// overdue.
     fn set_next(&mut self, next: Option<Next>) {
         self.next = next;
         let scheduled = next.is_some();
@@ -484,12 +491,19 @@ impl MonitorTask {
             }
             self.counted = scheduled;
         }
-        let rate = match (next, &self.record) {
-            (Some(Next::Check(_)), Some(record)) => rate_per_minute(record.monitor.interval),
-            _ => 0,
+        let (rate, first_slot) = match (next, &self.record) {
+            (Some(Next::Check(due)), Some(record)) => (
+                rate_per_minute(record.monitor.interval),
+                instant_at(&*self.shared.clock, due),
+            ),
+            _ => (0, Instant::now()),
         };
-        self.shared.counters.change_rate(self.rate_counted, rate);
-        self.rate_counted = rate;
+        if self.booking.map_or(0, |b| b.rate()) != rate {
+            self.booking = self
+                .shared
+                .counters
+                .rebook(self.booking.take(), rate, first_slot);
+        }
     }
 }
 
@@ -498,7 +512,9 @@ impl Drop for MonitorTask {
         if self.counted {
             Counters::sub(&self.shared.counters.monitors_scheduled, 1);
         }
-        self.shared.counters.change_rate(self.rate_counted, 0);
+        self.shared
+            .counters
+            .rebook(self.booking.take(), 0, Instant::now());
     }
 }
 

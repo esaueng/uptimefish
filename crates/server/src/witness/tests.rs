@@ -504,12 +504,171 @@ async fn shutdown_lets_an_acquire_in_flight_finish_and_releases_its_grant() {
 #[tokio::test]
 async fn shutdown_gives_up_on_a_request_that_takes_too_long() {
     let mock = Mock::start([Answer::Hang]).await;
-    let witness = mock.spawn(FAST);
+    // The request could take 5 s; shutdown waits for it only 250 ms.
+    let timing = Timing {
+        request_timeout: Duration::from_secs(5),
+        ..FAST
+    };
+    let witness = mock.spawn(timing);
     mock.wait_for(1).await;
     let started = std::time::Instant::now();
     witness.shut_down().await;
-    assert!(started.elapsed() < FAST.release_timeout + 200 * MS);
+    let took = started.elapsed();
+    assert!(took >= timing.release_timeout, "{took:?}");
+    assert!(took < timing.release_timeout + 200 * MS, "{took:?}");
     assert!(releases(&mock.seen()).is_empty());
+}
+
+/// Regression: a task that first ran after shutdown was requested still
+/// started an acquire, whose grant could come too late to release.
+#[tokio::test]
+async fn no_request_starts_once_shutdown_is_requested() {
+    let mock = Mock::start([grant(7)]).await;
+    let witness = mock.spawn(FAST);
+    // The task has not run yet on this single-threaded runtime.
+    witness.shut_down().await;
+    tokio::time::sleep(100 * MS).await;
+    assert!(mock.seen().is_empty(), "{:?}", mock.seen());
+}
+
+/// What a raw mock does with one connection.
+enum Raw {
+    /// Sends this response and closes.
+    Send(String),
+    /// Sends this much of a response and holds the connection open.
+    Hold(String),
+}
+
+/// A witness on raw TCP, for replies no HTTP framework would send. Each
+/// connection gets the next reply.
+struct RawMock {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl RawMock {
+    async fn start(replies: Vec<Raw>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // The request: headers, then a Content-Length body.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0, "the client closed early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break body.to_owned();
+                    }
+                };
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap_or(Value::Null));
+                match reply {
+                    Raw::Send(text) => {
+                        stream.write_all(text.as_bytes()).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                    }
+                    Raw::Hold(text) => {
+                        stream.write_all(text.as_bytes()).await.unwrap();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            drop(stream);
+                        });
+                    }
+                }
+            }
+        });
+        Self { addr, requests }
+    }
+
+    fn spawn(&self, timing: Timing) -> Witness {
+        let config = WitnessConfig {
+            url: Url::parse(&format!("http://{}/", self.addr)).unwrap(),
+            token: Secret::new(TOKEN),
+        };
+        Witness::spawn_with(&config, Arc::new(Fixed::default()), timing).unwrap()
+    }
+}
+
+fn raw_grant(epoch: u64) -> Raw {
+    let body = format!(r#"{{"held":true,"holder":"a","epoch":{epoch},"ttl_ms":300}}"#);
+    Raw::Send(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
+/// Regression: a `409` dropped the lease only once its body had been read,
+/// so a body that stalled kept a refused epoch published until the request
+/// timed out.
+#[tokio::test]
+async fn a_conflict_drops_the_lease_before_its_body_arrives() {
+    let stalled = Raw::Hold(
+        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"held\":false"
+            .into(),
+    );
+    let mock = RawMock::start(vec![raw_grant(7), stalled]).await;
+    let timing = Timing {
+        request_timeout: Duration::from_secs(5),
+        ..FAST
+    };
+    let witness = mock.spawn(timing);
+    let mut rx = witness.state();
+    rx.wait_for(|s| s.held_epoch() == Some(7)).await.unwrap();
+    // The renewal's 409 arrives about 100 ms later; the lease must go well
+    // before the 5 s request timeout.
+    let gone = tokio::time::timeout(
+        Duration::from_secs(1),
+        rx.wait_for(|s| s.lease == Lease::NotHeld),
+    )
+    .await
+    .map(|state| *state.unwrap());
+    let state = *witness.state().borrow();
+    let gone = gone.unwrap_or_else(|_| panic!("still {state:?}"));
+    assert_eq!(gone.reachable, Some(true));
+    assert_eq!(mock.requests.lock().unwrap()[1], json!({"epoch": 7}));
+    witness.shut_down().await;
+}
+
+/// A `200` whose grant parses but whose body is cut short is no grant.
+#[tokio::test]
+async fn a_grant_cut_short_is_not_a_grant() {
+    let body = r#"{"held":true,"holder":"a","epoch":7,"ttl_ms":300}"#;
+    let cut = Raw::Send(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len() + 50
+    ));
+    let mock = RawMock::start(vec![cut]).await;
+    let witness = mock.spawn(FAST);
+    let mut rx = witness.state();
+    let state = *rx.wait_for(|s| s.reachable.is_some()).await.unwrap();
+    assert_eq!(
+        state,
+        WitnessState {
+            lease: Lease::Unknown,
+            reachable: Some(false),
+        }
+    );
+    witness.shut_down().await;
 }
 
 #[tokio::test]

@@ -106,6 +106,8 @@ struct StoreInner {
     secret: Option<Vec<u8>>,
     /// How long loading the monitors at startup takes.
     startup_delay: Duration,
+    /// How long each `save_state` call takes.
+    save_delay: Duration,
 }
 
 #[derive(Default)]
@@ -219,6 +221,8 @@ impl Store for FakeStore {
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
+        let delay = self.with(|s| s.save_delay);
+        tokio::time::sleep(delay).await;
         self.with(|s| Self::save(s, id, state));
         Ok(())
     }
@@ -2950,11 +2954,12 @@ async fn the_expected_rate_counts_the_active_checks_booked() {
     assert_near(rate(&engine), 4.0, 1e-6);
 
     // Over time, a healthy node stores what it expects: monitor 3's
-    // overdue heartbeats, stored once a minute, count in neither.
+    // overdue heartbeats, stored once a minute, count in neither. Monitor
+    // 4, just resumed, counts from its first slot.
     let before = engine.handle.throughput();
     tokio::time::sleep(600 * SEC).await;
     let after = engine.handle.throughput();
-    assert_near(after.expected - before.expected, 40.0, 1e-6);
+    assert_near(after.expected - before.expected, 40.0, 1.0);
     let stored = (after.stored - before.stored) as f64;
     assert_near(stored, 40.0, 2.0);
     assert!(!h.store.results(3).is_empty());
@@ -2991,17 +2996,11 @@ async fn after_a_batch_resume_stored_keeps_pace_with_expected() {
         let now = engine.handle.throughput();
         let expected = now.expected - window_start.expected;
         let stored = (now.stored - window_start.stored) as f64;
-        // Each monitor's first slot falls somewhere in its first interval,
-        // so they differ by at most one result a monitor.
-        assert!((stored - expected).abs() <= 30.0, "{stored} vs {expected}");
-        assert!(stored >= 0.5 * expected, "{stored} vs {expected}");
+        // Each monitor counts from its first slot, where its first result
+        // is stored, so stored leads by less than one result a monitor.
+        assert!(stored >= expected - 1e-6, "{stored} vs {expected}");
+        assert!(stored - expected <= 30.0, "{stored} vs {expected}");
     }
-    let now = engine.handle.throughput();
-    assert_near(
-        (now.stored - window_start.stored) as f64,
-        now.expected - window_start.expected,
-        15.0,
-    );
     engine.stop().await;
 }
 
@@ -3065,5 +3064,81 @@ async fn check_results_stored_counts_only_stored_active_checks() {
     assert_eq!(h.store.results(1).len(), results);
     // Only monitor 2's maintenance results still go through.
     assert_eq!(engine.handle.stats().check_results_stored, counted(&h));
+    engine.stop().await;
+}
+
+/// Regression: expected results accrued from when a check was booked, so
+/// monitors with long intervals, resumed with their first slots minutes
+/// away, looked like a node storing nothing.
+#[tokio::test(start_paused = true)]
+async fn a_slow_resume_expects_nothing_before_its_first_slot() {
+    let h = Harness::new();
+    // Ten 10-minute monitors whose first slot after the resume is at least
+    // 8 minutes away.
+    let resume_at = ts(T0 + 60_000);
+    let ids: Vec<u64> = (1..)
+        .filter(|&id| {
+            let due = first_due(MonitorId(id), interval(600), resume_at);
+            due.duration_since(resume_at).unwrap() >= 481 * SEC
+        })
+        .take(10)
+        .collect();
+    for &id in &ids {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 600, 1)
+        });
+    }
+    let engine = h.start();
+    h.sleep_past(resume_at).await;
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    settle().await;
+    assert_near(rate(&engine), 1.0, 1e-6);
+    // Every check runs on schedule: stored never falls behind expected.
+    for _ in 0..30 {
+        tokio::time::sleep(30 * SEC).await;
+        let now = engine.handle.throughput();
+        let stored = now.stored as f64;
+        assert!(
+            now.expected <= stored + 1e-6,
+            "{stored} vs {}",
+            now.expected
+        );
+        assert!(
+            stored - now.expected <= 10.0,
+            "{stored} vs {}",
+            now.expected
+        );
+    }
+    // By now every first slot has passed.
+    assert!(engine.handle.throughput().stored >= 10);
+    engine.stop().await;
+}
+
+/// Regression: a task booked its check only after saving its resumed
+/// state, so a write that hung left it out of the expectation, and the
+/// node reported a healthy 0 / 0.
+#[tokio::test(start_paused = true)]
+async fn a_task_stuck_on_its_first_write_still_counts_as_expected() {
+    let h = Harness::new();
+    // Resumed while the engine was down: active, but saved as paused.
+    h.add(http_monitor(1, 20, 1));
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.pause(ts(T0 - 60_000));
+        s.states.insert(MonitorId(1), state);
+        s.save_delay = 3600 * SEC;
+    });
+    let engine = h.start();
+    tokio::time::sleep(120 * SEC).await;
+    let now = engine.handle.throughput();
+    assert!(now.started);
+    assert_eq!(now.stored, 0);
+    // From its first slot, within 20 s of the start, at 3 a minute.
+    assert!(now.expected >= 5.0, "{now:?}");
+    assert!(h.probe.calls(1).is_empty());
     engine.stop().await;
 }

@@ -14,18 +14,18 @@
 //! - keeps one request in flight and gives up on it after 10 s;
 //! - on `200`, holds the lease, and may send alerts until
 //!   `t0 + ttl_ms - 5 s`, where `t0` is when the request started;
-//! - on `409`, does not hold it, whatever the body says or however much of
-//!   it arrives. After an acquire whose reply was lost, the witness answers
+//! - on `409`, does not hold it, from the moment the status arrives,
+//!   whatever the body says and before reading it. After an acquire whose reply was lost, the witness answers
 //!   `409` naming this node as the holder until that grant lapses; the
 //!   client waits like any other node;
-//! - on a timeout, a network error, any other status or a `200` that is not
-//!   a grant, keeps what it had (a held lease is still renewed with its
+//! - on a timeout, a network error, any other status, or a `200` that is
+//!   not a grant or whose body does not arrive whole, keeps what it had (a held lease is still renewed with its
 //!   epoch) and marks the witness unreachable.
 //!
 //! It logs each change once: lease acquired (with its epoch), lease lost,
 //! witness unreachable, witness reachable again. On a graceful shutdown it
-//! lets a lease request in flight finish, for up to 3 s, so a grant it
-//! brings is not lost. It then releases a held lease with
+//! starts no new request, and lets one in flight finish, for up to 3 s, so
+//! a grant it brings is not lost. It then releases a held lease with
 //! `POST /v1/lease/release {"epoch": n}`, giving up after another 3 s, so
 //! another node or a restarted process can take it at once instead of
 //! waiting for it to lapse.
@@ -58,8 +58,10 @@
 //!   window, divided by its length in minutes. A result counts only once
 //!   its write succeeds, so a failing database shows as a drop;
 //! - `expected_per_minute` is the number of results the schedule called for
-//!   in the window, divided the same way: the average over the window of
-//!   the sum of `60 / interval` over the booked checks.
+//!   in the window, divided the same way. Each booked check adds
+//!   `60 / interval` a minute from its first due slot on, so a monitor just
+//!   resumed adds nothing until its first check is due, while one whose
+//!   task is stuck still adds its share once that slot passes.
 //!
 //! Monitors with intervals near the 5-minute window or longer make both
 //! figures lumpy; the watchdog's 0.5 factor and its `expected >= 1` floor
@@ -104,6 +106,9 @@ pub const STATS_MIN_SPAN: Duration = Duration::from_secs(60);
 const MIN_POLL_EVERY: Duration = Duration::from_secs(1);
 /// The most of a reply body that is read.
 const MAX_REPLY_BYTES: usize = 16 * 1024;
+/// How long to wait for a `409`'s body, only to log the holder. The lease
+/// is already dropped by then.
+const HOLDER_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the node knows about its lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,12 +273,29 @@ impl Witness {
 }
 
 /// A definite answer to a lease request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Reply {
-    /// `200`: this node holds the lease.
+    /// `200` with a complete grant: this node holds the lease.
     Granted { epoch: u64, ttl: Duration },
-    /// `409`: it does not.
-    Refused { holder: Option<String> },
+    /// `409`: it does not. Decided by the status alone; the body, still
+    /// unread, only names the holder.
+    Refused(Refused),
+}
+
+/// A `409` whose body has not been read.
+#[derive(Debug)]
+struct Refused {
+    response: reqwest::Response,
+    deadline: Instant,
+}
+
+impl Refused {
+    /// The holder the body names, if it arrives soon and makes sense.
+    async fn holder(self) -> Option<String> {
+        let deadline = self.deadline.min(Instant::now() + HOLDER_READ_TIMEOUT);
+        let bytes = read_body(self.response, deadline).await.ok()?;
+        serde_json::from_slice::<Refusal>(&bytes).ok()?.holder
+    }
 }
 
 /// The body of a `200` to a lease request.
@@ -335,30 +357,28 @@ impl WitnessClient {
                 serde_json::to_value(stats).map_err(|e| e.to_string())?,
             );
         }
-        let (status, bytes) = self
-            .post(&self.lease_url, body, self.timing.request_timeout)
-            .await?;
-        match status {
-            // The status alone refuses: the body only names the holder for
-            // the log, and may be cut short or malformed.
-            StatusCode::CONFLICT => Ok(Reply::Refused {
-                holder: serde_json::from_slice::<Refusal>(&bytes)
-                    .ok()
-                    .and_then(|r| r.holder),
-            }),
-            // A grant must be complete to be trusted.
-            StatusCode::OK => match serde_json::from_slice::<Grant>(&bytes) {
-                Ok(Grant {
-                    held: true,
-                    epoch,
-                    ttl_ms,
-                }) if epoch >= 1 && ttl_ms >= 1 => Ok(Reply::Granted {
-                    epoch,
-                    ttl: Duration::from_millis(ttl_ms),
-                }),
-                _ => Err("the witness answered 200 without a valid grant".into()),
-            },
-            _ => Err(format!("the witness answered {status}")),
+        let deadline = Instant::now() + self.timing.request_timeout;
+        let response = self.send(&self.lease_url, body, deadline).await?;
+        match response.status() {
+            // The status alone refuses, as soon as it arrives. The body
+            // only names the holder for the log, and may be slow, cut short
+            // or malformed.
+            StatusCode::CONFLICT => Ok(Reply::Refused(Refused { response, deadline })),
+            // A grant must arrive whole to be trusted.
+            StatusCode::OK => {
+                match serde_json::from_slice::<Grant>(&read_body(response, deadline).await?) {
+                    Ok(Grant {
+                        held: true,
+                        epoch,
+                        ttl_ms,
+                    }) if epoch >= 1 && ttl_ms >= 1 => Ok(Reply::Granted {
+                        epoch,
+                        ttl: Duration::from_millis(ttl_ms),
+                    }),
+                    _ => Err("the witness answered 200 without a valid grant".into()),
+                }
+            }
+            status => Err(format!("the witness answered {status}")),
         }
     }
 
@@ -366,49 +386,53 @@ impl WitnessClient {
     async fn release(&self, epoch: u64) -> Result<bool, String> {
         let mut body = serde_json::Map::new();
         body.insert("epoch".into(), epoch.into());
-        let (status, _) = self
-            .post(&self.release_url, body, self.timing.release_timeout)
-            .await?;
-        match status {
+        let deadline = Instant::now() + self.timing.release_timeout;
+        let response = self.send(&self.release_url, body, deadline).await?;
+        match response.status() {
             StatusCode::OK => Ok(true),
             StatusCode::CONFLICT => Ok(false),
-            _ => Err(format!("the witness answered {status}")),
+            status => Err(format!("the witness answered {status}")),
         }
     }
 
-    /// Sends `body` to `url`, and returns the status and as much of the
-    /// reply body as arrives by `timeout`. Only a request that gets no
-    /// status in time, or fails before one, is an error: the status alone
-    /// carries the answer.
-    async fn post(
+    /// Sends `body` to `url` and returns the response once its status
+    /// arrives, by `deadline`. The body is left unread.
+    async fn send(
         &self,
         url: &Url,
         body: serde_json::Map<String, serde_json::Value>,
-        timeout: Duration,
-    ) -> Result<(StatusCode, Vec<u8>), String> {
-        let deadline = Instant::now() + timeout;
+        deadline: Instant,
+    ) -> Result<reqwest::Response, String> {
         let request = self
             .http
             .post(url.clone())
             .header(AUTHORIZATION, self.authorization.clone())
             .json(&body)
             .send();
-        let mut response = match tokio::time::timeout_at(deadline, request).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return Err(describe(error)),
-            Err(_) => return Err(format!("no answer within {} s", timeout.as_secs_f64())),
-        };
-        let status = response.status();
-        let mut bytes = Vec::new();
-        // A body cut short, by an error or the deadline, is kept as far as
-        // it got.
-        while let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, response.chunk()).await {
-            if bytes.len() + chunk.len() > MAX_REPLY_BYTES {
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(describe(error)),
+            Err(_) => Err("no answer in time".into()),
         }
-        Ok((status, bytes))
+    }
+}
+
+/// The whole body of `response`, by `deadline`. A body cut short, by an
+/// error or the deadline, or longer than [`MAX_REPLY_BYTES`], is an error.
+async fn read_body(mut response: reqwest::Response, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if bytes.len() + chunk.len() > MAX_REPLY_BYTES {
+                    return Err("the answer was too long".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => return Ok(bytes),
+            Ok(Err(error)) => return Err(format!("the answer was cut short: {}", describe(error))),
+            Err(_) => return Err("the answer was cut short: no more of it in time".into()),
+        }
     }
 }
 
@@ -444,6 +468,11 @@ async fn run(
     let mut poll_every = timing.first_poll_every;
     let mut current = WitnessState::START;
     loop {
+        // Once shutdown is requested, no new request starts: a grant it
+        // brought might come too late to release.
+        if stop.is_cancelled() {
+            break;
+        }
         let t0 = Instant::now();
         let stats = window.sample(t0, figures.throughput()).map(|stats| Stats {
             results_per_minute: round(stats.results_per_minute),
@@ -475,20 +504,25 @@ async fn run(
                 let until = t0 + ttl.saturating_sub(timing.deadline_margin);
                 answered(current, Lease::Held { epoch, until })
             }
-            Ok(Reply::Refused { holder }) => {
-                match current.lease {
-                    Lease::Held { epoch, .. } => tracing::warn!(
-                        epoch,
-                        holder = holder.as_deref().unwrap_or("unknown"),
-                        "witness: alert lease lost"
-                    ),
-                    Lease::Unknown => tracing::info!(
-                        holder = holder.as_deref().unwrap_or("unknown"),
-                        "witness: alert lease not granted; waiting for it"
-                    ),
-                    Lease::NotHeld => {}
+            Ok(Reply::Refused(refused)) => {
+                // Drop the lease at once, then read who holds it, for the
+                // log only.
+                let next = answered(current, Lease::NotHeld);
+                state.send_replace(next);
+                if current.lease != Lease::NotHeld && !stop.is_cancelled() {
+                    let holder = refused.holder().await;
+                    let holder = holder.as_deref().unwrap_or("unknown");
+                    match current.lease {
+                        Lease::Held { epoch, .. } => {
+                            tracing::warn!(epoch, holder, "witness: alert lease lost");
+                        }
+                        _ => tracing::info!(
+                            holder,
+                            "witness: alert lease not granted; waiting for it"
+                        ),
+                    }
                 }
-                answered(current, Lease::NotHeld)
+                next
             }
             Err(reason) => {
                 if current.reachable != Some(false) {

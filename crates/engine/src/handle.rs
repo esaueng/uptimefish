@@ -1,5 +1,6 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -95,16 +96,17 @@ pub struct Throughput {
     pub started: bool,
     /// [`EngineStats::check_results_stored`].
     pub stored: u64,
-    /// Check results the schedule called for since start: the time
-    /// integral of `expected_per_minute`. A monitor counts from when its
-    /// check is booked, and its first slot falls anywhere in its first
-    /// interval, so `stored` keeps pace even right after a batch of
-    /// monitors is added or resumed. A monitor whose reload waits to be
-    /// retried still counts, so storage failing shows as a drop in
-    /// `stored` rather than a lower expectation.
+    /// Check results the schedule called for since start. Each booked
+    /// check adds `60 / interval` a minute from its first due slot on, so
+    /// a check whose first slot is still to come adds nothing yet, and
+    /// `stored` runs ahead of `expected` by less than one result a monitor.
+    /// A monitor whose task is stuck, for example on a storage write or a
+    /// reload waiting to be retried, still adds its share, so storage
+    /// failing shows as a drop in `stored` rather than a lower expectation.
     pub expected: f64,
-    /// Check results the schedule calls for per minute now: the sum of
-    /// `60 / interval` over the active checks booked.
+    /// Check results the schedule calls for per minute: the sum of
+    /// `60 / interval` over the active checks booked, including those whose
+    /// first slot is still to come.
     pub expected_per_minute: f64,
 }
 
@@ -143,12 +145,33 @@ pub(crate) struct Counters {
     expected: Mutex<Expected>,
 }
 
-/// The expected rate and its running total. Rates count checks per minute
-/// in units of 1 / [`RATE_SCALE`].
+/// One monitor task's share of the expected results: its check rate, from
+/// its first due slot on. Rates count checks per minute in units of
+/// 1 / [`RATE_SCALE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Booking {
+    rate: u64,
+    /// The first slot, and a number that tells bookings for the same
+    /// instant apart.
+    key: (Instant, u64),
+}
+
+impl Booking {
+    pub fn rate(self) -> u64 {
+        self.rate
+    }
+}
+
+/// The expected rate and its running total.
 #[derive(Debug)]
 struct Expected {
-    /// Sum of [`rate_per_minute`] over the active checks booked now.
+    /// Sum of the rates of bookings whose first slot has come.
     rate: u64,
+    /// Sum of the rates of all bookings, first slot come or not.
+    booked: u64,
+    /// Bookings whose first slot is still to come, by that slot.
+    pending: BTreeMap<(Instant, u64), u64>,
+    next_key: u64,
     /// Check results called for up to `since`.
     total: f64,
     since: Instant,
@@ -158,6 +181,9 @@ impl Default for Expected {
     fn default() -> Self {
         Self {
             rate: 0,
+            booked: 0,
+            pending: BTreeMap::new(),
+            next_key: 0,
             total: 0.0,
             since: Instant::now(),
         }
@@ -165,11 +191,28 @@ impl Default for Expected {
 }
 
 impl Expected {
-    /// Adds what the current rate called for since `since`, up to `now`.
+    /// Adds what the rate called for up to `now`, starting each pending
+    /// booking at its first slot on the way.
     fn accrue(&mut self, now: Instant) {
-        let minutes = now.saturating_duration_since(self.since).as_secs_f64() / 60.0;
+        while let Some(entry) = self.pending.first_entry() {
+            let start = entry.key().0;
+            if start > now {
+                break;
+            }
+            let rate = entry.remove();
+            self.accrue_until(start);
+            self.rate += rate;
+        }
+        self.accrue_until(now);
+    }
+
+    fn accrue_until(&mut self, at: Instant) {
+        if at <= self.since {
+            return;
+        }
+        let minutes = (at - self.since).as_secs_f64() / 60.0;
         self.total += self.rate as f64 / RATE_SCALE as f64 * minutes;
-        self.since = now;
+        self.since = at;
     }
 }
 
@@ -195,21 +238,41 @@ impl Counters {
         }
     }
 
-    /// Replaces a task's share of the expected rate, `from`, with `to`.
-    pub fn change_rate(&self, from: u64, to: u64) {
-        if from == to {
-            return;
-        }
+    /// Replaces a task's booking, `previous`, with `rate` from `first_slot`
+    /// on, or with none when `rate` is 0. Returns the new booking.
+    pub fn rebook(
+        &self,
+        previous: Option<Booking>,
+        rate: u64,
+        first_slot: Instant,
+    ) -> Option<Booking> {
         let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
         expected.accrue(Instant::now());
-        expected.rate = expected.rate - from + to;
+        if let Some(previous) = previous {
+            if expected.pending.remove(&previous.key).is_none() {
+                expected.rate -= previous.rate;
+            }
+            expected.booked -= previous.rate;
+        }
+        if rate == 0 {
+            return None;
+        }
+        let key = (first_slot, expected.next_key);
+        expected.next_key += 1;
+        expected.booked += rate;
+        if first_slot > expected.since {
+            expected.pending.insert(key, rate);
+        } else {
+            expected.rate += rate;
+        }
+        Some(Booking { rate, key })
     }
 
-    /// The expected total up to now, and the rate.
+    /// The expected total up to now, and the booked rate.
     fn expected(&self) -> (f64, u64) {
         let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
         expected.accrue(Instant::now());
-        (expected.total, expected.rate)
+        (expected.total, expected.booked)
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
@@ -255,6 +318,33 @@ mod tests {
         assert_eq!(rate_per_minute(interval(70)), 857_142_857);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expected_results_start_at_the_first_slot() {
+        let counters = Counters::default();
+        let total = || counters.expected().0;
+        let start = Instant::now();
+        let minute = std::time::Duration::from_secs(60);
+        // A check every minute, first due in 2 minutes; another every 20 s,
+        // due now.
+        let slow = counters.rebook(None, rate_per_minute(interval(60)), start + 2 * minute);
+        let fast = counters.rebook(None, rate_per_minute(interval(20)), start);
+        assert_eq!(counters.expected().1, 4 * RATE_SCALE);
+        tokio::time::advance(minute).await;
+        assert!((total() - 3.0).abs() < 1e-6, "{}", total());
+        tokio::time::advance(2 * minute).await;
+        // 9 from the fast one, 1 from the slow one since its slot.
+        assert!((total() - 10.0).abs() < 1e-6, "{}", total());
+
+        // Unbooking stops both; one still pending is simply dropped.
+        counters.rebook(fast, 0, start);
+        counters.rebook(slow, 0, start);
+        let pending = counters.rebook(None, RATE_SCALE, Instant::now() + minute);
+        counters.rebook(pending, 0, start);
+        tokio::time::advance(5 * minute).await;
+        assert!((total() - 10.0).abs() < 1e-6, "{}", total());
+        assert_eq!(counters.expected().1, 0);
+    }
+
     #[test]
     fn forwards_commands_and_reports_counters() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -275,8 +365,9 @@ mod tests {
 
         assert!(!handle.throughput().started);
         counters.started.store(true, Ordering::Relaxed);
-        counters.change_rate(0, rate_per_minute(interval(20)));
-        counters.change_rate(0, rate_per_minute(interval(300)));
+        let now = Instant::now();
+        counters.rebook(None, rate_per_minute(interval(20)), now);
+        counters.rebook(None, rate_per_minute(interval(300)), now);
         assert!((handle.throughput().expected_per_minute - 3.2).abs() < 1e-9);
         Counters::add(&counters.check_results_stored, 2);
         assert_eq!(handle.stats().check_results_stored, 2);
