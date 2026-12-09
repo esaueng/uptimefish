@@ -3312,6 +3312,105 @@ async fn a_pause_during_a_stalled_resume_owes_nothing() {
     engine.stop().await;
 }
 
+/// Regression: a pause committed while a resume's write was held up for
+/// minutes took effect only once the write was done, so meanwhile the
+/// figures counted the never-run slots, read 0 stored against them, and
+/// paged.
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_a_long_stalled_resume_owes_nothing_meanwhile() {
+    let h = Harness::new();
+    // Six 20 s monitors, resumed once the figures cover a full window.
+    let resume_at = ts(T0 + 600_000);
+    let ids: Vec<u64> = (1..=6).collect();
+    for &id in &ids {
+        h.add(Monitor {
+            paused: true,
+            ..http_monitor(id, 20, 1)
+        });
+        h.store.with(|s| {
+            let mut state = MonitorState::new();
+            state.pause(ts(T0 - 60_000));
+            s.states.insert(MonitorId(id), state);
+        });
+    }
+    let engine = h.start();
+    h.sleep_past(resume_at).await;
+    // A lock holds the resume writes for 5 minutes, and 2 s in, a bulk
+    // pause commits.
+    h.store.with(|s| s.save_delay = 300 * SEC);
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    tokio::time::sleep(2 * SEC).await;
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = true);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    settle().await;
+    assert_near(rate(&engine), 0.0, 1e-9);
+    // Minutes 1 to 4 after the pause, with the writes still held.
+    for _ in 1..=4 {
+        tokio::time::sleep(60 * SEC).await;
+        let now = figures(&engine);
+        assert_eq!(now.span, WINDOW);
+        assert_eq!((now.expected, now.stored), (0, 0), "{now:?}");
+    }
+    assert!(ids.iter().all(|&id| h.probe.calls(id).is_empty()));
+    // Once the writes are done, the pause is applied in full, and a later
+    // resume counts from its own first slot.
+    h.store.with(|s| s.save_delay = Duration::ZERO);
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    for &id in &ids {
+        h.store.edit(id, |m| m.paused = false);
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    let seen = sample_figures(&engine, 30, |now| {
+        assert_eq!(now.stored, now.expected, "{now:?}");
+    })
+    .await;
+    assert_eq!(seen.last().unwrap().expected, 90);
+    engine.stop().await;
+}
+
+/// A pause and then a resume, both read while the resume's write is held
+/// up: the booking ends at once and is booked again, so a write that
+/// never finishes still shows as missing results.
+#[tokio::test(start_paused = true)]
+async fn a_pause_and_resume_during_a_stalled_write_keep_the_booking() {
+    let h = Harness::new();
+    h.add(Monitor {
+        paused: true,
+        ..http_monitor(1, 20, 1)
+    });
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.pause(ts(T0 - 60_000));
+        s.states.insert(MonitorId(1), state);
+    });
+    let engine = h.start();
+    h.sleep_past(ts(T0 + 600_000)).await;
+    h.store.with(|s| s.save_delay = 3600 * SEC);
+    h.store.edit(1, |m| m.paused = false);
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 3.0, 1e-9);
+    h.store.edit(1, |m| m.paused = true);
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 0.0, 1e-9);
+    h.store.edit(1, |m| m.paused = false);
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_near(rate(&engine), 3.0, 1e-9);
+    // The write never finishes: 15 slots a window, none stored.
+    wait_out_the_window().await;
+    let now = figures(&engine);
+    assert_eq!((now.expected, now.stored), (15, 0));
+    engine.stop().await;
+}
+
 /// Regression (item D): an interval change from 40 s to 20 s, read at a
 /// slot both grids share before that slot's check started, counted the
 /// slot in the old booking and again in the new one.

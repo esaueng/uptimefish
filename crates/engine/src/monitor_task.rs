@@ -5,6 +5,7 @@
 //! removal arrive as messages and are handled between checks, so nothing
 //! about one monitor ever runs concurrently.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,9 +64,13 @@ pub(crate) struct MonitorTask {
     /// interval later, until a ping arrives.
     missed_at: Option<Timestamp>,
     retry_reload: Option<Instant>,
-    /// A message that arrived while a check waited for a permit. It is
-    /// handled before the check is tried again.
-    deferred: Option<Option<Msg>>,
+    /// Messages that arrived while a check waited for a permit, or while
+    /// a resume's write was held up. They are handled, in order, before
+    /// anything else.
+    deferred: VecDeque<Option<Msg>>,
+    /// Whether a pause or removal read while a resume's write was held up
+    /// ended the booking early, before the messages are handled in full.
+    ended_early: bool,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
     /// The active check booked in the ledger, if any.
@@ -88,7 +93,8 @@ impl MonitorTask {
             resumed_at: None,
             missed_at: None,
             retry_reload: None,
-            deferred: None,
+            deferred: VecDeque::new(),
+            ended_early: false,
             counted: false,
             booking: None,
         }
@@ -100,12 +106,12 @@ impl MonitorTask {
         stop: CancellationToken,
     ) {
         match self.record.take() {
-            Some(record) => self.apply(record).await,
-            None => self.reload().await,
+            Some(record) => self.apply(record, &mut messages).await,
+            None => self.reload(&mut messages).await,
         }
         loop {
-            if let Some(msg) = self.deferred.take() {
-                if !self.handle(msg).await {
+            if let Some(msg) = self.deferred.pop_front() {
+                if !self.handle(msg, &mut messages).await {
                     return;
                 }
                 continue;
@@ -114,7 +120,7 @@ impl MonitorTask {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                msg = messages.recv() => if !self.handle(msg).await {
+                msg = messages.recv() => if !self.handle(msg, &mut messages).await {
                     return;
                 },
                 () = sleep_until(wake) => self.wake(&mut messages, &stop).await,
@@ -123,9 +129,13 @@ impl MonitorTask {
     }
 
     /// Handles a message. Returns `false` when the task should end.
-    async fn handle(&mut self, msg: Option<Msg>) -> bool {
+    async fn handle(
+        &mut self,
+        msg: Option<Msg>,
+        messages: &mut mpsc::UnboundedReceiver<Msg>,
+    ) -> bool {
         match msg {
-            Some(Msg::Reload) => self.reload().await,
+            Some(Msg::Reload) => self.reload(messages).await,
             Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
             Some(Msg::Remove) | None => {
                 tracing::debug!("monitor removed");
@@ -156,7 +166,7 @@ impl MonitorTask {
     ) {
         if self.retry_reload.is_some_and(|at| at <= Instant::now()) {
             self.retry_reload = None;
-            self.reload().await;
+            self.reload(messages).await;
             return;
         }
         match self.next {
@@ -167,7 +177,7 @@ impl MonitorTask {
     }
 
     /// Reads the monitor from storage and applies it.
-    async fn reload(&mut self) {
+    async fn reload(&mut self, messages: &mut mpsc::UnboundedReceiver<Msg>) {
         let account = self.record.as_ref().map(|r| r.account);
         let record = match self.shared.store.monitor(account, self.id).await {
             Ok(Some(record)) => record,
@@ -189,7 +199,7 @@ impl MonitorTask {
             }
         }
         self.retry_reload = None;
-        self.apply(record).await;
+        self.apply(record, messages).await;
     }
 
     fn reload_failed(&mut self, error: uptimefish_storage::StorageError) {
@@ -198,7 +208,7 @@ impl MonitorTask {
     }
 
     /// Takes on `record`'s settings: pauses, resumes and reschedules.
-    async fn apply(&mut self, record: MonitorRecord) {
+    async fn apply(&mut self, record: MonitorRecord, messages: &mut mpsc::UnboundedReceiver<Msg>) {
         let now = self.shared.clock.now();
         // The schedule changes before any write, so a write that hangs
         // cannot leave the expected results out of step with it.
@@ -221,7 +231,7 @@ impl MonitorTask {
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
         if resuming {
-            self.save_state().await;
+            self.save_resumed_state(messages).await;
             tracing::debug!("monitor resumed");
         }
         self.apply_stored_ping().await;
@@ -344,7 +354,7 @@ impl MonitorTask {
             biased;
             () = stop.cancelled() => return,
             msg = messages.recv() => {
-                self.deferred = Some(msg);
+                self.deferred.push_back(msg);
                 return;
             }
             permit = shared.permits.clone().acquire_owned() => match permit {
@@ -482,6 +492,88 @@ impl MonitorTask {
         Processed {
             applied: true,
             stored,
+        }
+    }
+
+    /// Saves a resumed state. The write can be held up, by a row lock for
+    /// example, and meanwhile the monitor may be paused or removed. So the
+    /// task keeps reading its messages while the write runs, and reads the
+    /// monitor again on a reload: if it is no longer active, the booking
+    /// ends at once, at the slot that was next and has not started, rather
+    /// than counting never-run slots until the write is done. Everything
+    /// else waits: the messages are queued and handled in full after the
+    /// write, which is never cut short.
+    async fn save_resumed_state(&mut self, messages: &mut mpsc::UnboundedReceiver<Msg>) {
+        enum Event {
+            Saved(uptimefish_storage::Result<()>),
+            /// Whether the monitor is still active.
+            Read(uptimefish_storage::Result<bool>),
+            Message(Option<Msg>),
+        }
+        let shared = self.shared.clone();
+        let state = self.state;
+        let account = self.record.as_ref().map(|r| r.account);
+        let mut write = shared.store.save_state(self.id, &state);
+        let mut reading = None;
+        // A reload arrived since the last read started.
+        let mut stale = false;
+        let mut open = true;
+        self.ended_early = false;
+        loop {
+            if reading.is_none() && stale {
+                stale = false;
+                reading = Some(shared.store.monitor(account, self.id));
+            }
+            let event = tokio::select! {
+                biased;
+                saved = &mut write => Event::Saved(saved),
+                read = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
+                    Event::Read(read.map(|record| record.is_some_and(|r| !r.monitor.paused)))
+                }
+                msg = messages.recv(), if open => Event::Message(msg),
+            };
+            match event {
+                Event::Saved(saved) => {
+                    if let Err(error) = saved {
+                        tracing::warn!(%error, "could not save the monitor state");
+                    }
+                    return;
+                }
+                Event::Read(read) => {
+                    reading = None;
+                    // On an error, the queued reload tries again later.
+                    if let Ok(active) = read {
+                        self.look_ahead(active);
+                    }
+                }
+                Event::Message(msg) => {
+                    open = msg.is_some();
+                    self.deferred.push_back(msg);
+                    match msg {
+                        Some(Msg::Reload) => stale = true,
+                        Some(Msg::Remove) => self.look_ahead(false),
+                        Some(Msg::Heartbeat(_)) | None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// While a write holds the task up, keeps the booking in step with
+    /// whether the monitor is `active`: ends it at once when it is not,
+    /// and books again if it was ended so and the monitor is active again.
+    /// The queued messages then reconcile the rest.
+    fn look_ahead(&mut self, active: bool) {
+        if !active && self.booking.is_some() {
+            self.set_next(None);
+            self.ended_early = true;
+        } else if active && self.ended_early && self.next.is_none() {
+            self.ended_early = false;
+            if let Some(record) = &self.record {
+                let now = self.shared.clock.now();
+                let due = first_due(self.id, record.monitor.interval, now);
+                self.set_next(Some(Next::Check(due)));
+            }
         }
     }
 
