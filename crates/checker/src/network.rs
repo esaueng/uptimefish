@@ -207,6 +207,10 @@ pub enum CidrError {
     HostBits(Cidr),
     #[error("give the IPv4 range instead of an IPv6 range that carries IPv4 addresses")]
     Embedded,
+    #[error(
+        "local-use NAT64 (64:ff9b:1::/48) cannot be listed: which IPv4 address its addresses stand for depends on the translator"
+    )]
+    Nat64Local,
 }
 
 impl FromStr for Cidr {
@@ -238,8 +242,11 @@ impl FromStr for Cidr {
         if cidr.network != address {
             return Err(CidrError::HostBits(cidr));
         }
-        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) || NAT64_LOCAL.covers(&cidr) {
+        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) {
             return Err(CidrError::Embedded);
+        }
+        if NAT64_LOCAL.covers(&cidr) {
+            return Err(CidrError::Nat64Local);
         }
         Ok(cidr)
     }
@@ -607,10 +614,11 @@ mod tests {
             "::ffff:0:0/96",
             "64:ff9b::/96",
             "2002:a00::/24",
-            "64:ff9b:1::/48",
-            "64:ff9b:1:2::/64",
         ] {
             assert_eq!(input.parse::<Cidr>(), Err(CidrError::Embedded), "{input}");
+        }
+        for input in ["64:ff9b:1::/48", "64:ff9b:1:2::/64"] {
+            assert_eq!(input.parse::<Cidr>(), Err(CidrError::Nat64Local), "{input}");
         }
     }
 
