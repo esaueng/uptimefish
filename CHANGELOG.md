@@ -11,6 +11,15 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- `/readyz` reports more about each part: when the server started, how
+  long the database took to answer, when the last check finished, when a
+  notification was last delivered or last failed, and whether email is set
+  up, with its own sent and failed counts and times. Nothing in it is
+  secret, and the status code still depends only on the database, the
+  engine and shutdown.
+
 ### Fixed
 
 - Saving a status page through the API without `bar_window` or

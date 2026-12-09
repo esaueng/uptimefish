@@ -564,18 +564,31 @@ journalctl -u uptimefish -f
 
 `GET /healthz` answers `200 {"status":"ok"}` while the process serves
 requests: use it for liveness. `GET /readyz` also checks that the database
-answers and the check engine runs, and reports the engine's counters:
+answers and the check engine runs, and reports how each part is doing:
 
 ```json
-{"status":"ready","version":"0.2.0","storage":{"reachable":true},
+{"status":"ready","version":"0.2.0","started_at":1796800000000,"uptime_seconds":86400,
+ "storage":{"reachable":true,"latency_ms":2},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
- "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0}}}
+  "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
+  "emails_sent":1,"email_failures":0,"last_check_at":1796886399000,
+  "last_notification_at":1796880000000,"last_notification_failure_at":null,
+  "last_email_at":1796880000000,"last_email_failure_at":null}},
+ "email":{"configured":true,"sent":1,"failures":0,
+  "last_sent_at":1796880000000,"last_failure_at":null}}
 ```
+
+Times are Unix milliseconds, and `null` when it has not happened since the
+server started. `last_check_at` falling behind while monitors are scheduled
+means checks have stalled; a recent `email.last_failure_at` means alert
+emails are failing, and `email.configured` is false when no `[smtp]` server
+is set.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the database
 does not answer within 2 seconds, the engine has stopped, or shutdown has
-begun. Use it for readiness and for load balancer health checks. Neither
-endpoint needs authentication or shows secrets.
+begun; the other details never change the status code. Use it for
+readiness and for load balancer health checks. Neither endpoint needs
+authentication or shows secrets, settings or error messages.
 
 The image has no shell or HTTP client, so it has no Docker `HEALTHCHECK`,
 and a Compose `healthcheck` has nothing to run inside the container. Probe

@@ -298,7 +298,20 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
     let ready = app.get("/readyz").await;
     assert_eq!(ready["status"], "ready");
     assert_eq!(ready["storage"]["reachable"], true);
+    assert!(ready["storage"]["latency_ms"].is_u64(), "{ready}");
     assert_eq!(ready["engine"]["running"], true);
+    assert!(ready["started_at"].is_i64(), "{ready}");
+    assert!(ready["uptime_seconds"].is_u64(), "{ready}");
+    assert_eq!(
+        ready["engine"]["stats"]["last_check_at"],
+        json!(null),
+        "{ready}"
+    );
+    assert_eq!(
+        ready["email"],
+        json!({"configured": false, "sent": 0, "failures": 0,
+               "last_sent_at": null, "last_failure_at": null}),
+    );
 
     let channel = app
         .call(
@@ -383,6 +396,18 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
     let ready = app.get("/readyz").await;
     assert_eq!(ready["engine"]["stats"]["checks_completed"], 3, "{ready}");
     assert_eq!(ready["engine"]["stats"]["notifications_sent"], 2, "{ready}");
+    let stats = &ready["engine"]["stats"];
+    assert!(
+        stats["last_check_at"].as_i64() >= ready["started_at"].as_i64(),
+        "{ready}"
+    );
+    assert!(stats["last_notification_at"].is_i64(), "{ready}");
+    assert_eq!(
+        stats["last_notification_failure_at"],
+        json!(null),
+        "{ready}"
+    );
+    assert_eq!(ready["email"]["sent"], 0, "the alerts went to a webhook");
     app.running.shutdown().await.unwrap();
 }
 

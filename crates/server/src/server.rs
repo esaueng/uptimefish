@@ -152,6 +152,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?;
     let handle = engine.handle();
 
+    let started_at = api_clock.now();
     let api = ApiState::new(storage.clone(), dispatcher, config.api_config())
         .with_clock(api_clock)
         .with_events(Arc::new(EngineEvents(handle.clone())));
@@ -164,6 +165,9 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             engine: handle.clone(),
             engine_running: engine_running.clone(),
             shutdown: shutdown.clone(),
+            email_configured: config.smtp.is_some(),
+            started_at,
+            started: tokio::time::Instant::now(),
         },
     );
 
