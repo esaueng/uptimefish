@@ -42,16 +42,20 @@ services:
         # as soon as the socket appears, and the check repeats to catch a
         # change made while running. --reset applies exactly these settings.
         # The command's output holds the login link, so only its failure is
-        # reported.
+        # reported, and a failure is retried after a second. A socket left
+        # by an unclean stop is removed first, so the check waits for this
+        # tailscaled.
+        rm -f "$$sock"
         (
           while [ ! -S "$$sock" ]; do sleep 0.2; done
           while :; do
+            pause=10
             if ! tailscale --socket="$$sock" status >/dev/null 2>&1 \
               || ! tailscale --socket="$$sock" debug prefs 2>/dev/null | grep -q '"ShieldsUp": true'; then
               tailscale --socket="$$sock" up --reset --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 \
-                || echo "tailscale up failed with exit status $$?" >&2
+                || { echo "tailscale up failed with exit status $$?" >&2; pause=1; }
             fi
-            sleep 10
+            sleep "$$pause"
           done
         ) &
         exec tailscaled --statedir=/var/lib/tailscale --socket="$$sock" > "$$logs" 2>&1

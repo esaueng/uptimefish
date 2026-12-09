@@ -443,8 +443,9 @@ Some things to know:
 - **Disconnecting.** Remove the device in the Tailscale admin console, or
   run `docker compose exec tailscale tailscale logout`. The container then
   starts a new login, and the page offers a new link. To stay disconnected,
-  run Uptime Fish without `docker-compose.tailscale.yml`; stopping only the
-  `tailscale` service also takes Uptime Fish off the network.
+  run `docker compose` with both files and `down`, then start Uptime Fish
+  with `deploy/docker-compose.yml` alone; stopping only the `tailscale`
+  service also takes Uptime Fish off the network.
 - **Updating Tailscale.** The local status Uptime Fish reads is not a
   stable API, so the Compose file pins the image. After changing it, check
   that the page still shows the right state.
