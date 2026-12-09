@@ -482,6 +482,8 @@ struct FakeProbe {
     calls: Mutex<Vec<(MonitorId, Timestamp)>>,
     /// Whether DNS checks can run, like a checker with a resolver.
     no_dns: std::sync::atomic::AtomicBool,
+    /// Monitors whose checks panic.
+    panics: Mutex<Vec<MonitorId>>,
 }
 
 impl FakeProbe {
@@ -523,6 +525,8 @@ impl Probe for FakeProbe {
             .copied()
             .unwrap_or(*self.delay.lock().unwrap());
         tokio::time::sleep(delay).await;
+        let panics = self.panics.lock().unwrap().contains(&monitor.id);
+        assert!(!panics, "check of {} panicked", monitor.id);
         let scripted = self
             .script
             .lock()
@@ -2996,10 +3000,10 @@ async fn after_a_batch_resume_stored_keeps_pace_with_expected() {
         let now = engine.handle.throughput();
         let expected = now.expected - window_start.expected;
         let stored = (now.stored - window_start.stored) as f64;
-        // Each monitor counts from its first slot, where its first result
-        // is stored, so stored leads by less than one result a monitor.
-        assert!(stored >= expected - 1e-6, "{stored} vs {expected}");
-        assert!(stored - expected <= 30.0, "{stored} vs {expected}");
+        // Each slot counts as it comes due and its result is stored once
+        // the check finishes, so stored trails by the checks still running.
+        assert!(stored <= expected, "{stored} vs {expected}");
+        assert!(expected - stored <= 30.0, "{stored} vs {expected}");
     }
     engine.stop().await;
 }
@@ -3097,24 +3101,51 @@ async fn a_slow_resume_expects_nothing_before_its_first_slot() {
     }
     settle().await;
     assert_near(rate(&engine), 1.0, 1e-6);
-    // Every check runs on schedule: stored never falls behind expected.
-    for _ in 0..30 {
+    // Sampled the way the witness client reports them: the growth of both
+    // totals since the newest sample at least 5 minutes old. Every check
+    // runs on schedule, so no window reports results well below expected.
+    let mut samples = vec![(tokio::time::Instant::now(), engine.handle.throughput())];
+    let mut checked = 0;
+    for _ in 0..80 {
         tokio::time::sleep(30 * SEC).await;
-        let now = engine.handle.throughput();
-        let stored = now.stored as f64;
-        assert!(
-            now.expected <= stored + 1e-6,
-            "{stored} vs {}",
-            now.expected
-        );
-        assert!(
-            stored - now.expected <= 10.0,
-            "{stored} vs {}",
-            now.expected
-        );
+        let now = tokio::time::Instant::now();
+        let totals = engine.handle.throughput();
+        let base = samples.iter().rev().find(|(at, _)| now - *at >= 300 * SEC);
+        if let Some((_, base)) = base {
+            let expected = totals.expected - base.expected;
+            let results = (totals.stored - base.stored) as f64;
+            if expected >= 1.0 {
+                checked += 1;
+                assert!(results >= 0.5 * expected, "{results} vs {expected}");
+            }
+        }
+        samples.push((now, totals));
     }
-    // By now every first slot has passed.
-    assert!(engine.handle.throughput().stored >= 10);
+    assert!(checked > 0);
+    // By now every monitor has had several slots.
+    assert!(engine.handle.throughput().stored >= 30);
+    engine.stop().await;
+}
+
+/// Regression: a slot counted only while its task was alive, so a monitor
+/// whose check panicked every time, and whose task restarted every time,
+/// expected next to nothing and its total loss went unseen.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_always_panics_still_counts_as_expected() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.probe.panics.lock().unwrap().push(MonitorId(1));
+    // A real check takes a while before it fails, so the restarted task
+    // books the next slot rather than the one that just panicked.
+    h.probe.delays.lock().unwrap().insert(MonitorId(1), SEC);
+    let engine = h.start();
+    tokio::time::sleep(600 * SEC).await;
+    let throughput = engine.handle.throughput();
+    assert!(h.probe.calls(1).len() >= 25, "{}", h.probe.calls(1).len());
+    assert_eq!(throughput.stored, 0);
+    // A slot every 20 s for 10 minutes.
+    assert_near(throughput.expected, 30.0, 2.0);
+    assert_near(rate(&engine), 3.0, 1e-6);
     engine.stop().await;
 }
 

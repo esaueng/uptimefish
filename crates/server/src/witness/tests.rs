@@ -531,6 +531,40 @@ async fn no_request_starts_once_shutdown_is_requested() {
     assert!(mock.seen().is_empty(), "{:?}", mock.seen());
 }
 
+/// Figures that block in `throughput` until released.
+struct Blocking {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Figures for Blocking {
+    fn throughput(&self) -> Throughput {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        Fixed::default().throughput()
+    }
+}
+
+/// Regression: shutdown requested while the figures were being read still
+/// let an acquire start, whose grant could come too late to release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_request_starts_when_shutdown_comes_while_reading_figures() {
+    let mock = Mock::start([grant(7)]).await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let figures = Arc::new(Blocking {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let witness = Witness::spawn_with(&mock.config("/"), figures, FAST).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    witness.stop.cancel();
+    release.send(()).unwrap();
+    witness.shut_down().await;
+    tokio::time::sleep(100 * MS).await;
+    assert!(mock.seen().is_empty(), "{:?}", mock.seen());
+}
+
 /// What a raw mock does with one connection.
 enum Raw {
     /// Sends this response and closes.

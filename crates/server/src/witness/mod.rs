@@ -58,10 +58,11 @@
 //!   window, divided by its length in minutes. A result counts only once
 //!   its write succeeds, so a failing database shows as a drop;
 //! - `expected_per_minute` is the number of results the schedule called for
-//!   in the window, divided the same way. Each booked check adds
-//!   `60 / interval` a minute from its first due slot on, so a monitor just
-//!   resumed adds nothing until its first check is due, while one whose
-//!   task is stuck still adds its share once that slot passes.
+//!   in the window, divided the same way. Each booked check adds 1 as each
+//!   of its slots comes due, the same moment its check runs, so the two
+//!   figures keep step in any window: a monitor just resumed adds nothing
+//!   until its first check is due, while one whose task is stuck, or whose
+//!   checks panic, still adds its slots.
 //!
 //! Monitors with intervals near the 5-minute window or longer make both
 //! figures lumpy; the watchdog's 0.5 factor and its `expected >= 1` floor
@@ -479,7 +480,17 @@ async fn run(
             expected_per_minute: round(stats.expected_per_minute),
         });
         let held = current.held_epoch();
-        let request = client.lease(held, stats);
+        // Reading the figures may have taken a while: check again, and once
+        // more when the request first runs, so nothing is sent after it.
+        if stop.is_cancelled() {
+            break;
+        }
+        let request = async {
+            if stop.is_cancelled() {
+                return None;
+            }
+            Some(client.lease(held, stats).await)
+        };
         tokio::pin!(request);
         let reply = tokio::select! {
             biased;
@@ -495,6 +506,7 @@ async fn run(
                 }
             }
         };
+        let Some(reply) = reply else { break };
         let next = match reply {
             Ok(Reply::Granted { epoch, ttl }) => {
                 if held != Some(epoch) {

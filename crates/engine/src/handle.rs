@@ -1,8 +1,9 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -69,7 +70,7 @@ impl EngineHandle {
         Throughput {
             started: self.counters.started.load(Ordering::Relaxed),
             stored: self.counters.check_results_stored.load(Ordering::Relaxed),
-            expected,
+            expected: expected as f64,
             expected_per_minute: rate as f64 / RATE_SCALE as f64,
         }
     }
@@ -96,13 +97,15 @@ pub struct Throughput {
     pub started: bool,
     /// [`EngineStats::check_results_stored`].
     pub stored: u64,
-    /// Check results the schedule called for since start. Each booked
-    /// check adds `60 / interval` a minute from its first due slot on, so
-    /// a check whose first slot is still to come adds nothing yet, and
-    /// `stored` runs ahead of `expected` by less than one result a monitor.
-    /// A monitor whose task is stuck, for example on a storage write or a
-    /// reload waiting to be retried, still adds its share, so storage
-    /// failing shows as a drop in `stored` rather than a lower expectation.
+    /// Check results the schedule called for since start, a whole number:
+    /// each booked check adds 1 as each of its slots comes due, counted
+    /// from the booking (its first slot, then every interval), whatever its
+    /// task does. So `stored` keeps step with it in any window, behind only
+    /// by the checks still running, and a check whose first slot is still
+    /// to come adds nothing. A task that is stuck, on a storage write or a
+    /// reload waiting to be retried, or whose checks panic, still adds its
+    /// slots, so its missing results show as a drop in `stored`. Slots of
+    /// a booking since dropped or replaced stay counted.
     pub expected: f64,
     /// Check results the schedule calls for per minute: the sum of
     /// `60 / interval` over the active checks booked, including those whose
@@ -145,15 +148,12 @@ pub(crate) struct Counters {
     expected: Mutex<Expected>,
 }
 
-/// One monitor task's share of the expected results: its check rate, from
-/// its first due slot on. Rates count checks per minute in units of
-/// 1 / [`RATE_SCALE`].
+/// One monitor task's booked check, counted in the expected results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Booking {
+    key: u64,
+    /// Checks per minute, in units of 1 / [`RATE_SCALE`].
     rate: u64,
-    /// The first slot, and a number that tells bookings for the same
-    /// instant apart.
-    key: (Instant, u64),
 }
 
 impl Booking {
@@ -162,58 +162,35 @@ impl Booking {
     }
 }
 
-/// The expected rate and its running total.
-#[derive(Debug)]
-struct Expected {
-    /// Sum of the rates of bookings whose first slot has come.
+/// A booked check's slots: `first`, then every `every`.
+#[derive(Debug, Clone, Copy)]
+struct Slots {
+    first: Instant,
+    every: Duration,
     rate: u64,
-    /// Sum of the rates of all bookings, first slot come or not.
-    booked: u64,
-    /// Bookings whose first slot is still to come, by that slot.
-    pending: BTreeMap<(Instant, u64), u64>,
+}
+
+impl Slots {
+    /// Slots that have come due by `now`.
+    fn due_by(&self, now: Instant) -> u64 {
+        if now < self.first {
+            return 0;
+        }
+        let since = (now - self.first).as_nanos();
+        let every = self.every.as_nanos().max(1);
+        u64::try_from(since / every).unwrap_or(u64::MAX) + 1
+    }
+}
+
+/// The checks booked now, and the slots of those no longer booked.
+#[derive(Debug, Default)]
+struct Expected {
+    bookings: HashMap<u64, Slots>,
     next_key: u64,
-    /// Check results called for up to `since`.
-    total: f64,
-    since: Instant,
-}
-
-impl Default for Expected {
-    fn default() -> Self {
-        Self {
-            rate: 0,
-            booked: 0,
-            pending: BTreeMap::new(),
-            next_key: 0,
-            total: 0.0,
-            since: Instant::now(),
-        }
-    }
-}
-
-impl Expected {
-    /// Adds what the rate called for up to `now`, starting each pending
-    /// booking at its first slot on the way.
-    fn accrue(&mut self, now: Instant) {
-        while let Some(entry) = self.pending.first_entry() {
-            let start = entry.key().0;
-            if start > now {
-                break;
-            }
-            let rate = entry.remove();
-            self.accrue_until(start);
-            self.rate += rate;
-        }
-        self.accrue_until(now);
-    }
-
-    fn accrue_until(&mut self, at: Instant) {
-        if at <= self.since {
-            return;
-        }
-        let minutes = (at - self.since).as_secs_f64() / 60.0;
-        self.total += self.rate as f64 / RATE_SCALE as f64 * minutes;
-        self.since = at;
-    }
+    /// Slots that came due under bookings since replaced or dropped.
+    retired: u64,
+    /// Sum of the bookings' rates.
+    booked: u64,
 }
 
 const RATE_SCALE: u64 = 1_000_000_000;
@@ -238,41 +215,44 @@ impl Counters {
         }
     }
 
-    /// Replaces a task's booking, `previous`, with `rate` from `first_slot`
-    /// on, or with none when `rate` is 0. Returns the new booking.
+    /// Replaces a task's booking, `previous`, with a check every interval
+    /// from a first slot, or with none. The slots the old
+    /// booking saw come due stay counted.
     pub fn rebook(
         &self,
         previous: Option<Booking>,
-        rate: u64,
-        first_slot: Instant,
+        next: Option<(Interval, Instant)>,
     ) -> Option<Booking> {
+        let now = Instant::now();
         let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
-        expected.accrue(Instant::now());
-        if let Some(previous) = previous {
-            if expected.pending.remove(&previous.key).is_none() {
-                expected.rate -= previous.rate;
-            }
-            expected.booked -= previous.rate;
+        if let Some(previous) = previous
+            && let Some(slots) = expected.bookings.remove(&previous.key)
+        {
+            expected.retired += slots.due_by(now);
+            expected.booked -= slots.rate;
         }
-        if rate == 0 {
-            return None;
-        }
-        let key = (first_slot, expected.next_key);
+        let (interval, first) = next?;
+        let slots = Slots {
+            first,
+            every: interval.duration(),
+            rate: rate_per_minute(interval),
+        };
+        let key = expected.next_key;
         expected.next_key += 1;
-        expected.booked += rate;
-        if first_slot > expected.since {
-            expected.pending.insert(key, rate);
-        } else {
-            expected.rate += rate;
-        }
-        Some(Booking { rate, key })
+        expected.booked += slots.rate;
+        expected.bookings.insert(key, slots);
+        Some(Booking {
+            key,
+            rate: slots.rate,
+        })
     }
 
-    /// The expected total up to now, and the booked rate.
-    fn expected(&self) -> (f64, u64) {
-        let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
-        expected.accrue(Instant::now());
-        (expected.total, expected.booked)
+    /// Slots come due so far, and the booked rate.
+    fn expected(&self) -> (u64, u64) {
+        let now = Instant::now();
+        let expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);
+        let due: u64 = expected.bookings.values().map(|s| s.due_by(now)).sum();
+        (expected.retired + due, expected.booked)
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
@@ -319,29 +299,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn expected_results_start_at_the_first_slot() {
+    async fn expected_results_count_slots_as_they_come_due() {
         let counters = Counters::default();
         let total = || counters.expected().0;
         let start = Instant::now();
-        let minute = std::time::Duration::from_secs(60);
-        // A check every minute, first due in 2 minutes; another every 20 s,
-        // due now.
-        let slow = counters.rebook(None, rate_per_minute(interval(60)), start + 2 * minute);
-        let fast = counters.rebook(None, rate_per_minute(interval(20)), start);
+        let sec = Duration::from_secs(1);
+        // Every minute, first due in 2 minutes; every 20 s, due now.
+        let slow = counters.rebook(None, Some((interval(60), start + 120 * sec)));
+        let fast = counters.rebook(None, Some((interval(20), start)));
         assert_eq!(counters.expected().1, 4 * RATE_SCALE);
-        tokio::time::advance(minute).await;
-        assert!((total() - 3.0).abs() < 1e-6, "{}", total());
-        tokio::time::advance(2 * minute).await;
-        // 9 from the fast one, 1 from the slow one since its slot.
-        assert!((total() - 10.0).abs() < 1e-6, "{}", total());
+        // The fast one's first slot is due at once.
+        assert_eq!(total(), 1);
+        tokio::time::advance(59 * sec).await;
+        assert_eq!(total(), 3);
+        tokio::time::advance(61 * sec).await;
+        // 7 fast slots (0, 20, ..., 120 s), and the slow one's first.
+        assert_eq!(total(), 8);
 
-        // Unbooking stops both; one still pending is simply dropped.
-        counters.rebook(fast, 0, start);
-        counters.rebook(slow, 0, start);
-        let pending = counters.rebook(None, RATE_SCALE, Instant::now() + minute);
-        counters.rebook(pending, 0, start);
-        tokio::time::advance(5 * minute).await;
-        assert!((total() - 10.0).abs() < 1e-6, "{}", total());
+        // Dropping keeps what came due; one still to come adds nothing.
+        counters.rebook(fast, None);
+        counters.rebook(slow, None);
+        let later = counters.rebook(None, Some((interval(60), Instant::now() + 60 * sec)));
+        counters.rebook(later, None);
+        tokio::time::advance(300 * sec).await;
+        assert_eq!(total(), 8);
         assert_eq!(counters.expected().1, 0);
     }
 
@@ -366,8 +347,8 @@ mod tests {
         assert!(!handle.throughput().started);
         counters.started.store(true, Ordering::Relaxed);
         let now = Instant::now();
-        counters.rebook(None, rate_per_minute(interval(20)), now);
-        counters.rebook(None, rate_per_minute(interval(300)), now);
+        counters.rebook(None, Some((interval(20), now)));
+        counters.rebook(None, Some((interval(300), now)));
         assert!((handle.throughput().expected_per_minute - 3.2).abs() < 1e-9);
         Counters::add(&counters.check_results_stored, 2);
         assert_eq!(handle.stats().check_results_stored, 2);

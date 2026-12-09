@@ -474,9 +474,10 @@ impl MonitorTask {
     }
 
     /// Books `next` and keeps the gauges in step: `monitors_scheduled`
-    /// counts any booking, and the expected results the check rate of a
-    /// booked active check, from its first slot on. Rebooking at the same
-    /// rate, as after every check, keeps the booking. Heartbeat deadlines
+    /// counts any booking, and the expected results each slot of a booked
+    /// active check as it comes due. Rebooking at the same rate, as after
+    /// every check, keeps the booking, whose slots stay on the monitor's
+    /// grid. Heartbeat deadlines
     /// add no rate: a heartbeat stores a result only when a ping is
     /// overdue.
     fn set_next(&mut self, next: Option<Next>) {
@@ -491,18 +492,15 @@ impl MonitorTask {
             }
             self.counted = scheduled;
         }
-        let (rate, first_slot) = match (next, &self.record) {
-            (Some(Next::Check(due)), Some(record)) => (
-                rate_per_minute(record.monitor.interval),
-                instant_at(&*self.shared.clock, due),
-            ),
-            _ => (0, Instant::now()),
+        let booked = match (next, &self.record) {
+            (Some(Next::Check(due)), Some(record)) => Some((record.monitor.interval, due)),
+            _ => None,
         };
+        let rate = booked.map_or(0, |(interval, _)| rate_per_minute(interval));
         if self.booking.map_or(0, |b| b.rate()) != rate {
-            self.booking = self
-                .shared
-                .counters
-                .rebook(self.booking.take(), rate, first_slot);
+            let slots =
+                booked.map(|(interval, due)| (interval, instant_at(&*self.shared.clock, due)));
+            self.booking = self.shared.counters.rebook(self.booking.take(), slots);
         }
     }
 }
@@ -512,9 +510,7 @@ impl Drop for MonitorTask {
         if self.counted {
             Counters::sub(&self.shared.counters.monitors_scheduled, 1);
         }
-        self.shared
-            .counters
-            .rebook(self.booking.take(), 0, Instant::now());
+        self.shared.counters.rebook(self.booking.take(), None);
     }
 }
 

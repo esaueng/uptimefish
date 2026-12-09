@@ -308,10 +308,11 @@ heartbeat. Each lease request carries two figures for it,
   database in the window, per minute. Results whose write failed are not
   counted, so a failing database shows as a drop.
 - `expected_per_minute` is the number of results the schedule called for
-  in the window, per minute. Each scheduled check adds `60 / interval` a
-  minute from the time its first check is due. So a monitor just added or
-  resumed adds nothing until then, even with a long interval, and the two
-  figures move together when many monitors are added or resumed at once.
+  in the window, per minute. Each scheduled check adds 1 each time one of
+  its checks is due, whether or not it runs. So the two figures keep step
+  in any window, even for long intervals and when many monitors are added
+  or resumed at once, and a monitor just added or resumed adds nothing
+  until its first check is due.
 
 So a healthy node reports `r` close to `e`. The watchdog pages when `r` is
 below half of `e` while `e` is at least 1.
