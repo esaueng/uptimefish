@@ -39,6 +39,9 @@ UMask=0027
 
 Restart=on-failure
 RestartSec=5s
+# Each check in flight, each database connection and each dashboard client
+# holds a file; systemd's default soft limit of 1024 is too few at full load.
+LimitNOFILE=65536
 # The server shuts down gracefully on SIGTERM.
 KillSignal=SIGTERM
 KillMode=mixed
