@@ -12,6 +12,7 @@
   {% call m::form_error(errors) %}{% endcall %}
   <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" novalidate>
     {% call m::input("name", "Name", form_name, "text", "Where it runs, such as Office NAS.", errors) %}{% endcall %}
+    {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. Comma-separated, such as 192.168.1.0/24, 10.0.0.0/8. Only fills in the install command shown with the token; it is not stored.", errors) %}{% endcall %}
     <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Add agent</button></div>
   </form>
   </div>

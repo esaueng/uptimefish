@@ -6,7 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use uptimefish_agent::config::{CONFIG_VAR, Config, read_token};
+use uptimefish_agent::config::{
+    CONFIG_VAR, Config, MAX_TOKEN_BYTES, SaveTokenError, read_token, save_token,
+    token_file_location,
+};
 use uptimefish_agent::{Hooks, VERSION, init_logging, report, run};
 
 /// Runs an Uptime Fish server's checks inside this network and pushes the
@@ -30,6 +33,14 @@ enum Command {
     /// Validate the configuration and the token file, and show the
     /// effective network policy, without contacting the server.
     CheckConfig,
+    /// Read one token from standard input and save it as the token file.
+    /// Needs no other setting. A token already there is kept unless
+    /// --replace is given.
+    SaveToken {
+        /// Replace a token already saved, to rotate it.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Print the version.
     Version,
 }
@@ -40,6 +51,9 @@ fn main() -> ExitCode {
     if let Command::Version = command {
         println!("uptimefish-agent {VERSION}");
         return ExitCode::SUCCESS;
+    }
+    if let Command::SaveToken { replace } = command {
+        return save_token_command(cli.config.as_deref(), replace);
     }
     let config = match Config::load(cli.config.as_deref()) {
         Ok(config) => config,
@@ -119,6 +133,52 @@ fn check_config(config: &Config) -> ExitCode {
     }
 }
 
+/// Saves the token piped in. Never prints it.
+fn save_token_command(config: Option<&std::path::Path>, replace: bool) -> ExitCode {
+    use std::io::IsTerminal;
+
+    let path = match token_file_location(config) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: invalid configuration: {}", report(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = std::io::stdin();
+    // At a terminal, as `docker run -it` gives it, the token is pasted at
+    // a prompt with echo off, and one line is enough. Otherwise, as in a
+    // pipe or a script, it is read to the end.
+    let saved = if stdin.is_terminal() {
+        read_from_terminal().and_then(|line| save_token(line.as_slice(), &path, replace))
+    } else {
+        save_token(stdin.lock(), &path, replace)
+    };
+    match saved {
+        Ok(()) => {
+            eprintln!("token saved to {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {}", report(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One line from the terminal, not echoed.
+#[cfg(unix)]
+fn read_from_terminal() -> Result<Vec<u8>, SaveTokenError> {
+    uptimefish_agent::terminal::read_secret_line("Paste the agent token: ", MAX_TOKEN_BYTES)
+        .map_err(SaveTokenError::Input)
+}
+
+#[cfg(not(unix))]
+fn read_from_terminal() -> Result<Vec<u8>, SaveTokenError> {
+    Err(SaveTokenError::Input(std::io::Error::other(
+        "cannot turn off echo here: pipe the token in instead",
+    )))
+}
+
 /// SIGTERM and Ctrl-C (SIGINT).
 struct Signals {
     #[cfg(unix)]
@@ -173,6 +233,18 @@ mod tests {
         let cli = Cli::try_parse_from(["uptimefish-agent", "check-config", "--config", "a.toml"])
             .unwrap();
         assert!(matches!(cli.command, Some(Command::CheckConfig)));
+        let cli = Cli::try_parse_from(["uptimefish-agent", "save-token"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::SaveToken { replace: false })
+        ));
+        let cli = Cli::try_parse_from(["uptimefish-agent", "save-token", "--replace"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::SaveToken { replace: true })
+        ));
+        // save-token takes the token on standard input alone.
+        assert!(Cli::try_parse_from(["uptimefish-agent", "save-token", "uwa_x"]).is_err());
         // There is no way to pass the token on the command line.
         assert!(Cli::try_parse_from(["uptimefish-agent", "--token", "uwa_x"]).is_err());
     }

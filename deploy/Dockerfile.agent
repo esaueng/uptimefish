@@ -1,20 +1,31 @@
 # The Uptime Fish push agent image: one binary on distroless/cc.
 #
-# Build from the repository root:
+# Published as ghcr.io/esaueng/uptimefish-agent with each release. Build it
+# yourself from the repository root:
 #
 #   docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
 #
-# Run it read-only, without capabilities, with the token as a mounted file:
+# Save the agent's token into a named volume, pasting it at the prompt,
+# then run the agent read-only, without capabilities, with that volume
+# mounted read-only. Settings -> Agents shows this command, filled in, with
+# each new token; it names the volume and container after the server
+# and the agent:
 #
-#   docker run -d --name uptimefish-agent --restart unless-stopped \
+#   docker run --rm -it --network none \
+#     -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent \
+#     ghcr.io/esaueng/uptimefish-agent save-token
+#   docker run -d --name uptimefish-agent-uptime-example-com-4294967296 --restart unless-stopped \
 #     --read-only --cap-drop ALL --security-opt no-new-privileges \
-#     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+#     -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent:ro \
 #     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
 #     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
-#     uptimefish-agent
+#     ghcr.io/esaueng/uptimefish-agent
 #
-# The agent writes nothing to disk, so it needs no volume and no writable
-# path. See deploy/docker-compose.agent.yml and deploy/README.md.
+# The image's /run/secrets/uptimefish-agent belongs to the agent's user,
+# 10001, mode 0700, so a new named volume mounted there starts out the
+# same and save-token, running as that user, can write the token into it.
+# A host directory works too: see deploy/docker-compose.agent.yml and
+# deploy/README.md. The agent itself writes nothing to disk.
 #
 # The stages and base images match deploy/Dockerfile; update the pins in
 # both together.
@@ -69,7 +80,8 @@ COPY . .
 RUN set -eux; \
     target="$(cat /target)"; \
     cargo build --release --locked --target "$target" --package uptimefish-agent; \
-    cp "target/$target/release/uptimefish-agent" /out-uptimefish-agent
+    cp "target/$target/release/uptimefish-agent" /out-uptimefish-agent; \
+    mkdir /out-empty
 
 # --- runtime ----------------------------------------------------------------
 FROM ${RUNTIME_IMAGE}
@@ -82,12 +94,17 @@ LABEL org.opencontainers.image.title="Uptime Fish agent" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 COPY --from=builder /out-uptimefish-agent /usr/local/bin/uptimefish-agent
+# distroless has no shell to mkdir with, so an empty directory is copied
+# in, owned by the agent's user and closed to everyone else. A new named
+# volume mounted here takes this owner and mode.
+COPY --from=builder --chown=10001:10001 --chmod=0700 /out-empty /run/secrets/uptimefish-agent
 # The token is the file `token` in a directory mounted here, readable by
 # UID 10001. It is never an environment variable or an argument. Mount the
 # directory, not the file: a bind-mounted file keeps showing the old token
 # after the host replaces it by renaming a new file over it.
 ENV UPTIMEFISH_AGENT_TOKEN_FILE=/run/secrets/uptimefish-agent/token
-# Not root, and nothing to write: run with --read-only and --cap-drop ALL.
+# Not root, and nothing to write but the token, with save-token: run with
+# --read-only and --cap-drop ALL.
 USER 10001:10001
 # distroless has no shell, so there is no HEALTHCHECK. The agent logs to
 # standard error, and the dashboard shows it online or offline.

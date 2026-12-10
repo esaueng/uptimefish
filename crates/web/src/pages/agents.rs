@@ -3,19 +3,25 @@
 //! Everyone signed in sees the agents and whether they are reaching the
 //! server; owners and admins add and delete them and create and revoke
 //! their tokens. A token's secret is shown once, on the response that
-//! created it. Every page here is 404 while agents are disabled.
+//! created it, with a command that installs the agent with it (see
+//! [`agent_install`](super::agent_install)). Every page here is 404 while
+//! agents are disabled.
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use uptimefish_api::actions::{self, AgentSummary};
+use uptimefish_checker::Cidr;
 use uptimefish_core::LocationId;
 use uptimefish_core::agent::AgentStatus;
 use uptimefish_storage::AgentTokenId;
 
+use super::agent_install::{Install, parse_ranges};
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
@@ -66,16 +72,56 @@ pub(crate) struct TokenRow {
     pub revoked: Option<String>,
 }
 
-/// A secret just created, shown this once.
+/// A secret just created, shown this once, with the command that installs
+/// the agent with it.
 pub(crate) struct NewSecret {
     pub agent: String,
     pub token: String,
+    pub install: Install,
+}
+
+impl NewSecret {
+    fn new(state: &WebState, id: u64, agent: String, token: String, ranges: &[Cidr]) -> Self {
+        let install = Install::new(state.api().config(), id, ranges);
+        Self {
+            agent,
+            token,
+            install,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct AgentForm {
     name: String,
+    /// The private ranges for the install command. Not stored.
+    ranges: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct TokenForm {
+    /// The private ranges for the install command. Not stored.
+    ranges: String,
+}
+
+/// A non-empty new-token body, read as [`Form`] reads one.
+async fn token_form(headers: HeaderMap, body: Bytes) -> Result<TokenForm, FormRejection> {
+    let mut request = Request::new(Body::from(body));
+    *request.method_mut() = Method::POST;
+    *request.headers_mut() = headers;
+    let Form(form) = Form::<TokenForm>::from_request(request, &()).await?;
+    Ok(form)
+}
+
+/// The form's ranges, or an error for its `ranges` field.
+fn form_ranges(text: &str) -> Result<Vec<Cidr>, FieldErrors> {
+    parse_ranges(text).map_err(|message| {
+        let mut errors = FieldErrors::default();
+        errors.add("ranges", message);
+        errors
+    })
 }
 
 #[derive(Template)]
@@ -84,6 +130,7 @@ struct AgentsPage {
     layout: Layout,
     agents: Vec<AgentRow>,
     form_name: String,
+    form_ranges: String,
     errors: FieldErrors,
     created: Option<NewSecret>,
 }
@@ -96,6 +143,7 @@ struct AgentPage {
     tokens: Vec<TokenRow>,
     /// Whether another token can be created: at most two work at once.
     can_add_token: bool,
+    form_ranges: String,
     errors: FieldErrors,
     created: Option<NewSecret>,
 }
@@ -103,7 +151,7 @@ struct AgentPage {
 async fn list_page(
     state: &WebState,
     user: &SignedIn,
-    form_name: String,
+    form: AgentForm,
     errors: FieldErrors,
     created: Option<NewSecret>,
 ) -> Result<AgentsPage, WebError> {
@@ -116,7 +164,8 @@ async fn list_page(
     Ok(AgentsPage {
         layout: Layout::signed_in("Agents", "agents", user),
         agents,
-        form_name,
+        form_name: form.name,
+        form_ranges: form.ranges,
         errors,
         created,
     })
@@ -158,6 +207,7 @@ async fn agent_page(
         layout: Layout::signed_in(summary.agent.name.clone(), "agents", user),
         agent: AgentRow::new(&summary, now),
         can_add_token: working < 2,
+        form_ranges: String::new(),
         tokens,
         errors,
         created,
@@ -169,26 +219,50 @@ pub(crate) async fn list(
     State(state): State<WebState>,
     user: SignedIn,
 ) -> Result<Response, WebError> {
-    html(&list_page(&state, &user, String::new(), FieldErrors::default(), None).await?)
+    html(
+        &list_page(
+            &state,
+            &user,
+            AgentForm::default(),
+            FieldErrors::default(),
+            None,
+        )
+        .await?,
+    )
 }
 
-/// `POST /settings/agents`: adds an agent and shows its first token once.
+/// `POST /settings/agents`: adds an agent and shows its first token once,
+/// with the command to install it.
 pub(crate) async fn create(
     State(state): State<WebState>,
     user: SignedIn,
     Form(form): Form<AgentForm>,
 ) -> Result<Response, WebError> {
+    // The ranges first, so a typo there adds no agent.
+    let ranges = match form_ranges(&form.ranges) {
+        Ok(ranges) => ranges,
+        Err(errors) => {
+            // 404 while agents are off, then 403 for a viewer, as when
+            // the ranges are fine.
+            let page = list_page(&state, &user, form, errors, None).await?;
+            user.require_admin()?;
+            return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
+        }
+    };
     match actions::create_agent(state.api(), &user, &form.name).await {
         Ok((agent, _, secret)) => {
-            let created = Some(NewSecret {
-                agent: agent.name,
-                token: secret,
-            });
+            let created = Some(NewSecret::new(
+                &state,
+                agent.id.get(),
+                agent.name,
+                secret,
+                &ranges,
+            ));
             html(
                 &list_page(
                     &state,
                     &user,
-                    String::new(),
+                    AgentForm::default(),
                     FieldErrors::default(),
                     created,
                 )
@@ -198,7 +272,7 @@ pub(crate) async fn create(
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             let mut errors = FieldErrors::default();
             errors.add("name", sentence(error.message()));
-            let page = list_page(&state, &user, form.name, errors, None).await?;
+            let page = list_page(&state, &user, form, errors, None).await?;
             html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
         }
         Err(error) => Err(error.into()),
@@ -215,20 +289,47 @@ pub(crate) async fn show(
     html(&agent_page(&state, &user, id, FieldErrors::default(), None).await?)
 }
 
-/// `POST /settings/agents/{id}/tokens`: a new token, shown once.
+/// `POST /settings/agents/{id}/tokens`: a new token, shown once, with the
+/// command to install the agent with it.
 pub(crate) async fn create_token(
     State(state): State<WebState>,
     user: SignedIn,
     Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, WebError> {
     let id = LocationId(path_id(&id)?);
+    // A post with no body at all, such as from a page served before the
+    // form had fields, still makes a token: the ranges only fill in the
+    // command. Any other body must be a form that reads, or nothing is
+    // made.
+    let form = if body.is_empty() {
+        TokenForm::default()
+    } else {
+        match token_form(headers, body).await {
+            Ok(form) => form,
+            Err(rejection) => return Ok(rejection.into_response()),
+        }
+    };
+    let ranges = match form_ranges(&form.ranges) {
+        Ok(ranges) => ranges,
+        Err(errors) => {
+            let mut page = agent_page(&state, &user, id, errors, None).await?;
+            user.require_admin()?;
+            page.form_ranges = form.ranges;
+            return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
+        }
+    };
     match actions::create_agent_token(state.api(), &user, id).await {
         Ok((_, secret)) => {
             let mut page = agent_page(&state, &user, id, FieldErrors::default(), None).await?;
-            page.created = Some(NewSecret {
-                agent: page.agent.name.clone(),
-                token: secret,
-            });
+            page.created = Some(NewSecret::new(
+                &state,
+                page.agent.id,
+                page.agent.name.clone(),
+                secret,
+                &ranges,
+            ));
             html(&page)
         }
         Err(error) if error.status() == StatusCode::CONFLICT => {

@@ -4,6 +4,15 @@
 # monitors assigned to it, checks them from here, and pushes the results
 # back. Nothing connects to it, so it publishes no ports.
 #
+# Settings -> Agents on the server also shows a plain `docker run` command
+# that installs the agent with its token; this file is the Compose way.
+#
+# It runs one agent: its project name, uptimefish-agent, and its token
+# directory, deploy/secrets/agent, are fixed. For a second agent on the
+# same machine, use the dashboard's command, which names the volume and
+# container after the agent, or a copy of this file with another `name:`
+# and token directory.
+#
 # 1. Add an agent under Settings -> Agents on the server and copy its token
 #    (uwa_...). Save it as `token` in a directory only the agent's user,
 #    UID 10001, can read:
@@ -30,11 +39,12 @@ name: uptimefish-agent
 
 services:
   agent:
-    # No agent image is published yet; this builds one from the checkout.
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.agent
-    image: uptimefish-agent:local
+    # Pin a version, the server's own, in production.
+    image: ghcr.io/esaueng/uptimefish-agent:latest
+    # To build from this checkout instead of pulling:
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile.agent
     restart: unless-stopped
     environment:
       # Your Uptime Fish server. https only; the agent refuses plain http

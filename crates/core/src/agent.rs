@@ -43,6 +43,9 @@ use crate::time::{Timestamp, millis};
 /// the two are never mistaken for each other, by people, secret scanners
 /// or the server.
 pub const AGENT_TOKEN_PREFIX: &str = "uwa_";
+/// Most private ranges an agent's `allow_cidrs` may list. The agent and
+/// the dashboard's install command both hold to it.
+pub const MAX_ALLOW_CIDRS: usize = 256;
 /// Most results in one batch.
 pub const MAX_BATCH_RESULTS: usize = 1000;
 /// Largest batch body as sent, in bytes, compressed or not.

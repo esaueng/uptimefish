@@ -8,9 +8,16 @@ Releases are cut from `main` by pushing a tag. The tag `vX.Y.Z` publishes:
   config and the systemd unit, plus `SHA256SUMS`;
 - the container image `ghcr.io/esaueng/uptimefish` tagged `X.Y.Z`, `X.Y`
   and `latest`;
+- the push agent's image `ghcr.io/esaueng/uptimefish-agent`, tagged the
+  same way. The dashboard's install command for an agent names
+  `uptimefish-agent:X.Y.Z`, the server's own version;
 - a GitHub release whose notes are the `X.Y.Z` section of `CHANGELOG.md`.
 
-Once the repository is public, the archives and the image also get signed
+GitHub makes a new container package private. After the first release
+that publishes `uptimefish-agent`, make that package public once, under
+its **Package settings**, or agents cannot pull it.
+
+Once the repository is public, the archives and the images also get signed
 build provenance (`gh attestation verify <file> --repo esaueng/uptimefish`).
 
 ## Choosing the version
@@ -49,14 +56,14 @@ tag; it never moves `latest` or `X.Y`.
 
 5. Watch the **Release** workflow. It refuses a tag that does not match
    `Cargo.toml`, has no changelog section or is not on `main`. It pushes the
-   image only after both binaries have built, and creates the GitHub release
-   last.
+   images only after both binaries have built, and creates the GitHub
+   release last, once both images are pushed.
 
 ## If a release fails
 
 A failure before the `publish` job leaves no GitHub release. A failure inside
 it can leave an unpublished draft; delete that draft on the releases page
-before re-running, or the run stops. If the image was
+before re-running, or the run stops. If an image was
 already pushed, the next attempt overwrites its tags. Fix the problem on
 `main`, then move the tag and push it again:
 
