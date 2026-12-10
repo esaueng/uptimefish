@@ -1,0 +1,119 @@
+# Adds Tailscale to docker-compose.agent.yml, so the agent's checks can reach
+# devices on your tailnet that its access rules allow:
+#
+#   docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml up -d
+#
+# The tailscale container holds the node's key and joins as tag:uptimefish;
+# the agent only reads its status. Set up the tag in your tailnet's access
+# controls first, as "Tailscale" in deploy/README.md describes.
+#
+# The agent has no dashboard, so sign in from a terminal. This prints the
+# login link to your terminal only; it is never written to a log:
+#
+#   docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml \
+#     exec tailscale tailscale status
+#
+# The link is a secret: whoever opens it first joins this node to their own
+# tailnet. Open it yourself, approve the device, then run the same command
+# again: it lists your tailnet's devices once the node is connected. See
+# "Private networks for the agent" in deploy/README.md.
+
+services:
+  # Holds the network that tailscale and the agent share, so either can
+  # restart and come back on the same network. It publishes no ports:
+  # nothing connects to the agent.
+  network:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    # Containers that join this network take its hostname, and Tailscale
+    # names the device after it until `up --hostname` below has run.
+    hostname: uptimefish-agent
+    restart: unless-stopped
+
+  tailscale:
+    # Pinned: Uptime Fish reads tailscaled's local status, which Tailscale
+    # does not promise to keep stable. See deploy/README.md before updating.
+    image: tailscale/tailscale:v1.104.7
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        # So `docker compose restart network` restarts this too, onto the
+        # new network.
+        restart: true
+    restart: unless-stopped
+    # The same script as docker-compose.tailscale.yml's, but for the host
+    # name. It starts tailscaled directly rather than through the image's
+    # startup program, which gives up on a login that takes over a minute
+    # and logs the login link. The link lets whoever opens it join this node
+    # to their tailnet, so it is hidden from the log here; read it with
+    # `tailscale status`, as above. The node joins as tag:uptimefish, not as
+    # whoever signs in, and --shields-up refuses every connection from the
+    # tailnet; checks' own connections still work.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        sock=/var/run/tailscale/tailscaled.sock
+        logs=/tmp/tailscaled.log
+        rm -f "$$logs"; mkfifo "$$logs"
+        while IFS= read -r line; do
+          case "$$line" in
+            *://*/a/*) printf '%s\n' "login link hidden" ;;
+            *[Aa]uth[Uu][Rr][Ll]*) printf '%s\n' "$${line%%[Aa]uth[Uu][Rr][Ll]*}login link hidden" ;;
+            *) printf '%s\n' "$$line" ;;
+          esac
+        done < "$$logs" &
+        # Start the tagged login again whenever the node is not connected, as
+        # after a logout, and whenever the shields are down. Settings saved
+        # earlier take effect as tailscaled starts, so the first check runs
+        # as soon as the socket appears, and the check repeats to catch a
+        # change made while running. --reset applies exactly these settings.
+        # The command's output holds the login link, so only its failure is
+        # reported, and a failure is retried after a second. A socket left
+        # by an unclean stop is removed first, so the check waits for this
+        # tailscaled.
+        rm -f "$$sock"
+        (
+          while [ ! -S "$$sock" ]; do sleep 0.2; done
+          while :; do
+            pause=10
+            if ! tailscale --socket="$$sock" status >/dev/null 2>&1 \
+              || ! tailscale --socket="$$sock" debug prefs 2>/dev/null | grep -q '"ShieldsUp": true'; then
+              tailscale --socket="$$sock" up --reset --hostname=uptimefish-agent --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 \
+                || { echo "tailscale up failed with exit status $$?" >&2; pause=1; }
+            fi
+            sleep "$$pause"
+          done
+        ) &
+        exec tailscaled --statedir=/var/lib/tailscale --socket="$$sock" > "$$logs" 2>&1
+    volumes:
+      # Keeps the node's identity across restarts, so it stays one device.
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-socket:/var/run/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+
+  agent:
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+      tailscale:
+        condition: service_started
+    environment:
+      # The tailnet devices Tailscale allows, on top of public addresses
+      # and UPTIMEFISH_AGENT_ALLOW_CIDRS. Set that to "" to reach only the
+      # tailnet. Nothing of the tailnet is reachable while the node is
+      # untagged, logged out or stopped.
+      UPTIMEFISH_AGENT_TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
+    volumes:
+      # Read-only: the agent only reads the status.
+      - tailscale-socket:/var/run/tailscale:ro
+
+volumes:
+  tailscale-state:
+  tailscale-socket:

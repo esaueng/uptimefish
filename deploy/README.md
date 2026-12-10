@@ -16,6 +16,8 @@ Files in this directory:
 | `config.example.toml` | Every configuration key, with its default. |
 | `Dockerfile.agent` | The push agent's image. Build from the repository root. |
 | `docker-compose.agent.yml` | The push agent, run inside the network it checks. |
+| `docker-compose.agent.tailscale.yml` | Adds Tailscale to the agent. |
+| `docker-compose.agent.twingate.yml` | Adds Twingate to the agent. |
 
 ## Quick start
 
@@ -656,6 +658,8 @@ unset, as for the server.
 | `allow_insecure_http` | `false` | `UPTIMEFISH_AGENT_ALLOW_INSECURE_HTTP` |
 | `network` | `public`, the only value | `UPTIMEFISH_AGENT_NETWORK` |
 | `allow_cidrs` | none | `UPTIMEFISH_AGENT_ALLOW_CIDRS` (comma-separated) |
+| `tailscale_socket` | none; Tailscale off. An absolute path | `UPTIMEFISH_AGENT_TAILSCALE_SOCKET` |
+| `twingate_interface` | none; Twingate off. An interface name, such as `sdwan0` | `UPTIMEFISH_AGENT_TWINGATE_INTERFACE` |
 | `pull_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PULL_INTERVAL_SECS` |
 | `push_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PUSH_INTERVAL_SECS` |
 | `max_concurrent` | `32`; 1 to 1024 | `UPTIMEFISH_AGENT_MAX_CONCURRENT` |
@@ -682,10 +686,11 @@ network unencrypted, and the agent warns about it at startup.
 ### What the agent may reach
 
 The server decides which monitors the agent runs; the agent decides where
-they may connect. Checks may reach public addresses and the ranges in
-`allow_cidrs`, and nothing else private, whatever monitors the server
-sends. The rules are those of `checks.network = "public"` with
-`allow_cidrs` on the server (see
+they may connect. Checks may reach public addresses, the ranges in
+`allow_cidrs` and, if the agent follows a mesh, what that mesh allows (see
+[Private networks for the agent](#private-networks-for-the-agent)), and
+nothing else private, whatever monitors the server sends. The rules are
+those of `checks.network = "public"` with `allow_cidrs` on the server (see
 [Which addresses checks may reach](#which-addresses-checks-may-reach)):
 loopback, link-local and cloud metadata addresses stay refused even when a
 listed range covers them, unless the range lies wholly inside one, such as
@@ -695,6 +700,63 @@ around it. A check refused by the policy reports `blocked_address`.
 
 The agent also validates every monitor it receives, runs at most 2000,
 and skips heartbeat monitors, which need no agent.
+
+### Private networks for the agent
+
+An agent can check devices on a Tailscale tailnet or Twingate Resources,
+the way the server does (see [Tailscale](#tailscale) and
+[Twingate](#twingate)). It runs the server's own code for it: set
+`tailscale_socket`, `twingate_interface` or both, and the agent adds what
+the mesh allows at the time to what its checks may reach, on top of public
+addresses and `allow_cidrs`:
+
+- **Tailscale:** the Tailscale addresses of the devices the node can see,
+  only while it is connected as a tagged device.
+- **Twingate:** the private ranges the client routes through its
+  interface, less this machine's own addresses. Linux only.
+
+The guarded addresses stay refused, as on the server. The agent fails
+closed: while the mesh is down, logged out, untagged or unreadable, it
+adds nothing, and it takes the ranges away when it stops. Its log says
+when a mesh's state changes, with counts but no device names or
+addresses; `check-config` and the startup log show the settings and what
+they allow.
+
+With Docker, add the mesh's client beside the agent with an overlay. Each
+runs the official image, unchanged, sharing a network with the agent that
+a `pause` container holds, so either can restart on its own. Neither
+publishes a port.
+
+```sh
+docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml up -d
+docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.twingate.yml up -d
+```
+
+- **Tailscale.** Set up `tag:uptimefish` in your tailnet's access controls
+  first, as for the server. The sidecar runs the server's script: it joins
+  as `tag:uptimefish` with `--shields-up` and hides the login link from
+  its log. The agent has no dashboard to show the link, so read it in your
+  own terminal:
+
+  ```sh
+  docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml \
+    exec tailscale tailscale status
+  ```
+
+  The link is a secret: whoever opens it first joins this node to their
+  own tailnet. Open it, approve the device, and run the command again to
+  see the devices it reaches. The agent reads tailscaled's socket through
+  a read-only mount and holds no Tailscale key.
+- **Twingate.** Save the service account's key as
+  `deploy/secrets/twingate/service_key.json`, readable by root only, before
+  starting. Only the Twingate client mounts it, read-only; the agent never
+  sees it. After replacing the key, run the same `docker compose` command
+  with `up -d --force-recreate twingate`.
+
+Without Docker, run the mesh's client on the host and point the agent at
+it, for example `tailscale_socket = "/var/run/tailscale/tailscaled.sock"`
+after `sudo tailscale up --advertise-tags=tag:uptimefish --shields-up`, or
+`twingate_interface = "sdwan0"` with Twingate's headless client.
 
 ### How it runs
 
