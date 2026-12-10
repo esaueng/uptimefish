@@ -665,7 +665,9 @@ unset, as for the server.
 The token is only ever read from `token_file`, never from the command line
 or a setting, and never appears in logs or errors. Nor does any free text
 the server sends, such as agent and monitor names, which the server could
-use to echo the token back: the agent logs ids and counts instead. When the
+use to echo the token back: the agent logs ids and counts instead. For the
+same reason the HTTP libraries (`h2`, `hyper`, `reqwest`, `rustls`) log at
+`warn` at most, whatever `log_level` says. When the
 server refuses the token, the agent logs that it was revoked or is wrong
 and retries every five minutes, reading the file again each time. To
 rotate it, write the new token to a file in the same directory and rename
