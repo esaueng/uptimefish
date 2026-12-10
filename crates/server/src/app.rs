@@ -261,6 +261,20 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_held_lease_lapses_at_its_deadline() {
+        let until = Instant::now() + Duration::from_secs(10);
+        let (_tx, rx) = watch::channel(WitnessState {
+            lease: Lease::Held { epoch: 3, until },
+            reachable: Some(true),
+        });
+        assert_eq!(witness_view(Some(&rx))["lease"], "held");
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        assert_eq!(witness_view(Some(&rx))["lease"], "held");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(witness_view(Some(&rx))["lease"], "lapsed");
+    }
+
     #[test]
     fn only_assets_are_compressed() {
         let with = |value: &'static str| {

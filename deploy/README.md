@@ -772,12 +772,14 @@ Times are Unix milliseconds, and `null` when it has not happened since the
 server started. `last_check_at` falling behind while monitors are scheduled
 means checks have stalled; a recent `email.last_failure_at` means alert
 emails are failing, and `email.configured` is false when no `[smtp]` server
-is set. `witness` is the alert lease as the node last saw it: `lease` is
-`held` while the node may send alerts, `lapsed` once that time has passed
-without an answer from the witness, `not_held` when another node holds it,
-and `unknown` before the witness first answers. `reachable` says whether
-the last request got an answer. Without a `[witness]` section,
-`configured` is false and the other two are `null`.
+is set. `witness` is the alert lease as the node last saw it. `lease` is
+`held` while the node may send alerts and `lapsed` once that deadline has
+passed before the next grant, whether or not the witness answers. It is
+`not_held` when the witness refused, because another node holds the lease
+or because a grant whose reply was lost has yet to expire. It is `unknown`
+until the witness first answers. `reachable` says whether the last request
+got a valid `200` or `409`. Without a `[witness]` section, `configured` is
+false and the other two are `null`.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the database
 does not answer within 2 seconds, the engine has stopped, or shutdown has
