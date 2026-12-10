@@ -609,9 +609,9 @@ No agent image is published yet. Build one from the repository root:
 docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
 ```
 
-Save the agent's token (`uwa_...`) in a file readable by UID 10001, the
-image's user, and run the image read-only, without capabilities, with the
-token mounted:
+Save the agent's token (`uwa_...`) as `token` in a directory readable only
+by UID 10001, the image's user, and run the image read-only, without
+capabilities, with that directory mounted read-only:
 
 ```sh
 sudo install -d -m 0700 -o 10001 -g 10001 /srv/uptimefish-agent
@@ -620,7 +620,7 @@ sudo install -m 0400 -o 10001 -g 10001 /dev/stdin /srv/uptimefish-agent/token
 
 docker run -d --name uptimefish-agent --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+  -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
   -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
   uptimefish-agent
@@ -636,7 +636,7 @@ Check the settings, the token file and the effective network policy
 without contacting the server:
 
 ```sh
-docker run --rm -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+docker run --rm -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
   -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
   uptimefish-agent check-config
@@ -652,7 +652,7 @@ unset, as for the server.
 | Key | Default | Environment variable |
 | --- | --- | --- |
 | `server_url` | required; `https://` | `UPTIMEFISH_AGENT_SERVER_URL` |
-| `token_file` | required; `/run/secrets/uptimefish-agent-token` in the image | `UPTIMEFISH_AGENT_TOKEN_FILE` |
+| `token_file` | required; `/run/secrets/uptimefish-agent/token` in the image | `UPTIMEFISH_AGENT_TOKEN_FILE` |
 | `allow_insecure_http` | `false` | `UPTIMEFISH_AGENT_ALLOW_INSECURE_HTTP` |
 | `network` | `public`, the only value | `UPTIMEFISH_AGENT_NETWORK` |
 | `allow_cidrs` | none | `UPTIMEFISH_AGENT_ALLOW_CIDRS` (comma-separated) |
@@ -663,10 +663,15 @@ unset, as for the server.
 | `log_format` | `text`; or `json` | `UPTIMEFISH_AGENT_LOG_FORMAT` |
 
 The token is only ever read from `token_file`, never from the command line
-or a setting, and never appears in logs or errors. When the server refuses
-it, the agent logs that the token was revoked or is wrong and retries every
-five minutes, reading the file again each time, so writing a new token to
-the file is enough. `allow_insecure_http = true` allows a plain `http://`
+or a setting, and never appears in logs or errors. Nor does any free text
+the server sends, such as agent and monitor names, which the server could
+use to echo the token back: the agent logs ids and counts instead. When the
+server refuses the token, the agent logs that it was revoked or is wrong
+and retries every five minutes, reading the file again each time. To
+rotate it, write the new token to a file in the same directory and rename
+it over `token`; the agent picks it up without a restart. Mount the
+directory, as above, rather than the file alone: a bind-mounted file keeps
+showing the old token after a rename on the host. `allow_insecure_http = true` allows a plain `http://`
 `server_url` for local testing; the token and results then cross the
 network unencrypted, and the agent warns about it at startup.
 
@@ -695,12 +700,20 @@ and skips heartbeat monitors, which need no agent.
   `max_concurrent` at a time.
 - Results are pushed every `push_interval_secs`, or as soon as 1000 are
   waiting, gzip-compressed. A batch keeps its id until the server answers
-  200, so a retry is never counted twice.
+  200, so a retry is never counted twice. Batches go one at a time, oldest
+  first, because the server keeps a result older than one it already
+  applied as history only.
+- A batch answered 413, as by a proxy with a smaller body limit, is split
+  in two and sent again, older half first, and batches stay that small for
+  an hour. A single result answered 413 is kept and sent again every five
+  minutes, with an error in the log, until it is delivered or an hour
+  old.
 - While the server cannot be reached, results wait in memory: up to
   100000, and none older than 55 minutes, which the server would refuse.
   The oldest go first, and the agent logs how many it dropped.
 - Failed calls are retried with jittered exponential backoff up to five
-  minutes, or after the server's `Retry-After` on 429 and 503.
+  minutes. On 429 and 503 the agent waits for the server's `Retry-After`,
+  at most an hour, but never less than that backoff.
 - On SIGTERM it pushes what it holds, for up to ten seconds, and exits.
 
 ## Behind a reverse proxy

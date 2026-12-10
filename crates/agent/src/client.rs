@@ -47,11 +47,15 @@ pub(crate) enum CallError {
         retry_after: Option<Duration>,
     },
     /// The batch can never be taken, such as a 422: retrying it cannot
-    /// help. Only for batches.
+    /// help. Only for batches. `code` is the error code, when it is one the
+    /// contract names; anything else the server says is not kept.
     Refused {
         status: StatusCode,
-        code: Option<String>,
+        code: Option<&'static str>,
     },
+    /// 413: the batch is too large for the server, or for a proxy in front
+    /// of it with a smaller limit. It was not taken; smaller ones may be.
+    TooLarge,
     /// Anything else worth retrying: a network error, a timeout, another
     /// 5xx, an unexpected status or an unreadable body.
     Transient(String),
@@ -70,6 +74,7 @@ impl fmt::Display for CallError {
                 Some(code) => write!(f, "{status} {code}"),
                 None => write!(f, "{status}"),
             },
+            CallError::TooLarge => f.write_str("413 Payload Too Large"),
             CallError::Transient(reason) => f.write_str(reason),
         }
     }
@@ -85,13 +90,47 @@ pub(crate) enum Fetched {
     NotModified,
 }
 
+/// The reasons the contract names for rejecting a result. The agent logs
+/// these names and nothing else the server writes: a server, or whatever
+/// answers in its place, holds the agent's token, and any free text it
+/// sends could carry it into the agent's logs.
+const REJECT_REASONS: [&str; 5] = [
+    "not_assigned",
+    "paused",
+    "too_old",
+    "in_future",
+    "invalid_elapsed",
+];
+
+/// The error codes the contract names for a refused batch.
+const BATCH_ERROR_CODES: [&str; 8] = [
+    "invalid_gzip",
+    "invalid_json",
+    "invalid_body",
+    "invalid_batch_id",
+    "too_many_results",
+    "payload_too_large",
+    "unsupported_media_type",
+    "unsupported_encoding",
+];
+
+/// `name` if the contract names it among `known`, else `other`.
+fn known(name: &str, known: &[&'static str]) -> &'static str {
+    known
+        .iter()
+        .find(|known| **known == name)
+        .copied()
+        .unwrap_or("other")
+}
+
 /// The server's reply to a delivered batch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub accepted: u64,
     pub duplicate: bool,
-    /// Rejected results, counted by reason.
-    pub rejected: BTreeMap<String, u64>,
+    /// Rejected results, counted by reason: one the contract names, or
+    /// `other`.
+    pub rejected: BTreeMap<&'static str, u64>,
     /// Whether the body could not be read. The batch is delivered
     /// anyway: the server said 200.
     pub unreadable: bool,
@@ -102,10 +141,8 @@ impl Reply {
         if let Ok(reply) = serde_json::from_slice::<BatchReply>(body) {
             let mut rejected = BTreeMap::new();
             for item in reply.rejected {
-                let reason = serde_json::to_value(item.reason)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "unknown".into());
+                let reason = serde_json::to_value(item.reason).unwrap_or_default();
+                let reason = known(reason.as_str().unwrap_or_default(), &REJECT_REASONS);
                 *rejected.entry(reason).or_default() += 1;
             }
             return Self {
@@ -116,7 +153,7 @@ impl Reply {
             };
         }
         // A newer server may send reasons this build does not know. Count
-        // them by name rather than lose the reply.
+        // them as `other` rather than lose the reply.
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
             return Self {
                 unreadable: true,
@@ -125,8 +162,8 @@ impl Reply {
         };
         let mut rejected = BTreeMap::new();
         for item in value["rejected"].as_array().into_iter().flatten() {
-            let reason = item["reason"].as_str().unwrap_or("unknown");
-            *rejected.entry(short(reason, 40)).or_default() += 1;
+            let reason = known(item["reason"].as_str().unwrap_or_default(), &REJECT_REASONS);
+            *rejected.entry(reason).or_default() += 1;
         }
         Self {
             accepted: value["accepted"].as_u64().unwrap_or(0),
@@ -229,7 +266,14 @@ impl Server {
             .map(str::to_owned);
         let body = read_capped(response, MAX_CONFIG_BYTES).await?;
         let config = serde_json::from_slice(&body).map_err(|error| {
-            CallError::Transient(format!("the monitor list did not parse: {error}"))
+            // serde_json's message can quote the offending value, which
+            // the server wrote; only where it failed is kept.
+            CallError::Transient(format!(
+                "the monitor list did not parse ({:?} error at line {}, column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            ))
         })?;
         Ok(Fetched::Config { config, etag })
     }
@@ -280,8 +324,8 @@ fn failure(status: StatusCode, headers: &HeaderMap, batch: bool) -> CallError {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| parse_retry_after(value, SystemTime::now())),
         },
+        StatusCode::PAYLOAD_TOO_LARGE if batch => CallError::TooLarge,
         StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNSUPPORTED_MEDIA_TYPE
         | StatusCode::UNPROCESSABLE_ENTITY
             if batch =>
@@ -300,11 +344,11 @@ fn failure(status: StatusCode, headers: &HeaderMap, batch: bool) -> CallError {
     }
 }
 
-/// The `error.code` of an error body, if it has one.
-async fn error_code(response: Response) -> Option<String> {
+/// The `error.code` of an error body, if it has one the contract names.
+async fn error_code(response: Response) -> Option<&'static str> {
     let body = read_capped(response, 64 * 1024).await.ok()?;
     let value: Value = serde_json::from_slice(&body).ok()?;
-    value["error"]["code"].as_str().map(|code| short(code, 64))
+    Some(known(value["error"]["code"].as_str()?, &BATCH_ERROR_CODES))
 }
 
 async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, CallError> {
@@ -322,11 +366,6 @@ async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, Call
 
 fn transport(error: reqwest::Error) -> CallError {
     CallError::Transient(report(&error))
-}
-
-/// At most `max` characters of `text` from the server, printable only.
-fn short(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 /// An error and its sources, joined by `: `.
@@ -360,22 +399,27 @@ mod tests {
         assert!(!reply.unreadable);
         assert_eq!(
             reply.rejected,
-            BTreeMap::from([("not_assigned".into(), 2), ("too_old".into(), 1)])
+            BTreeMap::from([("not_assigned", 2), ("too_old", 1)])
         );
     }
 
+    /// Regression: an unknown reason was kept as the server wrote it, and
+    /// logged, so a server could write the agent's token into its logs.
     #[test]
-    fn replies_with_new_reasons_still_count() {
+    fn replies_with_new_reasons_count_as_other() {
         let reply = Reply::parse(
             br#"{"accepted": 0, "duplicate": true, "rejected": [
-                {"index": 0, "monitor": 1, "reason": "brand_new\nreason"}]}"#,
+                {"index": 0, "monitor": 1, "reason": "uwa_0123456789abcdef"},
+                {"index": 1, "monitor": 1, "reason": "too_old"}]}"#,
         );
         assert!(reply.duplicate);
         assert_eq!(
             reply.rejected,
-            BTreeMap::from([("brand_newreason".into(), 1)])
+            BTreeMap::from([("other", 1), ("too_old", 1)])
         );
         assert!(Reply::parse(b"not json").unreadable);
+        assert_eq!(known("uwa_x", &BATCH_ERROR_CODES), "other");
+        assert_eq!(known("invalid_gzip", &BATCH_ERROR_CODES), "invalid_gzip");
     }
 
     #[test]
@@ -408,6 +452,11 @@ mod tests {
             failure(StatusCode::UNPROCESSABLE_ENTITY, &headers, true),
             CallError::Refused { .. }
         ));
+        // A proxy's smaller limit is not the batch's fault: it is split.
+        assert_eq!(
+            failure(StatusCode::PAYLOAD_TOO_LARGE, &headers, true),
+            CallError::TooLarge
+        );
         // A monitor list is never refused for good.
         assert!(matches!(
             failure(StatusCode::UNPROCESSABLE_ENTITY, &headers, false),

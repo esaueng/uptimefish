@@ -96,7 +96,7 @@ out to the server; the server never connects to it.
    docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
    docker run -d --name uptimefish-agent --restart unless-stopped \
      --read-only --cap-drop ALL --security-opt no-new-privileges \
-     -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
      -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
      -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
      uptimefish-agent

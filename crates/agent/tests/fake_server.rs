@@ -82,6 +82,8 @@ struct Scripted {
     store: bool,
     /// How long the answer takes.
     delay: Duration,
+    /// The body to answer with, as is, instead of the usual one.
+    body: Option<String>,
 }
 
 impl Scripted {
@@ -91,6 +93,7 @@ impl Scripted {
             retry_after: None,
             store: false,
             delay: Duration::ZERO,
+            body: None,
         }
     }
 }
@@ -122,6 +125,9 @@ struct FakeState {
     script: VecDeque<Scripted>,
     seen: HashSet<String>,
     stored: Vec<AgentResult>,
+    /// Like a proxy with a body size limit: batches of more results are
+    /// answered 413.
+    max_results: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -151,16 +157,29 @@ impl Fake {
     }
 
     fn set_monitors(&self, monitors: Vec<Monitor>) {
+        self.set_named_monitors("Office", monitors);
+    }
+
+    fn set_named_monitors(&self, agent_name: &str, monitors: Vec<Monitor>) {
         let config = AgentConfig {
             agent: AgentInfo {
                 id: AGENT,
-                name: "Office".into(),
+                name: agent_name.into(),
             },
             monitors,
         };
+        self.set_raw_config(serde_json::to_string(&config).unwrap());
+    }
+
+    /// Serves `text` as the monitor list, whatever it is.
+    fn set_raw_config(&self, text: String) {
         let mut state = self.state.lock().unwrap();
-        state.config = serde_json::to_string(&config).unwrap();
+        state.config = text;
         state.version += 1;
+    }
+
+    fn set_max_results(&self, max: Option<usize>) {
+        self.state.lock().unwrap().max_results = max;
     }
 
     fn script(&self, answers: &[Scripted]) {
@@ -240,6 +259,14 @@ async fn config(State(fake): State<Fake>, headers: HeaderMap) -> Response {
 async fn results(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> Response {
     let (answer, reply) = take_batch(&fake, &headers, &body);
     tokio::time::sleep(answer.delay).await;
+    if let Some(body) = answer.body {
+        return (
+            answer.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
     if answer.status != StatusCode::OK {
         let mut response = answer.status.into_response();
         if let Some(after) = answer.retry_after {
@@ -278,6 +305,12 @@ fn take_batch(fake: &Fake, headers: &HeaderMap, body: &[u8]) -> (Scripted, Batch
         answer = Scripted::status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     } else if batch.is_none() {
         answer = Scripted::status(StatusCode::UNPROCESSABLE_ENTITY);
+    } else if batch
+        .as_ref()
+        .zip(state.max_results)
+        .is_some_and(|(batch, max)| batch.results.len() > max)
+    {
+        answer = Scripted::status(StatusCode::PAYLOAD_TOO_LARGE);
     } else if let Some(scripted) = state.script.pop_front() {
         answer = scripted;
     }
@@ -343,7 +376,7 @@ impl Agent {
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(100),
             max_retry_after: Duration::from_secs(5),
-            auth_retry: Duration::from_millis(400),
+            slow_retry: Duration::from_millis(400),
             shutdown_push: Duration::from_secs(3),
         };
         tweak(&mut config);
@@ -563,8 +596,11 @@ async fn a_refused_token_is_retried_slowly_until_a_new_one_is_written() {
     }
     assert!(!agent.task.is_finished(), "the agent keeps running");
 
-    // The new token is picked up from the file without a restart.
-    std::fs::write(&agent.token_file, OTHER_TOKEN).unwrap();
+    // The new token is picked up from the file without a restart, when it
+    // is replaced the usual way: written beside it, then renamed over it.
+    let staged = agent.token_file.with_extension("new");
+    std::fs::write(&staged, OTHER_TOKEN).unwrap();
+    std::fs::rename(&staged, &agent.token_file).unwrap();
     eventually("results with the new token", || !fake.stored().is_empty()).await;
     agent.stop().await;
 }
@@ -669,4 +705,200 @@ async fn shutdown_does_not_wait_for_a_hanging_call() {
     assert_eq!(calls[0].batch, calls[1].batch);
     assert_eq!(calls[1].status, StatusCode::OK);
     assert!(!fake.stored().is_empty());
+}
+
+/// Regression: a 413, as from a proxy with a smaller body limit than the
+/// server's, dropped the batch. Now it is split, the halves go oldest
+/// first, nothing newer overtakes them, and every result arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_too_large_is_split_in_order_and_nothing_is_lost() {
+    let fake = Fake::start(Vec::new()).await;
+    fake.set_monitors((1..=10).map(|id| fake.reachable(id)).collect());
+    // About fifteen results a batch, against a limit of two: each batch
+    // splits several times over until the halves fit.
+    fake.set_max_results(Some(2));
+    let agent = Agent::start(&fake, |config| {
+        config.push_interval = Duration::from_millis(300);
+    })
+    .await;
+    eventually("several batches split and delivered", || {
+        let calls = fake.batch_calls();
+        calls
+            .iter()
+            .filter(|c| c.status == StatusCode::PAYLOAD_TOO_LARGE)
+            .count()
+            >= 2
+            && calls.iter().filter(|c| c.status == StatusCode::OK).count() >= 10
+    })
+    .await;
+    agent.stop().await;
+
+    let calls = fake.batch_calls();
+    let key = |r: &AgentResult| (r.monitor, r.started_at);
+    let stored: HashSet<_> = fake.stored().iter().map(key).collect();
+    for (i, call) in calls.iter().enumerate() {
+        if call.status != StatusCode::PAYLOAD_TOO_LARGE {
+            continue;
+        }
+        let refused = call.batch.as_ref().unwrap();
+        let wanted: HashSet<_> = refused.results.iter().map(key).collect();
+        assert!(wanted.is_subset(&stored), "every result of a 413 arrives");
+        // The calls after it carry only its results, until all of them
+        // are delivered, and in started_at order.
+        let mut delivered = HashSet::new();
+        let mut last = None;
+        for later in &calls[i + 1..] {
+            if delivered == wanted {
+                break;
+            }
+            let batch = later.batch.as_ref().unwrap();
+            assert!(batch.results.len() < refused.results.len());
+            for result in &batch.results {
+                assert!(wanted.contains(&key(result)), "a newer result overtook");
+            }
+            if later.status == StatusCode::OK {
+                for result in &batch.results {
+                    assert!(last <= Some(result.started_at), "out of order");
+                    last = Some(result.started_at);
+                    delivered.insert(key(result));
+                }
+            }
+        }
+        assert_eq!(delivered, wanted);
+    }
+    // Nothing went missing on the agent's side either.
+    let sent: HashSet<_> = calls
+        .iter()
+        .flat_map(|c| c.batch.as_ref().unwrap().results.iter().map(key))
+        .collect();
+    assert_eq!(sent, stored, "every result sent was eventually stored");
+}
+
+/// Regression: a single result answered 413 was dropped. It is kept, sent
+/// again slowly under the same id, and delivered once the limit allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_result_too_large_waits_and_is_never_dropped() {
+    let fake = Fake::start(Vec::new()).await;
+    fake.set_monitors(vec![fake.reachable(1)]);
+    fake.set_max_results(Some(0));
+    let agent = Agent::start(&fake, |_| {}).await;
+    let singles = |fake: &Fake| -> Vec<BatchCall> {
+        fake.batch_calls()
+            .into_iter()
+            .filter(|c| c.batch.as_ref().unwrap().results.len() == 1)
+            .collect()
+    };
+    eventually("a single result sent three times", || {
+        singles(&fake).len() >= 3
+    })
+    .await;
+    let calls = singles(&fake);
+    let stuck = calls[0].batch.clone().unwrap();
+    for pair in calls[..3].windows(2) {
+        assert_eq!(pair[1].batch.as_ref(), Some(&stuck), "same id, same result");
+        let gap = pair[1].at - pair[0].at;
+        assert!(gap >= Duration::from_millis(380), "the slow retry: {gap:?}");
+    }
+    assert!(
+        fake.batch_calls()
+            .iter()
+            .all(|c| c.status == StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert!(!agent.task.is_finished());
+
+    fake.set_max_results(None);
+    eventually("the stuck result delivered", || {
+        fake.stored().contains(&stuck.results[0])
+    })
+    .await;
+    agent.stop().await;
+}
+
+/// Log lines from every test in this file.
+static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOGS.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Regression: the agent logged the agent's name as the server sent it, so
+/// a server, which holds the token, could write the token into the
+/// agent's logs. Nothing the server writes as free text is logged now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_the_server_writes_reaches_the_logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,uptimefish_agent=trace,uptimefish_checker=trace")
+        .with_writer(|| Capture)
+        .with_ansi(false)
+        .try_init();
+    let fake = Fake::start(Vec::new()).await;
+    // The token wherever the server writes free text: the agent's and the
+    // monitors' names, a rejection reason, an error code and message, and a
+    // value in a monitor list that does not parse.
+    let mut named = fake.reachable(1);
+    named.name = TOKEN.into();
+    let mut invalid = fake.reachable(8);
+    invalid.name = TOKEN.into();
+    invalid.timeout = Duration::from_secs(600);
+    fake.set_named_monitors(TOKEN, vec![named, invalid]);
+    fake.script(&[
+        Scripted {
+            store: true,
+            body: Some(format!(
+                r#"{{"accepted": 0, "duplicate": false, "rejected": [
+                    {{"index": 0, "monitor": 1, "reason": "{TOKEN}"}}]}}"#
+            )),
+            ..Scripted::status(StatusCode::OK)
+        },
+        Scripted {
+            body: Some(format!(
+                r#"{{"error": {{"code": "{TOKEN}", "message": "{TOKEN}"}}}}"#
+            )),
+            ..Scripted::status(StatusCode::UNPROCESSABLE_ENTITY)
+        },
+    ]);
+    let agent = Agent::start(&fake, |_| {}).await;
+    eventually("the scripted answers and one more batch", || {
+        fake.batch_calls().len() >= 3
+    })
+    .await;
+    let fetched = fake.config_calls().len();
+    fake.set_raw_config(format!(
+        r#"{{"agent": {{"id": "{TOKEN}", "name": "x"}}, "monitors": []}}"#
+    ));
+    eventually("the bad list fetched twice", || {
+        fake.config_calls()[fetched..]
+            .iter()
+            .filter(|c| c.status == StatusCode::OK)
+            .count()
+            >= 2
+    })
+    .await;
+    agent.stop().await;
+
+    let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+    for expected in [
+        "monitor list updated",
+        "not running some monitors",
+        "rejected results (other: 1)",
+        "refused a batch for good",
+        "the monitor list did not parse",
+    ] {
+        assert!(logs.contains(expected), "no {expected:?} in:\n{logs}");
+    }
+    // Any 24 characters of the token would be too many.
+    let secret = &TOKEN["uwa_".len()..];
+    for window in secret.as_bytes().windows(24) {
+        let piece = std::str::from_utf8(window).unwrap();
+        assert!(!logs.contains(piece), "the token reached the logs:\n{logs}");
+    }
 }

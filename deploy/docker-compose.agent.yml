@@ -5,12 +5,18 @@
 # back. Nothing connects to it, so it publishes no ports.
 #
 # 1. Add an agent under Settings -> Agents on the server and copy its token
-#    (uwa_...). Save it where only the agent's user, UID 10001, can read it:
+#    (uwa_...). Save it as `token` in a directory only the agent's user,
+#    UID 10001, can read:
 #
-#      mkdir -p deploy/secrets
-#      $EDITOR deploy/secrets/agent-token        # paste the token
-#      sudo chown 10001:10001 deploy/secrets/agent-token
-#      sudo chmod 0400 deploy/secrets/agent-token
+#      mkdir -p deploy/secrets/agent
+#      $EDITOR deploy/secrets/agent/token        # paste the token
+#      sudo chown -R 10001:10001 deploy/secrets/agent
+#      sudo chmod 0700 deploy/secrets/agent
+#      sudo chmod 0400 deploy/secrets/agent/token
+#
+#    To rotate it, write the new token to a file in the same directory and
+#    rename it over `token`. The agent reads the file again when the server
+#    refuses the old token, with no restart.
 #
 # 2. Set UPTIMEFISH_AGENT_SERVER_URL and UPTIMEFISH_AGENT_ALLOW_CIDRS below.
 # 3. Check the settings and the network policy, then start it:
@@ -39,10 +45,14 @@ services:
       # refused, whatever monitors the server sends. Loopback and cloud
       # metadata stay refused even inside a broad range.
       UPTIMEFISH_AGENT_ALLOW_CIDRS: 192.168.1.0/24
-      # Where the token is mounted; the image's default.
-      UPTIMEFISH_AGENT_TOKEN_FILE: /run/secrets/uptimefish-agent-token
-    secrets:
-      - uptimefish-agent-token
+      # The token file, in the directory mounted below; the image's
+      # default.
+      UPTIMEFISH_AGENT_TOKEN_FILE: /run/secrets/uptimefish-agent/token
+    volumes:
+      # The directory, read-only, not the file alone: a bind-mounted file
+      # keeps showing the old token after the host renames a new one over
+      # it, so a rotated token would never reach the agent.
+      - ./secrets/agent:/run/secrets/uptimefish-agent:ro
     # Hardening: no writable filesystem, no capabilities, no privilege
     # gain, not root. The agent needs none of them.
     read_only: true
@@ -56,7 +66,3 @@ services:
     # network_mode: host
     # On SIGTERM the agent pushes what it holds, within ten seconds.
     stop_grace_period: 20s
-
-secrets:
-  uptimefish-agent-token:
-    file: ./secrets/agent-token

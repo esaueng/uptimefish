@@ -46,7 +46,7 @@ pub use logging::init as init_logging;
 pub use monitors::MAX_MONITORS;
 
 use crate::backoff::Backoff;
-use crate::buffer::Buffer;
+use crate::buffer::{Batch, Buffer, TooLarge};
 use crate::client::{CallError, Fetched, Server};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, TokenError, read_token};
@@ -195,8 +195,10 @@ async fn fetch_loop(
                     );
                 }
                 let changes = scheduler.apply(accepted.monitors);
+                // The agent's and monitors' names are the server's free
+                // text and are never logged: a server holds the token and
+                // could hide it there. Ids and counts are enough.
                 tracing::info!(
-                    agent = %fetched.agent.name,
                     location = fetched.agent.id.0,
                     received = total,
                     running = scheduler.len(),
@@ -257,23 +259,36 @@ fn retry_wait(
                     "the server refused the agent token: it was revoked, belongs to a deleted \
                      agent, or is wrong. Create a new token under Settings, Agents and write \
                      it to the token file; the agent retries every {} s and keeps its results",
-                    config.retry.auth_retry.as_secs()
+                    config.retry.slow_retry.as_secs()
                 );
             }
-            config.retry.auth_retry
+            config.retry.slow_retry
         }
         CallError::Busy {
             retry_after: Some(after),
             ..
         } => backoff.retry_after(*after),
-        CallError::Busy { .. } | CallError::Refused { .. } | CallError::Transient(_) => {
-            backoff.next()
-        }
+        CallError::Busy { .. }
+        | CallError::Refused { .. }
+        | CallError::TooLarge
+        | CallError::Transient(_) => backoff.next(),
     }
 }
 
 /// Pushes the buffer every push interval, or as soon as a full batch
 /// waits, until shutdown; then makes one last attempt.
+///
+/// # Ordering
+///
+/// Batches go one at a time, in order: a newer batch is sent only after
+/// the one before it got a 200, or a refusal for good (a 4xx other than
+/// 413 and 429). A batch split after a 413 is sent older half first, and
+/// nothing newer goes until both halves are delivered. This is part of
+/// the contract: the server keeps a result older than one it already
+/// applied to the monitor as history only, so a batch that overtook an
+/// older one would leave the monitor's state behind the older results.
+/// The buffer enforces it (see [`Buffer::next_batch`]); this loop never
+/// has more than one call in flight.
 async fn push_loop(
     server: Arc<Server>,
     buffer: Arc<Mutex<Buffer>>,
@@ -358,9 +373,16 @@ impl Pusher {
                         batch = %batch.id,
                         results = batch.len,
                         status = status.as_u16(),
-                        code = code.as_deref().unwrap_or(""),
+                        code = code.unwrap_or(""),
                         "the server refused a batch for good; its results are dropped"
                     );
+                }
+                Err(CallError::TooLarge) => {
+                    // Not taken: split it and send the halves at once.
+                    // Only a single result can't be split; it waits.
+                    if let Some(wait) = self.too_large(&batch) {
+                        return Err(wait);
+                    }
                 }
                 Err(error) => {
                     let wait = retry_wait(
@@ -389,6 +411,37 @@ impl Pusher {
         }
     }
 
+    /// Handles a 413 for `batch`: splits it, or, for a single result,
+    /// keeps it and returns how long to wait before sending it again.
+    fn too_large(&mut self, batch: &Batch) -> Option<Duration> {
+        let now = self.clock.now();
+        let outcome = self.buffer().too_large(&batch.id, now);
+        match outcome {
+            TooLarge::Split { into } => {
+                tracing::warn!(
+                    batch = %batch.id,
+                    results = batch.len,
+                    max_results = into,
+                    "the server, or a proxy in front of it, answered 413: sending the batch \
+                     in two halves, and smaller batches from now on"
+                );
+                None
+            }
+            TooLarge::Single => {
+                let wait = self.config.retry.slow_retry;
+                tracing::error!(
+                    batch = %batch.id,
+                    retry_in_secs = wait.as_secs(),
+                    "the server, or a proxy in front of it, refuses even a single result as \
+                     too large (413). Raise the body size limit of the proxy in front of the \
+                     server; the result is kept and sent again until it is an hour old"
+                );
+                Some(wait)
+            }
+            TooLarge::Gone => None,
+        }
+    }
+
     /// One last attempt at shutdown: sends what it can before the
     /// deadline, without waiting to retry.
     async fn final_push(&mut self) {
@@ -409,6 +462,11 @@ impl Pusher {
                     self.log_reply(&batch.id, batch.len, &reply);
                 }
                 Err(CallError::Refused { .. }) => self.buffer().refused(&batch.id),
+                Err(CallError::TooLarge) => {
+                    if self.too_large(&batch).is_some() {
+                        break;
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "final push failed");
                     break;
@@ -435,7 +493,7 @@ impl Pusher {
             "batch delivered"
         );
         for (reason, count) in &reply.rejected {
-            *self.warnings.rejected.entry(reason.clone()).or_default() += count;
+            *self.warnings.rejected.entry(*reason).or_default() += count;
         }
         self.warn_rejected();
     }
@@ -481,7 +539,7 @@ impl Pusher {
 #[derive(Default)]
 struct Warnings {
     /// Rejected results not yet logged, by reason.
-    rejected: std::collections::BTreeMap<String, u64>,
+    rejected: std::collections::BTreeMap<&'static str, u64>,
     last_rejected: Option<Instant>,
     drops_reported: u64,
     last_drops: Option<Instant>,

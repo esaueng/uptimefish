@@ -79,8 +79,9 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// Longest `Retry-After` honoured; a longer one waits this long.
     pub max_retry_after: Duration,
-    /// How long to wait after the server refused the token.
-    pub auth_retry: Duration,
+    /// How long to wait after the server refused the token, or refused
+    /// a batch of one result as too large: both need a person to act.
+    pub slow_retry: Duration,
     /// How long the final push at shutdown may take.
     pub shutdown_push: Duration,
 }
@@ -91,7 +92,7 @@ impl Default for RetryPolicy {
             initial_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(300),
             max_retry_after: Duration::from_secs(3600),
-            auth_retry: Duration::from_secs(300),
+            slow_retry: Duration::from_secs(300),
             shutdown_push: Duration::from_secs(10),
         }
     }

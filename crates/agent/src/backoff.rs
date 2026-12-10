@@ -28,11 +28,19 @@ impl Backoff {
         delay(&self.policy, self.failures, jitter())
     }
 
-    /// The server asked to wait `after`: that long, capped at
+    /// The server asked to wait `after`. Waits that long, but never less
+    /// than the backoff this failure would get anyway, nor less than
+    /// `initial_backoff`, so `Retry-After: 0` or a date in the past cannot
+    /// make the agent call again at once; and never more than
     /// `max_retry_after`. Counts as a failure for the backoff that follows.
     pub fn retry_after(&mut self, after: Duration) -> Duration {
+        self.retry_after_with(after, jitter())
+    }
+
+    fn retry_after_with(&mut self, after: Duration, jitter: f64) -> Duration {
         self.failures = self.failures.saturating_add(1);
-        after.min(self.policy.max_retry_after)
+        let floor = delay(&self.policy, self.failures, jitter).max(self.policy.initial_backoff);
+        after.max(floor).min(self.policy.max_retry_after)
     }
 
     /// A call succeeded.
@@ -126,13 +134,46 @@ mod tests {
         assert!((Duration::from_secs(2)..=Duration::from_secs(4)).contains(&first));
         let second = backoff.next();
         assert!((Duration::from_secs(4)..=Duration::from_secs(8)).contains(&second));
-        assert_eq!(
-            backoff.retry_after(Duration::from_secs(3600)),
-            Duration::from_secs(600),
-            "Retry-After is capped"
-        );
         backoff.reset();
         assert!(backoff.next() <= Duration::from_secs(4));
+    }
+
+    /// Regression: `Retry-After: 0`, or a date already past, made the
+    /// wait zero, and the agent called the server in a tight loop.
+    #[test]
+    fn retry_after_never_waits_less_than_the_backoff() {
+        let p = policy();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let past = parse_retry_after(&httpdate::fmt_http_date(now - Duration::from_secs(60)), now)
+            .unwrap();
+        for after in [Duration::ZERO, past] {
+            let mut backoff = Backoff::new(p);
+            for jitter in [0.0, 1.0] {
+                assert!(backoff.retry_after_with(after, jitter) >= p.initial_backoff);
+            }
+            // The floor follows the backoff as failures repeat.
+            for _ in 0..10 {
+                backoff.retry_after_with(after, 0.0);
+            }
+            assert_eq!(
+                backoff.retry_after_with(after, 1.0),
+                p.max_backoff,
+                "a repeated Retry-After: 0 backs off fully"
+            );
+        }
+        let mut backoff = Backoff::new(p);
+        assert_eq!(
+            backoff.retry_after_with(Duration::from_secs(30), 0.5),
+            Duration::from_secs(30),
+            "a longer wait is honoured"
+        );
+        let huge = parse_retry_after("999999999999", now).unwrap();
+        assert_eq!(
+            backoff.retry_after_with(huge, 0.5),
+            p.max_retry_after,
+            "and capped"
+        );
+        assert!(backoff.retry_after(Duration::ZERO) >= p.initial_backoff);
     }
 
     #[test]

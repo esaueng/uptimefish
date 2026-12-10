@@ -8,7 +8,7 @@
 #
 #   docker run -d --name uptimefish-agent --restart unless-stopped \
 #     --read-only --cap-drop ALL --security-opt no-new-privileges \
-#     -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+#     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
 #     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
 #     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
 #     uptimefish-agent
@@ -82,9 +82,11 @@ LABEL org.opencontainers.image.title="Uptime Fish agent" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 COPY --from=builder /out-uptimefish-agent /usr/local/bin/uptimefish-agent
-# The token is a file mounted here, readable by UID 10001. It is never an
-# environment variable or an argument.
-ENV UPTIMEFISH_AGENT_TOKEN_FILE=/run/secrets/uptimefish-agent-token
+# The token is the file `token` in a directory mounted here, readable by
+# UID 10001. It is never an environment variable or an argument. Mount the
+# directory, not the file: a bind-mounted file keeps showing the old token
+# after the host replaces it by renaming a new file over it.
+ENV UPTIMEFISH_AGENT_TOKEN_FILE=/run/secrets/uptimefish-agent/token
 # Not root, and nothing to write: run with --read-only and --cap-drop ALL.
 USER 10001:10001
 # distroless has no shell, so there is no HEALTHCHECK. The agent logs to

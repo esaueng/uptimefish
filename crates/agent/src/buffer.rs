@@ -35,6 +35,10 @@ pub const CAPACITY: usize = 100_000;
 /// and this leaves five minutes for the push itself.
 pub(crate) const KEEP_FOR: Duration = MAX_RESULT_AGE.saturating_sub(Duration::from_secs(300));
 
+/// How long batches stay smaller after a 413. Then full-size batches are
+/// tried again, in case the limit in the way was raised.
+pub(crate) const SHRINK_FOR: Duration = Duration::from_secs(3600);
+
 /// A batch ready to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Batch {
@@ -43,6 +47,33 @@ pub(crate) struct Batch {
     pub body: Arc<[u8]>,
     /// How many results it holds.
     pub len: usize,
+    /// The results in it, to split it if the server finds it too large.
+    results: Arc<[AgentResult]>,
+}
+
+impl Batch {
+    /// A batch of `results` with a new id, or `None` if it would break one
+    /// of the contract's size caps. The results are put in `started_at`
+    /// order, so the halves of a split go out oldest first. The sort is
+    /// stable, and each monitor's results already arrive in order.
+    fn new(mut results: Vec<AgentResult>) -> Option<Self> {
+        results.sort_by_key(|result| result.started_at);
+        let batch = ResultBatch {
+            batch_id: new_batch_id(),
+            results,
+        };
+        let body = encode(&batch)?;
+        Some(Self {
+            id: batch.batch_id,
+            body: body.into(),
+            len: batch.results.len(),
+            results: batch.results.into(),
+        })
+    }
+
+    fn expired(&self, now: Timestamp) -> bool {
+        self.results.iter().all(|result| expired(result, now))
+    }
 }
 
 /// Results dropped so far, by cause.
@@ -65,9 +96,28 @@ impl Drops {
 #[derive(Debug)]
 pub(crate) struct Buffer {
     pending: VecDeque<AgentResult>,
-    inflight: Option<Batch>,
+    /// Batches formed and not yet delivered, oldest first. The first is
+    /// the one in flight; there is more than one only after a batch was
+    /// split.
+    ready: VecDeque<Batch>,
+    /// Most results a new batch holds: the contract's limit, lowered after
+    /// the server, or a proxy before it, answered 413.
+    max_results: usize,
+    /// When `max_results` was last lowered.
+    shrunk_at: Option<Timestamp>,
     capacity: usize,
     drops: Drops,
+}
+
+/// What became of a batch the server answered 413.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TooLarge {
+    /// It was split in two halves, each with a new id, which go next.
+    Split { into: usize },
+    /// It holds one result and cannot be split: it stays in flight.
+    Single,
+    /// It is no longer the batch in flight.
+    Gone,
 }
 
 impl Buffer {
@@ -75,7 +125,9 @@ impl Buffer {
     pub fn new(capacity: usize) -> Self {
         Self {
             pending: VecDeque::new(),
-            inflight: None,
+            ready: VecDeque::new(),
+            max_results: MAX_BATCH_RESULTS,
+            shrunk_at: None,
             capacity: capacity.max(2 * MAX_BATCH_RESULTS),
             drops: Drops::default(),
         }
@@ -92,25 +144,25 @@ impl Buffer {
             self.pending.pop_front();
             self.drops.expired += 1;
         }
-        // The in-flight batch is never cut, so its id keeps meaning the
-        // same results; the oldest waiting result goes instead.
+        // Formed batches are never cut, so an id keeps meaning the same
+        // results; the oldest waiting result goes instead.
         while self.len() >= self.capacity && self.pending.pop_front().is_some() {
             self.drops.full += 1;
         }
         self.pending.push_back(result);
-        self.pending.len() >= MAX_BATCH_RESULTS
+        self.pending.len() >= self.max_results
     }
 
     /// Results held, in flight or waiting.
     pub fn len(&self) -> usize {
-        self.pending.len() + self.inflight.as_ref().map_or(0, |batch| batch.len)
+        self.pending.len() + self.ready.iter().map(|batch| batch.len).sum::<usize>()
     }
 
     /// Whether a full batch is waiting behind the one in flight, or is
     /// ready to go.
     #[cfg(test)]
     pub fn has_full_batch(&self) -> bool {
-        self.pending.len() >= MAX_BATCH_RESULTS
+        self.pending.len() >= self.max_results
     }
 
     pub fn drops(&self) -> Drops {
@@ -119,38 +171,42 @@ impl Buffer {
 
     /// The batch to send: the one in flight, else a new one of the oldest
     /// waiting results, which becomes the one in flight. `None` when
-    /// nothing is waiting.
+    /// nothing is waiting. A formed batch whose results are all too old to
+    /// send is dropped instead, so one the server keeps refusing cannot
+    /// hold up the rest for longer than results are kept.
     pub fn next_batch(&mut self, now: Timestamp) -> Option<Batch> {
-        if let Some(batch) = &self.inflight {
-            return Some(batch.clone());
+        while let Some(batch) = self.ready.front() {
+            if !batch.expired(now) {
+                return Some(batch.clone());
+            }
+            self.drops.expired += batch.len as u64;
+            self.ready.pop_front();
+        }
+        if self
+            .shrunk_at
+            .is_some_and(|at| now.duration_since(at).is_some_and(|d| d >= SHRINK_FOR))
+        {
+            self.max_results = MAX_BATCH_RESULTS;
+            self.shrunk_at = None;
         }
         let before = self.pending.len();
         self.pending.retain(|result| !expired(result, now));
         self.drops.expired += (before - self.pending.len()) as u64;
 
-        let mut take = self.pending.len().min(MAX_BATCH_RESULTS);
+        let mut take = self.pending.len().min(self.max_results);
         while take > 0 {
-            let batch = ResultBatch {
-                batch_id: new_batch_id(),
-                results: self.pending.iter().take(take).cloned().collect(),
-            };
-            if let Some(body) = encode(&batch) {
+            if let Some(batch) = Batch::new(self.pending.iter().take(take).cloned().collect()) {
                 self.pending.drain(..take);
-                let batch = Batch {
-                    id: batch.batch_id,
-                    body: body.into(),
-                    len: take,
-                };
-                self.inflight = Some(batch.clone());
+                self.ready.push_back(batch.clone());
                 return Some(batch);
             }
             // Over a size cap: fewer results. A result is far smaller than
             // the caps, so this only ever halves a few times.
             take /= 2;
         }
-        if before > 0 && !self.pending.is_empty() {
-            // Even one result does not fit, which the core's bounds rule
-            // out; drop it rather than retry it forever.
+        if !self.pending.is_empty() {
+            // Even one result breaks the contract's own caps, which the
+            // core's bounds rule out; the server could never take it.
             self.pending.pop_front();
             self.drops.refused += 1;
         }
@@ -159,17 +215,46 @@ impl Buffer {
 
     /// The server answered 200 for batch `id`: its results are delivered.
     pub fn delivered(&mut self, id: &str) {
-        if self.inflight.as_ref().is_some_and(|batch| batch.id == id) {
-            self.inflight = None;
+        if self.ready.front().is_some_and(|batch| batch.id == id) {
+            self.ready.pop_front();
         }
     }
 
     /// The server refused batch `id` in a way no retry can change: its
     /// results are dropped.
     pub fn refused(&mut self, id: &str) {
-        if let Some(batch) = self.inflight.take_if(|batch| batch.id == id) {
+        if self.ready.front().is_some_and(|batch| batch.id == id)
+            && let Some(batch) = self.ready.pop_front()
+        {
             self.drops.refused += batch.len as u64;
         }
+    }
+
+    /// The server, or a proxy before it, answered 413 for batch `id`. It
+    /// was not taken, so it is split in two halves with new ids, sent in
+    /// its place, and batches formed in the next [`SHRINK_FOR`] are no
+    /// larger. A single result cannot be split and stays in flight: it is
+    /// never dropped for this, only once it is too old.
+    pub fn too_large(&mut self, id: &str, now: Timestamp) -> TooLarge {
+        let Some(batch) = self.ready.front().filter(|batch| batch.id == id) else {
+            return TooLarge::Gone;
+        };
+        if batch.len <= 1 {
+            return TooLarge::Single;
+        }
+        let half = batch.len.div_ceil(2);
+        let (first, second) = batch.results.split_at(half);
+        let (Some(first), Some(second)) = (Batch::new(first.to_vec()), Batch::new(second.to_vec()))
+        else {
+            // Smaller than a batch that encoded, so this cannot happen.
+            return TooLarge::Single;
+        };
+        self.ready.pop_front();
+        self.ready.push_front(second);
+        self.ready.push_front(first);
+        self.max_results = self.max_results.min(half);
+        self.shrunk_at = Some(now);
+        TooLarge::Split { into: half }
     }
 }
 
@@ -354,6 +439,120 @@ mod tests {
         buffer.refused(&batch.id);
         assert_eq!(buffer.len(), 0);
         assert_eq!(buffer.drops().refused, 2);
+    }
+
+    #[test]
+    fn a_batch_too_large_is_split_and_nothing_is_lost() {
+        let mut buffer = Buffer::new(CAPACITY);
+        for i in 0..7 {
+            buffer.push(result(i, NOW), ts(NOW));
+        }
+        let whole = buffer.next_batch(ts(NOW)).unwrap();
+        assert_eq!(whole.len, 7);
+        assert_eq!(buffer.too_large("another id", ts(NOW)), TooLarge::Gone);
+        assert_eq!(
+            buffer.too_large(&whole.id, ts(NOW)),
+            TooLarge::Split { into: 4 }
+        );
+        assert_eq!(buffer.len(), 7, "nothing dropped");
+
+        // The halves go next, each with a new id it keeps until delivered.
+        let first = buffer.next_batch(ts(NOW)).unwrap();
+        assert_ne!(first.id, whole.id);
+        assert_eq!(buffer.next_batch(ts(NOW)), Some(first.clone()));
+        let monitors = |batch: &Batch| -> Vec<u64> {
+            decode(batch).results.iter().map(|r| r.monitor.0).collect()
+        };
+        assert_eq!(monitors(&first), [0, 1, 2, 3]);
+        assert_eq!(decode(&first).batch_id, first.id);
+        buffer.delivered(&first.id);
+        let second = buffer.next_batch(ts(NOW)).unwrap();
+        assert_eq!(monitors(&second), [4, 5, 6]);
+        assert_ne!(second.id, whole.id);
+
+        // Results arriving meanwhile wait behind the halves, and later
+        // batches are no larger than a half.
+        for i in 10..20 {
+            buffer.push(result(i, NOW), ts(NOW));
+        }
+        assert_eq!(buffer.next_batch(ts(NOW)), Some(second.clone()));
+        buffer.delivered(&second.id);
+        let next = buffer.next_batch(ts(NOW)).unwrap();
+        assert_eq!(monitors(&next), [10, 11, 12, 13]);
+        buffer.delivered(&next.id);
+        assert_eq!(buffer.drops(), Drops::default());
+
+        // An hour on, full-size batches are tried again.
+        let later = NOW + SHRINK_FOR.as_millis() as i64;
+        for i in 100..120 {
+            buffer.push(result(i, later), ts(later));
+        }
+        let full = buffer.next_batch(ts(later)).unwrap();
+        assert_eq!(full.len, 20);
+        assert_eq!(buffer.drops().expired, 6, "the six left aged out");
+    }
+
+    /// The server keeps a result older than one it already applied as
+    /// history only, so the agent sends batches in order, one at a time:
+    /// a split batch's older half goes first, and nothing newer goes until
+    /// both halves are delivered.
+    #[test]
+    fn the_halves_of_a_split_go_oldest_first_and_nothing_overtakes_them() {
+        let mut buffer = Buffer::new(CAPACITY);
+        // Checks finish out of order across monitors.
+        for (monitor, started) in [(1, 40), (2, 10), (3, 30), (4, 20), (5, 50), (6, 0)] {
+            buffer.push(result(monitor, NOW + started), ts(NOW));
+        }
+        let whole = buffer.next_batch(ts(NOW)).unwrap();
+        let starts = |batch: &Batch| -> Vec<i64> {
+            decode(batch)
+                .results
+                .iter()
+                .map(|r| r.started_at.as_unix_millis() - NOW)
+                .collect()
+        };
+        assert_eq!(starts(&whole), [0, 10, 20, 30, 40, 50]);
+        assert!(matches!(
+            buffer.too_large(&whole.id, ts(NOW)),
+            TooLarge::Split { .. }
+        ));
+        buffer.push(result(7, NOW - 5), ts(NOW));
+        let older = buffer.next_batch(ts(NOW)).unwrap();
+        assert_eq!(starts(&older), [0, 10, 20]);
+        // Until the older half is delivered, it is all that is sent.
+        assert_eq!(buffer.next_batch(ts(NOW)), Some(older.clone()));
+        buffer.delivered(&older.id);
+        let newer = buffer.next_batch(ts(NOW)).unwrap();
+        assert_eq!(starts(&newer), [30, 40, 50]);
+        assert_eq!(buffer.next_batch(ts(NOW)), Some(newer.clone()));
+        buffer.delivered(&newer.id);
+        // Only then the result that arrived meanwhile.
+        assert_eq!(starts(&buffer.next_batch(ts(NOW)).unwrap()), [-5]);
+    }
+
+    #[test]
+    fn a_single_result_too_large_stays_until_it_expires() {
+        let keep = KEEP_FOR.as_millis() as i64;
+        let mut buffer = Buffer::new(CAPACITY);
+        buffer.push(result(1, NOW), ts(NOW));
+        let mut batch = buffer.next_batch(ts(NOW)).unwrap();
+        while let TooLarge::Split { .. } = buffer.too_large(&batch.id, ts(NOW)) {
+            batch = buffer.next_batch(ts(NOW)).unwrap();
+        }
+        assert_eq!(buffer.too_large(&batch.id, ts(NOW)), TooLarge::Single);
+        buffer.push(result(2, NOW), ts(NOW));
+        // Kept, under the same id, as long as results are kept at all.
+        assert_eq!(buffer.next_batch(ts(NOW + keep)), Some(batch.clone()));
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.drops(), Drops::default());
+        // Then it ages out like any result, and the rest move on.
+        let later = buffer.next_batch(ts(NOW + keep + 1));
+        assert_eq!(buffer.drops().expired, 2, "both were too old by then");
+        assert_eq!(later, None);
+        buffer.push(result(3, NOW + keep + 1), ts(NOW + keep + 1));
+        let next = buffer.next_batch(ts(NOW + keep + 1)).unwrap();
+        assert_ne!(next.id, batch.id);
+        assert_eq!(decode(&next).results, vec![result(3, NOW + keep + 1)]);
     }
 
     #[test]
