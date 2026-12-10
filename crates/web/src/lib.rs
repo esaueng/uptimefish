@@ -105,6 +105,19 @@ pub fn router(state: WebState) -> Router {
         .route("/settings", get(shell::settings))
         .route("/settings/networks", get(networks::show))
         .route(
+            "/settings/networks/twingate",
+            get(networks::twingate_panel)
+                .layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
+        .route(
+            "/settings/networks/twingate/key",
+            post(networks::upload_key),
+        )
+        .route(
+            "/settings/networks/twingate/key/remove",
+            get(networks::confirm_remove_key).post(networks::remove_key),
+        )
+        .route(
             "/settings/networks/panel",
             get(networks::panel).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
         )

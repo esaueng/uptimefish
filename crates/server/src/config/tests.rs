@@ -292,6 +292,34 @@ fn bad_values_name_their_key() {
             "checks.tailscale_socket",
         ),
         (
+            "[checks]\ntwingate_interface = \"sd wan0\"",
+            "checks.twingate_interface",
+        ),
+        (
+            "[checks]\ntwingate_interface = \"../sdwan0\"",
+            "checks.twingate_interface",
+        ),
+        (
+            "[checks]\ntwingate_interface = \"a-name-too-long-for-linux\"",
+            "checks.twingate_interface",
+        ),
+        (
+            "[checks]\ntwingate_interface = \"\"",
+            "checks.twingate_interface",
+        ),
+        (
+            "[checks]\ntwingate_interface = \"sdwan0\"\ntwingate_key_path = \"service_key.json\"",
+            "checks.twingate_key_path",
+        ),
+        (
+            "[checks]\ntwingate_interface = \"sdwan0\"\ntwingate_key_path = \"/\"",
+            "checks.twingate_key_path",
+        ),
+        (
+            "[checks]\ntwingate_key_path = \"/var/lib/twingate/service_key.json\"",
+            "checks.twingate_key_path",
+        ),
+        (
             "[checks]\nallow_cidrs = [\"10.0.0.0/8\"]",
             "checks.allow_cidrs",
         ),
@@ -475,6 +503,59 @@ fn a_tailscale_socket_gives_a_network_tailscale_can_add_to() {
 }
 
 #[test]
+fn a_twingate_interface_gives_a_network_twingate_can_add_to() {
+    let config = load(
+        "[checks]\nnetwork = \"public\"\ntwingate_interface = \" sdwan0 \"\ntwingate_key_path = \"/var/lib/uptimefish-twingate/service_key.json\"",
+    )
+    .unwrap();
+    assert_eq!(config.checks.twingate_interface.as_deref(), Some("sdwan0"));
+    assert_eq!(
+        config.checks.twingate_key_path.as_deref(),
+        Some(Path::new("/var/lib/uptimefish-twingate/service_key.json"))
+    );
+    assert!(matches!(config.checks.network, Network::Listed(_)));
+    assert!(config.checks.network.configured().is_empty());
+    assert!(
+        config
+            .checks
+            .network
+            .set_extra_for("twingate", vec!["100.96.0.0/12".parse().unwrap()])
+    );
+    assert!(
+        config
+            .checker_config()
+            .network
+            .allows("100.97.77.47".parse().unwrap())
+    );
+
+    // The environment sets them as it sets any other key.
+    let from_env = load_with(
+        Some("[checks]\nnetwork = \"public\""),
+        &[
+            ("UPTIMEFISH_CHECKS_TWINGATE_INTERFACE", "sdwan0"),
+            (
+                "UPTIMEFISH_CHECKS_TWINGATE_KEY_PATH",
+                "/var/lib/uptimefish-twingate/service_key.json",
+            ),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        from_env.checks.twingate_interface.as_deref(),
+        Some("sdwan0")
+    );
+    assert!(from_env.checks.twingate_key_path.is_some());
+    assert!(matches!(from_env.checks.network, Network::Listed(_)));
+
+    // With "any" there is nothing to add, and the network stays as it was.
+    let any = load("[checks]\ntwingate_interface = \"sdwan0\"").unwrap();
+    assert_eq!(any.checks.network, Network::Any);
+    // Without the key path, no upload is offered.
+    assert_eq!(any.checks.twingate_key_path, None);
+}
+
+#[test]
 fn the_redacted_toml_loads_back() {
     let config = load(
         r#"
@@ -484,6 +565,8 @@ fn the_redacted_toml_loads_back() {
         network = "public"
         allow_cidrs = ["10.0.0.0/8", "fd7a:115c:a1e0::/48"]
         tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+        twingate_interface = "sdwan0"
+        twingate_key_path = "/var/lib/uptimefish-twingate/service_key.json"
         dns_upstream = "[2606:4700:4700::1111]:53"
         [smtp]
         host = "smtp.example.com"

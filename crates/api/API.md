@@ -393,7 +393,7 @@ confirmed subscribers get email.
 
 | Method and path | Role | Result |
 |---|---|---|
-| `GET /networks` | owner | `{tailscale}` |
+| `GET /networks` | owner | `{tailscale, twingate}` |
 
 `tailscale` is `null` unless the server watches a tailscaled
 (`checks.tailscale_socket`). Otherwise it is `{state, checked_at, ...}`,
@@ -409,6 +409,22 @@ look) and `state` is one of:
 - `connected`, with `tailnet`, `host_name`, `dns_name`, `addresses`, `tags`
   and `peers: [{host_name, dns_name, addresses, online, os}]`: the devices
   checks may reach, at those addresses only.
+
+`twingate` is `null` unless the server follows a Twingate client's routes
+(`checks.twingate_interface`). Otherwise it is `{state, interface, ranges,
+key_present, key, key_upload, checked_at}`:
+
+- `state` is `checking` (before the first look), `connected` (the
+  interface has routes), `not_connected` (no interface, or no routes on it)
+  or `unsupported` (the server cannot read routes: Linux only). Only
+  `connected` lets checks reach anything through Twingate.
+- `interface` is the interface followed, such as `sdwan0`, and `ranges`
+  the ranges checks may reach through it, such as `["100.96.0.0/12"]`.
+- `key_present` says whether a non-empty service key file is in place, and
+  `key` is `{network, key_id}` when it holds a valid key, else `null`. The
+  key itself is never returned.
+- `key_upload` says whether owners can upload a key on the dashboard
+  (`checks.twingate_key_path`).
 
 Asking also makes the server look again within seconds.
 

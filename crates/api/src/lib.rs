@@ -67,6 +67,7 @@ mod extract;
 pub mod mesh;
 mod routes;
 mod state;
+pub mod twingate_key;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::ApiConfig;

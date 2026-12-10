@@ -67,7 +67,10 @@ COPY . .
 RUN set -eux; \
     target="$(cat /target)"; \
     cargo build --release --locked --target "$target" --package uptimefish-server; \
-    mkdir -p /out/data; \
+    mkdir -p /out/data /out/twingate; \
+    : > /out/twingate/service_key.json; \
+    chmod 700 /out/twingate; \
+    chmod 600 /out/twingate/service_key.json; \
     cp "target/$target/release/uptimefish" /out/uptimefish
 
 # --- runtime ----------------------------------------------------------------
@@ -84,6 +87,10 @@ COPY --from=builder /out/uptimefish /usr/local/bin/uptimefish
 # The data directory must exist and belong to the runtime user, so a new
 # named volume mounted here inherits that ownership.
 COPY --from=builder --chown=10001:10001 /out/data /var/lib/uptimefish
+# The Twingate overlay's key volume starts from this: an empty service key
+# file, owned by the runtime user, which the Twingate client's container
+# mounts and an owner's upload replaces. See docker-compose.twingate.yml.
+COPY --from=builder --chown=10001:10001 /out/twingate /var/lib/uptimefish-twingate
 USER 10001:10001
 WORKDIR /var/lib/uptimefish
 VOLUME ["/var/lib/uptimefish"]

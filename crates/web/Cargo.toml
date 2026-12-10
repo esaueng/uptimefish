@@ -17,8 +17,8 @@ uptimefish-core.workspace = true
 uptimefish-notify.workspace = true
 uptimefish-storage.workspace = true
 askama.workspace = true
-# `form` reads urlencoded form posts.
-axum = { workspace = true, features = ["form"] }
+# `form` reads urlencoded form posts; `multipart` the Twingate key upload.
+axum = { workspace = true, features = ["form", "multipart"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,5 +32,6 @@ url.workspace = true
 http-body-util.workspace = true
 # A mail transport stub, so tests and the demo can offer email subscriptions.
 lettre.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
