@@ -38,11 +38,28 @@ pub enum Recorded {
 }
 
 #[derive(Debug, Default)]
-pub struct Recorder(Mutex<Vec<Recorded>>);
+pub struct Recorder(Mutex<Vec<Recorded>>, Mutex<AgentReply>);
+
+/// How the recorder answers agent results, standing in for the engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentReply {
+    /// Stored.
+    #[default]
+    Handled,
+    /// Could not be stored.
+    Failed,
+    /// Never answers.
+    Hang,
+}
 
 impl Recorder {
     pub fn take(&self) -> Vec<Recorded> {
         std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    /// Sets how agent results are answered from now on.
+    pub fn agent_reply(&self, reply: AgentReply) {
+        *self.1.lock().unwrap() = reply;
     }
 }
 
@@ -63,8 +80,13 @@ impl MonitorEvents for Recorder {
         self.0.lock().unwrap().push(Recorded::MaintenanceChanged);
     }
 
-    fn agent_results(&self, results: Vec<CheckResult>) {
+    fn agent_results(&self, results: Vec<CheckResult>) -> uptimefish_api::AgentResultsHandled {
         self.0.lock().unwrap().push(Recorded::AgentResults(results));
+        match *self.1.lock().unwrap() {
+            AgentReply::Handled => Box::pin(std::future::ready(true)),
+            AgentReply::Failed => Box::pin(std::future::ready(false)),
+            AgentReply::Hang => Box::pin(std::future::pending()),
+        }
     }
 }
 

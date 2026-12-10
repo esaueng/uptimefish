@@ -91,7 +91,10 @@ fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
 /// `POST /agent/results`: takes one [`ResultBatch`] and answers a
 /// [`BatchReply`]. A batch id seen before answers `duplicate: true` and
 /// takes nothing. Each result is checked on its own; refused ones are
-/// listed and the rest are taken.
+/// listed and the rest are taken. The reply waits until the engine has
+/// stored them; if it cannot within the configured time, it is 503
+/// `retry_later` and the batch id is not remembered, so the agent sends the
+/// batch again.
 pub(super) async fn results(
     State(state): State<ApiState>,
     current: CurrentAgent,
@@ -148,17 +151,20 @@ pub(super) async fn results(
         }
     }
 
-    if !state
-        .storage()
-        .record_agent_batch(agent.id, &batch.batch_id, now)
-        .await?
-    {
-        return Ok(axum::Json(BatchReply {
+    let duplicate = || {
+        axum::Json(BatchReply {
             accepted: 0,
             duplicate: true,
             rejected: Vec::new(),
         })
-        .into_response());
+        .into_response()
+    };
+    if state
+        .storage()
+        .agent_batch_seen(agent.id, &batch.batch_id)
+        .await?
+    {
+        return Ok(duplicate());
     }
     // Each monitor's results in time order; the sort is stable, so equal
     // times keep the batch's order.
@@ -168,11 +174,39 @@ pub(super) async fn results(
         duplicate: false,
         rejected,
     };
+    // The batch id is remembered only once its results are stored. If the
+    // process stops in between, the agent sends the batch again, which is
+    // harmless: storage keeps one copy of each agent result, and the engine
+    // applies none that is no newer than one already applied.
     if !accepted.is_empty() {
-        state.events().agent_results(accepted);
+        let handled = state.events().agent_results(accepted);
+        let timeout = state.config().agent_results_timeout;
+        if !tokio::time::timeout(timeout, handled)
+            .await
+            .unwrap_or(false)
+        {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "retry_later",
+                "the results could not be stored yet; send the batch again",
+            )
+            .with_retry_after(RETRY_AFTER));
+        }
+    }
+    if !state
+        .storage()
+        .record_agent_batch(agent.id, &batch.batch_id, now)
+        .await?
+    {
+        // The same batch, sent twice at once, was handled by both.
+        return Ok(duplicate());
     }
     Ok(axum::Json(reply).into_response())
 }
+
+/// How long an agent should wait before sending a batch the server could
+/// not store.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why `result` is refused, if it is.
 fn check(

@@ -7,7 +7,9 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uptimefish_core::{LocationId, MonitorId};
 
-use crate::harness::{App, Auth, Recorded, app, app_with, heartbeat_monitor, http_monitor};
+use crate::harness::{
+    AgentReply, App, Auth, Recorded, app, app_with, heartbeat_monitor, http_monitor,
+};
 
 const CONFIG: &str = "/api/v1/agent/config";
 const RESULTS: &str = "/api/v1/agent/results";
@@ -122,7 +124,8 @@ async fn everything_is_hidden_while_agents_are_disabled() {
         .auth(&owner)
         .send()
         .await;
-    assert_eq!(shown.body["agent"], Value::Null);
+    // Server-run monitors look as they did before agents existed.
+    assert!(shown.body.get("agent").is_none(), "{}", shown.text);
 }
 
 #[tokio::test]
@@ -415,7 +418,7 @@ async fn monitors_move_between_the_server_and_agents() {
         .send()
         .await;
     moved.expect(StatusCode::OK, "");
-    assert_eq!(moved.body["agent"], Value::Null);
+    assert!(moved.body.get("agent").is_none(), "{}", moved.text);
     assert_eq!(
         app.events.take(),
         vec![Recorded::Changed(MonitorId(monitor))]
@@ -944,4 +947,87 @@ async fn each_agent_is_rate_limited() {
         .send()
         .await
         .expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
+async fn monitors_on_the_server_carry_no_agent_field_even_when_enabled() {
+    let app = enabled().await;
+    let owner = app.setup_owner().await;
+    let (nas, _) = agent(&app, &owner, "nas").await;
+    let server = app.monitor(&owner, "public").await;
+    let on_agent = monitor_on(&app, &owner, "printer", nas).await;
+    let listed = app.get("/api/v1/monitors").auth(&owner).send().await;
+    listed.expect(StatusCode::OK, "");
+    for item in listed.body["items"].as_array().unwrap() {
+        if item["id"] == server {
+            assert!(item.get("agent").is_none(), "{item}");
+        } else {
+            assert_eq!(item["id"], on_agent);
+            assert_eq!(item["agent"], nas);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_could_not_be_stored_is_not_remembered() {
+    let app = enabled().await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    let printer = monitor_on(&app, &owner, "printer", nas).await;
+    app.events.take();
+    let sent = batch("b-1", vec![result(&app, printer, Duration::ZERO)]);
+
+    app.events.agent_reply(AgentReply::Failed);
+    let refused = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(sent.clone())
+        .send()
+        .await;
+    refused.expect(StatusCode::SERVICE_UNAVAILABLE, "retry_later");
+    assert_eq!(refused.headers["retry-after"], "5");
+    assert_eq!(handed_over(&app).len(), 1);
+
+    // Sent again once the engine can store it: taken, then remembered.
+    app.events.agent_reply(AgentReply::Handled);
+    let taken = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(sent.clone())
+        .send()
+        .await;
+    taken.expect(StatusCode::OK, "");
+    assert_eq!(taken.body["accepted"], 1);
+    assert_eq!(taken.body["duplicate"], false);
+    assert_eq!(handed_over(&app).len(), 1);
+    let again = app.post(RESULTS).auth(&token).json(sent).send().await;
+    assert_eq!(again.body["duplicate"], true);
+    assert!(
+        handed_over(&app).is_empty(),
+        "a remembered batch is not handed over"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_the_engine_does_not_confirm_in_time_is_not_remembered() {
+    let app = app_with(|config| {
+        config.agents_enabled = true;
+        config.agent_results_timeout = Duration::from_millis(50);
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    let printer = monitor_on(&app, &owner, "printer", nas).await;
+    let sent = batch("slow", vec![result(&app, printer, Duration::ZERO)]);
+    app.events.agent_reply(AgentReply::Hang);
+    app.post(RESULTS)
+        .auth(&token)
+        .json(sent.clone())
+        .send()
+        .await
+        .expect(StatusCode::SERVICE_UNAVAILABLE, "retry_later");
+    app.events.agent_reply(AgentReply::Handled);
+    let taken = app.post(RESULTS).auth(&token).json(sent).send().await;
+    taken.expect(StatusCode::OK, "");
+    assert_eq!(taken.body["duplicate"], false);
 }

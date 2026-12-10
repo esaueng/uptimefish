@@ -609,6 +609,52 @@ async fn an_agents_results_reach_the_engine_and_are_kept() {
     );
     let listed = app.get("/api/v1/agents").await;
     assert_eq!(listed["items"][0]["status"], "online");
+
+    // A batch whose results were stored, but whose id the server never
+    // recorded because it stopped first, comes again: under its id, which
+    // the server does not know, so the same results arrive twice. They are
+    // stored once and change nothing.
+    let post = |batch_id: &str, results: Value| {
+        app.http
+            .post(format!("{}/api/v1/agent/results", app.base))
+            .bearer_auth(&token)
+            .json(&json!({ "batch_id": batch_id, "results": results }))
+            .send()
+    };
+    let at = app.clock.now().as_unix_millis() - 500;
+    let failing = json!([{
+        "monitor": id,
+        "started_at": at,
+        "elapsed": 5000,
+        "outcome": {"state": "down", "failure": {"kind": "timeout"}}
+    }]);
+    let reply: Value = post("down-1", failing.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["accepted"], 1, "{reply}");
+    // Confirmed only once stored and applied.
+    let monitor = app.get(&format!("/api/v1/monitors/{id}")).await;
+    assert_eq!(monitor["state"]["status"], "down", "{monitor}");
+    assert!(monitor.get("agent").is_some());
+    let incidents = app.get(&format!("/api/v1/monitors/{id}/incidents")).await;
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
+    let stored = app.results(id).await.len();
+
+    let reply: Value = post("down-1-retry", failing)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["duplicate"], false, "{reply}");
+    assert_eq!(app.results(id).await.len(), stored, "stored once");
+    let again = app.get(&format!("/api/v1/monitors/{id}")).await;
+    assert_eq!(again["state"], monitor["state"]);
+    let incidents = app.get(&format!("/api/v1/monitors/{id}/incidents")).await;
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
     app.running.shutdown().await.unwrap();
 }
 

@@ -72,6 +72,8 @@ pub(crate) trait Store: Send + Sync + 'static {
     async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
     async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>>;
     async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64>;
+    /// When the newest stored result for the monitor started.
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>>;
     /// Every agent and its shortest active interval.
     async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>>;
     /// `true` only for the call that changed the mark.
@@ -228,6 +230,10 @@ impl Store for StorageStore {
 
     async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>> {
         self.0.agent_liveness().await
+    }
+
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>> {
+        self.0.newest_result_at(monitor).await
     }
 
     async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {

@@ -1,23 +1,81 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 
 use crate::ledger::{Ledger, Throughput};
 
 /// A change the API reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Changed(MonitorId),
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
-    AgentResult(Box<CheckResult>),
+    AgentResult(Box<CheckResult>, AgentAck),
+}
+
+/// One agent result's share of its batch's confirmation. The monitor's
+/// task calls [`AgentAck::done`] once it has handled the result. Dropped
+/// without that, as when the engine stops first, the batch counts as not
+/// handled.
+#[derive(Debug)]
+pub(crate) struct AgentAck {
+    batch: Arc<BatchAck>,
+    done: bool,
+}
+
+/// Answers the batch's waiter once every [`AgentAck`] is gone: `true` if
+/// each result was handled, `false` if any was not.
+#[derive(Debug)]
+struct BatchAck {
+    failed: AtomicBool,
+    reply: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+impl AgentAck {
+    /// Records how the result was handled: `true` once it is stored, or
+    /// deliberately dropped (its monitor is gone, paused or no longer on
+    /// that agent); `false` if it could not be stored and should be sent
+    /// again.
+    pub(crate) fn done(mut self, handled: bool) {
+        if !handled {
+            self.batch.failed.store(true, Ordering::SeqCst);
+        }
+        self.done = true;
+    }
+}
+
+impl Drop for AgentAck {
+    fn drop(&mut self) {
+        if !self.done {
+            self.batch.failed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Acknowledgements carry no data worth comparing.
+impl PartialEq for AgentAck {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AgentAck {}
+
+impl Drop for BatchAck {
+    fn drop(&mut self) {
+        let reply = self.reply.lock().map(|mut reply| reply.take());
+        if let Ok(Some(reply)) = reply {
+            let _ = reply.send(!self.failed.load(Ordering::SeqCst));
+        }
+    }
 }
 
 /// Tells a running engine about changes. Cheap to clone. Calls never block;
@@ -73,10 +131,32 @@ impl EngineHandle {
     /// accepted time window. Each goes to its monitor's task, which applies
     /// them in the order given, so pass each monitor's results oldest
     /// first. See the crate docs on agents.
-    pub fn agent_results(&self, results: impl IntoIterator<Item = CheckResult>) {
+    ///
+    /// The future resolves to `true` once every result has been stored (and
+    /// applied, if it was the newest) or deliberately dropped, and to
+    /// `false` if any could not be stored or the engine stopped first. Only
+    /// then is it safe to forget the batch; on `false`, have it sent again.
+    /// Storing a result twice is harmless: storage keeps one copy of an
+    /// agent's result, and a result no newer than one applied changes no
+    /// state.
+    pub fn agent_results(
+        &self,
+        results: impl IntoIterator<Item = CheckResult>,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let (reply, handled) = oneshot::channel();
+        let batch = Arc::new(BatchAck {
+            failed: AtomicBool::new(false),
+            reply: Mutex::new(Some(reply)),
+        });
         for result in results {
-            self.send(Command::AgentResult(Box::new(result)));
+            let ack = AgentAck {
+                batch: batch.clone(),
+                done: false,
+            };
+            self.send(Command::AgentResult(Box::new(result), ack));
         }
+        drop(batch);
+        async move { handled.await.unwrap_or(false) }
     }
 
     /// Current counters, for a health endpoint.
@@ -243,6 +323,13 @@ mod tests {
     use super::*;
     use crate::Clock;
 
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     #[test]
     fn forwards_commands_and_reports_counters() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -260,7 +347,7 @@ mod tests {
             outcome: uptimefish_core::Outcome::Up { status: None },
             tls_days_remaining: None,
         };
-        handle.agent_results([pushed.clone()]);
+        let handled = handle.agent_results([pushed.clone()]);
         assert_eq!(rx.try_recv(), Ok(Command::Changed(MonitorId(1))));
         assert_eq!(rx.try_recv(), Ok(Command::Removed(MonitorId(2))));
         assert_eq!(
@@ -270,7 +357,30 @@ mod tests {
                 Timestamp::from_unix_millis(5)
             ))
         );
-        assert_eq!(rx.try_recv(), Ok(Command::AgentResult(Box::new(pushed))));
+        let Ok(Command::AgentResult(result, ack)) = rx.try_recv() else {
+            panic!("an agent result");
+        };
+        assert_eq!(*result, pushed);
+        ack.done(true);
+        assert!(block_on(handled));
+        // Not handled, or never reached the engine: not confirmed.
+        let handled = handle.agent_results([pushed.clone()]);
+        let Ok(Command::AgentResult(_, ack)) = rx.try_recv() else {
+            panic!("an agent result");
+        };
+        drop(ack);
+        assert!(!block_on(handled));
+        let handled = handle.agent_results([pushed.clone(), pushed.clone()]);
+        let (Ok(Command::AgentResult(_, first)), Ok(Command::AgentResult(_, second))) =
+            (rx.try_recv(), rx.try_recv())
+        else {
+            panic!("two agent results");
+        };
+        first.done(true);
+        second.done(false);
+        assert!(!block_on(handled));
+        // Nothing to handle is handled.
+        assert!(block_on(handle.agent_results([])));
 
         let window = Duration::from_secs(300);
         assert!(!handle.throughput(window).started);
@@ -295,5 +405,7 @@ mod tests {
         // Once the engine is gone, calls are ignored rather than failing.
         drop(rx);
         handle.monitor_changed(MonitorId(1));
+        // And agent results are not confirmed.
+        assert!(!block_on(handle.agent_results([pushed])));
     }
 }

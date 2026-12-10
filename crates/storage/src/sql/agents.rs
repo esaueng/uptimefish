@@ -282,6 +282,17 @@ pub(super) async fn monitors(
 }
 
 /// `true` if the batch id is new for the agent.
+pub(super) async fn batch_seen(pool: &Pool, agent: LocationId, batch_id: &str) -> Result<bool> {
+    let seen: Option<String> = sqlx::query_scalar(
+        "SELECT batch_id FROM agent_batches WHERE agent_id = $1 AND batch_id = $2",
+    )
+    .bind(sql_id(agent.get()))
+    .bind(batch_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(seen.is_some())
+}
+
 pub(super) async fn record_batch(
     pool: &Pool,
     agent: LocationId,
@@ -346,6 +357,12 @@ pub(super) async fn liveness(pool: &Pool) -> Result<Vec<AgentLiveness>> {
 
 /// Marks the agent offline since `since`, or online with `None`, if it is
 /// not marked so already. `true` only for the call that changed it.
+///
+/// The offline mark also needs the last contact to be before `since`: the
+/// caller computed `since` from the last contact it read, and a call from
+/// the agent since then moves `last_seen_at` past it (contacts are written
+/// with the time of the call, which is after the read that found the agent
+/// silent). A NULL last contact never matches.
 pub(super) async fn set_offline(
     pool: &Pool,
     agent: LocationId,
@@ -354,7 +371,8 @@ pub(super) async fn set_offline(
     let done = match since {
         Some(since) => {
             sqlx::query(
-                "UPDATE agents SET offline_since = $1 WHERE id = $2 AND offline_since IS NULL",
+                "UPDATE agents SET offline_since = $1 \
+                 WHERE id = $2 AND offline_since IS NULL AND last_seen_at < $1",
             )
             .bind(ms(since))
             .bind(sql_id(agent.get()))

@@ -49,6 +49,9 @@ pub struct ApiConfig {
     /// agent management endpoints answer 404, and monitors cannot be
     /// assigned to an agent.
     pub agents_enabled: bool,
+    /// How long a push agent's batch may take to be stored before the
+    /// request answers 503 and the agent sends it again. Default 10 s.
+    pub agent_results_timeout: Duration,
 }
 
 impl ApiConfig {
@@ -69,6 +72,7 @@ impl ApiConfig {
             client_ip_header: None,
             subscription_confirm_ttl: Duration::from_secs(48 * 3600),
             agents_enabled: false,
+            agent_results_timeout: Duration::from_secs(10),
         }
     }
 

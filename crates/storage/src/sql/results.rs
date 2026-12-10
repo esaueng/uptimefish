@@ -19,6 +19,10 @@ use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
 ///
 /// A `maintenance` result is flagged and counted only in the rollup's
 /// `maintenance_checks`, so uptime and latency leave it out.
+///
+/// An agent's result that is already stored (same monitor, agent and start,
+/// as when the agent sends a batch again) is skipped, rollup included, so
+/// it counts once. Node results have no such key and are always added.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -35,10 +39,11 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
         Outcome::Up { status } => (true, status.map(i64::from), None),
         Outcome::Down { failure } => (false, None, Some(Json(failure))),
     };
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO check_results \
          (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
-         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(monitor)
     .bind(sql_id(result.location.get()))
@@ -51,6 +56,9 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     .bind(maintenance)
     .execute(&mut *conn)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(());
+    }
     if maintenance {
         sqlx::query(
             "INSERT INTO check_rollups \
@@ -128,6 +136,17 @@ impl ResultRow {
                 .map_err(|_| StorageError::bad_value("TLS days remaining"))?,
         })
     }
+}
+
+/// When the newest stored result for `monitor` started, from any location,
+/// maintenance results included.
+pub(super) async fn newest(pool: &Pool, monitor: MonitorId) -> Result<Option<Timestamp>> {
+    let newest: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(started_at) FROM check_results WHERE monitor_id = $1")
+            .bind(sql_id(monitor.get()))
+            .fetch_one(pool)
+            .await?;
+    Ok(newest.map(time))
 }
 
 pub(super) async fn list(

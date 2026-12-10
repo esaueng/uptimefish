@@ -84,7 +84,7 @@ Every error has this shape and an HTTP status to match:
 | 422 | `invalid`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
 | 429 | `rate_limited` (with `Retry-After`), `email_limit_reached` |
 | 500 | `internal` |
-| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s) |
+| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s); 503 `retry_later` (agent results not stored yet, with `Retry-After`) |
 
 Lists are returned as `{"items": [...]}`; paged lists add `limit` and
 `offset`, take `?limit=` (1–1000, default 100) and `?offset=`, and are newest
@@ -175,7 +175,9 @@ A monitor is the request's fields plus `id`, `created_at`, `updated_at`,
 `{status, consecutive_failures, since, outage_since, last_failure_at}`, or
 `null`; `last_failure_at` is when the latest failed check was observed, and
 `null` in states saved before it existed), `group` (id or `null`),
-`tags` (ids, sorted) and `agent` (id or `null`).
+`tags` (ids, sorted) and `agent`: the agent's id, present only for a
+monitor that runs from one. A monitor run by the server has no `agent`
+field, so its JSON is unchanged.
 
 `GET /monitors` takes, all optional:
 
@@ -531,10 +533,17 @@ and answers 200:
   Malformed JSON is 400 `invalid_json`, the wrong shape 422
   `invalid_body`. Unknown fields are ignored.
 - `batch_id` is 1 to 64 ASCII letters, digits, `-`, `_`, `.` or `:` (422
-  `invalid_batch_id`), unique per agent. A batch id seen in the last 24
-  hours answers `{"accepted": 0, "duplicate": true, "rejected": []}` and
-  takes nothing, so a batch can be retried safely. A batch holds at most
-  1000 results (422 `too_many_results`).
+  `invalid_batch_id`), unique per agent. A batch holds at most 1000
+  results (422 `too_many_results`).
+- The reply comes once the taken results are stored. If they cannot be
+  within 10 s, or storing fails, the answer is 503 `retry_later` with
+  `Retry-After`, and the batch is not remembered: send the same batch
+  again (any 5xx or a lost reply means the same). A batch id is remembered
+  for 24 hours only after a 200, and sending it again within that time
+  answers `{"accepted": 0, "duplicate": true, "rejected": []}` and takes
+  nothing. Sending again is always safe: storage keeps one copy of each
+  result (same monitor, agent and `started_at`), and a result already
+  stored changes no state.
 - Each result is `outcome` and `tls_days_remaining` as a check result has
   them, with `started_at` in Unix milliseconds and `elapsed` in
   milliseconds. Results are checked one by one; refused ones are listed in

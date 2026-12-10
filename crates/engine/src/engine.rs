@@ -247,7 +247,7 @@ impl Tasks {
         };
         // A new task loads the monitor first, so a reload is implied.
         let tx = self.spawn(id, None);
-        if msg != Msg::Reload {
+        if !matches!(msg, Msg::Reload) {
             let _ = tx.send(msg);
         }
     }
@@ -258,7 +258,9 @@ impl Tasks {
             Command::Changed(id) => self.send(id, Msg::Reload),
             Command::Heartbeat(id, at) => self.send(id, Msg::Heartbeat(at)),
             Command::MaintenanceChanged => self.shared.windows.changed(),
-            Command::AgentResult(result) => self.send(result.monitor, Msg::AgentResult(result)),
+            Command::AgentResult(result, ack) => {
+                self.send(result.monitor, Msg::AgentResult(result, ack));
+            }
             Command::Removed(id) => {
                 if let Some(tx) = self.senders.remove(&id) {
                     let _ = tx.send(Msg::Remove);

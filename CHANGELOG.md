@@ -41,12 +41,15 @@ cut.
   tokens under **Settings → Agents** or `/api/v1/agents`, and a monitor's
   **Runs from** (`agent` in the API) assigns it to one. An agent fetches its
   monitors from `GET /api/v1/agent/config` and pushes results to
-  `POST /api/v1/agent/results`; the server never connects to it. An agent
+  `POST /api/v1/agent/results`, which answers once the results are stored
+  (503 `retry_later` otherwise, so the agent sends the batch again; each
+  result is stored once); the server never connects to it. An agent
   counts as offline after three intervals of its shortest monitor (at least
   two minutes) without a call, and its monitors' state then waits for it.
   The agent program, and alerts when an agent goes offline, come in later
   releases. Migration `0005` adds the `agents`, `agent_tokens` and
-  `agent_batches` tables and `monitors.location_id`.
+  `agent_batches` tables, `monitors.location_id`, and a unique index on
+  agents' results in `check_results`.
 
 ### Changed
 

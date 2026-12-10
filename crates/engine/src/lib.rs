@@ -71,13 +71,17 @@
 //! check: state, incidents, alerts and maintenance windows all apply.
 //!
 //! Results are applied in time order. One that started no later than the
-//! newest the monitor has applied, such as a batch the agent sent again
-//! after a newer one, is stored in the history but leaves the state alone,
-//! so a stale outcome never overrides a newer one. The task drops a result
-//! from any other location, or for a paused monitor, in case the monitor
-//! changed after the API checked it. Results are handed over in memory
-//! after the API records the batch, so a crash in between loses that batch
-//! rather than counting it twice.
+//! newest result stored for the monitor (read from storage once per task,
+//! so it holds across restarts) is stored in the history but leaves the
+//! state alone, so a stale outcome never overrides a newer one. When a
+//! result does not match the settings a task holds (another agent, or the
+//! monitor held as server-run or paused), the task reloads the monitor
+//! first, as it may have been edited through another node, and drops the
+//! result only if the fresh settings agree. The handle's future resolves
+//! once every result is stored or dropped, and the API remembers the batch
+//! only then. A batch whose reply was lost is sent again; storage keeps one
+//! copy of each agent result, and the stored ones are no newer than the
+//! newest, so sending it again changes nothing.
 //!
 //! With [`EngineConfig::agents_enabled`], the engine also watches whether
 //! each agent is online, marking it offline after three of its shortest

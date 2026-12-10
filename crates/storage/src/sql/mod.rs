@@ -453,6 +453,10 @@ impl Storage for Store {
         agents::monitors(&mut conn, account, agent).await
     }
 
+    async fn agent_batch_seen(&self, agent: LocationId, batch_id: &str) -> Result<bool> {
+        agents::batch_seen(&self.pool, agent, batch_id).await
+    }
+
     async fn record_agent_batch(
         &self,
         agent: LocationId,
@@ -496,6 +500,10 @@ impl Storage for Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>> {
+        results::newest(&self.pool, monitor).await
     }
 
     async fn results(

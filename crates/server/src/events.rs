@@ -1,6 +1,6 @@
 //! Connects the API's change notifications to the engine.
 
-use uptimefish_api::MonitorEvents;
+use uptimefish_api::{AgentResultsHandled, MonitorEvents};
 use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_engine::EngineHandle;
 
@@ -27,7 +27,7 @@ impl MonitorEvents for EngineEvents {
         self.0.maintenance_changed();
     }
 
-    fn agent_results(&self, results: Vec<CheckResult>) {
-        self.0.agent_results(results);
+    fn agent_results(&self, results: Vec<CheckResult>) -> AgentResultsHandled {
+        Box::pin(self.0.agent_results(results))
     }
 }

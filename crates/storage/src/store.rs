@@ -317,6 +317,10 @@ pub trait Storage: Send + Sync + 'static {
         agent: LocationId,
     ) -> Result<Vec<MonitorRecord>>;
 
+    /// Whether the agent's batch id is remembered: sent, handled and not
+    /// yet pruned.
+    async fn agent_batch_seen(&self, agent: LocationId, batch_id: &str) -> Result<bool>;
+
     /// Remembers a batch id the agent sent. `true` if it is new, `false` if
     /// the agent sent it before and it has not been pruned.
     async fn record_agent_batch(
@@ -336,6 +340,12 @@ pub trait Storage: Send + Sync + 'static {
     /// Marks the agent offline since `since`, or online again with `None`,
     /// unless it is already marked so. Returns `true` only to the call that
     /// changed it, so of several engines one acts on each change.
+    ///
+    /// An offline mark is written only while the agent's last contact is
+    /// still before `since`, which the caller derives from the last contact
+    /// it read. So a decision made from a stale read is not written once
+    /// the agent has called again, and an agent never seen is never marked
+    /// offline.
     async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool>;
 
     // Check results and aggregates. See the `results` module for how rollups
@@ -349,6 +359,11 @@ pub trait Storage: Send + Sync + 'static {
     /// a maintenance window: they are stored flagged, and the rollups count
     /// them as maintenance checks, so no uptime figure includes them.
     async fn append_maintenance_results(&self, results: &[CheckResult]) -> Result<()>;
+
+    /// When the newest stored result for the monitor started, from any
+    /// location, or `None` without results. For the engine, which keeps an
+    /// agent's late results from overriding newer ones across restarts.
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>>;
 
     /// Raw results in `range`, newest first.
     async fn results(

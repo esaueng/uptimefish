@@ -108,7 +108,9 @@ pub(crate) struct MonitorView {
     state: Option<MonitorState>,
     group: Option<MonitorGroupId>,
     tags: Vec<TagId>,
-    /// The push agent it runs from; `null` for the server itself.
+    /// The push agent it runs from. Left out for the server itself, so
+    /// monitors look as they did before agents existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<LocationId>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     ping: Option<PingSecret>,

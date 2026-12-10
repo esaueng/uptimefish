@@ -49,3 +49,11 @@ CREATE INDEX agent_batches_received ON agent_batches (received_at);
 -- runs from it.
 ALTER TABLE monitors ADD COLUMN location_id BIGINT REFERENCES agents (id);
 CREATE INDEX monitors_location ON monitors (location_id);
+
+-- An agent may send a batch again when the server could not confirm it,
+-- so storage keeps one copy of each agent result: the insert skips a
+-- result with the same monitor, agent and start. Node results (location
+-- ids below 2^32) are left out, so nothing about them changes.
+CREATE UNIQUE INDEX check_results_agent_once
+    ON check_results (monitor_id, location_id, started_at)
+    WHERE location_id >= 4294967296;
