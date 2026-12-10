@@ -277,6 +277,14 @@ fn tailscale_and_uptimefish_share_a_network_neither_owns() {
     assert!(!keys("tailscale").iter().any(|k| k.starts_with("ports:")));
     let holder = keys("network");
     assert!(holder.iter().any(|k| k == "ports:"));
+    assert!(holder.iter().any(|k| k == "hostname: uptimefish"));
+    // Loopback only: a reverse proxy goes in front.
+    let published: Vec<&str> = COMPOSE
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- \"") && line.contains(":8080"))
+        .collect();
+    assert_eq!(published, [r#"- "127.0.0.1:8080:8080""#]);
     assert!(!holder.iter().any(|k| k.starts_with("network_mode:")));
     assert!(entrypoint().contains("up --reset --hostname=uptimefish "));
 }

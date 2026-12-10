@@ -14,6 +14,9 @@ services:
   # and a restart of that container left uptimefish with no network at all.
   network:
     image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    # Containers that join this network take its hostname, and Tailscale
+    # names the device after it until `up --hostname` below has run.
+    hostname: uptimefish
     restart: unless-stopped
     ports:
       # Loopback only, as in docker-compose.yml.
@@ -25,7 +28,11 @@ services:
     image: tailscale/tailscale:v1.104.7
     network_mode: service:network
     depends_on:
-      - network
+      network:
+        condition: service_started
+        # So `docker compose restart network` restarts this too, onto the
+        # new network.
+        restart: true
     restart: unless-stopped
     # Starts tailscaled directly rather than through the image's startup
     # program, which gives up on a login that takes over a minute and logs
@@ -86,8 +93,11 @@ services:
     network_mode: service:network
     ports: !reset []
     depends_on:
-      - network
-      - tailscale
+      network:
+        condition: service_started
+        restart: true
+      tailscale:
+        condition: service_started
     environment:
       # Public addresses plus the tailnet devices Tailscale allows. Add
       # UPTIMEFISH_CHECKS_ALLOW_CIDRS for other private ranges you monitor.
