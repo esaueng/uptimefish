@@ -23,6 +23,7 @@ use serde::de::{self, Deserializer};
 use thiserror::Error;
 use uptimefish_checker::{Cidr, CidrError, Network, is_guarded_range};
 use uptimefish_core::agent::AGENT_TOKEN_PREFIX;
+use uptimefish_mesh::twingate::is_interface_name;
 use url::Url;
 
 /// The levels `log_level` takes.
@@ -55,10 +56,18 @@ pub struct Config {
     /// Whether `server_url` may be plain `http`. For local testing only:
     /// the token and every result then cross the network in the clear.
     pub allow_insecure_http: bool,
-    /// Where checks may connect: public addresses plus `allow_cidrs`.
+    /// Where checks may connect: public addresses plus `allow_cidrs`, plus
+    /// what the meshes below allow at the time. Listed, so the mesh
+    /// watchers can add their ranges, whenever a mesh is set.
     pub network: Network,
     /// The private ranges checks may reach besides public addresses.
     pub allow_cidrs: Vec<Cidr>,
+    /// tailscaled's local socket, when checks may reach the devices of a
+    /// tailnet this machine joined as a tagged device.
+    pub tailscale_socket: Option<PathBuf>,
+    /// The Twingate client's network interface, such as `sdwan0`, when
+    /// checks may reach the private ranges routed through it.
+    pub twingate_interface: Option<String>,
     /// How often the monitor list is fetched. Default 60 s.
     pub pull_interval: Duration,
     /// How often results are pushed. A full batch goes sooner. Default
@@ -157,6 +166,8 @@ struct Raw {
     allow_insecure_http: Option<Flag>,
     network: Option<String>,
     allow_cidrs: Option<List>,
+    tailscale_socket: Option<String>,
+    twingate_interface: Option<String>,
     pull_interval_secs: Option<Num<u64>>,
     push_interval_secs: Option<Num<u64>>,
     max_concurrent: Option<Num<usize>>,
@@ -246,11 +257,17 @@ impl Config {
             Some(_) => return Err(invalid("network", "expected public")),
         }
         let allow_cidrs = parse_allow_cidrs(raw.allow_cidrs.map(|list| list.0))?;
-        let network = if allow_cidrs.is_empty() {
-            Network::Public
-        } else {
-            Network::listed(allow_cidrs.clone())
-        };
+        let tailscale_socket = parse_tailscale_socket(raw.tailscale_socket.as_deref())?;
+        let twingate_interface = parse_twingate_interface(raw.twingate_interface.as_deref())?;
+        // The mesh watchers add their ranges at run time, which needs a
+        // listed network even with no ranges of its own, as on the server.
+        let network =
+            if allow_cidrs.is_empty() && tailscale_socket.is_none() && twingate_interface.is_none()
+            {
+                Network::Public
+            } else {
+                Network::listed(allow_cidrs.clone())
+            };
         let interval = |key: &'static str, value: Option<Num<u64>>| match value {
             None => Ok(Duration::from_secs(60)),
             Some(Num(secs)) if INTERVAL_SECS.contains(&secs) => Ok(Duration::from_secs(secs)),
@@ -301,6 +318,8 @@ impl Config {
             allow_insecure_http,
             network,
             allow_cidrs,
+            tailscale_socket,
+            twingate_interface,
             pull_interval,
             push_interval,
             max_concurrent,
@@ -322,6 +341,21 @@ impl Config {
         } else {
             let ranges: Vec<String> = self.allow_cidrs.iter().map(Cidr::to_string).collect();
             lines.push(format!("allowed: {}", ranges.join(", ")));
+        }
+        if let Some(socket) = &self.tailscale_socket {
+            lines.push(format!(
+                "allowed while this machine is on a tailnet as a tagged device: the Tailscale \
+                 addresses of the peers it sees, read from {}; nothing of the tailnet while \
+                 it is untagged, logged out, stopped or out of reach",
+                socket.display()
+            ));
+        }
+        if let Some(interface) = &self.twingate_interface {
+            lines.push(format!(
+                "allowed while Twingate is connected: the private ranges the kernel routes \
+                 through {interface}, less this machine's own addresses; nothing while it has \
+                 no routes or the routing table cannot be read (Linux only)"
+            ));
         }
         lines.push(
             "refused: every other private, shared (100.64.0.0/10), unique-local and special \
@@ -367,6 +401,18 @@ impl fmt::Display for Config {
             .map(|range| quote(&range.to_string()))
             .collect();
         writeln!(f, "allow_cidrs = [{}]", ranges.join(", "))?;
+        match &self.tailscale_socket {
+            Some(socket) => writeln!(
+                f,
+                "tailscale_socket = {}",
+                quote(&socket.display().to_string())
+            )?,
+            None => writeln!(f, "# tailscale_socket is not set: Tailscale is off")?,
+        }
+        match &self.twingate_interface {
+            Some(interface) => writeln!(f, "twingate_interface = {}", quote(interface))?,
+            None => writeln!(f, "# twingate_interface is not set: Twingate is off")?,
+        }
         writeln!(f, "pull_interval_secs = {}", self.pull_interval.as_secs())?;
         writeln!(f, "push_interval_secs = {}", self.push_interval.as_secs())?;
         writeln!(f, "max_concurrent = {}", self.max_concurrent)?;
@@ -476,6 +522,37 @@ fn parse_allow_cidrs(entries: Option<Vec<String>>) -> Result<Vec<Cidr>, ConfigEr
         }
     }
     Ok(ranges)
+}
+
+/// tailscaled's socket: an absolute path, or unset when empty.
+fn parse_tailscale_socket(value: Option<&str>) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    // `has_root`, not `is_absolute`, as on the server: the same on Unix,
+    // and a Windows development build still takes `/var/...`.
+    if !path.has_root() {
+        return Err(invalid(
+            "tailscale_socket",
+            "must be an absolute path, such as /var/run/tailscale/tailscaled.sock",
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Twingate's interface: a Linux interface name, or unset when empty.
+fn parse_twingate_interface(value: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if !is_interface_name(value) {
+        return Err(invalid(
+            "twingate_interface",
+            "must be a network interface name, such as sdwan0",
+        ));
+    }
+    Ok(Some(value.to_owned()))
 }
 
 /// The agent token, read from its file. Its `Debug` never shows it, and it
@@ -646,6 +723,8 @@ mod tests {
         assert!(!config.allow_insecure_http);
         assert_eq!(config.network, Network::Public);
         assert!(config.allow_cidrs.is_empty());
+        assert_eq!(config.tailscale_socket, None);
+        assert_eq!(config.twingate_interface, None);
         assert_eq!(config.pull_interval, Duration::from_secs(60));
         assert_eq!(config.push_interval, Duration::from_secs(60));
         assert_eq!(config.max_concurrent, 32);
@@ -790,6 +869,132 @@ mod tests {
             .collect();
         let error = file(&format!("{MINIMAL}allow_cidrs = [{}]\n", many.join(","))).unwrap_err();
         assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn mesh_settings_parse_from_the_file_and_the_environment() {
+        let config = file(&format!(
+            "{MINIMAL}tailscale_socket = \" /var/run/tailscale/tailscaled.sock \"\n\
+             twingate_interface = \"sdwan0\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.tailscale_socket,
+            Some(PathBuf::from("/var/run/tailscale/tailscaled.sock"))
+        );
+        assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
+        // Listed with no ranges of its own, so the watchers can add theirs;
+        // until they do, it allows what a public network does.
+        assert!(matches!(config.network, Network::Listed(_)));
+        assert!(config.network.configured().is_empty());
+        assert!(!config.network.allows("100.101.1.2".parse().unwrap()));
+        assert!(config.network.allows("1.1.1.1".parse().unwrap()));
+        assert!(
+            config
+                .network
+                .set_extra_for("tailscale", vec!["100.101.1.2/32".parse().unwrap()])
+        );
+        assert!(config.network.allows("100.101.1.2".parse().unwrap()));
+
+        let config = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[(
+                "UPTIMEFISH_AGENT_TAILSCALE_SOCKET",
+                "/var/run/tailscale/tailscaled.sock",
+            )]),
+        )
+        .unwrap();
+        assert!(config.tailscale_socket.is_some());
+        assert_eq!(config.twingate_interface, None);
+        assert!(matches!(config.network, Network::Listed(_)));
+        let config = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "sdwan0")]),
+        )
+        .unwrap();
+        assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
+        assert!(matches!(config.network, Network::Listed(_)));
+
+        // Empty means off, in the file as in the environment.
+        let config = file(&format!(
+            "{MINIMAL}tailscale_socket = \"\"\ntwingate_interface = \" \"\n"
+        ))
+        .unwrap();
+        assert_eq!(config.tailscale_socket, None);
+        assert_eq!(config.twingate_interface, None);
+        assert_eq!(config.network, Network::Public);
+        let config = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "")]),
+        )
+        .unwrap();
+        assert_eq!(config.twingate_interface, None);
+    }
+
+    #[test]
+    fn mesh_settings_are_validated() {
+        for (key, value) in [
+            ("tailscale_socket", "\"tailscaled.sock\""),
+            ("tailscale_socket", "\"run/tailscale/tailscaled.sock\""),
+            ("tailscale_socket", "true"),
+            ("twingate_interface", "\"sd wan0\""),
+            ("twingate_interface", "\"../sdwan0\""),
+            ("twingate_interface", "\"a-name-too-long-for-linux\""),
+            ("twingate_interface", "\"..\""),
+            ("twingate_interface", "0"),
+        ] {
+            let error = file(&format!("{MINIMAL}{key} = {value}\n")).unwrap_err();
+            assert!(error.to_string().contains(key), "{key} = {value}: {error}");
+        }
+        let error = file(&format!("{MINIMAL}twingate_interfaces = \"sdwan0\"\n")).unwrap_err();
+        assert!(error.to_string().contains("twingate_interfaces"), "{error}");
+        let error = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[(
+                "UPTIMEFISH_AGENT_TAILSCALE",
+                "/var/run/tailscale/tailscaled.sock",
+            )]),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("UPTIMEFISH_AGENT_TAILSCALE"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mesh_settings_are_shown() {
+        let off = file(MINIMAL).unwrap();
+        let shown = off.to_string();
+        assert!(shown.contains("# tailscale_socket is not set"), "{shown}");
+        assert!(shown.contains("# twingate_interface is not set"), "{shown}");
+        let lines = off.describe_network().join("\n");
+        assert!(!lines.contains("Tailscale"), "{lines}");
+        assert!(!lines.contains("Twingate"), "{lines}");
+
+        let on = file(&format!(
+            "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n\
+             twingate_interface = \"sdwan0\"\n"
+        ))
+        .unwrap();
+        let shown = on.to_string();
+        assert!(
+            shown.contains("tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("twingate_interface = \"sdwan0\"\n"),
+            "{shown}"
+        );
+        let reparsed = file(&shown).unwrap();
+        assert_eq!(reparsed.tailscale_socket, on.tailscale_socket);
+        assert_eq!(reparsed.twingate_interface, on.twingate_interface);
+        let lines = on.describe_network().join("\n");
+        assert!(
+            lines.contains("Tailscale addresses of the peers it sees, read from /var/run/tailscale/tailscaled.sock"),
+            "{lines}"
+        );
+        assert!(lines.contains("routes through sdwan0"), "{lines}");
     }
 
     #[test]

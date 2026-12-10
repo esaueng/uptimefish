@@ -395,6 +395,7 @@ impl Agent {
             config,
             Hooks {
                 clock: Some(FastClock::new()),
+                ..Hooks::default()
             },
             shutdown.clone(),
         ));

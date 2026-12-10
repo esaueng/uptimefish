@@ -351,6 +351,18 @@ pub fn allowed(
     Ok((connected, ranges))
 }
 
+/// Whether `name` can be a Linux network interface's name: 1 to 15
+/// printable ASCII characters, without `/`, `:` or spaces, and not `.` or
+/// `..`. For validating the interface a configuration names.
+pub fn is_interface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+}
+
 /// Where the routing tables, and the machine's own addresses, are read
 /// from.
 #[derive(Debug, Clone)]

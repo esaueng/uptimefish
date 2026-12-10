@@ -428,7 +428,7 @@ impl Config {
                 .twingate_interface
                 .map(|name| {
                     let name = name.trim().to_owned();
-                    if is_interface_name(&name) {
+                    if uptimefish_mesh::twingate::is_interface_name(&name) {
                         Ok(name)
                     } else {
                         Err(invalid(
@@ -617,18 +617,6 @@ fn parse_base_url(value: Option<&str>) -> Result<Url, ConfigError> {
         return Err(invalid(KEY, "must not have a query string or fragment"));
     }
     Ok(url)
-}
-
-/// Whether `name` can be a Linux network interface's name: 1 to 15
-/// printable ASCII characters, without `/`, `:` or spaces, and not `.` or
-/// `..`.
-fn is_interface_name(name: &str) -> bool {
-    (1..=15).contains(&name.len())
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
 fn parse_dns_upstream(value: &str) -> Result<SocketAddr, ConfigError> {

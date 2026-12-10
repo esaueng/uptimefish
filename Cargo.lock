@@ -3111,6 +3111,7 @@ dependencies = [
  "tracing-subscriber",
  "uptimefish-checker",
  "uptimefish-core",
+ "uptimefish-mesh",
  "uptimefish-server",
  "url",
 ]
