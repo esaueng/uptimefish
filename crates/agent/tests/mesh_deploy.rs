@@ -157,7 +157,26 @@ fn the_readme_documents_the_settings_and_the_overlays() {
         "UPTIMEFISH_AGENT_TAILSCALE_SOCKET",
         "UPTIMEFISH_AGENT_TWINGATE_INTERFACE",
         "### Private networks for the agent",
+        "**One mesh per agent.**",
     ] {
         assert!(DEPLOY_README.contains(text), "{text}");
     }
+    // Neither overlay suggests combining them, and the README never shows
+    // both overlays in one command.
+    for overlay in [AGENT_TAILSCALE, AGENT_TWINGATE] {
+        assert!(overlay.contains("never both"));
+    }
+    assert!(!DEPLOY_README.lines().any(|line| {
+        line.contains("docker-compose.agent.tailscale.yml")
+            && line.contains("docker-compose.agent.twingate.yml")
+    }));
+    // The login link's copy in Tailscale's own log is documented for the
+    // agent as for the server.
+    assert!(AGENT_TAILSCALE.contains("keeps a copy of the link"));
+    assert_eq!(
+        DEPLOY_README
+            .matches("Tailscale's own diagnostic log keeps a copy")
+            .count(),
+        2
+    );
 }

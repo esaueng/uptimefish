@@ -68,12 +68,15 @@ cut.
   `twingate_interface` (`UPTIMEFISH_AGENT_TWINGATE_INTERFACE`) add the
   tagged node's peers or the private ranges Twingate routes to what its
   checks may reach, on top of `allow_cidrs`, and nothing while the mesh is
-  down, untagged or unreadable. `deploy/docker-compose.agent.tailscale.yml`
+  down, untagged or unreadable. An agent follows one mesh: setting both is
+  an error. `deploy/docker-compose.agent.tailscale.yml`
   and `deploy/docker-compose.agent.twingate.yml` run each mesh's official
   client beside the agent. The watchers live in a new crate,
   `uptimefish-mesh`, shared by both; `uptimefish_api::mesh`,
   `uptimefish_api::twingate_key`, `uptimefish_server::tailscale` and
-  `uptimefish_server::twingate` still work.
+  `uptimefish_server::twingate` still work, and the watchers take the
+  API's `Clock`, which moved to `uptimefish_core::clock` and is still
+  re-exported as `uptimefish_api::{Clock, ManualClock, SystemClock}`.
 
 ### Changed
 

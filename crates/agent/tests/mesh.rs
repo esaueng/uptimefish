@@ -1,7 +1,7 @@
-//! An agent set up to follow Tailscale and Twingate adds what they allow to
-//! its own network, on top of public addresses, and takes it away again
-//! when it stops. Both meshes are fakes: a Unix socket answering as
-//! tailscaled, and routing tables written to files.
+//! An agent set up to follow Tailscale or Twingate adds what the mesh
+//! allows to its own network, on top of public addresses, and takes it
+//! away again when it stops. Both meshes are fakes: a Unix socket answering
+//! as tailscaled, and routing tables written to files.
 
 #![cfg(all(target_os = "linux", target_endian = "little"))]
 
@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uptimefish_agent::config::{Config, RetryPolicy};
-use uptimefish_agent::{Hooks, checker_config, run};
+use uptimefish_agent::{Hooks, StartError, checker_config, run};
 use uptimefish_checker::Network;
 use uptimefish_mesh::twingate::Tables;
 
@@ -114,59 +115,103 @@ fn tables(dir: &Path) -> Tables {
     tables
 }
 
+/// A running agent and the network its checks use, which it shares with
+/// its mesh watcher.
+struct Running {
+    network: Network,
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<(), StartError>>,
+}
+
+fn start(config: Config, tables: Tables) -> Running {
+    let network = checker_config(&config).network;
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(run(
+        config,
+        Hooks {
+            twingate_tables: Some(tables),
+            ..Hooks::default()
+        },
+        shutdown.clone(),
+    ));
+    Running {
+        network,
+        shutdown,
+        task,
+    }
+}
+
+impl Running {
+    async fn stop(self) -> Network {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("the agent stops")
+            .unwrap()
+            .unwrap();
+        self.network
+    }
+}
+
+/// Never reachable: guarded, loopback, the interface's own address, or
+/// private ranges no mesh allows here.
+const CLOSED: [&str; 6] = [
+    "100.100.100.100",
+    "100.96.0.2",
+    "172.18.0.5",
+    "10.0.0.1",
+    "127.0.0.1",
+    "169.254.169.254",
+];
+
 #[tokio::test]
-async fn the_meshes_open_the_agents_network_until_it_stops() {
+async fn tailscale_opens_the_agents_network_until_it_stops() {
     let dir = tempfile::tempdir().unwrap();
     let socket: PathBuf = dir.path().join("tailscaled.sock");
     fake_tailscaled(&socket, TAGGED);
     let config = agent_config(
         dir.path(),
-        &format!(
-            "tailscale_socket = \"{}\"\ntwingate_interface = \"sdwan0\"\n",
-            socket.display()
-        ),
+        &format!("tailscale_socket = \"{}\"\n", socket.display()),
     );
-    // The network the agent's checks use, which the agent shares with the
-    // watchers.
-    let network = checker_config(&config).network;
-    let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(run(
-        config,
-        Hooks {
-            twingate_tables: Some(tables(dir.path())),
-            ..Hooks::default()
-        },
-        shutdown.clone(),
-    ));
+    let agent = start(config, Tables::default());
 
-    // The tagged node's peer, and a Twingate Resource's address.
-    until(&network, "100.80.1.2", true).await;
-    until(&network, "100.97.77.47", true).await;
-    // Nothing else private, and never a guarded address, a peer's
-    // Tailscale resolver address or the interface's own address.
-    for closed in [
-        "100.80.1.3",
-        "100.100.100.100",
-        "100.96.0.2",
-        "172.18.0.5",
-        "10.0.0.1",
-        "127.0.0.1",
-        "169.254.169.254",
-    ] {
-        assert!(!network.allows(ip(closed)), "{closed}");
+    // The tagged node's peer, and nothing else of the tailnet: not another
+    // address, not the peer's Tailscale resolver address.
+    until(&agent.network, "100.80.1.2", true).await;
+    for closed in CLOSED.iter().chain(&["100.80.1.3", "100.97.77.47"]) {
+        assert!(!agent.network.allows(ip(closed)), "{closed}");
     }
-    assert!(network.allows(ip("1.1.1.1")), "public addresses stay open");
+    assert!(
+        agent.network.allows(ip("1.1.1.1")),
+        "public addresses stay open"
+    );
 
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(10), agent)
-        .await
-        .expect("the agent stops")
-        .unwrap()
-        .unwrap();
+    let network = agent.stop().await;
     assert!(
         !network.allows(ip("100.80.1.2")),
         "stopping closes Tailscale"
     );
+    assert!(network.extra().is_empty());
+}
+
+#[tokio::test]
+async fn twingate_opens_the_agents_network_until_it_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = agent_config(dir.path(), "twingate_interface = \"sdwan0\"\n");
+    let agent = start(config, tables(dir.path()));
+
+    // A Resource's address inside the /12 Twingate routes, and nothing
+    // outside it.
+    until(&agent.network, "100.97.77.47", true).await;
+    for closed in CLOSED.iter().chain(&["100.80.1.2"]) {
+        assert!(!agent.network.allows(ip(closed)), "{closed}");
+    }
+    assert!(
+        agent.network.allows(ip("1.1.1.1")),
+        "public addresses stay open"
+    );
+
+    let network = agent.stop().await;
     assert!(
         !network.allows(ip("100.97.77.47")),
         "stopping closes Twingate"
@@ -175,7 +220,7 @@ async fn the_meshes_open_the_agents_network_until_it_stops() {
 }
 
 #[tokio::test]
-async fn an_untagged_node_or_no_routes_open_nothing() {
+async fn an_untagged_node_opens_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("tailscaled.sock");
     fake_tailscaled(
@@ -187,31 +232,40 @@ async fn an_untagged_node_or_no_routes_open_nothing() {
     let config = agent_config(
         dir.path(),
         &format!(
-            "tailscale_socket = \"{}\"\ntwingate_interface = \"sdwan0\"\n\
-             allow_cidrs = [\"192.168.1.0/24\"]\n",
+            "tailscale_socket = \"{}\"\nallow_cidrs = [\"192.168.1.0/24\"]\n",
             socket.display()
         ),
     );
-    let network = checker_config(&config).network;
+    let agent = start(config, Tables::default());
+    // Tailscale is read at once; give it time to look.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(agent.network.extra().is_empty());
+    assert!(!agent.network.allows(ip("100.80.1.2")));
+    assert!(
+        agent.network.allows(ip("192.168.1.7")),
+        "allow_cidrs still apply"
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_twingate_client_without_routes_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = agent_config(
+        dir.path(),
+        "twingate_interface = \"sdwan0\"\nallow_cidrs = [\"192.168.1.0/24\"]\n",
+    );
     let tables = tables(dir.path());
     // The client is down: no routes through its interface.
     std::fs::write(&tables.v4, "Iface\tDestination\tGateway\n").unwrap();
-    let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(run(
-        config,
-        Hooks {
-            twingate_tables: Some(tables),
-            ..Hooks::default()
-        },
-        shutdown.clone(),
-    ));
-    // Both watchers have looked at least once (Twingate every second,
-    // Tailscale at once).
+    let agent = start(config, tables);
+    // Twingate's routes are read every second.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(network.extra().is_empty());
-    assert!(!network.allows(ip("100.80.1.2")));
-    assert!(!network.allows(ip("100.97.77.47")));
-    assert!(network.allows(ip("192.168.1.7")), "allow_cidrs still apply");
-    shutdown.cancel();
-    agent.await.unwrap().unwrap();
+    assert!(agent.network.extra().is_empty());
+    assert!(!agent.network.allows(ip("100.97.77.47")));
+    assert!(
+        agent.network.allows(ip("192.168.1.7")),
+        "allow_cidrs still apply"
+    );
+    agent.stop().await;
 }

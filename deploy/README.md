@@ -706,14 +706,21 @@ and skips heartbeat monitors, which need no agent.
 An agent can check devices on a Tailscale tailnet or Twingate Resources,
 the way the server does (see [Tailscale](#tailscale) and
 [Twingate](#twingate)). It runs the server's own code for it: set
-`tailscale_socket`, `twingate_interface` or both, and the agent adds what
-the mesh allows at the time to what its checks may reach, on top of public
+`tailscale_socket` or `twingate_interface`, and the agent adds what the
+mesh allows at the time to what its checks may reach, on top of public
 addresses and `allow_cidrs`:
 
 - **Tailscale:** the Tailscale addresses of the devices the node can see,
   only while it is connected as a tagged device.
 - **Twingate:** the private ranges the client routes through its
   interface, less this machine's own addresses. Linux only.
+
+**One mesh per agent.** Setting both is a configuration error; to check
+both meshes, run two agents, one beside each client. On one machine,
+Tailscale's routes take precedence over the routing table the Twingate
+watcher reads, and Twingate's `100.96.0.0/12` lies inside Tailscale's
+`100.64.0.0/10`, so a range allowed for Twingate could reach a tailnet
+device that Tailscale's rules here would not allow.
 
 The guarded addresses stay refused, as on the server. The agent fails
 closed: while the mesh is down, logged out, untagged or unreadable, it
@@ -722,13 +729,18 @@ when a mesh's state changes, with counts but no device names or
 addresses; `check-config` and the startup log show the settings and what
 they allow.
 
-With Docker, add the mesh's client beside the agent with an overlay. Each
-runs the official image, unchanged, sharing a network with the agent that
-a `pause` container holds, so either can restart on its own. Neither
-publishes a port.
+With Docker, add the mesh's client beside the agent with one overlay,
+never both. Each runs the official image, unchanged, sharing a network
+with the agent that a `pause` container holds, so either can restart on
+its own. Neither publishes a port. For Tailscale:
 
 ```sh
 docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml up -d
+```
+
+Or, for Twingate:
+
+```sh
 docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.twingate.yml up -d
 ```
 
@@ -746,7 +758,12 @@ docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent
   The link is a secret: whoever opens it first joins this node to their
   own tailnet. Open it, approve the device, and run the command again to
   see the devices it reaches. The agent reads tailscaled's socket through
-  a read-only mount and holds no Tailscale key.
+  a read-only mount and holds no Tailscale key. As on the server,
+  Tailscale's own diagnostic log keeps a copy of the link while the login
+  is pending, in the `tailscale-state` volume next to the node's key, so
+  keep that volume private. After connecting, check that `tailscale
+  status` shows your tailnet; if it does not, run
+  `docker compose … exec tailscale tailscale logout` and sign in again.
 - **Twingate.** Save the service account's key as
   `deploy/secrets/twingate/service_key.json`, readable by root only, before
   starting. Only the Twingate client mounts it, read-only; the agent never

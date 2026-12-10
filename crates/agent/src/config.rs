@@ -63,7 +63,8 @@ pub struct Config {
     /// The private ranges checks may reach besides public addresses.
     pub allow_cidrs: Vec<Cidr>,
     /// tailscaled's local socket, when checks may reach the devices of a
-    /// tailnet this machine joined as a tagged device.
+    /// tailnet this machine joined as a tagged device. Never set together
+    /// with `twingate_interface`.
     pub tailscale_socket: Option<PathBuf>,
     /// The Twingate client's network interface, such as `sdwan0`, when
     /// checks may reach the private ranges routed through it.
@@ -259,6 +260,17 @@ impl Config {
         let allow_cidrs = parse_allow_cidrs(raw.allow_cidrs.map(|list| list.0))?;
         let tailscale_socket = parse_tailscale_socket(raw.tailscale_socket.as_deref())?;
         let twingate_interface = parse_twingate_interface(raw.twingate_interface.as_deref())?;
+        if tailscale_socket.is_some() && twingate_interface.is_some() {
+            // Tailscale's policy routes win over the main routing table,
+            // which is all the Twingate watcher reads, and Twingate's
+            // 100.96.0.0/12 lies inside Tailscale's 100.64.0.0/10: a range
+            // allowed for Twingate could reach a tailnet device through a
+            // node Tailscale's own watcher allows nothing of.
+            return Err(invalid(
+                "tailscale_socket",
+                "cannot be set together with twingate_interface: run one agent per mesh",
+            ));
+        }
         // The mesh watchers add their ranges at run time, which needs a
         // listed network even with no ranges of its own, as on the server.
         let network =
@@ -874,15 +886,14 @@ mod tests {
     #[test]
     fn mesh_settings_parse_from_the_file_and_the_environment() {
         let config = file(&format!(
-            "{MINIMAL}tailscale_socket = \" /var/run/tailscale/tailscaled.sock \"\n\
-             twingate_interface = \"sdwan0\"\n"
+            "{MINIMAL}tailscale_socket = \" /var/run/tailscale/tailscaled.sock \"\n"
         ))
         .unwrap();
         assert_eq!(
             config.tailscale_socket,
             Some(PathBuf::from("/var/run/tailscale/tailscaled.sock"))
         );
-        assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
+        assert_eq!(config.twingate_interface, None);
         // Listed with no ranges of its own, so the watchers can add theirs;
         // until they do, it allows what a public network does.
         assert!(matches!(config.network, Network::Listed(_)));
@@ -913,7 +924,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
+        assert_eq!(config.tailscale_socket, None);
         assert!(matches!(config.network, Network::Listed(_)));
+        let config = file(&format!("{MINIMAL}twingate_interface = \"sdwan0\"\n")).unwrap();
+        assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
 
         // Empty means off, in the file as in the environment.
         let config = file(&format!(
@@ -963,6 +977,41 @@ mod tests {
     }
 
     #[test]
+    fn one_mesh_at_most() {
+        let both = format!(
+            "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n\
+             twingate_interface = \"sdwan0\"\n"
+        );
+        for error in [
+            file(&both).unwrap_err(),
+            Config::from_sources(
+                Some((Path::new("agent.toml"), MINIMAL)),
+                vars(&[
+                    (
+                        "UPTIMEFISH_AGENT_TAILSCALE_SOCKET",
+                        "/var/run/tailscale/tailscaled.sock",
+                    ),
+                    ("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "sdwan0"),
+                ]),
+            )
+            .unwrap_err(),
+        ] {
+            let shown = error.to_string();
+            assert!(shown.contains("tailscale_socket"), "{shown}");
+            assert!(shown.contains("twingate_interface"), "{shown}");
+            assert!(shown.contains("one agent per mesh"), "{shown}");
+        }
+        // An empty one is off, so the other may be set.
+        let config = file(&format!(
+            "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n\
+             twingate_interface = \"\"\n"
+        ))
+        .unwrap();
+        assert!(config.tailscale_socket.is_some());
+        assert_eq!(config.twingate_interface, None);
+    }
+
+    #[test]
     fn mesh_settings_are_shown() {
         let off = file(MINIMAL).unwrap();
         let shown = off.to_string();
@@ -973,8 +1022,7 @@ mod tests {
         assert!(!lines.contains("Twingate"), "{lines}");
 
         let on = file(&format!(
-            "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n\
-             twingate_interface = \"sdwan0\"\n"
+            "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n"
         ))
         .unwrap();
         let shown = on.to_string();
@@ -982,18 +1030,27 @@ mod tests {
             shown.contains("tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n"),
             "{shown}"
         );
-        assert!(
-            shown.contains("twingate_interface = \"sdwan0\"\n"),
-            "{shown}"
-        );
+        assert!(shown.contains("# twingate_interface is not set"), "{shown}");
         let reparsed = file(&shown).unwrap();
         assert_eq!(reparsed.tailscale_socket, on.tailscale_socket);
-        assert_eq!(reparsed.twingate_interface, on.twingate_interface);
         let lines = on.describe_network().join("\n");
         assert!(
             lines.contains("Tailscale addresses of the peers it sees, read from /var/run/tailscale/tailscaled.sock"),
             "{lines}"
         );
+
+        let on = file(&format!("{MINIMAL}twingate_interface = \"sdwan0\"\n")).unwrap();
+        let shown = on.to_string();
+        assert!(
+            shown.contains("twingate_interface = \"sdwan0\"\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("# tailscale_socket is not set"), "{shown}");
+        assert_eq!(
+            file(&shown).unwrap().twingate_interface,
+            on.twingate_interface
+        );
+        let lines = on.describe_network().join("\n");
         assert!(lines.contains("routes through sdwan0"), "{lines}");
     }
 

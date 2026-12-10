@@ -6,6 +6,9 @@
 # The twingate container runs Twingate's official client, unchanged; the
 # agent only reads the routes it sets up, and never sees the service key.
 #
+# Use this or docker-compose.agent.tailscale.yml, never both: the agent
+# follows one mesh. To check both, run a second agent for the other.
+#
 # 1. In the Twingate Admin Console, add a service account with access to
 #    only the Resources you monitor, generate a key and save it as
 #    deploy/secrets/twingate/service_key.json, readable by root alone:

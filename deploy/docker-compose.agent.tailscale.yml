@@ -7,6 +7,9 @@
 # the agent only reads its status. Set up the tag in your tailnet's access
 # controls first, as "Tailscale" in deploy/README.md describes.
 #
+# Use this or docker-compose.agent.twingate.yml, never both: the agent
+# follows one mesh. To check both, run a second agent for the other.
+#
 # The agent has no dashboard, so sign in from a terminal. This prints the
 # login link to your terminal only; it is never written to a log:
 #
@@ -15,7 +18,9 @@
 #
 # The link is a secret: whoever opens it first joins this node to their own
 # tailnet. Open it yourself, approve the device, then run the same command
-# again: it lists your tailnet's devices once the node is connected. See
+# again: it lists your tailnet's devices once the node is connected.
+# Tailscale's own diagnostic log keeps a copy of the link while the login
+# is pending, in the tailscale-state volume; keep that volume private. See
 # "Private networks for the agent" in deploy/README.md.
 
 services:
