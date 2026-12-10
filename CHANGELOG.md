@@ -50,10 +50,19 @@ cut.
   server never connects to it. An agent
   counts as offline after three intervals of its shortest monitor (at least
   two minutes) without a call, and its monitors' state then waits for it.
-  The agent program, and alerts when an agent goes offline, come in later
-  releases. Migration `0005` adds the `agents`, `agent_tokens` and
-  `agent_batches` tables, `monitors.location_id`, and a unique index on
-  agents' results in `check_results`.
+  Alerts when an agent goes offline come in a later release. Migration
+  `0005` adds the `agents`, `agent_tokens` and `agent_batches` tables,
+  `monitors.location_id`, and a unique index on agents' results in
+  `check_results`.
+- The push agent, `uptimefish-agent` (`crates/agent`), and its image,
+  `deploy/Dockerfile.agent`, with `deploy/docker-compose.agent.yml`. It
+  runs the monitors assigned to it on the server's schedule slots, pushes
+  gzip-compressed batches that keep their id until the server answers 200,
+  keeps up to an hour of results in memory while the server is away, and
+  reaches only public addresses and the private ranges in its own
+  `allow_cidrs`. Settings come from a TOML file and
+  `UPTIMEFISH_AGENT_<KEY>` variables; the token only from a file.
+  `uptimefish-agent check-config` shows the effective network policy.
 
 ### Changed
 

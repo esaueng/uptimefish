@@ -1,0 +1,68 @@
+# The Uptime Fish push agent, run inside the network it checks.
+#
+# The agent connects out to your Uptime Fish server over HTTPS, fetches the
+# monitors assigned to it, checks them from here, and pushes the results
+# back. Nothing connects to it, so it publishes no ports.
+#
+# 1. Add an agent under Settings -> Agents on the server and copy its token
+#    (uwa_...). Save it as `token` in a directory only the agent's user,
+#    UID 10001, can read:
+#
+#      mkdir -p deploy/secrets/agent
+#      $EDITOR deploy/secrets/agent/token        # paste the token
+#      sudo chown -R 10001:10001 deploy/secrets/agent
+#      sudo chmod 0700 deploy/secrets/agent
+#      sudo chmod 0400 deploy/secrets/agent/token
+#
+#    To rotate it, write the new token to a file in the same directory and
+#    rename it over `token`. The agent reads the file again when the server
+#    refuses the old token, with no restart.
+#
+# 2. Set UPTIMEFISH_AGENT_SERVER_URL and UPTIMEFISH_AGENT_ALLOW_CIDRS below.
+# 3. Check the settings and the network policy, then start it:
+#
+#      docker compose -f deploy/docker-compose.agent.yml run --rm agent check-config
+#      docker compose -f deploy/docker-compose.agent.yml up -d
+#
+# deploy/secrets/ is ignored by git and left out of image builds.
+
+name: uptimefish-agent
+
+services:
+  agent:
+    # No agent image is published yet; this builds one from the checkout.
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.agent
+    image: uptimefish-agent:local
+    restart: unless-stopped
+    environment:
+      # Your Uptime Fish server. https only; the agent refuses plain http
+      # unless UPTIMEFISH_AGENT_ALLOW_INSECURE_HTTP=true, for local tests.
+      UPTIMEFISH_AGENT_SERVER_URL: https://uptime.example.com
+      # The private ranges checks may reach, comma-separated. Public
+      # addresses are always allowed; every other private address is
+      # refused, whatever monitors the server sends. Loopback and cloud
+      # metadata stay refused even inside a broad range.
+      UPTIMEFISH_AGENT_ALLOW_CIDRS: 192.168.1.0/24
+      # The token file, in the directory mounted below; the image's
+      # default.
+      UPTIMEFISH_AGENT_TOKEN_FILE: /run/secrets/uptimefish-agent/token
+    volumes:
+      # The directory, read-only, not the file alone: a bind-mounted file
+      # keeps showing the old token after the host renames a new one over
+      # it, so a rotated token would never reach the agent.
+      - ./secrets/agent:/run/secrets/uptimefish-agent:ro
+    # Hardening: no writable filesystem, no capabilities, no privilege
+    # gain, not root. The agent needs none of them.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "10001:10001"
+    # The default bridge network reaches the LAN through the host. To check
+    # addresses only the host itself routes, such as a VPN the host runs,
+    # use the host's network instead:
+    # network_mode: host
+    # On SIGTERM the agent pushes what it holds, within ten seconds.
+    stop_grace_period: 20s

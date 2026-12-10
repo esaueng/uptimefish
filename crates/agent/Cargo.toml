@@ -1,0 +1,47 @@
+[package]
+name = "uptimefish-agent"
+description = "The push agent: runs an Uptime Fish server's checks inside another network and pushes the results back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "uptimefish-agent"
+path = "src/main.rs"
+
+# Only the wire types and the checker. Never storage, the engine, the API or
+# the server: the agent runs in a customer's network and needs none of them.
+[dependencies]
+uptimefish-core.workspace = true
+uptimefish-checker.workspace = true
+clap.workspace = true
+# Compresses result batches.
+flate2.workspace = true
+# Batch ids and retry jitter.
+getrandom.workspace = true
+# Retry-After as an HTTP date.
+httpdate.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# A fake server for the HTTP tests, and the real one for the end-to-end test.
+axum.workspace = true
+uptimefish-server = { path = "../server" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "test-util"] }

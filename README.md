@@ -90,17 +90,32 @@ out to the server; the server never connects to it.
    **Settings → Agents**. Its token is shown once.
 2. Create monitors in the dashboard as usual and set **Runs from** to the
    agent. Its monitors are checked only by the agent, never by the server.
-3. The agent pulls its monitors over HTTPS, checks them, and pushes the
-   results back. Each token works for its own agent only, and only on the
+3. Run `uptimefish-agent` inside the network with the token in a file:
+
+   ```sh
+   docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
+   docker run -d --name uptimefish-agent --restart unless-stopped \
+     --read-only --cap-drop ALL --security-opt no-new-privileges \
+     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+     uptimefish-agent
+   ```
+
+   It pulls its monitors over HTTPS, checks them, and pushes the results
+   back, keeping them in memory for up to an hour while the server is out
+   of reach. Each token works for its own agent only, and only on the
    agent endpoints.
 
-The agent decides for itself what it may reach: it applies its own local
-address policy to every check, so the server cannot point it anywhere its
-operator has not allowed. When an agent goes quiet for three intervals of
-its shortest monitor (at least two minutes) it shows as offline, and its
-monitors' state waits for it instead of opening incidents. This release
-has the server side only; the agent program and its install command come
-later. The endpoints are in the [API reference](crates/api/API.md#push-agents).
+The agent decides for itself what it may reach: public addresses and the
+private ranges in its own `allow_cidrs`, never loopback or cloud metadata,
+checked after DNS resolution and at every redirect. The server cannot point
+it anywhere its operator has not allowed. When an agent goes quiet for
+three intervals of its shortest monitor (at least two minutes) it shows as
+offline, and its monitors' state waits for it instead of opening
+incidents. Setup, settings and hardening are in
+[deploy/README.md](deploy/README.md#push-agent), and the endpoints in the
+[API reference](crates/api/API.md#push-agents).
 
 ## Documentation
 
@@ -129,6 +144,7 @@ crates/
     templates/ # Askama templates, checked at compile time
     assets/    # vendored htmx and uPlot, served from inside the binary
   server/      # the single binary: config, startup, shutdown, health
+  agent/       # the push agent, uptimefish-agent, run inside other networks
   bench/       # measures sustained checks per machine against a mock target
 deploy/        # docker image, systemd unit, compose files, example config
 ```

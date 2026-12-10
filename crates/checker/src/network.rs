@@ -1,10 +1,11 @@
 //! Which addresses a check may connect to.
 //!
 //! A hosted node runs checks for anyone, so it must not reach its own private
-//! network, loopback or the cloud metadata service. A customer agent runs
-//! inside a private network on purpose, so it may reach anything. A
-//! self-hosted server can sit in between: public addresses plus the private
-//! ranges its operator lists, such as a VPN mesh.
+//! network, loopback or the cloud metadata service. A self-hosted server
+//! whose users are all trusted may reach anything. A customer agent, or a
+//! self-hosted server that wants a middle ground, reaches public addresses
+//! plus the private ranges its operator lists, such as an office subnet or
+//! a VPN mesh: the agent's own list, never one the server sends it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -23,7 +24,7 @@ pub const DEFAULT_SOURCE: &str = "extra";
 pub enum Network {
     /// Globally routable unicast addresses only. For hosted nodes.
     Public,
-    /// Any address. For agents inside a customer's own network.
+    /// Any address. For a self-hosted server whose users are all trusted.
     Any,
     /// Public addresses plus listed ranges. Loopback, link-local, cloud
     /// metadata, multicast and a few other addresses stay refused unless a

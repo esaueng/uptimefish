@@ -1,0 +1,95 @@
+# The Uptime Fish push agent image: one binary on distroless/cc.
+#
+# Build from the repository root:
+#
+#   docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
+#
+# Run it read-only, without capabilities, with the token as a mounted file:
+#
+#   docker run -d --name uptimefish-agent --restart unless-stopped \
+#     --read-only --cap-drop ALL --security-opt no-new-privileges \
+#     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+#     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+#     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+#     uptimefish-agent
+#
+# The agent writes nothing to disk, so it needs no volume and no writable
+# path. See deploy/docker-compose.agent.yml and deploy/README.md.
+#
+# The stages and base images match deploy/Dockerfile; update the pins in
+# both together.
+
+ARG RUST_IMAGE=rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
+
+# --- chef: the pinned toolchain, cross compilers and cargo-chef -------------
+FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS chef
+ARG TARGETARCH
+WORKDIR /src
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) pkgs="gcc-x86-64-linux-gnu libc6-dev-amd64-cross" ;; \
+      arm64) pkgs="gcc-aarch64-linux-gnu libc6-dev-arm64-cross" ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$TARGETARCH" != "$(dpkg --print-architecture)" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends $pkgs; \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY rust-toolchain.toml ./
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-gnu ;; \
+      arm64) target=aarch64-unknown-linux-gnu ;; \
+    esac; \
+    rustup toolchain install; \
+    rustup target add "$target"; \
+    echo "$target" > /target
+RUN cargo install cargo-chef --version 0.1.78 --locked
+ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CARGO_PROFILE_RELEASE_STRIP=symbols
+
+# --- planner: the dependency recipe -----------------------------------------
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# --- builder: dependencies first, then the agent ----------------------------
+FROM chef AS builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --target "$(cat /target)" \
+      --package uptimefish-agent --recipe-path recipe.json
+COPY . .
+RUN set -eux; \
+    target="$(cat /target)"; \
+    cargo build --release --locked --target "$target" --package uptimefish-agent; \
+    cp "target/$target/release/uptimefish-agent" /out-uptimefish-agent
+
+# --- runtime ----------------------------------------------------------------
+FROM ${RUNTIME_IMAGE}
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="Uptime Fish agent" \
+      org.opencontainers.image.description="Runs Uptime Fish checks inside a private network and pushes the results to the server." \
+      org.opencontainers.image.source="https://github.com/esaueng/uptimefish" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY --from=builder /out-uptimefish-agent /usr/local/bin/uptimefish-agent
+# The token is the file `token` in a directory mounted here, readable by
+# UID 10001. It is never an environment variable or an argument. Mount the
+# directory, not the file: a bind-mounted file keeps showing the old token
+# after the host replaces it by renaming a new file over it.
+ENV UPTIMEFISH_AGENT_TOKEN_FILE=/run/secrets/uptimefish-agent/token
+# Not root, and nothing to write: run with --read-only and --cap-drop ALL.
+USER 10001:10001
+# distroless has no shell, so there is no HEALTHCHECK. The agent logs to
+# standard error, and the dashboard shows it online or offline.
+ENTRYPOINT ["uptimefish-agent"]
+CMD ["run"]

@@ -1,0 +1,860 @@
+//! Configuration: defaults, then a TOML file, then environment variables.
+//!
+//! [`Config::load`] reads the file given by `--config` or
+//! `UPTIMEFISH_AGENT_CONFIG`, if any, applies `UPTIMEFISH_AGENT_<KEY>`
+//! variables on top, and validates the result. The file has no sections:
+//! `UPTIMEFISH_AGENT_SERVER_URL` sets `server_url`. Unknown keys, in the
+//! file or the environment, are errors, so a typo fails at startup rather
+//! than being ignored. An empty variable counts as unset.
+//!
+//! The token is never part of the configuration: `token_file` names the
+//! file that holds it, and [`read_token`] reads it. Neither the token nor
+//! the file's contents ever appear in an error or a log line.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer};
+use thiserror::Error;
+use uptimefish_checker::{Cidr, CidrError, Network, is_guarded_range};
+use uptimefish_core::agent::AGENT_TOKEN_PREFIX;
+use url::Url;
+
+/// The levels `log_level` takes.
+pub const LOG_LEVELS: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+
+/// Every environment variable the agent reads starts with this.
+pub const ENV_PREFIX: &str = "UPTIMEFISH_AGENT_";
+/// The config file's path, like `--config`.
+pub const CONFIG_VAR: &str = "UPTIMEFISH_AGENT_CONFIG";
+/// Most ranges in `allow_cidrs`, as on the server.
+pub const MAX_ALLOW_CIDRS: usize = 256;
+/// The most `max_concurrent` may be.
+pub const MAX_CONCURRENT: usize = 1024;
+/// Longest token file read. A token is far shorter.
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+/// Shortest and longest pull and push intervals, in seconds. The server
+/// counts an agent offline after two minutes without a call, so neither
+/// may be longer than a minute.
+const INTERVAL_SECS: std::ops::RangeInclusive<u64> = 5..=60;
+
+/// The validated configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The Uptime Fish server, ending in `/`. `https`, unless
+    /// `allow_insecure_http` is set.
+    pub server_url: Url,
+    /// Holds the agent token, `uwa_...`.
+    pub token_file: PathBuf,
+    /// Whether `server_url` may be plain `http`. For local testing only:
+    /// the token and every result then cross the network in the clear.
+    pub allow_insecure_http: bool,
+    /// Where checks may connect: public addresses plus `allow_cidrs`.
+    pub network: Network,
+    /// The private ranges checks may reach besides public addresses.
+    pub allow_cidrs: Vec<Cidr>,
+    /// How often the monitor list is fetched. Default 60 s.
+    pub pull_interval: Duration,
+    /// How often results are pushed. A full batch goes sooner. Default
+    /// 60 s.
+    pub push_interval: Duration,
+    /// Most checks running at once. Default 32.
+    pub max_concurrent: usize,
+    pub log: LogConfig,
+    /// How failed calls to the server are retried. Not read from the file.
+    pub retry: RetryPolicy,
+}
+
+/// How calls to the server are retried. The agent never gives up: it keeps
+/// its results and its last monitor list, and tries again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Base delay after the first failure. Doubles for each failure after.
+    pub initial_backoff: Duration,
+    /// Largest base delay.
+    pub max_backoff: Duration,
+    /// Longest `Retry-After` honoured; a longer one waits this long.
+    pub max_retry_after: Duration,
+    /// How long to wait after the server refused the token, or refused
+    /// a batch of one result as too large: both need a person to act.
+    pub slow_retry: Duration,
+    /// How long the final push at shutdown may take.
+    pub shutdown_push: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(300),
+            max_retry_after: Duration::from_secs(3600),
+            slow_retry: Duration::from_secs(300),
+            shutdown_push: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Log output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogConfig {
+    /// One of [`LOG_LEVELS`], lower case. A plain level, never a filter: it
+    /// applies to Uptime Fish's own crates only.
+    pub level: String,
+    pub format: LogFormat,
+}
+
+/// How log lines are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Why the configuration could not be loaded.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("could not read the config file {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// TOML syntax. Reports the line, not the text.
+    #[error("{path}, line {line}: {message}")]
+    Syntax {
+        path: PathBuf,
+        line: usize,
+        message: String,
+    },
+    #[error("{origin}: {message}")]
+    Shape { origin: String, message: String },
+    #[error("environment variable {var}: {reason}")]
+    Env { var: String, reason: String },
+    #[error("{key}: {reason}")]
+    Invalid { key: &'static str, reason: String },
+}
+
+fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        reason: reason.into(),
+    }
+}
+
+/// The file's shape before validation. Every key is optional here, so a
+/// missing one gets its default or a clear error.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Raw {
+    server_url: Option<String>,
+    token_file: Option<String>,
+    allow_insecure_http: Option<Flag>,
+    network: Option<String>,
+    allow_cidrs: Option<List>,
+    pull_interval_secs: Option<Num<u64>>,
+    push_interval_secs: Option<Num<u64>>,
+    max_concurrent: Option<Num<usize>>,
+    log_level: Option<String>,
+    log_format: Option<String>,
+}
+
+impl Config {
+    /// Loads the file at `path`, if given, and the environment.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let text = match path {
+            Some(path) => {
+                Some(
+                    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                        path: path.to_owned(),
+                        source,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        Self::from_sources(path.zip(text.as_deref()), std::env::vars_os())
+    }
+
+    /// Builds a config from a file's text and environment variables.
+    /// [`Config::load`] passes the real ones; tests pass their own.
+    pub fn from_sources(
+        file: Option<(&Path, &str)>,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<Self, ConfigError> {
+        let mut table = match file {
+            Some((path, text)) => text.parse::<toml::Table>().map_err(|error| {
+                let line = error
+                    .span()
+                    .map_or(1, |span| text[..span.start].matches('\n').count() + 1);
+                ConfigError::Syntax {
+                    path: path.to_owned(),
+                    line,
+                    message: error.message().trim().to_owned(),
+                }
+            })?,
+            None => toml::Table::new(),
+        };
+        let file_name = file.map_or_else(|| "config".to_owned(), |(p, _)| p.display().to_string());
+        let overrides = overrides(vars)?;
+        for (_, key, value) in &overrides {
+            table.insert(key.clone(), toml::Value::String(value.clone()));
+        }
+        let raw: Raw =
+            serde_path_to_error::deserialize(toml::Value::Table(table)).map_err(|error| {
+                let path = error.path().to_string();
+                let message = error.into_inner().message().trim().to_owned();
+                let from_env = overrides.iter().find(|(_, key, _)| {
+                    path == *key || (path == "." && message.contains(&format!("`{key}`")))
+                });
+                let origin = match from_env {
+                    Some((var, _, _)) => format!("environment variable {var}"),
+                    None if path.is_empty() || path == "." => file_name,
+                    None => format!("{file_name}: {path}"),
+                };
+                ConfigError::Shape { origin, message }
+            })?;
+        Self::validate(raw)
+    }
+
+    fn validate(raw: Raw) -> Result<Self, ConfigError> {
+        let allow_insecure_http = raw.allow_insecure_http.is_some_and(|flag| flag.0);
+        let server_url = parse_server_url(raw.server_url.as_deref(), allow_insecure_http)?;
+        let token_file = match raw.token_file.as_deref().map(str::trim) {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => {
+                return Err(invalid(
+                    "token_file",
+                    "is required: the file holding the agent token (uwa_...)",
+                ));
+            }
+        };
+        match raw.network.as_deref().map(str::trim) {
+            None | Some("public") => {}
+            Some("any") => {
+                return Err(invalid(
+                    "network",
+                    "the agent always allows public addresses only; list the private ranges it \
+                     may reach in allow_cidrs",
+                ));
+            }
+            Some(_) => return Err(invalid("network", "expected public")),
+        }
+        let allow_cidrs = parse_allow_cidrs(raw.allow_cidrs.map(|list| list.0))?;
+        let network = if allow_cidrs.is_empty() {
+            Network::Public
+        } else {
+            Network::listed(allow_cidrs.clone())
+        };
+        let interval = |key: &'static str, value: Option<Num<u64>>| match value {
+            None => Ok(Duration::from_secs(60)),
+            Some(Num(secs)) if INTERVAL_SECS.contains(&secs) => Ok(Duration::from_secs(secs)),
+            Some(_) => Err(invalid(
+                key,
+                format!(
+                    "must be {} to {} seconds",
+                    INTERVAL_SECS.start(),
+                    INTERVAL_SECS.end()
+                ),
+            )),
+        };
+        let pull_interval = interval("pull_interval_secs", raw.pull_interval_secs)?;
+        let push_interval = interval("push_interval_secs", raw.push_interval_secs)?;
+        let max_concurrent = match raw.max_concurrent {
+            None => 32,
+            Some(Num(n)) if (1..=MAX_CONCURRENT).contains(&n) => n,
+            Some(_) => {
+                return Err(invalid(
+                    "max_concurrent",
+                    format!("must be 1 to {MAX_CONCURRENT}"),
+                ));
+            }
+        };
+        // A plain level, not a filter: it applies to Uptime Fish's own
+        // crates only (see `logging::filter`).
+        let level = match raw.log_level.as_deref().map(str::trim) {
+            None => "info".to_owned(),
+            Some(level) => {
+                let level = level.to_ascii_lowercase();
+                if !LOG_LEVELS.contains(&level.as_str()) {
+                    return Err(invalid(
+                        "log_level",
+                        "expected off, error, warn, info, debug or trace",
+                    ));
+                }
+                level
+            }
+        };
+        let format = match raw.log_format.as_deref().map(str::trim) {
+            None | Some("text") => LogFormat::Text,
+            Some("json") => LogFormat::Json,
+            Some(_) => return Err(invalid("log_format", "expected text or json")),
+        };
+        Ok(Self {
+            server_url,
+            token_file,
+            allow_insecure_http,
+            network,
+            allow_cidrs,
+            pull_interval,
+            push_interval,
+            max_concurrent,
+            log: LogConfig { level, format },
+            retry: RetryPolicy::default(),
+        })
+    }
+
+    /// Whether the token and results cross the network unencrypted.
+    pub fn is_insecure(&self) -> bool {
+        self.server_url.scheme() == "http"
+    }
+
+    /// The effective address policy, in words, one line each.
+    pub fn describe_network(&self) -> Vec<String> {
+        let mut lines = vec!["allowed: public internet addresses".to_owned()];
+        if self.allow_cidrs.is_empty() {
+            lines.push("allowed: no private ranges (allow_cidrs is empty)".to_owned());
+        } else {
+            let ranges: Vec<String> = self.allow_cidrs.iter().map(Cidr::to_string).collect();
+            lines.push(format!("allowed: {}", ranges.join(", ")));
+        }
+        lines.push(
+            "refused: every other private, shared (100.64.0.0/10), unique-local and special \
+             address"
+                .to_owned(),
+        );
+        lines.push(
+            "refused even inside a listed range: loopback, link-local and cloud metadata \
+             (169.254.0.0/16, fd00:ec2::254, 168.63.129.16), mesh resolvers, multicast and \
+             reserved addresses, unless the listed range lies wholly inside one"
+                .to_owned(),
+        );
+        for range in self.allow_cidrs.iter().filter(|r| is_guarded_range(r)) {
+            lines.push(format!(
+                "note: {range} lies inside a guarded range and opens exactly that range"
+            ));
+        }
+        lines.push(
+            "applied to every address a check connects to: after DNS resolution and at every \
+             redirect"
+                .to_owned(),
+        );
+        lines
+    }
+}
+
+impl fmt::Display for Config {
+    /// The effective configuration as TOML, for `check-config`. The token
+    /// is not part of it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+        writeln!(f, "server_url = {}", quote(self.server_url.as_str()))?;
+        writeln!(
+            f,
+            "token_file = {}",
+            quote(&self.token_file.display().to_string())
+        )?;
+        writeln!(f, "allow_insecure_http = {}", self.allow_insecure_http)?;
+        writeln!(f, "network = \"public\"")?;
+        let ranges: Vec<String> = self
+            .allow_cidrs
+            .iter()
+            .map(|range| quote(&range.to_string()))
+            .collect();
+        writeln!(f, "allow_cidrs = [{}]", ranges.join(", "))?;
+        writeln!(f, "pull_interval_secs = {}", self.pull_interval.as_secs())?;
+        writeln!(f, "push_interval_secs = {}", self.push_interval.as_secs())?;
+        writeln!(f, "max_concurrent = {}", self.max_concurrent)?;
+        writeln!(f, "log_level = {}", quote(&self.log.level))?;
+        let format = match self.log.format {
+            LogFormat::Text => "text",
+            LogFormat::Json => "json",
+        };
+        write!(f, "log_format = \"{format}\"")
+    }
+}
+
+/// The settings in `vars`: `(variable, key, value)`.
+fn overrides(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Vec<(String, String, String)>, ConfigError> {
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    for (name, value) in vars {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(key) = name.strip_prefix(ENV_PREFIX) else {
+            continue;
+        };
+        if name == CONFIG_VAR {
+            continue;
+        }
+        let value = value.into_string().map_err(|_| ConfigError::Env {
+            var: name.to_owned(),
+            reason: "the value is not valid UTF-8".into(),
+        })?;
+        if value.is_empty() {
+            continue;
+        }
+        if key.is_empty() {
+            return Err(ConfigError::Env {
+                var: name.to_owned(),
+                reason: format!("not a setting: expected {ENV_PREFIX}<KEY>"),
+            });
+        }
+        found.push((name.to_owned(), key.to_ascii_lowercase(), value));
+    }
+    Ok(found)
+}
+
+fn parse_server_url(value: Option<&str>, allow_insecure_http: bool) -> Result<Url, ConfigError> {
+    const KEY: &str = "server_url";
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Err(invalid(
+            KEY,
+            "is required: the Uptime Fish server, such as https://uptime.example.com",
+        ));
+    };
+    let mut url = Url::parse(value)
+        .map_err(|_| invalid(KEY, "not a valid URL, such as https://uptime.example.com"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http => {}
+        "http" => {
+            return Err(invalid(
+                KEY,
+                "must be https://. Plain http sends the token in the clear; for local testing \
+                 only, set allow_insecure_http = true",
+            ));
+        }
+        _ => return Err(invalid(KEY, "must be an https:// URL")),
+    }
+    if url.cannot_be_a_base() || url.host().is_none() {
+        return Err(invalid(KEY, "must name a host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(KEY, "must not contain a user name or password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(KEY, "must not have a query string or fragment"));
+    }
+    // So `api/v1/...` joins under a server mounted at a path.
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+fn parse_allow_cidrs(entries: Option<Vec<String>>) -> Result<Vec<Cidr>, ConfigError> {
+    const KEY: &str = "allow_cidrs";
+    let entries = entries.unwrap_or_default();
+    if entries.len() > MAX_ALLOW_CIDRS {
+        return Err(invalid(
+            KEY,
+            format!("must list at most {MAX_ALLOW_CIDRS} ranges"),
+        ));
+    }
+    let mut ranges: Vec<Cidr> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let range = entry.parse::<Cidr>().map_err(|error| {
+            let reason = match error {
+                // The checker's message suggests network = "any", which the
+                // agent does not offer.
+                CidrError::Length(max) => format!("the prefix length must be 1 to {max}"),
+                other => other.to_string(),
+            };
+            invalid(KEY, format!("{entry:?}: {reason}"))
+        })?;
+        if !ranges.contains(&range) {
+            ranges.push(range);
+        }
+    }
+    Ok(ranges)
+}
+
+/// The agent token, read from its file. Its `Debug` never shows it, and it
+/// has no `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// The token itself, for the `Authorization` header alone.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token([redacted])")
+    }
+}
+
+/// Why the token file could not be used. Never includes its contents.
+#[derive(Debug, Error)]
+pub enum TokenError {
+    #[error("could not read the token file {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("the token file {path} is larger than a token")]
+    TooLarge { path: PathBuf },
+    #[error("the token file {path} is empty")]
+    Empty { path: PathBuf },
+    #[error(
+        "the token file {path} does not hold an agent token: it must start with {AGENT_TOKEN_PREFIX} and be one line of letters and digits. Create one under Settings, Agents"
+    )]
+    NotAnAgentToken { path: PathBuf },
+}
+
+/// Reads the agent token from `path`. Surrounding whitespace, such as the
+/// newline an editor adds, is ignored.
+pub fn read_token(path: &Path) -> Result<Token, TokenError> {
+    use std::io::Read;
+
+    let read = |source| TokenError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(read)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read)?;
+    if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(TokenError::TooLarge {
+            path: path.to_owned(),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| TokenError::NotAnAgentToken {
+        path: path.to_owned(),
+    })?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(TokenError::Empty {
+            path: path.to_owned(),
+        });
+    }
+    let well_formed = token
+        .strip_prefix(AGENT_TOKEN_PREFIX)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !well_formed {
+        return Err(TokenError::NotAnAgentToken {
+            path: path.to_owned(),
+        });
+    }
+    Ok(Token(token.to_owned()))
+}
+
+/// A whole number, written as a number or a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Num<T>(T);
+
+impl<'de, T> Deserialize<'de> for Num<T>
+where
+    T: TryFrom<i64> + FromStr,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let out_of_range = |shown: &dyn fmt::Display| {
+            de::Error::custom(format_args!("{shown} is not a valid whole number here"))
+        };
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::Integer(n) => T::try_from(n).map(Num).map_err(|_| out_of_range(&n)),
+            toml::Value::String(s) => s
+                .trim()
+                .parse()
+                .map(Num)
+                .map_err(|_| out_of_range(&format_args!("{s:?}"))),
+            _ => Err(de::Error::custom("expected a whole number")),
+        }
+    }
+}
+
+/// Strings, written as an array or as one comma-separated string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct List(Vec<String>);
+
+impl<'de> Deserialize<'de> for List {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(s) => Ok(List(
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            toml::Value::Array(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    toml::Value::String(s) => Ok(s),
+                    _ => Err(de::Error::custom("expected a list of strings")),
+                })
+                .collect::<Result<_, _>>()
+                .map(List),
+            _ => Err(de::Error::custom("expected a list of strings")),
+        }
+    }
+}
+
+/// `true` or `false`, written as a boolean or a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Flag(bool);
+
+impl<'de> Deserialize<'de> for Flag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::Boolean(b) => Ok(Flag(b)),
+            toml::Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Ok(Flag(true)),
+            toml::Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Ok(Flag(false)),
+            _ => Err(de::Error::custom("expected true or false")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    fn file(text: &str) -> Result<Config, ConfigError> {
+        Config::from_sources(Some((Path::new("agent.toml"), text)), Vec::new())
+    }
+
+    const MINIMAL: &str = "server_url = \"https://uptime.example.com\"\n\
+                           token_file = \"/run/secrets/token\"\n";
+
+    #[test]
+    fn defaults() {
+        let config = file(MINIMAL).unwrap();
+        assert_eq!(config.server_url.as_str(), "https://uptime.example.com/");
+        assert_eq!(config.token_file, PathBuf::from("/run/secrets/token"));
+        assert!(!config.allow_insecure_http);
+        assert_eq!(config.network, Network::Public);
+        assert!(config.allow_cidrs.is_empty());
+        assert_eq!(config.pull_interval, Duration::from_secs(60));
+        assert_eq!(config.push_interval, Duration::from_secs(60));
+        assert_eq!(config.max_concurrent, 32);
+        assert_eq!(config.log.level, "info");
+        assert_eq!(config.log.format, LogFormat::Text);
+        assert_eq!(config.retry, RetryPolicy::default());
+    }
+
+    #[test]
+    fn every_key_from_the_file() {
+        let config = file(
+            "server_url = \"https://example.com/uptime\"\n\
+             token_file = \"/t\"\n\
+             network = \"public\"\n\
+             allow_cidrs = [\"10.0.0.0/8\", \"192.168.1.0/24\", \"10.0.0.0/8\"]\n\
+             pull_interval_secs = 30\n\
+             push_interval_secs = \"15\"\n\
+             max_concurrent = 4\n\
+             log_level = \"debug\"\n\
+             log_format = \"json\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.server_url.as_str(), "https://example.com/uptime/");
+        assert_eq!(
+            config.allow_cidrs,
+            vec![
+                "10.0.0.0/8".parse::<Cidr>().unwrap(),
+                "192.168.1.0/24".parse().unwrap()
+            ],
+            "duplicates are dropped"
+        );
+        assert!(config.network.allows("10.1.2.3".parse().unwrap()));
+        assert!(!config.network.allows("172.16.0.1".parse().unwrap()));
+        assert_eq!(config.pull_interval, Duration::from_secs(30));
+        assert_eq!(config.push_interval, Duration::from_secs(15));
+        assert_eq!(config.max_concurrent, 4);
+        assert_eq!(config.log.format, LogFormat::Json);
+    }
+
+    #[test]
+    fn environment_overrides_the_file() {
+        let config = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[
+                ("UPTIMEFISH_AGENT_SERVER_URL", "https://other.example.com"),
+                ("UPTIMEFISH_AGENT_ALLOW_CIDRS", "10.0.0.0/8, fd00::/8,"),
+                ("UPTIMEFISH_AGENT_PULL_INTERVAL_SECS", "10"),
+                ("UPTIMEFISH_AGENT_LOG_LEVEL", ""),
+                ("UPTIMEFISH_AGENT_CONFIG", "/etc/agent.toml"),
+                ("UPTIMEFISH_SERVER_LISTEN", "not ours"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(config.server_url.as_str(), "https://other.example.com/");
+        assert_eq!(config.allow_cidrs.len(), 2);
+        assert_eq!(config.pull_interval, Duration::from_secs(10));
+        assert_eq!(config.log.level, "info", "an empty variable is unset");
+
+        // The environment alone is enough.
+        let config = Config::from_sources(
+            None,
+            vars(&[
+                ("UPTIMEFISH_AGENT_SERVER_URL", "https://uptime.example.com"),
+                ("UPTIMEFISH_AGENT_TOKEN_FILE", "/run/secrets/token"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(config.token_file, PathBuf::from("/run/secrets/token"));
+    }
+
+    #[test]
+    fn unknown_keys_are_errors_naming_their_origin() {
+        let error = file(&format!("{MINIMAL}pull_intervall_secs = 5\n")).unwrap_err();
+        assert!(error.to_string().contains("pull_intervall_secs"), "{error}");
+        let error = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[("UPTIMEFISH_AGENT_TOKEN", "uwa_abc")]),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("UPTIMEFISH_AGENT_TOKEN"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("uwa_abc"), "{error}");
+        let error = Config::from_sources(
+            Some((Path::new("agent.toml"), MINIMAL)),
+            vars(&[("UPTIMEFISH_AGENT_MAX_CONCURRENT", "lots")]),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("environment variable UPTIMEFISH_AGENT_MAX_CONCURRENT"),
+            "{error}"
+        );
+        let error = file("server_url = \n").unwrap_err();
+        assert!(
+            matches!(error, ConfigError::Syntax { line: 1, .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn server_url_must_be_https_unless_insecure_is_allowed() {
+        let error = file("server_url = \"http://uptime.lan\"\ntoken_file = \"/t\"\n").unwrap_err();
+        assert!(error.to_string().contains("allow_insecure_http"), "{error}");
+        let config = file(
+            "server_url = \"http://uptime.lan:8080\"\ntoken_file = \"/t\"\n\
+             allow_insecure_http = true\n",
+        )
+        .unwrap();
+        assert!(config.is_insecure());
+        assert!(!file(MINIMAL).unwrap().is_insecure());
+        for bad in [
+            "ftp://uptime.example.com",
+            "https://user:pass@uptime.example.com",
+            "https://uptime.example.com/?a=b",
+            "https://uptime.example.com/#x",
+            "uptime.example.com",
+            "",
+        ] {
+            let error = file(&format!("server_url = \"{bad}\"\ntoken_file = \"/t\"\n"));
+            assert!(error.is_err(), "{bad} was accepted");
+        }
+        let error = file("token_file = \"/t\"\n").unwrap_err();
+        assert!(error.to_string().contains("server_url"), "{error}");
+        let error = file("server_url = \"https://u.example\"\n").unwrap_err();
+        assert!(error.to_string().contains("token_file"), "{error}");
+    }
+
+    #[test]
+    fn network_is_public_and_ranges_parse() {
+        let error = file(&format!("{MINIMAL}network = \"any\"\n")).unwrap_err();
+        assert!(error.to_string().contains("allow_cidrs"), "{error}");
+        assert!(file(&format!("{MINIMAL}network = \"private\"\n")).is_err());
+        let error = file(&format!("{MINIMAL}allow_cidrs = [\"0.0.0.0/0\"]\n")).unwrap_err();
+        assert!(!error.to_string().contains("any"), "{error}");
+        assert!(file(&format!("{MINIMAL}allow_cidrs = [\"10.0.0.1/8\"]\n")).is_err());
+        assert!(file(&format!("{MINIMAL}allow_cidrs = [\"nope\"]\n")).is_err());
+        let many: Vec<String> = (0..=MAX_ALLOW_CIDRS)
+            .map(|i| format!("\"10.{}.{}.0/24\"", i / 256, i % 256))
+            .collect();
+        let error = file(&format!("{MINIMAL}allow_cidrs = [{}]\n", many.join(","))).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn tuning_is_bounded() {
+        for (key, value) in [
+            ("pull_interval_secs", "4"),
+            ("pull_interval_secs", "61"),
+            ("push_interval_secs", "0"),
+            ("push_interval_secs", "3600"),
+            ("max_concurrent", "0"),
+            ("max_concurrent", "1025"),
+            ("log_format", "\"xml\""),
+            ("log_level", "\"info,[\""),
+            ("log_level", "\"debug,h2=trace\""),
+            ("log_level", "\"h2[poll]=trace\""),
+            ("allow_insecure_http", "\"maybe\""),
+        ] {
+            assert!(
+                file(&format!("{MINIMAL}{key} = {value}\n")).is_err(),
+                "{key} = {value} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_policy_is_described() {
+        let config = file(&format!(
+            "{MINIMAL}allow_cidrs = [\"10.0.0.0/8\", \"127.0.0.1\"]\n"
+        ))
+        .unwrap();
+        let lines = config.describe_network().join("\n");
+        assert!(lines.contains("10.0.0.0/8, 127.0.0.1/32"), "{lines}");
+        assert!(lines.contains("note: 127.0.0.1/32"), "{lines}");
+        assert!(!lines.contains("note: 10.0.0.0/8"), "{lines}");
+        let shown = config.to_string();
+        assert!(shown.contains("allow_cidrs = [\"10.0.0.0/8\", \"127.0.0.1/32\"]"));
+        let reparsed = file(&shown).unwrap();
+        assert_eq!(reparsed.allow_cidrs, config.allow_cidrs);
+    }
+
+    #[test]
+    fn tokens_are_read_and_never_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, format!("uwa_{}\n", "ab12".repeat(16))).unwrap();
+        let token = read_token(&path).unwrap();
+        assert_eq!(token.expose(), format!("uwa_{}", "ab12".repeat(16)));
+        assert_eq!(format!("{token:?}"), "Token([redacted])");
+
+        for bad in ["uw_secretvalue", "secretvalue", "uwa_", "uwa_has space"] {
+            std::fs::write(&path, bad).unwrap();
+            let error = read_token(&path).unwrap_err();
+            assert!(!error.to_string().contains("secretvalue"), "{error}");
+            assert!(!error.to_string().contains("has space"), "{error}");
+        }
+        std::fs::write(&path, "\n").unwrap();
+        assert!(matches!(read_token(&path), Err(TokenError::Empty { .. })));
+        std::fs::write(&path, "uwa_".to_owned() + &"a".repeat(5000)).unwrap();
+        assert!(matches!(
+            read_token(&path),
+            Err(TokenError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            read_token(&dir.path().join("missing")),
+            Err(TokenError::Read { .. })
+        ));
+    }
+}
