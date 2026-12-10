@@ -106,6 +106,41 @@ pub(crate) struct TypeQuery {
     kind: Option<String>,
 }
 
+/// `GET /monitors/new`'s query: the check type, and starting values for a
+/// few fields, as the private networks page links with for a device.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct NewQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    name: Option<String>,
+    url: Option<String>,
+    host: Option<String>,
+}
+
+/// The longest starting value taken from a link; a longer one is ignored
+/// rather than cut.
+const MAX_STARTING_VALUE: usize = 2048;
+
+impl NewQuery {
+    /// A blank form of the asked-for type, with the starting values filled
+    /// in. They are only starting values: saving checks them like any other.
+    fn form(&self) -> MonitorForm {
+        let mut form = MonitorForm::new(self.kind.as_deref().unwrap_or("http"));
+        let start = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| value.len() <= MAX_STARTING_VALUE)
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        form.name = start(&self.name);
+        form.url = start(&self.url);
+        form.host = start(&self.host);
+        form
+    }
+}
+
 /// A link to a chart range.
 pub(crate) struct RangeLink {
     pub href: String,
@@ -491,17 +526,17 @@ pub(crate) async fn series(
     Ok(axum::Json(json!({ "t": t, "avg": avg, "max": max })).into_response())
 }
 
-/// `GET /monitors/new?type=`.
+/// `GET /monitors/new?type=&name=&url=&host=`.
 pub(crate) async fn new_form(
     State(state): State<WebState>,
     user: SignedIn,
-    Query(query): Query<TypeQuery>,
+    Query(query): Query<NewQuery>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     html(&FormPage {
         layout: Layout::signed_in("New monitor", "monitors", &user),
-        form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
+        form: query.form(),
         errors: FieldErrors::default(),
         action: "/monitors".to_owned(),
         cancel: "/".to_owned(),

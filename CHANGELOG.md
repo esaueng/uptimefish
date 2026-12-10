@@ -21,6 +21,9 @@ cut.
 - `/readyz` reports the alert lease as the node last saw it: `witness`
   with `configured`, `reachable` and `lease` (`held`, `lapsed`,
   `not_held` or `unknown`).
+- Each Tailscale device listed under **Settings → Private networks** links
+  to a new HTTP or TCP port monitor filled in with its address.
+  `/monitors/new` takes `name`, `url` and `host` as starting values.
 
 ### Changed
 

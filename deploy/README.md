@@ -423,7 +423,9 @@ Tailscale's settings.
    `tag:uptimefish`, not as you. The page shows the devices checks may
    reach once it is connected.
 
-Use a device's Tailscale address, such as `100.101.1.2`, in monitors.
+Use a device's Tailscale address, such as `100.101.1.2`, in monitors. Each
+device's row on **Settings → Private networks** links to a new HTTP or TCP
+port monitor with its address already filled in.
 MagicDNS names resolve only if the container's resolver uses Tailscale's.
 
 Some things to know:

@@ -2,10 +2,12 @@
 //! pending Tailscale login link lets whoever opens it join this server to
 //! their own tailnet.
 
+use std::net::IpAddr;
+
 use askama::Template;
 use axum::extract::State;
 use axum::response::Response;
-use uptimefish_api::mesh::{TailscaleState, TailscaleView};
+use uptimefish_api::mesh::{TailscalePeer, TailscaleState, TailscaleView};
 use uptimefish_notify::Network;
 
 use super::html;
@@ -38,6 +40,46 @@ pub(crate) struct PeerRow {
     pub addresses: String,
     pub online: bool,
     pub os: String,
+    /// New-monitor links for the device, filled in with its address.
+    pub monitor_links: Option<MonitorLinks>,
+}
+
+pub(crate) struct MonitorLinks {
+    pub http: String,
+    pub tcp: String,
+}
+
+impl MonitorLinks {
+    /// Links that start an HTTP and a TCP monitor for `peer`, by address,
+    /// since MagicDNS names resolve only where the resolver is Tailscale's.
+    /// IPv4 is preferred, as the shorter and more familiar address.
+    fn for_peer(peer: &TailscalePeer) -> Option<Self> {
+        let address = peer
+            .addresses
+            .iter()
+            .find(|address| address.is_ipv4())
+            .or_else(|| peer.addresses.first())?;
+        let name = if peer.host_name.is_empty() {
+            peer.dns_name.split('.').next().unwrap_or_default()
+        } else {
+            &peer.host_name
+        };
+        let url = match address {
+            IpAddr::V4(v4) => format!("http://{v4}/"),
+            IpAddr::V6(v6) => format!("http://[{v6}]/"),
+        };
+        let link = |pairs: &[(&str, &str)]| {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs)
+                .finish();
+            format!("/monitors/new?{query}")
+        };
+        let host = address.to_string();
+        Some(Self {
+            http: link(&[("type", "http"), ("name", name), ("url", &url)]),
+            tcp: link(&[("type", "tcp"), ("name", name), ("host", &host)]),
+        })
+    }
 }
 
 #[derive(Template)]
@@ -134,6 +176,7 @@ fn card(view: TailscaleView, now: uptimefish_core::Timestamp, network_any: bool)
             panel.peers = peers
                 .into_iter()
                 .map(|peer| PeerRow {
+                    monitor_links: MonitorLinks::for_peer(&peer),
                     name: if peer.dns_name.is_empty() {
                         peer.host_name
                     } else {
@@ -150,7 +193,7 @@ fn card(view: TailscaleView, now: uptimefish_core::Timestamp, network_any: bool)
     panel
 }
 
-fn join(addresses: &[std::net::IpAddr]) -> String {
+fn join(addresses: &[IpAddr]) -> String {
     addresses
         .iter()
         .map(ToString::to_string)
