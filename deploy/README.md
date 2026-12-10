@@ -718,7 +718,11 @@ addresses and `allow_cidrs`:
 **One mesh per agent, and one mesh per network namespace.** Setting both
 is a configuration error. To check both meshes, run two agents, each with
 its own client in its own network namespace: two separate Compose
-projects with these overlays, or two machines. Never run both clients
+projects with these overlays, or two machines. Each is an agent of its
+own: add it under Settings -> Agents with its own token, and give each
+project its own token directory (from one checkout, a copy of the
+compose files whose `./secrets/agent` mount points elsewhere), so the two
+never share a token or monitors. Never run both clients
 where one agent's traffic goes: for example, not both on the host's
 network with `network_mode: host`. Where both clients share a network,
 Tailscale's routes take precedence over the routing table the Twingate
