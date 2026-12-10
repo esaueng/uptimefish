@@ -8,13 +8,13 @@ use uptimefish_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
 use uptimefish_storage::{EmailBook, Storage};
 
 use crate::auth::rate_limit::Limiters;
-use crate::clock::{Clock, SystemClock};
 use crate::config::ApiConfig;
 use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 use crate::mesh::{Tailscale, Twingate};
 use crate::routes::agent::BatchesInFlight;
+use crate::{Clock, SystemClock};
 
 /// Everything the API needs. Cheap to clone; clones share one storage
 /// handle, dispatcher and set of rate limiters.

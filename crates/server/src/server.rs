@@ -41,16 +41,6 @@ pub struct Hooks {
     pub engine_clock: Option<Arc<dyn EngineClock>>,
 }
 
-/// The API's clock as the mesh watchers' clock, so the dashboard's "checked
-/// at" follows the same time as the rest of the API.
-struct MeshClock(Arc<dyn ApiClock>);
-
-impl uptimefish_mesh::Clock for MeshClock {
-    fn now(&self) -> uptimefish_core::Timestamp {
-        self.0.now()
-    }
-}
-
 /// The service could not start.
 #[derive(Debug, Error)]
 pub enum StartError {
@@ -241,7 +231,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             socket,
             config.checks.network.clone(),
             tailscale,
-            Arc::new(MeshClock(api_clock.clone())),
+            api_clock.clone(),
             shutdown.clone(),
         ))
     });
@@ -251,7 +241,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             crate::twingate::Tables::default(),
             config.checks.network.clone(),
             twingate,
-            Arc::new(MeshClock(api_clock)),
+            api_clock,
             shutdown.clone(),
         ))
     });

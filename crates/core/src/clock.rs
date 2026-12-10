@@ -1,12 +1,14 @@
-//! Where the API gets the current time.
+//! Where the API and the mesh watchers get the current time.
 //!
 //! Session expiry, rate limits and result ranges all depend on the time, so
 //! the API reads it through [`Clock`] and tests substitute a [`ManualClock`].
+//! The mesh watchers stamp what they saw with the same clock. Re-exported
+//! as `uptimefish_api::{Clock, ManualClock, SystemClock}`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimefish_core::Timestamp;
+use crate::Timestamp;
 
 /// A source of the current time.
 pub trait Clock: Send + Sync + 'static {

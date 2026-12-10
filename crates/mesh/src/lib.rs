@@ -13,10 +13,11 @@
 //!
 //! This crate depends on no server crate, so the agent can use it.
 
-mod clock;
 pub mod tailscale;
 pub mod twingate;
 pub mod twingate_key;
 pub mod view;
 
-pub use clock::{Clock, SystemClock};
+/// The clock the watchers stamp what they saw with: the API's, so the
+/// server passes its own.
+pub use uptimefish_core::clock::{Clock, SystemClock};

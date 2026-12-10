@@ -58,7 +58,6 @@
 
 pub mod actions;
 pub mod auth;
-mod clock;
 mod config;
 mod email_quota;
 mod error;
@@ -67,13 +66,13 @@ mod extract;
 mod routes;
 mod state;
 
-pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::ApiConfig;
 pub use email_quota::{EmailPauses, Pause};
 pub use error::ApiError;
 pub use events::{AgentResultsHandled, MonitorEvents, NoopMonitorEvents};
 pub use routes::router;
 pub use state::ApiState;
+pub use uptimefish_core::clock::{Clock, ManualClock, SystemClock};
 
 /// Twingate service key files. Moved to [`uptimefish_mesh::twingate_key`];
 /// this path stays.

@@ -6,6 +6,7 @@
 //! all use these types directly instead of defining their own.
 
 pub mod agent;
+pub mod clock;
 pub mod id;
 pub mod incident;
 pub mod limits;
