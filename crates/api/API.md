@@ -552,7 +552,10 @@ and answers 200:
   that 503 `retry_later` before taking any of it.
 - A result for a monitor that moves off the agent after the batch was
   checked is dropped, writing nothing; it still counts as taken. One whose
-  state change was written before the move stays in the history.
+  state change was written before the move is normally kept in the history
+  too; but if storing it to the history fails just then, the retry finds
+  the monitor moved and refuses it as `not_assigned`, so that one check is
+  missing from the history while its state change stands.
 - Each result is `outcome` and `tls_days_remaining` as a check result has
   them, with `started_at` in Unix milliseconds and `elapsed` in
   milliseconds. Results are checked one by one; refused ones are listed in
