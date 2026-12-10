@@ -81,7 +81,7 @@ cut.
   `ghcr.io/esaueng/uptimefish-agent`, tagged like the server's, and a new
   agent or token under **Settings → Agents** comes with a `docker run`
   command that asks for the token, saves it into a volume named after the
-  server and the agent (`uptimefish-agent-<server>-<id>`), and starts the
+  server and the agent (`uptimefish-agent-<server>-<hash>-<id>`), and starts the
   agent, in a container of the same name, from the image of the server's version. The token is
   pasted at a prompt, never part of the command, so it stays out of shell
   history. The forms take the private ranges the agent may reach, checked

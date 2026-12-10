@@ -130,7 +130,9 @@ fn watch_signals() -> io::Result<()> {
             // and the settings are back if it had.
             let mut saved = saved();
             restore(&mut saved);
-            eprintln!();
+            // Not `eprintln!`, which panics if standard error is closed,
+            // and the exit below must happen.
+            let _ = writeln!(io::stderr());
             // 128 plus the signal's number, as a shell reports it.
             std::process::exit(128 + received.as_raw());
         });

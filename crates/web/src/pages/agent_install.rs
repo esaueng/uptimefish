@@ -31,7 +31,7 @@ pub(crate) struct Install {
     pub command: String,
     /// Its first part alone, which saves a new token: for rotating it.
     pub save_command: String,
-    /// The named volume and the container, `uptimefish-agent-<server>-<id>`
+    /// The named volume and the container, `uptimefish-agent-<server>-<hash>-<id>`
     /// (see [`docker_name`]).
     pub name: String,
     /// The server URL it names.
@@ -100,19 +100,22 @@ impl Install {
     }
 }
 
-/// Longest server part of a [`docker_name`], before any path hash.
+/// Longest readable server part of a [`docker_name`].
 const MAX_SERVER_SLUG: usize = 24;
 
 /// The name of agent `agent`'s volume and container on a Docker host:
-/// `uptimefish-agent-<server>-<id>`. Ids start alike on every server, so
-/// the server's host, and port if given, is part of it, as lowercase
-/// letters, digits and dashes, at most [`MAX_SERVER_SLUG`] long. A server
-/// mounted at a path adds a short hash of it, as two servers can share a
-/// host and port. The whole is a valid Docker volume and container name.
+/// `uptimefish-agent-<server>-<hash>-<id>`. Ids start alike on every
+/// server, so the name tells servers apart twice over: `<server>` is the
+/// host, and port if given, as lowercase letters, digits and dashes, at
+/// most [`MAX_SERVER_SLUG`] long, for people to read; `<hash>` is a short
+/// hash of the host, port and path in full, since the readable part can
+/// lose them (a long host cut short, `a.b` and `a-b` alike, a path left
+/// out). The whole is a valid Docker volume and container name.
 pub(crate) fn docker_name(base_url: &Url, agent: u64) -> String {
     use sha2::{Digest, Sha256};
 
-    let mut place = base_url.host_str().unwrap_or_default().to_owned();
+    let host = base_url.host_str().unwrap_or_default();
+    let mut place = host.to_owned();
     if let Some(port) = base_url.port() {
         place.push_str(&format!("-{port}"));
     }
@@ -132,14 +135,14 @@ pub(crate) fn docker_name(base_url: &Url, agent: u64) -> String {
     if slug.is_empty() {
         slug.push_str("server");
     }
-    let path = base_url.path().trim_end_matches('/');
-    if !path.is_empty() {
-        let digest = Sha256::digest(path.as_bytes());
-        let hash: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
-        slug.push('-');
-        slug.push_str(&hash);
-    }
-    format!("uptimefish-agent-{slug}-{agent}")
+    let server = format!(
+        "{host}:{}{}",
+        base_url.port_or_known_default().unwrap_or_default(),
+        base_url.path().trim_end_matches('/')
+    );
+    let digest = Sha256::digest(server.as_bytes());
+    let hash: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+    format!("uptimefish-agent-{slug}-{hash}-{agent}")
 }
 
 /// `value` in single quotes for a POSIX shell, a `'` in it closed, escaped
@@ -251,21 +254,29 @@ mod tests {
     fn each_agent_gets_its_own_volume_and_container() {
         let one = Install::new(&config("https://u.example"), 1, &[]);
         let two = Install::new(&config("https://u.example"), 2, &[]);
-        assert_eq!(one.name, "uptimefish-agent-u-example-1");
+        assert_eq!(one.name, "uptimefish-agent-u-example-d75628-1");
         assert!(
-            one.command
-                .contains("-v uptimefish-agent-u-example-1:/run/secrets/uptimefish-agent \\")
+            one.command.contains(
+                "-v uptimefish-agent-u-example-d75628-1:/run/secrets/uptimefish-agent \\"
+            )
+        );
+        assert!(
+            one.command.contains(
+                "-v uptimefish-agent-u-example-d75628-1:/run/secrets/uptimefish-agent:ro"
+            )
         );
         assert!(
             one.command
-                .contains("-v uptimefish-agent-u-example-1:/run/secrets/uptimefish-agent:ro")
+                .contains("--name uptimefish-agent-u-example-d75628-1 ")
         );
-        assert!(one.command.contains("--name uptimefish-agent-u-example-1 "));
-        assert!(!one.command.contains("uptimefish-agent-u-example-2"));
-        assert!(two.command.contains("--name uptimefish-agent-u-example-2 "));
+        assert!(!one.command.contains("uptimefish-agent-u-example-d75628-2"));
+        assert!(
+            two.command
+                .contains("--name uptimefish-agent-u-example-d75628-2 ")
+        );
         assert!(
             two.save_command
-                .contains("-v uptimefish-agent-u-example-2:")
+                .contains("-v uptimefish-agent-u-example-d75628-2:")
         );
         // Never the shared name of before.
         assert!(!one.command.contains("uptimefish-agent:/"));
@@ -297,6 +308,12 @@ mod tests {
             "http://[::1]:8080",
             "https://ÜPTIME.example",
             "https://a-very-long-host-name-for-uptime-fish.departments.example.com:65535/x",
+            // Alike once cut to the readable length, or once dots become
+            // dashes: the hash tells them apart.
+            "https://monitoring.department.example.com:8443",
+            "https://monitoring.department.example.com:9443",
+            "https://uptime.example.net",
+            "https://uptime-example.net",
         ]
         .iter()
         .map(|url| docker_name(&url.parse().unwrap(), id))
@@ -307,7 +324,10 @@ mod tests {
             assert!(name.ends_with("-4294967296"), "{name}");
             assert!(!name.contains("--"), "{name}");
         }
-        assert_eq!(names[0], "uptimefish-agent-uptime-example-com-4294967296");
+        assert_eq!(
+            names[0],
+            "uptimefish-agent-uptime-example-com-f05601-4294967296"
+        );
         assert_eq!(names[0], names[1], "a trailing slash is the same server");
         assert_eq!(names[4], names[5]);
         let distinct: std::collections::BTreeSet<&String> = [0, 2, 3, 4, 6, 7, 8, 9]
@@ -315,11 +335,20 @@ mod tests {
             .map(|&i| &names[i])
             .collect();
         assert_eq!(distinct.len(), 8, "{names:?}");
-        assert_eq!(names[7], "uptimefish-agent-localhost-8080-4294967296");
-        assert_eq!(names[9], "uptimefish-agent-1-8080-4294967296");
+        assert_ne!(names[12], names[13]);
+        assert_ne!(names[14], names[15]);
+        // Their readable parts are the same; only the hash differs.
+        let readable = |name: &str| name.rsplitn(3, '-').nth(2).unwrap().to_owned();
+        assert_eq!(readable(&names[12]), readable(&names[13]));
+        assert_eq!(readable(&names[14]), readable(&names[15]));
+        assert_eq!(
+            names[7],
+            "uptimefish-agent-localhost-8080-8b1fdc-4294967296"
+        );
+        assert_eq!(names[9], "uptimefish-agent-1-8080-10bfd6-4294967296");
         assert_eq!(
             names[10],
-            "uptimefish-agent-xn-ptime-jva-example-4294967296"
+            "uptimefish-agent-xn-ptime-jva-example-e85687-4294967296"
         );
         // The placeholder case names this server's own address.
         let install = Install::new(&config("http://localhost:8080"), id, &[]);

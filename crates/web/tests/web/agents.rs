@@ -407,7 +407,7 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     let account = app.account_of(crate::harness::OWNER).await;
     let id = app.store.agents(account).await.unwrap()[0].id.get();
     // Named after this server, https://uptime.example, and the agent.
-    let name = format!("uptimefish-agent-uptime-example-{id}");
+    let name = format!("uptimefish-agent-uptime-example-ff5598-{id}");
     let image = format!(
         "'ghcr.io/esaueng/uptimefish-agent:{}'",
         env!("CARGO_PKG_VERSION")
@@ -512,7 +512,7 @@ async fn agents_on_one_machine_get_their_own_volume_and_container() {
     ids.sort_unstable();
     let mut expected: Vec<String> = ids
         .iter()
-        .map(|id| format!("uptimefish-agent-uptime-example-{id}"))
+        .map(|id| format!("uptimefish-agent-uptime-example-ff5598-{id}"))
         .collect();
     names.sort();
     expected.sort();
