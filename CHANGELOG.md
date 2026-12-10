@@ -18,6 +18,9 @@ cut.
   connected as a tagged device. Owners connect it from **Settings → Private
   networks**, and `GET /api/v1/networks` shows its state.
   `deploy/docker-compose.tailscale.yml` runs Tailscale beside Uptime Fish.
+- `/readyz` reports the alert lease as the node last saw it: `witness`
+  with `configured`, `reachable` and `lease` (`held`, `lapsed`,
+  `not_held` or `unknown`).
 
 ### Changed
 

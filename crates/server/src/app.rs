@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use axum::extract::{MatchedPath, State};
@@ -37,6 +38,8 @@ use uptimefish_engine::EngineHandle;
 use uptimefish_storage::Storage;
 use uptimefish_web::WebState;
 
+use crate::witness::{Lease, WitnessState};
+
 /// How long the readiness probe waits for storage.
 const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -55,6 +58,9 @@ pub struct Health {
     pub started_at: Timestamp,
     /// When the server started, for its uptime.
     pub started: Instant,
+    /// The alert lease as the witness client last saw it, when a
+    /// `[witness]` section is configured.
+    pub witness: Option<watch::Receiver<WitnessState>>,
 }
 
 /// The whole application.
@@ -76,9 +82,10 @@ pub fn router(api: ApiState, health: Health) -> Router {
 
 /// `GET /readyz`: 200 when storage answers and the engine runs, else 503.
 /// Also reports how the parts are doing: the database's response time, the
-/// engine's counters and when checks and notifications last ran, and
-/// whether email is set up. Reports no secrets, settings or error text, so
-/// it is safe to leave public.
+/// engine's counters and when checks and notifications last ran, whether
+/// email is set up, and the alert lease as the witness client last saw it.
+/// Reports no secrets, settings or error text, so it is safe to leave
+/// public.
 async fn readyz(State(health): State<Health>) -> Response {
     let probe = Instant::now();
     let storage = tokio::time::timeout(STORAGE_PROBE_TIMEOUT, health.storage.count_users()).await;
@@ -108,6 +115,7 @@ async fn readyz(State(health): State<Health>) -> Response {
             "last_sent_at": stats.last_email_at,
             "last_failure_at": stats.last_email_failure_at,
         },
+        "witness": witness_view(health.witness.as_ref()),
     });
     (
         status,
@@ -115,6 +123,24 @@ async fn readyz(State(health): State<Health>) -> Response {
         Json(body),
     )
         .into_response()
+}
+
+/// The witness section of `/readyz`. `lease` is `held` while this node may
+/// send alerts, `lapsed` once that time has run out with no answer from the
+/// witness, `not_held` when the witness refused, and `unknown` before its
+/// first definite answer.
+fn witness_view(witness: Option<&watch::Receiver<WitnessState>>) -> serde_json::Value {
+    let Some(witness) = witness else {
+        return json!({ "configured": false, "reachable": null, "lease": null });
+    };
+    let state = *witness.borrow();
+    let lease = match state.lease {
+        Lease::Unknown => "unknown",
+        Lease::NotHeld => "not_held",
+        Lease::Held { until, .. } if Instant::now() < until => "held",
+        Lease::Held { .. } => "lapsed",
+    };
+    json!({ "configured": true, "reachable": state.reachable, "lease": lease })
 }
 
 /// A request's log span: method, matched route and request id.
@@ -191,6 +217,63 @@ impl MakeRequestId for RandomRequestId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_witness_section_names_each_lease_state() {
+        let view = |lease, reachable| {
+            let (_tx, rx) = watch::channel(WitnessState { lease, reachable });
+            witness_view(Some(&rx))
+        };
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        assert_eq!(
+            witness_view(None),
+            json!({"configured": false, "reachable": null, "lease": null})
+        );
+        assert_eq!(
+            view(Lease::Unknown, None),
+            json!({"configured": true, "reachable": null, "lease": "unknown"})
+        );
+        assert_eq!(
+            view(Lease::NotHeld, Some(true)),
+            json!({"configured": true, "reachable": true, "lease": "not_held"})
+        );
+        assert_eq!(
+            view(
+                Lease::Held {
+                    epoch: 3,
+                    until: now + hour
+                },
+                Some(true)
+            ),
+            json!({"configured": true, "reachable": true, "lease": "held"})
+        );
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        assert_eq!(
+            view(
+                Lease::Held {
+                    epoch: 3,
+                    until: past
+                },
+                Some(false)
+            ),
+            json!({"configured": true, "reachable": false, "lease": "lapsed"})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_lease_lapses_at_its_deadline() {
+        let until = Instant::now() + Duration::from_secs(10);
+        let (_tx, rx) = watch::channel(WitnessState {
+            lease: Lease::Held { epoch: 3, until },
+            reachable: Some(true),
+        });
+        assert_eq!(witness_view(Some(&rx))["lease"], "held");
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        assert_eq!(witness_view(Some(&rx))["lease"], "held");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(witness_view(Some(&rx))["lease"], "lapsed");
+    }
 
     #[test]
     fn only_assets_are_compressed() {

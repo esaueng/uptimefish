@@ -175,20 +175,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         api = api.clone().with_tailscale(tailscale.clone());
         (socket.clone(), tailscale)
     });
-    let engine_running = Arc::new(AtomicBool::new(true));
-    let app = app::router(
-        api,
-        Health {
-            storage,
-            engine: handle.clone(),
-            engine_running: engine_running.clone(),
-            shutdown: shutdown.clone(),
-            email_configured: config.smtp.is_some(),
-            started_at,
-            started: tokio::time::Instant::now(),
-        },
-    );
-
     let listen = config.server.listen;
     let listener = TcpListener::bind(listen)
         .await
@@ -215,6 +201,21 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         None => None,
     };
     let witness_state = witness.as_ref().map(Witness::state);
+
+    let engine_running = Arc::new(AtomicBool::new(true));
+    let app = app::router(
+        api,
+        Health {
+            storage,
+            engine: handle.clone(),
+            engine_running: engine_running.clone(),
+            shutdown: shutdown.clone(),
+            email_configured: config.smtp.is_some(),
+            started_at,
+            started: tokio::time::Instant::now(),
+            witness: witness_state.clone(),
+        },
+    );
 
     // Started once nothing else can fail, so a failed start leaves no
     // watcher behind to open the network to the tailnet. It ends at
