@@ -658,6 +658,7 @@ async fn a_stale_liveness_read_does_not_mark_a_live_agent_offline(store: Arc<dyn
 /// The engine writes an agent's result after reading that the monitor runs
 /// from the agent. If the monitor moves in between, every write for that
 /// result is refused and leaves state, incidents and history as they were.
+/// A result whose transition committed before the move is still appended.
 async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
@@ -734,13 +735,24 @@ async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Stor
         assert_eq!(open.unwrap().incident.started_at, ts(BASE + 3 * MINUTE));
     }
 
+    // The failure whose incident committed before the move is still
+    // appended, without the check, as the engine does after a transition:
+    // once, however often.
+    for _ in 0..2 {
+        store
+            .append_results(std::slice::from_ref(&down))
+            .await
+            .unwrap();
+    }
+    assert_eq!(history().await, 3);
+
     // Node results are written as before.
     let node = result(id, LocationId(1), BASE + 6 * MINUTE, true);
     store
         .append_results(std::slice::from_ref(&node))
         .await
         .unwrap();
-    assert_eq!(history().await, 3);
+    assert_eq!(history().await, 4);
 
     // A monitor that is gone: its result is skipped, the rest not found.
     store.delete_monitor(acme.id, id).await.unwrap();

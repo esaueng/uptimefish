@@ -45,7 +45,9 @@ cut.
   (503 `retry_later` otherwise, so the agent sends the batch again; each
   result is stored once, and a copy of a batch still being stored, or a
   batch past the 10,000 results the server queues, is turned away the
-  same way); the server never connects to it. An agent
+  same way). An agent sends its batches one at a time, in order, as
+  results older than ones already applied are kept as history only. The
+  server never connects to it. An agent
   counts as offline after three intervals of its shortest monitor (at least
   two minutes) without a call, and its monitors' state then waits for it.
   The agent program, and alerts when an agent goes offline, come in later

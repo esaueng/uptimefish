@@ -551,7 +551,8 @@ and answers 200:
   queued at once, across all agents, and answers a batch that would pass
   that 503 `retry_later` before taking any of it.
 - A result for a monitor that moves off the agent after the batch was
-  checked is dropped, writing nothing; it still counts as taken.
+  checked is dropped, writing nothing; it still counts as taken. One whose
+  state change was written before the move stays in the history.
 - Each result is `outcome` and `tls_days_remaining` as a check result has
   them, with `started_at` in Unix milliseconds and `elapsed` in
   milliseconds. Results are checked one by one; refused ones are listed in
@@ -563,6 +564,14 @@ and answers 200:
 - Taken results are applied per monitor in `started_at` order. A result no
   newer than one already applied to the monitor is kept in its history but
   does not change its state, so a late batch cannot undo a newer one.
+- **Send batches one at a time, in order.** Put results in batches oldest
+  first, and do not send a new batch until the previous one has been
+  answered 200, or refused with a 4xx other than 429. After a 429, a 5xx
+  or a lost reply, send that same batch again (same `batch_id`, same
+  results) before anything newer. The rule above depends on it: a result
+  that arrives after a newer one for the same monitor was applied is kept
+  as history only, so a batch sent out of order or skipped past can leave
+  a failure uncounted and an outage never opened.
 
 ## Public routes
 

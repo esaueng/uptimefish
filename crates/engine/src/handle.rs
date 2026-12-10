@@ -1,5 +1,6 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,8 @@ pub const MAX_QUEUED_AGENT_RESULTS: usize = 10 * uptimefish_core::agent::MAX_BAT
 #[derive(Debug)]
 pub(crate) struct AgentAck {
     batch: Arc<BatchAck>,
+    /// The monitor the result is for.
+    monitor: MonitorId,
     done: bool,
     /// The handle's count of agent results queued or in progress, which
     /// this one leaves when it is dropped.
@@ -46,7 +49,18 @@ pub(crate) struct AgentAck {
 #[derive(Debug)]
 struct BatchAck {
     failed: AtomicBool,
+    /// Monitors with a result in the batch that was not handled.
+    failed_monitors: Mutex<HashSet<MonitorId>>,
     reply: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+impl BatchAck {
+    fn fail(&self, monitor: MonitorId) {
+        self.failed.store(true, Ordering::SeqCst);
+        if let Ok(mut failed) = self.failed_monitors.lock() {
+            failed.insert(monitor);
+        }
+    }
 }
 
 impl AgentAck {
@@ -56,24 +70,29 @@ impl AgentAck {
     /// again.
     pub(crate) fn done(mut self, handled: bool) {
         if !handled {
-            self.batch.failed.store(true, Ordering::SeqCst);
+            self.batch.fail(self.monitor);
         }
         self.done = true;
     }
 
-    /// Whether a result of the same delivery has already failed to store.
-    /// A task then leaves its later results unapplied, so the whole batch
-    /// is sent again and applied in order: applying a later result after an
-    /// earlier one failed would make the retried earlier one look stale.
-    pub(crate) fn batch_failed(&self) -> bool {
-        self.batch.failed.load(Ordering::SeqCst)
+    /// Whether an earlier result of the same delivery for the same monitor
+    /// was not handled. The monitor's task then leaves this one unapplied,
+    /// so the batch is sent again and the monitor's results are applied in
+    /// order: applying a later result after an earlier one failed would
+    /// make the retried earlier one look stale. Other monitors' results in
+    /// the delivery are not held back.
+    pub(crate) fn monitor_failed(&self) -> bool {
+        self.batch
+            .failed_monitors
+            .lock()
+            .map_or(true, |failed| failed.contains(&self.monitor))
     }
 }
 
 impl Drop for AgentAck {
     fn drop(&mut self) {
         if !self.done {
-            self.batch.failed.store(true, Ordering::SeqCst);
+            self.batch.fail(self.monitor);
         }
         self.queued.fetch_sub(1, Ordering::SeqCst);
     }
@@ -175,11 +194,13 @@ impl EngineHandle {
         if self.reserve_agent_results(results.len()) {
             let batch = Arc::new(BatchAck {
                 failed: AtomicBool::new(false),
+                failed_monitors: Mutex::default(),
                 reply: Mutex::new(Some(reply)),
             });
             for result in results {
                 let ack = AgentAck {
                     batch: batch.clone(),
+                    monitor: result.monitor,
                     done: false,
                     queued: self.agent_queue.clone(),
                 };

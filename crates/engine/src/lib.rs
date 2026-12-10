@@ -81,11 +81,15 @@
 //! once every result is stored or dropped, and the API remembers the batch
 //! only then. A batch whose reply was lost is sent again; storage keeps one
 //! copy of each agent result, and the stored ones are no newer than the
-//! newest, so sending it again changes nothing. Once one result of a
-//! delivery fails to store, the rest wait for the retry, which applies them
-//! in order. Each write for an agent's result checks, in its transaction,
-//! that the monitor still runs from that agent, so a monitor moved after
-//! the API checked it takes none and the result is dropped. At most
+//! newest, so sending it again changes nothing. This relies on the agent
+//! sending batches one at a time, in order (see `uptimefish_core::agent`).
+//! Once a monitor's result in a delivery fails to store, that monitor's
+//! later results in it wait for the retry, which applies them in order;
+//! other monitors' results go ahead. Each write that applies an agent's
+//! result checks, in its transaction, that the monitor still runs from that
+//! agent, so a monitor moved after the API checked it takes none and the
+//! result is dropped. Once a transition has committed, though, its result
+//! is appended to the history even if the monitor has moved since. At most
 //! [`MAX_QUEUED_AGENT_RESULTS`] are queued at once; a batch that would pass
 //! that is refused whole.
 //!

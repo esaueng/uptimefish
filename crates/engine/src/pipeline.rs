@@ -205,20 +205,21 @@ async fn save(
 
 /// Appends the result of a transition whose write has committed. If this
 /// fails, the result is missing from history but the saved state still
-/// counts it. Returns whether a result was stored, and whether storage
-/// refused it because the monitor has since moved off its agent.
-pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) -> Applied {
+/// counts it. Returns whether a result was stored.
+///
+/// An agent's result is appended even if its monitor has moved off the
+/// agent since the transition committed: the transition was written while
+/// the agent ran it, so the check belongs in the history and uptime. Sent
+/// again, it is still stored once.
+pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) -> bool {
     let Some(result) = result else {
-        return Applied::NOTHING;
+        return false;
     };
-    match store.append_result(result).await {
-        Ok(()) => Applied {
-            stored: true,
-            ..Applied::NOTHING
-        },
+    match store.append_applied_result(result).await {
+        Ok(()) => true,
         Err(error) => {
             tracing::warn!(%error, "could not store the check result");
-            Applied::failed(&error)
+            false
         }
     }
 }

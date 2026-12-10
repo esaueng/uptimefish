@@ -15,6 +15,16 @@
 //! first. The limits are part of the contract: the server refuses anything
 //! beyond them.
 //!
+//! Batches go one at a time, in order. An agent puts results in batches
+//! oldest first and sends no new batch until the previous one has been
+//! answered `200`, or refused with a `4xx` other than `429`; after a `429`,
+//! a `5xx` or a lost reply it sends that same batch again, same
+//! [`ResultBatch::batch_id`] and results, before anything newer. The server
+//! applies each monitor's results in time order, and keeps a result older
+//! than one it has already applied to the monitor as history only, leaving
+//! the monitor's state alone. So a batch sent out of order, or skipped
+//! past, can leave failures uncounted and an outage never opened.
+//!
 //! The agent also decides what it may reach. The server's list says what to
 //! check, never what is allowed: the agent checks each target against its
 //! own local address policy before connecting.

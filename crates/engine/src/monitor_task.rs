@@ -137,11 +137,11 @@ impl MonitorTask {
             Some(Msg::Reload) => self.reload().await,
             Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
             Some(Msg::AgentResult(result, ack)) => {
-                // Once a result of this delivery failed, applying a later
-                // one would leave the failed one, when it is sent again,
-                // looking older than what was applied, so it would never
-                // move the state. Leave the rest for the retry instead.
-                let handled = !ack.batch_failed() && self.agent_result(*result).await;
+                // Once this monitor's result in this delivery failed,
+                // applying a later one would leave the failed one, when it
+                // is sent again, looking older than what was applied, so it
+                // would never move the state. Leave the rest for the retry.
+                let handled = !ack.monitor_failed() && self.agent_result(*result).await;
                 ack.done(handled);
             }
             Some(Msg::Remove) | None => {
@@ -599,17 +599,12 @@ impl MonitorTask {
         let state = &mut self.state;
         let applied = pipeline::observe(store, record, state, result, outcome, at).await;
         let mut stored = applied.stored;
-        let mut refused = applied.refused;
+        let refused = applied.refused;
         if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
         }
-        if applied.append_result {
-            // The transition committed while the monitor still ran from the
-            // result's agent. If it has moved since, the result is left out
-            // of history, as when the append fails, and is not sent again.
-            let appended = pipeline::append(store, result).await;
-            stored |= appended.stored;
-            refused |= appended.refused;
+        if applied.append_result && pipeline::append(store, result).await {
+            stored = true;
         }
         if stored && active {
             Counters::add(counted, 1);

@@ -75,6 +75,12 @@ struct StoreInner {
     /// Upcoming `record_observation` calls to fail with a backend error,
     /// writing neither the result nor the state.
     fail_record: u32,
+    /// A monitor whose next `record_observation` call fails with a backend
+    /// error, writing nothing.
+    fail_record_for: Option<MonitorId>,
+    /// Moves the monitor to the server right after the next incident write
+    /// for an agent's result commits, as another node might.
+    move_after_transition: bool,
     /// How long each `append_result` call takes.
     append_delay: Duration,
     /// Emails sent this month before the test started.
@@ -153,6 +159,35 @@ impl FakeStore {
 
     fn save(inner: &mut StoreInner, id: MonitorId, state: &MonitorState) {
         inner.states.insert(id, *state);
+    }
+
+    /// Appends a result, checking an agent's assignment if `guarded`.
+    async fn append(&self, result: &CheckResult, guarded: bool) -> Result<()> {
+        let delay = self.with(|s| s.append_delay);
+        tokio::time::sleep(delay).await;
+        self.with(|s| {
+            if s.fail_append > 0 {
+                s.fail_append -= 1;
+                return Err(backend());
+            }
+            if guarded {
+                check_assigned(s, result.monitor, result.location)?;
+            }
+            if s.monitors.contains_key(&result.monitor) && !already_stored(&s.results, result) {
+                s.results.push(result.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// Does what [`StoreInner::move_after_transition`] asks, if anything.
+    fn moved_after_transition(inner: &mut StoreInner, id: MonitorId, on: Option<LocationId>) {
+        if on.is_some()
+            && std::mem::take(&mut inner.move_after_transition)
+            && let Some(record) = inner.monitors.get_mut(&id)
+        {
+            record.location = None;
+        }
     }
 
     fn incidents(&self) -> Vec<Incident> {
@@ -239,19 +274,11 @@ impl Store for FakeStore {
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
-        let delay = self.with(|s| s.append_delay);
-        tokio::time::sleep(delay).await;
-        self.with(|s| {
-            if s.fail_append > 0 {
-                s.fail_append -= 1;
-                return Err(backend());
-            }
-            check_assigned(s, result.monitor, result.location)?;
-            if s.monitors.contains_key(&result.monitor) && !already_stored(&s.results, result) {
-                s.results.push(result.clone());
-            }
-            Ok(())
-        })
+        self.append(result, true).await
+    }
+
+    async fn append_applied_result(&self, result: &CheckResult) -> Result<()> {
+        self.append(result, false).await
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
@@ -265,6 +292,10 @@ impl Store for FakeStore {
         self.with(|s| {
             if s.fail_record > 0 {
                 s.fail_record -= 1;
+                return Err(backend());
+            }
+            if s.fail_record_for == Some(result.monitor) {
+                s.fail_record_for = None;
                 return Err(backend());
             }
             check_assigned(s, result.monitor, result.location)?;
@@ -307,6 +338,7 @@ impl Store for FakeStore {
             };
             s.incidents.push(record);
             Self::save(s, incident.monitor, state);
+            Self::moved_after_transition(s, incident.monitor, on);
             Ok(record)
         })
     }
@@ -327,6 +359,7 @@ impl Store for FakeStore {
                 check_assigned(s, id, on)?;
             }
             Self::save(s, id, state);
+            Self::moved_after_transition(s, id, on);
             let Some(open) = s
                 .incidents
                 .iter_mut()
@@ -3950,6 +3983,73 @@ async fn an_agent_result_for_a_monitor_moved_since_the_api_took_it_is_dropped() 
     );
     assert_eq!(h.store.state(1), down);
     assert!(h.store.incidents()[0].is_open());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_monitors_failed_write_does_not_hold_back_anothers_results() {
+    // Two failures open an incident. Monitor 1's write fails; monitor 2's
+    // result in the same delivery is applied all the same, so its next
+    // failure, in a later batch sent before the retry, opens the incident.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 2), AGENT);
+    h.add_on_agent(http_monitor(2, 20, 2), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    let first = [pushed(1, ts(t), down()), pushed(2, ts(t), down())];
+    h.store.with(|s| s.fail_record_for = Some(MonitorId(1)));
+    assert!(!engine.handle.agent_results(first.clone()).await);
+    assert_eq!(h.store.state(1), MonitorState::new());
+    assert_eq!(h.store.state(2).consecutive_failures, 1, "applied");
+
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(2, ts(t + 20_000), down())])
+            .await
+    );
+    assert_eq!(h.store.state(2).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.incidents()[0].monitor, MonitorId(2));
+
+    // The retry applies monitor 1's result and changes nothing for 2.
+    let down = h.store.state(2);
+    assert!(engine.handle.agent_results(first).await);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(2), down);
+    assert_eq!(h.store.results(2).len(), 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_whose_transition_committed_is_kept_if_its_monitor_moves() {
+    // The failure opens an incident; the monitor moves before its result
+    // is appended. The check happened while the agent ran the monitor, so
+    // it stays in the history, once.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let now = h.clock.now();
+    let failure = [pushed(1, now, down())];
+    h.store.with(|s| s.move_after_transition = true);
+    assert!(engine.handle.agent_results(failure.clone()).await);
+    assert_eq!(h.store.with(|s| s.monitors[&MonitorId(1)].location), None);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    let kept = |h: &Harness| {
+        h.store
+            .results(1)
+            .iter()
+            .filter(|r| **r == failure[0])
+            .count()
+    };
+    assert_eq!(kept(&h), 1);
+    // Sent again, it is still there once, and nothing else changes.
+    assert!(engine.handle.agent_results(failure.clone()).await);
+    assert_eq!(kept(&h), 1);
+    assert_eq!(h.store.incidents().len(), 1);
     engine.stop().await;
 }
 

@@ -34,6 +34,12 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// One monitor's saved state.
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>>;
     async fn append_result(&self, result: &CheckResult) -> Result<()>;
+    /// Appends the result of a transition that has committed, without the
+    /// agent's assignment check: it was taken, and its transition written,
+    /// while the agent ran the monitor, so it belongs in the history even
+    /// if the monitor has moved since. An agent's result is still stored
+    /// once.
+    async fn append_applied_result(&self, result: &CheckResult) -> Result<()>;
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()>;
     /// Appends a result and saves the state it led to together: both or
     /// neither.
@@ -136,6 +142,10 @@ impl Store for StorageStore {
         if result.location.is_agent() {
             return self.0.append_agent_result(result, false).await;
         }
+        self.0.append_results(std::slice::from_ref(result)).await
+    }
+
+    async fn append_applied_result(&self, result: &CheckResult) -> Result<()> {
         self.0.append_results(std::slice::from_ref(result)).await
     }
 
