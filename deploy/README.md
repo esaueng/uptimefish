@@ -711,6 +711,10 @@ and skips heartbeat monitors, which need no agent.
 - While the server cannot be reached, results wait in memory: up to
   100000, and none older than 55 minutes, which the server would refuse.
   The oldest go first, and the agent logs how many it dropped.
+- A batch the server refuses with one of its own error codes, such as
+  `invalid_body`, is dropped and logged; a 4xx without one, as from a
+  proxy, is retried like any other failure. Network errors are logged by
+  kind only, never with their text, which can carry what the peer sent.
 - Failed calls are retried with jittered exponential backoff up to five
   minutes. On 429 and 503 the agent waits for the server's `Retry-After`,
   at most an hour, but never less than that backoff.

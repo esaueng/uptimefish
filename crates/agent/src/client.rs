@@ -297,9 +297,18 @@ impl Server {
         if status != StatusCode::OK {
             let error = failure(status, response.headers(), true);
             return Err(match error {
-                CallError::Refused { status, .. } => CallError::Refused {
-                    status,
-                    code: error_code(response).await,
+                // Only a refusal carrying one of the server's own error
+                // codes refuses the batch for good. Without one, it may come
+                // from a proxy in front of the server, such as one instance
+                // in a rolling deployment, and may pass: it is retried.
+                CallError::Refused { status, .. } => match error_code(response).await {
+                    Some(code) if code != "other" => CallError::Refused {
+                        status,
+                        code: Some(code),
+                    },
+                    _ => CallError::Transient(format!(
+                        "{status} without an Uptime Fish error code, perhaps from a proxy"
+                    )),
                 },
                 other => other,
             });
@@ -365,7 +374,33 @@ async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, Call
 }
 
 fn transport(error: reqwest::Error) -> CallError {
-    CallError::Transient(report(&error))
+    CallError::Transient(describe(&error))
+}
+
+/// What kind of failure a call met, in words of our own. The error's own
+/// text is not used: its sources can carry text the peer sent, such as an
+/// HTTP/2 `GOAWAY`'s debug data, and the server could put the token there.
+fn describe(error: &reqwest::Error) -> String {
+    let what = if error.is_timeout() {
+        "the call timed out"
+    } else if error.is_connect() {
+        "could not connect to the server"
+    } else if error.is_body() || error.is_decode() {
+        "the response could not be read"
+    } else if error.is_request() {
+        "the request failed"
+    } else {
+        "the call failed"
+    };
+    // An I/O error's kind is ours to name, and says a good deal.
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return format!("{what} ({:?})", io.kind());
+        }
+        source = cause.source();
+    }
+    what.to_owned()
 }
 
 /// An error and its sources, joined by `: `.
@@ -473,5 +508,28 @@ mod tests {
                 CallError::Transient(_)
             ));
         }
+    }
+
+    /// Transport errors are described in our own words only: the error's
+    /// text can carry what the peer sent.
+    #[tokio::test]
+    async fn transport_errors_are_described_in_our_own_words() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = reqwest::Client::new()
+            .get(format!("http://{addr}/secret-path-uwa_0123"))
+            .send()
+            .await
+            .unwrap_err();
+        let CallError::Transient(text) = transport(error) else {
+            panic!("transient");
+        };
+        assert!(
+            text.starts_with("could not connect to the server"),
+            "{text}"
+        );
+        assert!(!text.contains("secret-path"), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
     }
 }

@@ -279,6 +279,16 @@ async fn results(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> R
     axum::Json(reply).into_response()
 }
 
+/// A refusal as the server sends it, with its error code.
+fn refusal(status: StatusCode, code: &str) -> Scripted {
+    Scripted {
+        body: Some(format!(
+            r#"{{"error": {{"code": "{code}", "message": "refused"}}}}"#
+        )),
+        ..Scripted::status(status)
+    }
+}
+
 /// Records a batch call, stores the batch if it should be, and says how
 /// to answer.
 fn take_batch(fake: &Fake, headers: &HeaderMap, body: &[u8]) -> (Scripted, BatchReply) {
@@ -302,9 +312,9 @@ fn take_batch(fake: &Fake, headers: &HeaderMap, body: &[u8]) -> (Scripted, Batch
     if !authorized(&state, headers) {
         answer = Scripted::status(StatusCode::UNAUTHORIZED);
     } else if !gzip || !json_type {
-        answer = Scripted::status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        answer = refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
     } else if batch.is_none() {
-        answer = Scripted::status(StatusCode::UNPROCESSABLE_ENTITY);
+        answer = refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body");
     } else if batch
         .as_ref()
         .zip(state.max_results)
@@ -501,9 +511,13 @@ async fn a_failed_batch_is_retried_unchanged_and_kept_until_a_200() {
     let fake = Fake::start(Vec::new()).await;
     fake.set_monitors(vec![fake.reachable(1)]);
     let error = Scripted::status;
+    // A 4xx without the server's error code may come from a proxy in front
+    // of it, such as one instance in a rolling deployment: retried too.
     fake.script(&[
         error(StatusCode::INTERNAL_SERVER_ERROR),
+        error(StatusCode::UNSUPPORTED_MEDIA_TYPE),
         error(StatusCode::BAD_GATEWAY),
+        error(StatusCode::BAD_REQUEST),
         error(StatusCode::SERVICE_UNAVAILABLE),
     ]);
     let agent = Agent::start(&fake, |_| {}).await;
@@ -518,9 +532,9 @@ async fn a_failed_batch_is_retried_unchanged_and_kept_until_a_200() {
     let calls = fake.batch_calls();
     let first = calls[0].batch.clone().unwrap();
     assert!(!first.results.is_empty());
-    let statuses: Vec<u16> = calls[..4].iter().map(|c| c.status.as_u16()).collect();
-    assert_eq!(statuses, [500, 502, 503, 200]);
-    for call in &calls[..4] {
+    let statuses: Vec<u16> = calls[..6].iter().map(|c| c.status.as_u16()).collect();
+    assert_eq!(statuses, [500, 415, 502, 400, 503, 200]);
+    for call in &calls[..6] {
         assert_eq!(
             call.batch.as_ref(),
             Some(&first),
@@ -529,7 +543,7 @@ async fn a_failed_batch_is_retried_unchanged_and_kept_until_a_200() {
     }
     // Delivered once, and the next batch is new and holds only newer
     // results.
-    let next = calls[4].batch.clone().unwrap();
+    let next = calls[6].batch.clone().unwrap();
     assert_ne!(next.batch_id, first.batch_id);
     let first_slots: HashSet<Timestamp> = first.results.iter().map(|r| r.started_at).collect();
     assert!(
@@ -859,16 +873,24 @@ async fn nothing_the_server_writes_reaches_the_logs() {
             )),
             ..Scripted::status(StatusCode::OK)
         },
+        // An unknown code is not the server's: retried, not refused.
         Scripted {
             body: Some(format!(
                 r#"{{"error": {{"code": "{TOKEN}", "message": "{TOKEN}"}}}}"#
             )),
             ..Scripted::status(StatusCode::UNPROCESSABLE_ENTITY)
         },
+        // A known code refuses the batch for good; its message is not shown.
+        Scripted {
+            body: Some(format!(
+                r#"{{"error": {{"code": "invalid_body", "message": "{TOKEN}"}}}}"#
+            )),
+            ..Scripted::status(StatusCode::UNPROCESSABLE_ENTITY)
+        },
     ]);
     let agent = Agent::start(&fake, |_| {}).await;
     eventually("the scripted answers and one more batch", || {
-        fake.batch_calls().len() >= 3
+        fake.batch_calls().len() >= 4
     })
     .await;
     let fetched = fake.config_calls().len();
