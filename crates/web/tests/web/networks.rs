@@ -167,3 +167,154 @@ async fn without_tailscale_the_page_explains_and_the_api_says_null() {
     api.ok();
     assert_eq!(api.text, r#"{"tailscale":null}"#);
 }
+
+/// The `href` of the link labelled `label` in `html`, unescaped.
+fn link_labelled(html: &str, label: &str) -> String {
+    let at = html
+        .find(&format!(r#"aria-label="{label}""#))
+        .unwrap_or_else(|| panic!("no link labelled {label}"));
+    let start = html[..at].rfind(r#"href=""#).unwrap() + r#"href=""#.len();
+    let end = start + html[start..].find('"').unwrap();
+    html[start..end].replace("&#38;", "&")
+}
+
+fn connected(peers: Vec<TailscalePeer>) -> TailscaleState {
+    TailscaleState::Connected {
+        tailnet: Some("example.github".into()),
+        host_name: "uptimefish".into(),
+        dns_name: "uptimefish.tail1234.ts.net.".into(),
+        addresses: vec!["100.64.0.5".parse().unwrap()],
+        tags: vec!["tag:uptimefish".into()],
+        peers,
+    }
+}
+
+#[tokio::test]
+async fn each_device_links_to_a_monitor_form_filled_in_with_its_address() {
+    let (app, _) = with_tailscale(
+        connected(vec![TailscalePeer {
+            host_name: "nas".into(),
+            dns_name: "nas.tail1234.ts.net.".into(),
+            addresses: vec![
+                "fd7a:115c:a1e0::1".parse().unwrap(),
+                "100.101.1.2".parse().unwrap(),
+            ],
+            online: true,
+            os: "linux".into(),
+        }]),
+        Network::listed(Vec::new()),
+    )
+    .await;
+    let owner = app.setup().await;
+    let panel = app
+        .get("/settings/networks/panel")
+        .cookie(&owner)
+        .send()
+        .await;
+    panel.ok();
+
+    let http = link_labelled(&panel.text, "Add an HTTP monitor for nas.tail1234.ts.net");
+    assert_eq!(
+        http,
+        "/monitors/new?type=http&name=nas&url=http%3A%2F%2F100.101.1.2%2F"
+    );
+    let form = app.get(&http).cookie(&owner).send().await;
+    form.ok();
+    assert!(
+        form.text.contains(r#"name="name" type="text" value="nas""#),
+        "{}",
+        form.text
+    );
+    assert!(
+        form.text.contains(r#"value="http://100.101.1.2/""#),
+        "{}",
+        form.text
+    );
+
+    let tcp = link_labelled(
+        &panel.text,
+        "Add a TCP port monitor for nas.tail1234.ts.net",
+    );
+    assert_eq!(tcp, "/monitors/new?type=tcp&name=nas&host=100.101.1.2");
+    let form = app.get(&tcp).cookie(&owner).send().await;
+    form.ok();
+    assert!(
+        form.text
+            .contains(r#"name="host" type="text" value="100.101.1.2""#)
+    );
+    assert!(form.text.contains(r#"<option value="tcp" selected"#));
+}
+
+#[tokio::test]
+async fn an_ipv6_only_device_gets_a_bracketed_url() {
+    let (app, _) = with_tailscale(
+        connected(vec![TailscalePeer {
+            host_name: String::new(),
+            dns_name: "printer.tail1234.ts.net.".into(),
+            addresses: vec!["fd7a:115c:a1e0::9".parse().unwrap()],
+            online: false,
+            os: String::new(),
+        }]),
+        Network::listed(Vec::new()),
+    )
+    .await;
+    let owner = app.setup().await;
+    let panel = app
+        .get("/settings/networks/panel")
+        .cookie(&owner)
+        .send()
+        .await;
+    let http = link_labelled(
+        &panel.text,
+        "Add an HTTP monitor for printer.tail1234.ts.net",
+    );
+    assert_eq!(
+        http,
+        "/monitors/new?type=http&name=printer&url=http%3A%2F%2F%5Bfd7a%3A115c%3Aa1e0%3A%3A9%5D%2F"
+    );
+    let tcp = link_labelled(
+        &panel.text,
+        "Add a TCP port monitor for printer.tail1234.ts.net",
+    );
+    assert_eq!(
+        tcp,
+        "/monitors/new?type=tcp&name=printer&host=fd7a%3A115c%3Aa1e0%3A%3A9"
+    );
+}
+
+#[tokio::test]
+async fn starting_values_are_escaped_and_overlong_ones_ignored() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let form = app
+        .get("/monitors/new?type=http&name=%22%3E%3Cscript%3Ex%3C%2Fscript%3E&url=")
+        .cookie(&owner)
+        .send()
+        .await;
+    form.ok();
+    assert!(!form.text.contains("<script>x"));
+    assert!(form.text.contains(r#"value="&#34;&#62;&#60;script&#62;x"#));
+
+    let long = "a".repeat(2049);
+    let form = app
+        .get(&format!("/monitors/new?type=tcp&host={long}&name=ok"))
+        .cookie(&owner)
+        .send()
+        .await;
+    form.ok();
+    assert!(!form.text.contains(&long));
+    assert!(form.text.contains(r#"name="name" type="text" value="ok""#));
+}
+
+#[tokio::test]
+async fn viewers_cannot_open_a_filled_in_form() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let form = app
+        .get("/monitors/new?type=tcp&name=nas&host=100.101.1.2")
+        .cookie(&viewer)
+        .send()
+        .await;
+    assert_eq!(form.status, StatusCode::FORBIDDEN);
+}

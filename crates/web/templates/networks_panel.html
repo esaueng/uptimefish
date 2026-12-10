@@ -24,10 +24,11 @@
 {% else if panel.kind == "connected" %}
   <p class="notice success" role="status">Connected to <strong>{{ panel.tailnet }}</strong> as <strong>{{ panel.host_name }}</strong> ({{ panel.addresses }}), tagged {{ panel.tags }}.</p>
   <p>Checks may reach {{ panel.peers.len() }} {% if panel.peers.len() == 1 %}device{% else %}devices{% endif %}. A device the access rules hide is not listed and stays out of reach. To disconnect, remove this device in the Tailscale admin console.</p>
+  {% if !panel.peers.is_empty() %}<p class="meta">To monitor a device, add a monitor from its row. The form starts with the device's Tailscale address, which works whether or not MagicDNS does here.</p>{% endif %}
   {% if !panel.peers.is_empty() %}
   <div class="table-wrap">
   <table class="stacked">
-    <thead><tr><th scope="col">Device</th><th scope="col">Addresses</th><th scope="col">Online</th><th scope="col">System</th></tr></thead>
+    <thead><tr><th scope="col">Device</th><th scope="col">Addresses</th><th scope="col">Online</th><th scope="col">System</th><th scope="col">Add a monitor</th></tr></thead>
     <tbody>
     {% for peer in panel.peers %}
     <tr>
@@ -35,6 +36,7 @@
       <td data-label="Addresses" class="mono">{{ peer.addresses }}</td>
       <td data-label="Online">{% if peer.online %}Yes{% else %}No{% endif %}</td>
       <td data-label="System">{{ peer.os }}</td>
+      <td data-label="Add a monitor">{% if let Some(links) = peer.monitor_links %}<a href="{{ links.http }}" aria-label="Add an HTTP monitor for {{ peer.name }}">HTTP</a> · <a href="{{ links.tcp }}" aria-label="Add a TCP port monitor for {{ peer.name }}">TCP port</a>{% endif %}</td>
     </tr>
     {% endfor %}
     </tbody>
