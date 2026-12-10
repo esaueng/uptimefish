@@ -1,6 +1,7 @@
 //! Page handlers, one module per area, and what they share.
 
 pub(crate) mod account;
+pub(crate) mod agents;
 pub(crate) mod auth;
 pub(crate) mod channels;
 pub(crate) mod dashboard;

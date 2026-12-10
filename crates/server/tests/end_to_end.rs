@@ -219,8 +219,13 @@ fn test_config(dir: &std::path::Path) -> Config {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let config = test_config(dir.path());
+        let mut config = test_config(dir.path());
+        configure(&mut config);
         uptimefish_server::logging::init(&config.log);
         let clock = TestClock::new();
         let running = server::start(
@@ -525,6 +530,131 @@ async fn a_heartbeat_ping_reaches_the_engine() {
         app.get(&format!("/api/v1/monitors/{id}")).await["state"]["status"] == "up"
     })
     .await;
+    app.running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_results_reach_the_engine_and_are_kept() {
+    let mut app = Harness::start_with(|config| config.agents.enabled = true).await;
+    app.set_up_owner().await;
+    let agent = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/agents",
+            json!({ "name": "Office NAS" }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let agent_id = agent["id"].as_u64().unwrap();
+    let token = agent["token"]["token"].as_str().unwrap().to_owned();
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            json!({
+                "name": "Printer",
+                // Nothing listens here; the server must never check it.
+                "check": {"type": "tcp", "host": "127.0.0.1", "port": 9},
+                "interval": 60,
+                "agent": agent_id
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+
+    let config: Value = app
+        .http
+        .get(format!("{}/api/v1/agent/config", app.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["monitors"][0]["id"], id);
+
+    // Pushed until the engine has loaded the monitor and applied one.
+    let mut batch = 0;
+    eventually("an agent result to set the monitor's state", || {
+        batch += 1;
+        let request = app
+            .http
+            .post(format!("{}/api/v1/agent/results", app.base))
+            .bearer_auth(&token)
+            .json(&json!({
+                "batch_id": format!("b-{batch}"),
+                "results": [{
+                    "monitor": id,
+                    "started_at": app.clock.now().as_unix_millis() - 1000,
+                    "elapsed": 42,
+                    "outcome": {"state": "up", "status": 200}
+                }]
+            }))
+            .send();
+        let app = &app;
+        async move {
+            let reply: Value = request.await.unwrap().json().await.unwrap();
+            assert_eq!(reply["accepted"], 1, "{reply}");
+            app.get(&format!("/api/v1/monitors/{id}")).await["state"]["status"] == "up"
+        }
+    })
+    .await;
+    let results = app.results(id).await;
+    assert!(!results.is_empty());
+    assert!(
+        results.iter().all(|r| r["location"] == agent_id),
+        "{results:?}"
+    );
+    let listed = app.get("/api/v1/agents").await;
+    assert_eq!(listed["items"][0]["status"], "online");
+
+    // A batch whose results were stored, but whose id the server never
+    // recorded because it stopped first, comes again: under its id, which
+    // the server does not know, so the same results arrive twice. They are
+    // stored once and change nothing.
+    let post = |batch_id: &str, results: Value| {
+        app.http
+            .post(format!("{}/api/v1/agent/results", app.base))
+            .bearer_auth(&token)
+            .json(&json!({ "batch_id": batch_id, "results": results }))
+            .send()
+    };
+    let at = app.clock.now().as_unix_millis() - 500;
+    let failing = json!([{
+        "monitor": id,
+        "started_at": at,
+        "elapsed": 5000,
+        "outcome": {"state": "down", "failure": {"kind": "timeout"}}
+    }]);
+    let reply: Value = post("down-1", failing.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["accepted"], 1, "{reply}");
+    // Confirmed only once stored and applied.
+    let monitor = app.get(&format!("/api/v1/monitors/{id}")).await;
+    assert_eq!(monitor["state"]["status"], "down", "{monitor}");
+    assert!(monitor.get("agent").is_some());
+    let incidents = app.get(&format!("/api/v1/monitors/{id}/incidents")).await;
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
+    let stored = app.results(id).await.len();
+
+    let reply: Value = post("down-1-retry", failing)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["duplicate"], false, "{reply}");
+    assert_eq!(app.results(id).await.len(), stored, "stored once");
+    let again = app.get(&format!("/api/v1/monitors/{id}")).await;
+    assert_eq!(again["state"], monitor["state"]);
+    let incidents = app.get(&format!("/api/v1/monitors/{id}/incidents")).await;
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
     app.running.shutdown().await.unwrap();
 }
 

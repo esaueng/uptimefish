@@ -15,6 +15,17 @@
   <div id="check-fields" aria-live="polite">
     {% include "monitor_fields.html" %}
   </div>
+  {% if let Some(agents) = agents %}
+  <div class="field{% if errors.has("runs_from") %} has-error{% endif %}">
+    <label for="f-runs-from">Runs from</label>
+    <p class="hint" id="h-runs-from">This server, or one of your agents inside another network. Heartbeat monitors are pinged, so they always use this server.</p>
+    <select id="f-runs-from" name="runs_from"{% if errors.has("runs_from") %} aria-invalid="true" aria-describedby="e-runs-from"{% else %} aria-describedby="h-runs-from"{% endif %}>
+      <option value="server"{% if self.runs_from_is("server") %} selected{% endif %}>This server</option>
+      {% for (id, name) in agents %}<option value="{{ id }}"{% if self.runs_from_is(id.to_string().as_str()) %} selected{% endif %}>Agent: {{ name }}</option>{% endfor %}
+    </select>
+    {% if let Some(message) = errors.get("runs_from") %}<p class="error" id="e-runs-from">{{ message }}</p>{% endif %}
+  </div>
+  {% endif %}
   <fieldset class="group">
     <legend>Organise</legend>
     <div class="form-grid">

@@ -25,6 +25,11 @@ Each request is authenticated by one of:
 If an `Authorization` header is present it alone decides; an invalid token
 is 401 even when a valid cookie is also sent.
 
+Push agents use a third kind of credential, an **agent token**
+(`Bearer uwa_<64 hex digits>`), on the `/agent/...` endpoints only. An
+agent token is 401 everywhere else, and a session cookie or API token is
+401 on the agent endpoints. See [Push agents](#push-agents).
+
 ### CSRF
 
 A request that changes state (any method other than GET, HEAD, OPTIONS and
@@ -67,19 +72,19 @@ Every error has this shape and an HTTP status to match:
 
 | Status | Codes |
 |--------|-------|
-| 400 | `bad_request`, `invalid_json`, `invalid_query`, `invalid_link` |
+| 400 | `bad_request`, `invalid_json`, `invalid_query`, `invalid_link`, `invalid_gzip` |
 | 401 | `unauthorized`, `invalid_credentials` (login) |
 | 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change), `subscriptions_unavailable` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
-| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done` |
+| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done`, `in_use`, `too_many_tokens` |
 | 410 | `link_expired` |
-| 413 | `payload_too_large` (bodies over 64 KiB; pings over 1 KiB) |
-| 415 | `unsupported_media_type` |
-| 422 | `invalid`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat` |
+| 413 | `payload_too_large` (bodies over 64 KiB; pings over 1 KiB; agent result batches over 256 KiB as sent or 1 MiB inflated) |
+| 415 | `unsupported_media_type`, `unsupported_encoding` |
+| 422 | `invalid`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
 | 429 | `rate_limited` (with `Retry-After`), `email_limit_reached` |
 | 500 | `internal` |
-| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s) |
+| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s); 503 `retry_later` (agent results not stored yet, with `Retry-After`) |
 
 Lists are returned as `{"items": [...]}`; paged lists add `limit` and
 `offset`, take `?limit=` (1–1000, default 100) and `?offset=`, and are newest
@@ -147,7 +152,8 @@ Request body (create and replace):
   "failure_threshold": 2,
   "paused": false,
   "group": 3,
-  "tags": [1, 2]
+  "tags": [1, 2],
+  "agent": null
 }
 ```
 
@@ -158,14 +164,20 @@ replace. Settings are validated by the core crate (422 `invalid`) and
 checked against the deployment's limits (422 `limit_reached`). `group` (an
 id, or `null` for none) and `tags` (ids) are optional: left out, a new
 monitor has none and a replaced one keeps its own. Each must be the
-account's (422 `invalid`).
+account's (422 `invalid`). `agent` is the [push agent](#push-agents) it
+runs from, or `null` for the server itself: optional, defaulting to the
+server on create and keeping the current value on replace. Choosing an
+agent is 422 `invalid` while agents are disabled, for a heartbeat monitor,
+or for an agent that is not the account's.
 
 A monitor is the request's fields plus `id`, `created_at`, `updated_at`,
 `has_ping_token`, `last_ping_at` and `state` (the engine's last saved
 `{status, consecutive_failures, since, outage_since, last_failure_at}`, or
 `null`; `last_failure_at` is when the latest failed check was observed, and
-`null` in states saved before it existed), `group` (id or `null`) and
-`tags` (ids, sorted).
+`null` in states saved before it existed), `group` (id or `null`),
+`tags` (ids, sorted) and `agent`: the agent's id, present only for a
+monitor that runs from one. A monitor run by the server has no `agent`
+field, so its JSON is unchanged.
 
 `GET /monitors` takes, all optional:
 
@@ -427,6 +439,142 @@ key_present, key, key_upload, checked_at}`:
   (`checks.twingate_key_path`).
 
 Asking also makes the server look again within seconds.
+
+## Push agents
+
+Off unless the server sets `[agents] enabled = true`; until then every
+endpoint here answers 404 `not_found`, and so does choosing an agent for a
+monitor (422 `invalid`).
+
+A push agent runs inside another network. It fetches the monitors assigned
+to it and pushes their results; the server never connects to it. The agent
+applies its own local address policy to every check, so the server does
+not decide what it may reach.
+
+### Managing agents
+
+| Method and path | Role | Result |
+|---|---|---|
+| `GET /agents` | any | agents |
+| `POST /agents` | admin | `{name}` → 201 agent with `token`, its first token with the secret |
+| `GET /agents/{id}` | any | agent |
+| `DELETE /agents/{id}` | admin | 204, with its tokens. 409 `in_use` while a monitor runs from it |
+| `GET /agents/{id}/tokens` | any | tokens, without secrets |
+| `POST /agents/{id}/tokens` | admin | 201 token with `token`, the secret, shown once. 409 `too_many_tokens` while two are not revoked |
+| `DELETE /agents/{id}/tokens/{token}` | admin | 204: revokes it at once. Revoking again keeps the first time |
+
+An agent is `{id, name, created_at, last_seen_at, status, monitors}`.
+`id` is at least 2^32 (4294967296), so it never collides with a server
+node's location id; it is the `location` of the agent's results.
+`name` is 1 to 100 characters after trimming. `monitors` counts the
+monitors assigned to it, paused or not. `status` is:
+
+- `never_seen`: no call yet.
+- `online`: its last call was at most three intervals of its shortest
+  unpaused monitor ago, and at least two minutes (two minutes with no
+  monitors).
+- `offline`: longer than that. Its monitors' states stay as they were
+  until results arrive again; no incidents are opened for the silence.
+
+Creating an agent is checked against the deployment's agent limit (422
+`limit_reached`). A token is `{id, created_at, last_used_at, revoked_at}`,
+plus `token` (`uwa_` and 64 hex digits) only in the response that created
+it; only its SHA-256 is stored. An agent has at most two tokens that are
+not revoked, so a new one can be rolled out before the old one is revoked.
+
+### Agent endpoints
+
+Called by the agent with `Authorization: Bearer uwa_...`, and nothing
+else: cookies are ignored, there is no CSRF check, and responses are
+`no-store`. Each call counts as the agent being seen. Calls are limited to
+600 per minute per client address and 120 per minute per agent (429
+`rate_limited` with `Retry-After`). A missing, unknown or revoked token,
+or one of another kind, is 401 `unauthorized`.
+
+**`GET /agent/config`** returns the agent and its unpaused monitors, each
+in the same form as the monitor model (no dashboard fields):
+
+```json
+{
+  "agent": {"id": 4294967296, "name": "Office NAS"},
+  "monitors": [
+    {"id": 7, "name": "Printer", "check": {"type": "tcp", "host": "10.0.0.20", "port": 631},
+     "interval": 60, "timeout": 10000, "failure_threshold": 1, "paused": false}
+  ]
+}
+```
+
+The response has an `ETag`. Sent back in `If-None-Match`, it answers 304
+with no body while the list has not changed.
+
+**`POST /agent/results`** takes a batch:
+
+```json
+{
+  "batch_id": "2026-12-10T08:00:00Z-1",
+  "results": [
+    {"monitor": 7, "started_at": 1796896800000, "elapsed": 42,
+     "outcome": {"state": "up", "status": null}, "tls_days_remaining": 30}
+  ]
+}
+```
+
+and answers 200:
+
+```json
+{"accepted": 1, "duplicate": false,
+ "rejected": [{"index": 3, "monitor": 9, "reason": "not_assigned"}]}
+```
+
+- The body is `Content-Type: application/json`, sent as is or with
+  `Content-Encoding: gzip` (else 415 `unsupported_media_type` or
+  `unsupported_encoding`). It may be at most 256 KiB as sent and 1 MiB
+  inflated (413 `payload_too_large`); bad gzip is 400 `invalid_gzip`.
+  Malformed JSON is 400 `invalid_json`, the wrong shape 422
+  `invalid_body`. Unknown fields are ignored.
+- `batch_id` is 1 to 64 ASCII letters, digits, `-`, `_`, `.` or `:` (422
+  `invalid_batch_id`), unique per agent. A batch holds at most 1000
+  results (422 `too_many_results`).
+- The reply comes once the taken results are stored. If they cannot be
+  within 10 s, or storing fails, the answer is 503 `retry_later` with
+  `Retry-After`, and the batch is not remembered: send the same batch
+  again (any 5xx or a lost reply means the same). A batch id is remembered
+  for 24 hours only after a 200, and sending it again within that time
+  answers `{"accepted": 0, "duplicate": true, "rejected": []}` and takes
+  nothing. Sending again is always safe: storage keeps one copy of each
+  result (same monitor, agent and `started_at`), and a result already
+  stored changes no state.
+- A batch that timed out stays with the server until it is stored. While
+  it does, the same batch id from the same agent is answered 503
+  `retry_later` with `Retry-After` at once, and nothing more is queued;
+  send it again later. The server also holds at most 10,000 agent results
+  queued at once, across all agents, and answers a batch that would pass
+  that 503 `retry_later` before taking any of it.
+- A result for a monitor that moves off the agent after the batch was
+  checked is dropped, writing nothing; it still counts as taken. One whose
+  state change was written before the move is normally kept in the history
+  too; but if storing it to the history fails just then, the retry finds
+  the monitor moved and refuses it as `not_assigned`, so that one check is
+  missing from the history while its state change stands.
+- Each result is `outcome` and `tls_days_remaining` as a check result has
+  them, with `started_at` in Unix milliseconds and `elapsed` in
+  milliseconds. Results are checked one by one; refused ones are listed in
+  `rejected` by their index in the batch, and the rest are taken. Reasons:
+  `not_assigned` (the monitor is not this agent's, including any other
+  account's), `paused`, `too_old` (started over an hour ago), `in_future`
+  (over five minutes ahead of the server's clock) and `invalid_elapsed`
+  (over 120 s). New reasons may be added.
+- Taken results are applied per monitor in `started_at` order. A result no
+  newer than one already applied to the monitor is kept in its history but
+  does not change its state, so a late batch cannot undo a newer one.
+- **Send batches one at a time, in order.** Put results in batches oldest
+  first, and do not send a new batch until the previous one has been
+  answered 200, or refused with a 4xx other than 429. After a 429, a 5xx
+  or a lost reply, send that same batch again (same `batch_id`, same
+  results) before anything newer. The rule above depends on it: a result
+  that arrives after a newer one for the same monitor was applied is kept
+  as history only, so a batch sent out of order or skipped past can leave
+  a failure uncounted and an outage never opened.
 
 ## Public routes
 

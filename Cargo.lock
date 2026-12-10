@@ -3095,11 +3095,13 @@ version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
+ "flate2",
  "getrandom 0.4.3",
  "http-body-util",
  "lettre",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

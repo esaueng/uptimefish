@@ -7,11 +7,14 @@
 //! - [`start_session`], [`end_session`] and [`verify_login`] log users in
 //!   and out, for the dashboard's own forms; [`session_cookie_name`] names
 //!   the cookie.
+//! - [`CurrentAgent`] authenticates a push agent by its agent token, on the
+//!   agent endpoints only.
 //! - [`client_ip`] is the address login rate limits are keyed by.
 //! - [`check_csrf`] is the check every cookie-authenticated, state-changing
 //!   request must pass. The API applies it to all of `/api/v1`; the
 //!   dashboard applies it to its own forms.
 
+mod agent;
 mod csrf;
 mod current;
 mod password;
@@ -19,6 +22,7 @@ pub(crate) mod rate_limit;
 mod session;
 pub(crate) mod token;
 
+pub use agent::CurrentAgent;
 pub(crate) use csrf::csrf_layer;
 pub use csrf::{CSRF_HEADER, HTMX_HEADER, check_csrf};
 pub use current::client_ip;

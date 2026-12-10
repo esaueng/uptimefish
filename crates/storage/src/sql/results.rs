@@ -6,11 +6,31 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
 
-use super::{Conn, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
+use super::{Conn, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
-use crate::error::{Result, StorageError};
+use crate::error::{ConflictKind, Result, StorageError};
 use crate::results::{Totals, bucket_width, daily_window, uses_rollups};
 use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
+
+/// Locks the monitor for a write that goes with an agent's result and
+/// checks that it still runs from `agent`, so the write commits only while
+/// it does: a move waits for the lock until the transaction ends. `false`
+/// if the monitor is gone, `Conflict(NotAssigned)` if it runs elsewhere.
+pub(super) async fn lock_assigned(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    agent: LocationId,
+) -> Result<bool> {
+    let location: Option<Option<i64>> = sqlx::query_scalar(LOCK_MONITOR_LOCATION)
+        .bind(sql_id(monitor.get()))
+        .fetch_optional(&mut *conn)
+        .await?;
+    match location {
+        None => Ok(false),
+        Some(Some(location)) if location == sql_id(agent.get()) => Ok(true),
+        Some(_) => Err(StorageError::Conflict(ConflictKind::NotAssigned)),
+    }
+}
 
 /// Inserts one result, unless its monitor is gone, and adds it to its hour's
 /// rollup. Takes a shared lock on the monitor first, so a concurrent delete
@@ -19,6 +39,10 @@ use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
 ///
 /// A `maintenance` result is flagged and counted only in the rollup's
 /// `maintenance_checks`, so uptime and latency leave it out.
+///
+/// An agent's result that is already stored (same monitor, agent and start,
+/// as when the agent sends a batch again) is skipped, rollup included, so
+/// it counts once. Node results have no such key and are always added.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -35,10 +59,11 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
         Outcome::Up { status } => (true, status.map(i64::from), None),
         Outcome::Down { failure } => (false, None, Some(Json(failure))),
     };
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO check_results \
          (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
-         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(monitor)
     .bind(sql_id(result.location.get()))
@@ -51,6 +76,9 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     .bind(maintenance)
     .execute(&mut *conn)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(());
+    }
     if maintenance {
         sqlx::query(
             "INSERT INTO check_rollups \
@@ -128,6 +156,17 @@ impl ResultRow {
                 .map_err(|_| StorageError::bad_value("TLS days remaining"))?,
         })
     }
+}
+
+/// When the newest stored result for `monitor` started, from any location,
+/// maintenance results included.
+pub(super) async fn newest(pool: &Pool, monitor: MonitorId) -> Result<Option<Timestamp>> {
+    let newest: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(started_at) FROM check_results WHERE monitor_id = $1")
+            .bind(sql_id(monitor.get()))
+            .fetch_one(pool)
+            .await?;
+    Ok(newest.map(time))
 }
 
 pub(super) async fn list(

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% import "icons.html" as i %}
+{% block content %}
+{% if let Some(created) = created %}
+{% include "agent_secret.html" %}
+{% endif %}
+{% if layout.can_edit() %}
+<section class="card form-grid">
+  <header><h2>New agent</h2><p>An agent runs inside another network, such as an office or a home lab. It checks the monitors you assign to it there and sends the results here over HTTPS. This server never connects to it.</p></header>
+  <div class="fields">
+  {% call m::form_error(errors) %}{% endcall %}
+  <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" novalidate>
+    {% call m::input("name", "Name", form_name, "text", "Where it runs, such as Office NAS.", errors) %}{% endcall %}
+    <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Add agent</button></div>
+  </form>
+  </div>
+</section>
+{% endif %}
+<section class="card flush">
+  <div class="card-head"><h2>Agents <span class="count-badge">{{ agents.len() }}</span></h2></div>
+  {% if agents.is_empty() %}<p class="menu-empty">No agents yet.</p>{% else %}
+  <div class="table-wrap">
+  <table class="stacked">
+    <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Last seen</th><th scope="col">Monitors</th></tr></thead>
+    <tbody>
+    {% for agent in agents %}
+    <tr>
+      <td data-label="Name"><a href="/settings/agents/{{ agent.id }}">{{ agent.name }}</a></td>
+      <td data-label="Status"><span class="status status-{{ agent.class }}">{{ agent.status }}</span></td>
+      <td data-label="Last seen" class="meta">{{ agent.last_seen }}</td>
+      <td data-label="Monitors">{{ agent.monitors }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

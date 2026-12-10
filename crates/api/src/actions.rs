@@ -7,6 +7,10 @@
 //! API cannot drift apart. Errors are [`ApiError`](crate::ApiError)s with the
 //! endpoint's status and code.
 
+pub use crate::routes::agents::{
+    AgentSummary, MAX_AGENT_NAME_CHARS, create_agent, create_agent_token, delete_agent,
+    list_agents, revoke_agent_token,
+};
 pub use crate::routes::auth::setup_owner;
 pub use crate::routes::channels::{
     ChannelChange, create_channel, set_monitor_channels, test_channel, update_channel,
@@ -17,7 +21,8 @@ pub use crate::routes::maintenance::{
     update_window,
 };
 pub use crate::routes::monitors::{
-    PingSecret, create_monitor, delete_monitor, new_monitor_ping_token, set_paused, update_monitor,
+    PingSecret, create_monitor, create_monitor_at, delete_monitor, new_monitor_ping_token,
+    set_paused, update_monitor, update_monitor_at,
 };
 pub use crate::routes::pages::{
     PageInput, PageMonitor, PageSection, create_status_page, update_status_page,

@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uptimefish_api::{ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router};
-use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimefish_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
@@ -34,14 +34,43 @@ pub enum Recorded {
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
+    AgentResults(Vec<CheckResult>),
 }
 
 #[derive(Debug, Default)]
-pub struct Recorder(Mutex<Vec<Recorded>>);
+pub struct Recorder(
+    Mutex<Vec<Recorded>>,
+    Mutex<AgentReply>,
+    Mutex<Vec<tokio::sync::oneshot::Sender<bool>>>,
+);
+
+/// How the recorder answers agent results, standing in for the engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentReply {
+    /// Stored.
+    #[default]
+    Handled,
+    /// Could not be stored.
+    Failed,
+    /// Answers only once [`Recorder::release`] is called.
+    Hold,
+}
 
 impl Recorder {
     pub fn take(&self) -> Vec<Recorded> {
         std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    /// Sets how agent results are answered from now on.
+    pub fn agent_reply(&self, reply: AgentReply) {
+        *self.1.lock().unwrap() = reply;
+    }
+
+    /// Answers every batch held so far with `handled`.
+    pub fn release(&self, handled: bool) {
+        for held in self.2.lock().unwrap().drain(..) {
+            let _ = held.send(handled);
+        }
     }
 }
 
@@ -60,6 +89,19 @@ impl MonitorEvents for Recorder {
 
     fn maintenance_changed(&self) {
         self.0.lock().unwrap().push(Recorded::MaintenanceChanged);
+    }
+
+    fn agent_results(&self, results: Vec<CheckResult>) -> uptimefish_api::AgentResultsHandled {
+        self.0.lock().unwrap().push(Recorded::AgentResults(results));
+        match *self.1.lock().unwrap() {
+            AgentReply::Handled => Box::pin(std::future::ready(true)),
+            AgentReply::Failed => Box::pin(std::future::ready(false)),
+            AgentReply::Hold => {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                self.2.lock().unwrap().push(reply);
+                Box::pin(async move { answer.await.unwrap_or(false) })
+            }
+        }
     }
 }
 
@@ -420,7 +462,7 @@ pub struct Call<'a> {
     path: String,
     auth: Auth,
     body: Option<Value>,
-    raw_body: Option<(String, Option<&'static str>)>,
+    raw_body: Option<(Vec<u8>, Option<&'static str>)>,
     headers: Vec<(String, String)>,
     csrf: bool,
     ip: Option<IpAddr>,
@@ -439,7 +481,13 @@ impl Call<'_> {
 
     /// A body sent as is, with an optional content type.
     pub fn raw(mut self, body: impl Into<String>, content_type: Option<&'static str>) -> Self {
-        self.raw_body = Some((body.into(), content_type));
+        self.raw_body = Some((body.into().into_bytes(), content_type));
+        self
+    }
+
+    /// [`Call::raw`] with bytes that need not be text, such as gzip.
+    pub fn bytes(mut self, body: Vec<u8>, content_type: Option<&'static str>) -> Self {
+        self.raw_body = Some((body, content_type));
         self
     }
 

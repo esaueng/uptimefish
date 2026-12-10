@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% import "icons.html" as i %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/agents">Agents</a></nav>
+{% if let Some(created) = created %}
+{% include "agent_secret.html" %}
+{% endif %}
+{% call m::form_error(errors) %}{% endcall %}
+<section class="card" aria-labelledby="agent-heading">
+  <h2 id="agent-heading">{{ agent.name }}</h2>
+  <dl class="pairs">
+    <dt>Status</dt><dd><span class="status status-{{ agent.class }}">{{ agent.status }}</span></dd>
+    <dt>Last seen</dt><dd>{{ agent.last_seen }}</dd>
+    <dt>Monitors</dt><dd>{{ agent.monitors }}</dd>
+  </dl>
+</section>
+<section class="card flush">
+  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2>
+  {% if layout.can_edit() && can_add_token %}
+  <form method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false">
+    <button type="submit" class="button small">{% call i::icon("key") %}{% endcall %}New token</button>
+  </form>
+  {% endif %}
+  </div>
+  <p class="meta">At most two tokens work at once, so a new one can be put in place before the old one is revoked.</p>
+  {% if tokens.is_empty() %}<p class="menu-empty">No tokens.</p>{% else %}
+  <div class="table-wrap">
+  <table class="stacked">
+    <thead><tr><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">State</th>{% if layout.can_edit() %}<th scope="col"><span class="visually-hidden">Actions</span></th>{% endif %}</tr></thead>
+    <tbody>
+    {% for token in tokens %}
+    <tr>
+      <td data-label="Created" class="meta">{{ token.created }}</td>
+      <td data-label="Last used" class="meta">{{ token.last_used }}</td>
+      <td data-label="State">{% if let Some(at) = token.revoked %}Revoked {{ at }}{% else %}Works{% endif %}</td>
+      {% if layout.can_edit() %}<td>{% if token.revoked.is_none() %}<a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke</a>{% endif %}</td>{% endif %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% if layout.can_edit() %}
+<div class="form-actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
+{% endif %}
+{% endblock %}

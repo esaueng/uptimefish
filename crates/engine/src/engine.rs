@@ -15,6 +15,7 @@ use uptimefish_core::MonitorId;
 use uptimefish_notify::Dispatcher;
 use uptimefish_storage::{Storage, StorageError};
 
+use crate::agents;
 use crate::alert::Alerts;
 use crate::clock::Clock;
 use crate::config::{ConfigError, EngineConfig};
@@ -167,6 +168,10 @@ impl Engine {
             tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
         let windows =
             tokio::spawn(windows::run(shared.clone(), shutdown.clone(), loaded).in_current_span());
+        let agents = shared
+            .config
+            .agents_enabled
+            .then(|| tokio::spawn(agents::run(shared.clone(), shutdown.clone()).in_current_span()));
 
         let mut commands_open = true;
         loop {
@@ -190,6 +195,10 @@ impl Engine {
         let _ = maintenance.await;
         windows.abort();
         let _ = windows.await;
+        if let Some(agents) = agents {
+            agents.abort();
+            let _ = agents.await;
+        }
         tracing::info!("engine stopped");
         Ok(())
     }
@@ -229,14 +238,16 @@ impl Tasks {
 
     /// Sends `msg` to the monitor's task, starting one if it has none.
     fn send(&mut self, id: MonitorId, msg: Msg) {
-        if let Some(tx) = self.senders.get(&id)
-            && tx.send(msg).is_ok()
-        {
-            return;
-        }
+        let msg = match self.senders.get(&id) {
+            Some(tx) => match tx.send(msg) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(msg)) => msg,
+            },
+            None => msg,
+        };
         // A new task loads the monitor first, so a reload is implied.
         let tx = self.spawn(id, None);
-        if msg != Msg::Reload {
+        if !matches!(msg, Msg::Reload) {
             let _ = tx.send(msg);
         }
     }
@@ -247,6 +258,9 @@ impl Tasks {
             Command::Changed(id) => self.send(id, Msg::Reload),
             Command::Heartbeat(id, at) => self.send(id, Msg::Heartbeat(at)),
             Command::MaintenanceChanged => self.shared.windows.changed(),
+            Command::AgentResult(result, ack) => {
+                self.send(result.monitor, Msg::AgentResult(result, ack));
+            }
             Command::Removed(id) => {
                 if let Some(tx) = self.senders.remove(&id) {
                     let _ = tx.send(Msg::Remove);

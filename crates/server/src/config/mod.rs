@@ -64,6 +64,17 @@ pub struct Config {
     /// `None` when no `[witness]` section is given: the node then runs no
     /// witness client, as a self-hosted node never needs one.
     pub witness: Option<WitnessConfig>,
+    pub agents: AgentsConfig,
+}
+
+/// `[agents]`: push agents, which run checks inside other networks and
+/// report back. See [`uptimefish_core::agent`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AgentsConfig {
+    /// Whether accounts may create agents and run monitors from them.
+    /// Default false: the agent endpoints then answer 404 and the dashboard
+    /// hides agents.
+    pub enabled: bool,
 }
 
 /// `[witness]`: the alert-lease witness this node polls. See
@@ -522,6 +533,10 @@ impl Config {
             },
         };
 
+        let agents = AgentsConfig {
+            enabled: raw.agents.enabled.is_some_and(|f| f.0),
+        };
+
         Ok(Self {
             server,
             database,
@@ -531,6 +546,7 @@ impl Config {
             auth,
             log,
             witness,
+            agents,
         })
     }
 
@@ -544,6 +560,7 @@ impl Config {
         config.session_absolute = self.auth.session_absolute;
         config.client_ip_header = self.server.trusted_proxy_header.clone();
         config.subscription_confirm_ttl = self.auth.subscription_link;
+        config.agents_enabled = self.agents.enabled;
         config
     }
 
@@ -556,6 +573,7 @@ impl Config {
         config.public_base_url = Some(self.server.base_url.clone());
         config.limits = std::sync::Arc::new(Limits::UNLIMITED);
         config.shutdown_grace = SHUTDOWN_GRACE;
+        config.agents_enabled = self.agents.enabled;
         config
     }
 
@@ -817,6 +835,8 @@ impl fmt::Display for Redacted<'_> {
             "subscription_link_hours = {}",
             c.auth.subscription_link.as_secs() / 3600
         )?;
+        writeln!(f, "\n[agents]")?;
+        writeln!(f, "enabled = {}", c.agents.enabled)?;
         writeln!(f, "\n[log]")?;
         writeln!(f, "level = {}", quote(&c.log.level))?;
         let format = match c.log.format {

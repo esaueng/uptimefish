@@ -23,6 +23,7 @@ pub(super) struct Raw {
     pub auth: RawAuth,
     pub log: RawLog,
     pub witness: Option<RawWitness>,
+    pub agents: RawAgents,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -79,6 +80,12 @@ pub(super) struct RawAuth {
     pub session_idle_hours: Option<Num<u32>>,
     pub session_absolute_days: Option<Num<u32>>,
     pub subscription_link_hours: Option<Num<u32>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct RawAgents {
+    pub enabled: Option<Flag>,
 }
 
 #[derive(Debug, Default, Deserialize)]

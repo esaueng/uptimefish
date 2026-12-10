@@ -142,6 +142,7 @@ async fn limits_are_enforced() {
             max_monitors: Some(1),
             min_interval: Interval::from_secs(120).unwrap(),
             monthly_alert_emails: Some(0),
+            max_agents: None,
         };
     })
     .await;

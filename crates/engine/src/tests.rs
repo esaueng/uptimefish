@@ -19,9 +19,10 @@ use uptimefish_core::{
 };
 use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimefish_storage::{
-    AccountId, Channel, ChannelId, ConflictKind, DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord,
-    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, Result, StatusPageId,
-    StorageError, Subscriber, SubscriberId, SubscriberTarget,
+    AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ConflictKind,
+    DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord, MaintenanceId, MaintenanceWindow,
+    MonitorRecord, NewDelivery, Result, StatusPageId, StorageError, Subscriber, SubscriberId,
+    SubscriberTarget,
 };
 use url::Url;
 
@@ -74,6 +75,12 @@ struct StoreInner {
     /// Upcoming `record_observation` calls to fail with a backend error,
     /// writing neither the result nor the state.
     fail_record: u32,
+    /// A monitor whose next `record_observation` call fails with a backend
+    /// error, writing nothing.
+    fail_record_for: Option<MonitorId>,
+    /// Moves the monitor to the server right after the next incident write
+    /// for an agent's result commits, as another node might.
+    move_after_transition: bool,
     /// How long each `append_result` call takes.
     append_delay: Duration,
     /// Emails sent this month before the test started.
@@ -109,10 +116,41 @@ struct StoreInner {
     startup_delay: Duration,
     /// How long each `save_state` call takes.
     save_delay: Duration,
+    /// Agents, for the offline watcher.
+    agents: Vec<AgentLiveness>,
+    /// Every `set_agent_offline` call that changed a mark.
+    agent_marks: Vec<(LocationId, Option<Timestamp>)>,
+    /// Upcoming `newest_result_at` calls to fail with a backend error.
+    fail_newest: u32,
+}
+
+/// Whether `results` already holds this agent result, which storage keeps
+/// once. Node results are never duplicates.
+fn already_stored(results: &[CheckResult], result: &CheckResult) -> bool {
+    result.location.is_agent()
+        && results.iter().any(|r| {
+            r.monitor == result.monitor
+                && r.location == result.location
+                && r.started_at == result.started_at
+        })
 }
 
 #[derive(Default)]
 struct FakeStore(Mutex<StoreInner>);
+
+/// As storage does: a write for an agent's result needs the monitor, if it
+/// still exists, to run from that agent still.
+fn check_assigned(s: &StoreInner, monitor: MonitorId, on: LocationId) -> Result<()> {
+    if !on.is_agent() {
+        return Ok(());
+    }
+    match s.monitors.get(&monitor) {
+        Some(record) if record.location != Some(on) => {
+            Err(StorageError::Conflict(ConflictKind::NotAssigned))
+        }
+        _ => Ok(()),
+    }
+}
 
 impl FakeStore {
     fn with<T>(&self, f: impl FnOnce(&mut StoreInner) -> T) -> T {
@@ -121,6 +159,35 @@ impl FakeStore {
 
     fn save(inner: &mut StoreInner, id: MonitorId, state: &MonitorState) {
         inner.states.insert(id, *state);
+    }
+
+    /// Appends a result, checking an agent's assignment if `guarded`.
+    async fn append(&self, result: &CheckResult, guarded: bool) -> Result<()> {
+        let delay = self.with(|s| s.append_delay);
+        tokio::time::sleep(delay).await;
+        self.with(|s| {
+            if s.fail_append > 0 {
+                s.fail_append -= 1;
+                return Err(backend());
+            }
+            if guarded {
+                check_assigned(s, result.monitor, result.location)?;
+            }
+            if s.monitors.contains_key(&result.monitor) && !already_stored(&s.results, result) {
+                s.results.push(result.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// Does what [`StoreInner::move_after_transition`] asks, if anything.
+    fn moved_after_transition(inner: &mut StoreInner, id: MonitorId, on: Option<LocationId>) {
+        if on.is_some()
+            && std::mem::take(&mut inner.move_after_transition)
+            && let Some(record) = inner.monitors.get_mut(&id)
+        {
+            record.location = None;
+        }
     }
 
     fn incidents(&self) -> Vec<Incident> {
@@ -207,18 +274,11 @@ impl Store for FakeStore {
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
-        let delay = self.with(|s| s.append_delay);
-        tokio::time::sleep(delay).await;
-        self.with(|s| {
-            if s.fail_append > 0 {
-                s.fail_append -= 1;
-                return Err(backend());
-            }
-            if s.monitors.contains_key(&result.monitor) {
-                s.results.push(result.clone());
-            }
-            Ok(())
-        })
+        self.append(result, true).await
+    }
+
+    async fn append_applied_result(&self, result: &CheckResult) -> Result<()> {
+        self.append(result, false).await
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
@@ -234,10 +294,17 @@ impl Store for FakeStore {
                 s.fail_record -= 1;
                 return Err(backend());
             }
+            if s.fail_record_for == Some(result.monitor) {
+                s.fail_record_for = None;
+                return Err(backend());
+            }
+            check_assigned(s, result.monitor, result.location)?;
             if !s.monitors.contains_key(&result.monitor) {
                 return Err(StorageError::NotFound);
             }
-            s.results.push(result.clone());
+            if !already_stored(&s.results, result) {
+                s.results.push(result.clone());
+            }
             Self::save(s, result.monitor, state);
             Ok(())
         })
@@ -247,11 +314,15 @@ impl Store for FakeStore {
         &self,
         incident: &Incident,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<IncidentRecord> {
         self.with(|s| {
             if s.fail_open_incident > 0 {
                 s.fail_open_incident -= 1;
                 return Err(backend());
+            }
+            if let Some(on) = on {
+                check_assigned(s, incident.monitor, on)?;
             }
             let open = s
                 .incidents
@@ -267,6 +338,7 @@ impl Store for FakeStore {
             };
             s.incidents.push(record);
             Self::save(s, incident.monitor, state);
+            Self::moved_after_transition(s, incident.monitor, on);
             Ok(record)
         })
     }
@@ -276,13 +348,18 @@ impl Store for FakeStore {
         id: MonitorId,
         at: Timestamp,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<Option<IncidentRecord>> {
         self.with(|s| {
             if s.fail_resolve > 0 {
                 s.fail_resolve -= 1;
                 return Err(backend());
             }
+            if let Some(on) = on {
+                check_assigned(s, id, on)?;
+            }
             Self::save(s, id, state);
+            Self::moved_after_transition(s, id, on);
             let Some(open) = s
                 .incidents
                 .iter_mut()
@@ -368,8 +445,13 @@ impl Store for FakeStore {
     }
 
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
-        self.with(|s| s.maintenance_results.push(result.clone()));
-        Ok(())
+        self.with(|s| {
+            check_assigned(s, result.monitor, result.location)?;
+            if !already_stored(&s.maintenance_results, result) {
+                s.maintenance_results.push(result.clone());
+            }
+            Ok(())
+        })
     }
 
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
@@ -465,6 +547,56 @@ impl Store for FakeStore {
 
     async fn server_secret(&self, _name: &str, candidate: &[u8]) -> Result<Vec<u8>> {
         Ok(self.with(|s| s.secret.get_or_insert_with(|| candidate.to_vec()).clone()))
+    }
+
+    async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64> {
+        self.with(|s| s.pruned.push(("agent batch ids", before)));
+        Ok(0)
+    }
+
+    async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>> {
+        Ok(self.with(|s| s.agents.clone()))
+    }
+
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>> {
+        self.with(|s| {
+            if s.fail_newest > 0 {
+                s.fail_newest -= 1;
+                return Err(backend());
+            }
+            Ok(s.results
+                .iter()
+                .chain(&s.maintenance_results)
+                .filter(|r| r.monitor == monitor)
+                .map(|r| r.started_at)
+                .max())
+        })
+    }
+
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool> {
+        Ok(self.with(|s| {
+            let Some(liveness) = s.agents.iter_mut().find(|l| l.agent.id == agent) else {
+                return false;
+            };
+            // As storage does: an offline mark needs the last contact to be
+            // the one read still.
+            let since = match mark {
+                AgentMark::Offline { seen, since } => {
+                    if liveness.agent.last_seen_at != Some(seen) {
+                        return false;
+                    }
+                    Some(since)
+                }
+                AgentMark::Online => None,
+            };
+            let mark = &mut liveness.agent.offline_since;
+            if mark.is_some() == since.is_some() {
+                return false;
+            }
+            *mark = since;
+            s.agent_marks.push((agent, since));
+            true
+        }))
     }
 }
 
@@ -755,9 +887,18 @@ impl Harness {
             updated_at: ts(T0),
             has_ping_token: false,
             last_ping_at: None,
+            location: None,
         };
         self.store
             .with(|s| s.monitors.insert(record.monitor.id, record));
+    }
+
+    /// Adds a monitor assigned to the agent at `agent`.
+    fn add_on_agent(&self, monitor: Monitor, agent: LocationId) {
+        let id = monitor.id;
+        self.add(monitor);
+        self.store
+            .with(|s| s.monitors.get_mut(&id).unwrap().location = Some(agent));
     }
 
     /// Adds a maintenance window covering `monitors` over `[start, end)`.
@@ -1409,6 +1550,7 @@ async fn the_monthly_email_limit_skips_emails_but_not_other_channels() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
         monthly_alert_emails: Some(2),
+        max_agents: None,
         ..Limits::UNLIMITED
     });
     h.store.with(|s| s.prior_emails = 1);
@@ -1485,6 +1627,7 @@ async fn an_email_being_logged_counts_once_toward_the_limit() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
         monthly_alert_emails: Some(2),
+        max_agents: None,
         ..Limits::UNLIMITED
     });
     let (first, second) = (h.first_slot(1, 20), h.first_slot(2, 20));
@@ -1524,6 +1667,7 @@ async fn an_email_that_could_not_be_logged_still_counts() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
         monthly_alert_emails: Some(1),
+        max_agents: None,
         ..Limits::UNLIMITED
     });
     assert!(h.first_slot(1, 20) < h.first_slot(2, 20));
@@ -1556,6 +1700,7 @@ async fn an_email_whose_log_reply_was_lost_counts_once() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
         monthly_alert_emails: Some(2),
+        max_agents: None,
         ..Limits::UNLIMITED
     });
     assert!(h.first_slot(1, 20) < h.first_slot(2, 20));
@@ -1675,10 +1820,11 @@ async fn maintenance_prunes_by_retention_at_startup() {
                 "unconfirmed subscribers",
                 before(retention.unconfirmed_subscribers)
             ),
+            ("agent batch ids", ts(T0 - 86_400_000)),
         ]
     );
     tokio::time::sleep(h.config.maintenance_interval).await;
-    assert_eq!(h.store.with(|s| s.pruned.len()), 10);
+    assert_eq!(h.store.with(|s| s.pruned.len()), 12);
     engine.stop().await;
 }
 
@@ -2463,6 +2609,7 @@ async fn subscriber_emails_count_toward_the_monthly_limit() {
     let mut h = Harness::new();
     h.config.limits = Arc::new(Limits {
         monthly_alert_emails: Some(1),
+        max_agents: None,
         ..Limits::UNLIMITED
     });
     h.add(http_monitor(1, 20, 1));
@@ -3436,4 +3583,548 @@ async fn an_interval_change_at_a_shared_slot_counts_it_once() {
     let late = |at: &Timestamp| *at > shared && *at <= ts(shared.as_unix_millis() + 15_000);
     assert_eq!(h.probe.calls(1).iter().filter(|at| late(at)).count(), 1);
     engine.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+
+const AGENT: LocationId = LocationId(uptimefish_core::AGENT_LOCATION_MIN);
+
+fn pushed(id: u64, at: Timestamp, outcome: Outcome) -> CheckResult {
+    CheckResult {
+        monitor: MonitorId(id),
+        location: AGENT,
+        started_at: at,
+        elapsed: Duration::from_millis(40),
+        outcome,
+        tls_days_remaining: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitors_on_an_agent_are_never_checked_here_and_move_only_with_its_results() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add_on_agent(http_monitor(2, 20, 2), AGENT);
+    h.link(2, 10, "webhook", "hook");
+    let engine = h.start();
+    tokio::time::sleep(300 * SEC).await;
+    assert!(!h.probe.calls(1).is_empty());
+    assert!(h.probe.calls(2).is_empty(), "never checked locally");
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    assert_eq!(h.store.state(2), MonitorState::new(), "nothing moved it");
+    assert!(h.store.incidents().is_empty());
+
+    // Its agent's results go through the pipeline: two failures take it down.
+    let now = h.clock.now();
+    assert!(
+        engine
+            .handle
+            .agent_results([
+                pushed(2, ts(now.as_unix_millis() - 40_000), up()),
+                pushed(2, ts(now.as_unix_millis() - 20_000), down()),
+                pushed(2, now, down()),
+            ])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.state(2).status, Status::Down);
+    let incidents = h.store.incidents();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].started_at, now);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    let stored = h.store.results(2);
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|r| r.location == AGENT));
+    // Pushed results are not this node's checks.
+    let local = h.store.results(1).len() as u64;
+    assert_eq!(engine.handle.stats().check_results_stored, local);
+
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(2, h.clock.now(), up())])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.state(2).status, Status::Up);
+    assert!(h.store.incidents()[0].resolved_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_older_than_one_applied_is_kept_but_not_applied() {
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    assert!(engine.handle.agent_results([pushed(1, ts(t), up())]).await);
+    // Sent again out of order: an older failure.
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t - 20_000), down())])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.results(1).len(), 2, "both are in the history");
+
+    // A newer one still applies.
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 20_000), down())])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    engine.stop().await;
+
+    // After a restart, the saved state still orders them.
+    let engine = h.start();
+    settle().await;
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 10_000), up())])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.results(1).len(), 4);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_results_for_other_locations_or_paused_monitors_are_dropped() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add_on_agent(http_monitor(2, 20, 1), AGENT);
+    h.add_on_agent(http_monitor(3, 20, 1), AGENT);
+    h.store.edit(3, |m| m.paused = true);
+    let engine = h.start();
+    settle().await;
+    let now = h.clock.now();
+    let other = LocationId(AGENT.get() + 1);
+    assert!(
+        engine
+            .handle
+            .agent_results([
+                // A server-run monitor takes no agent's results.
+                pushed(1, now, down()),
+                // Another agent's result for this monitor.
+                CheckResult {
+                    location: other,
+                    ..pushed(2, now, down())
+                },
+                pushed(3, now, down()),
+            ])
+            .await
+    );
+    settle().await;
+    let pushed_down = |id| {
+        h.store
+            .results(id)
+            .iter()
+            .any(|r| r.location.is_agent() && !r.outcome.is_up())
+    };
+    assert!(!pushed_down(1));
+    assert!(!pushed_down(2));
+    assert!(!pushed_down(3));
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn moving_a_monitor_to_an_agent_stops_its_local_checks() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(60 * SEC).await;
+    let before = h.probe.calls(1).len();
+    assert!(before > 0);
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(AGENT));
+    engine.handle.monitor_changed(MonitorId(1));
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), before);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+
+    // And back.
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    engine.handle.monitor_changed(MonitorId(1));
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.probe.calls(1).len() > before);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_for_a_monitor_held_as_server_run_reloads_it_first() {
+    // Assigned to the agent through another node: this engine never heard,
+    // and still runs the monitor itself.
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(30 * SEC).await;
+    assert!(!h.probe.calls(1).is_empty());
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(AGENT));
+    let checked = h.probe.calls(1).len();
+
+    // After the last local check, which may have started just now.
+    let now = ts(h.clock.now().as_unix_millis() + 1);
+    assert!(engine.handle.agent_results([pushed(1, now, down())]).await);
+    assert_eq!(
+        h.store.state(1).status,
+        Status::Down,
+        "applied, not dropped"
+    );
+    assert!(h.store.results(1).iter().any(|r| r.location == AGENT));
+    assert_eq!(h.store.incidents().len(), 1);
+    // And the reload stopped its local checks.
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), checked);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+
+    // Moved on to another agent through another node, whose results this
+    // task does not expect: it reloads and applies them.
+    let other = LocationId(AGENT.get() + 1);
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(other));
+    let from_other = |at| CheckResult {
+        location: other,
+        ..pushed(1, at, up())
+    };
+    let at = h.clock.now();
+    assert!(engine.handle.agent_results([from_other(at)]).await);
+    assert_eq!(h.store.state(1).status, Status::Up);
+
+    // Moved back to the server since the API took a result: the reload
+    // finds it no longer on that agent and drops it, which still counts as
+    // handled, as sending it again would not help.
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    let late = ts(h.clock.now().as_unix_millis() + 1);
+    let last = CheckResult {
+        location: AGENT,
+        ..pushed(1, late, down())
+    };
+    assert!(engine.handle.agent_results([last]).await);
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert!(!h.store.results(1).iter().any(|r| r.started_at == late));
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_an_older_agent_result_still_opens_no_incident() {
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t), up()), pushed(1, ts(t + 40_000), up())])
+            .await
+    );
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.store.state(1).since, Some(ts(t)));
+    engine.stop().await;
+
+    // The failure from between the two arrives only after a restart.
+    let engine = h.start();
+    settle().await;
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 20_000), down())])
+            .await
+    );
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.results(1).len(), 3, "kept in the history");
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_sent_again_after_its_results_were_stored_changes_nothing() {
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    let batch = [pushed(1, ts(t), up()), pushed(1, ts(t + 20_000), down())];
+    assert!(engine.handle.agent_results(batch.clone()).await);
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    let state = h.store.state(1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+
+    // The server stopped before it could record the batch, so the agent
+    // sends it again, to a restarted engine.
+    let engine = h.start();
+    settle().await;
+    assert!(engine.handle.agent_results(batch).await);
+    settle().await;
+    assert_eq!(h.store.results(1).len(), 2, "stored once");
+    assert_eq!(h.store.state(1), state);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_that_could_not_be_stored_is_not_confirmed() {
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let now = h.clock.now();
+    h.store.with(|s| s.fail_newest = 1);
+    assert!(!engine.handle.agent_results([pushed(1, now, down())]).await);
+    assert!(h.store.results(1).is_empty());
+    h.store.with(|s| s.fail_open_incident = 1);
+    assert!(!engine.handle.agent_results([pushed(1, now, down())]).await);
+    assert!(h.store.results(1).is_empty());
+    // Sent again, it goes through.
+    assert!(engine.handle.agent_results([pushed(1, now, down())]).await);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    let handle = engine.handle.clone();
+    engine.stop().await;
+    // An engine that has stopped confirms nothing.
+    assert!(!handle.agent_results([pushed(1, now, up())]).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_agent_result_fails_to_store_the_later_ones_wait_for_the_retry() {
+    // Two failures open an incident. The first one's write fails, so the
+    // second must not be applied in its place: the retried first would then
+    // look older than what was applied, and the outage would never open.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 2), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    let batch = [pushed(1, ts(t), down()), pushed(1, ts(t + 20_000), down())];
+    h.store.with(|s| s.fail_record = 1);
+    assert!(!engine.handle.agent_results(batch.clone()).await);
+    assert!(h.store.results(1).is_empty(), "the later one is left too");
+    assert_eq!(h.store.state(1), MonitorState::new());
+
+    // The retry applies both, in order.
+    assert!(engine.handle.agent_results(batch).await);
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Down);
+    assert_eq!(state.consecutive_failures, 2);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.results(1).len(), 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_for_a_monitor_moved_since_the_api_took_it_is_dropped() {
+    // The API found the monitor on the agent and handed its results on; it
+    // moves before the engine writes them. Storage refuses each write, and
+    // the results are dropped as handled, leaving state and history alone.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    assert!(engine.handle.agent_results([pushed(1, ts(t), up())]).await);
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Up);
+    // Moved through another node: this engine still holds it as the
+    // agent's, so nothing makes it reload before writing.
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    let late = [
+        // Newer, and down: would open an incident.
+        pushed(1, ts(t + 20_000), down()),
+        // No newer than one applied: history only.
+        pushed(1, ts(t), up()),
+    ];
+    assert!(engine.handle.agent_results(late.clone()).await);
+    assert_eq!(h.store.state(1), state);
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.results(1).len(), 1);
+
+    // Back on the agent with one already open: a recovery is refused too.
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(AGENT);
+    });
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 40_000), down())])
+            .await
+    );
+    assert_eq!(h.store.incidents().len(), 1);
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    let down = h.store.state(1);
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 60_000), up())])
+            .await
+    );
+    assert_eq!(h.store.state(1), down);
+    assert!(h.store.incidents()[0].is_open());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_monitors_failed_write_does_not_hold_back_anothers_results() {
+    // Two failures open an incident. Monitor 1's write fails; monitor 2's
+    // result in the same delivery is applied all the same, so its next
+    // failure, in a later batch sent before the retry, opens the incident.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 2), AGENT);
+    h.add_on_agent(http_monitor(2, 20, 2), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    let first = [pushed(1, ts(t), down()), pushed(2, ts(t), down())];
+    h.store.with(|s| s.fail_record_for = Some(MonitorId(1)));
+    assert!(!engine.handle.agent_results(first.clone()).await);
+    assert_eq!(h.store.state(1), MonitorState::new());
+    assert_eq!(h.store.state(2).consecutive_failures, 1, "applied");
+
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(2, ts(t + 20_000), down())])
+            .await
+    );
+    assert_eq!(h.store.state(2).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.incidents()[0].monitor, MonitorId(2));
+
+    // The retry applies monitor 1's result and changes nothing for 2.
+    let down = h.store.state(2);
+    assert!(engine.handle.agent_results(first).await);
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(2), down);
+    assert_eq!(h.store.results(2).len(), 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_whose_transition_committed_is_kept_if_its_monitor_moves() {
+    // The failure opens an incident; the monitor moves before its result
+    // is appended. The check happened while the agent ran the monitor, so
+    // it stays in the history, once.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let now = h.clock.now();
+    let failure = [pushed(1, now, down())];
+    h.store.with(|s| s.move_after_transition = true);
+    assert!(engine.handle.agent_results(failure.clone()).await);
+    assert_eq!(h.store.with(|s| s.monitors[&MonitorId(1)].location), None);
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    let kept = |h: &Harness| {
+        h.store
+            .results(1)
+            .iter()
+            .filter(|r| **r == failure[0])
+            .count()
+    };
+    assert_eq!(kept(&h), 1);
+    // Sent again, it is still there once, and nothing else changes.
+    assert!(engine.handle.agent_results(failure.clone()).await);
+    assert_eq!(kept(&h), 1);
+    assert_eq!(h.store.incidents().len(), 1);
+    engine.stop().await;
+}
+
+fn liveness(id: LocationId, last_seen: Option<Timestamp>, shortest: Option<u32>) -> AgentLiveness {
+    AgentLiveness {
+        agent: Agent {
+            id,
+            account: ACCOUNT,
+            name: format!("agent {id}"),
+            created_at: ts(T0),
+            last_seen_at: last_seen,
+            offline_since: None,
+        },
+        shortest_interval: shortest.map(interval),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_agent_is_marked_offline_once_without_incidents() {
+    let mut h = Harness::new();
+    h.config.agents_enabled = true;
+    let never = LocationId(AGENT.get() + 1);
+    h.add_on_agent(http_monitor(1, 60, 1), AGENT);
+    h.store.with(|s| {
+        s.agents = vec![
+            liveness(AGENT, Some(ts(T0)), Some(60)),
+            liveness(never, None, Some(60)),
+        ];
+    });
+    let engine = h.start();
+    // Three intervals of the shortest monitor: still online.
+    tokio::time::sleep(170 * SEC).await;
+    assert!(h.store.with(|s| s.agent_marks.is_empty()));
+    // Past them, it is marked offline once, dated from the deadline.
+    tokio::time::sleep(30 * SEC).await;
+    assert_eq!(
+        h.store.with(|s| s.agent_marks.clone()),
+        vec![(AGENT, Some(ts(T0 + 180_000)))]
+    );
+    tokio::time::sleep(600 * SEC).await;
+    assert_eq!(h.store.with(|s| s.agent_marks.len()), 1, "marked once");
+    // Its monitor waits: no incident, no failures counted.
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.state(1), MonitorState::new());
+    assert!(h.probe.calls(1).is_empty());
+
+    // It calls again: marked online once.
+    let back = h.clock.now();
+    h.store
+        .with(|s| s.agents[0].agent.last_seen_at = Some(back));
+    tokio::time::sleep(20 * SEC).await;
+    assert_eq!(
+        h.store.with(|s| s.agent_marks.clone()),
+        vec![(AGENT, Some(ts(T0 + 180_000))), (AGENT, None)]
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_are_not_watched_unless_enabled() {
+    let h = Harness::new();
+    h.store
+        .with(|s| s.agents = vec![liveness(AGENT, Some(ts(T0 - 3_600_000)), None)]);
+    let engine = h.start();
+    tokio::time::sleep(120 * SEC).await;
+    assert!(h.store.with(|s| s.agent_marks.is_empty()));
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watch_skips_marks_already_recorded() {
+    let store = FakeStore::default();
+    let mut offline = liveness(AGENT, Some(ts(0)), None);
+    offline.agent.offline_since = Some(ts(120_000));
+    store.with(|s| s.agents = vec![offline]);
+    assert!(crate::agents::watch(&store, ts(T0)).await.is_empty());
+    assert!(store.with(|s| s.agent_marks.is_empty()));
 }

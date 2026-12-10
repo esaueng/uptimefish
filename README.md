@@ -23,6 +23,8 @@ JavaScript build step and nothing else to run.
 - **Organisation:** monitor groups, tags and maintenance windows.
 - **Status pages:** public pages with uptime history, and email
   subscriptions for visitors.
+- **Push agents** (preview, off by default): check targets inside another
+  network without opening it to the server. See [below](#push-agents).
 - **Accounts:** owner, admin and viewer roles, browser sessions, and API
   tokens that can be limited to read-only.
 - **REST API:** everything the dashboard does, under `/api/v1`
@@ -77,6 +79,28 @@ Each release on the [releases page](https://github.com/esaueng/uptimefish/releas
 has Linux binaries for x86_64 and aarch64, and the same version is published
 as a multi-arch image at `ghcr.io/esaueng/uptimefish`. Changes are listed
 in [CHANGELOG.md](CHANGELOG.md).
+
+## Push agents
+
+Some targets live where the server cannot reach them: a printer in an
+office, a NAS at home. A push agent runs inside that network and reaches
+out to the server; the server never connects to it.
+
+1. Turn agents on with `[agents] enabled = true` and add one under
+   **Settings → Agents**. Its token is shown once.
+2. Create monitors in the dashboard as usual and set **Runs from** to the
+   agent. Its monitors are checked only by the agent, never by the server.
+3. The agent pulls its monitors over HTTPS, checks them, and pushes the
+   results back. Each token works for its own agent only, and only on the
+   agent endpoints.
+
+The agent decides for itself what it may reach: it applies its own local
+address policy to every check, so the server cannot point it anywhere its
+operator has not allowed. When an agent goes quiet for three intervals of
+its shortest monitor (at least two minutes) it shows as offline, and its
+monitors' state waits for it instead of opening incidents. This release
+has the server side only; the agent program and its install command come
+later. The endpoints are in the [API reference](crates/api/API.md#push-agents).
 
 ## Documentation
 

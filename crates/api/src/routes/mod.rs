@@ -1,5 +1,7 @@
 //! The router and its handlers, one module per resource.
 
+pub(crate) mod agent;
+pub(crate) mod agents;
 pub(crate) mod auth;
 pub(crate) mod channels;
 pub(crate) mod dashboard;
@@ -58,6 +60,16 @@ pub fn router(state: ApiState) -> Router {
             get(users::get).patch(users::update).delete(users::delete),
         )
         .route("/networks", get(networks::show))
+        .route("/agents", get(agents::list).post(agents::create))
+        .route("/agents/{id}", get(agents::get).delete(agents::delete))
+        .route(
+            "/agents/{id}/tokens",
+            get(agents::tokens).post(agents::create_token),
+        )
+        .route(
+            "/agents/{id}/tokens/{token}",
+            axum::routing::delete(agents::revoke_token),
+        )
         .route("/tokens", get(tokens::list).post(tokens::create))
         .route("/tokens/{id}", axum::routing::delete(tokens::delete))
         .route("/monitors", get(monitors::list).post(monitors::create))
@@ -169,6 +181,16 @@ pub fn router(state: ApiState) -> Router {
         .layer(axum::middleware::map_response(no_store_unless_set))
         .layer(DefaultBodyLimit::max(config.max_body_bytes));
 
+    // Push agents authenticate with an agent token alone, never a session,
+    // so they are outside the CSRF check. The handlers read and cap the
+    // body themselves. Every route answers 404 while agents are disabled.
+    let agent = Router::new()
+        .route("/config", get(agent::config))
+        .route("/results", post(agent::results))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::map_response(no_store));
+
     let public = Router::new()
         .route(
             "/ping/{token}",
@@ -178,6 +200,7 @@ pub fn router(state: ApiState) -> Router {
 
     Router::new()
         .nest("/api/v1/public", open)
+        .nest("/api/v1/agent", agent)
         .nest("/api/v1", api)
         .merge(public)
         .layer(

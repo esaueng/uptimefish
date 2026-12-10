@@ -59,6 +59,48 @@
 //! monitor and applies the stored ping again. While a failed reload waits to be retried, the task runs nothing
 //! else, so a pause it has not read yet cannot be ignored.
 //!
+//! # Agents
+//!
+//! A monitor assigned to a push agent ([`MonitorRecord::location`]) is
+//! never checked here and never confirmed by another location: its task
+//! books no slot and no deadline. Only its agent's results move it. The API
+//! checks a pushed batch (the agent's token, the monitor's assignment and
+//! account, the time window) and passes each result to
+//! [`EngineHandle::agent_results`], which routes it to the monitor's task
+//! like a heartbeat, so it goes through the same pipeline as a node's
+//! check: state, incidents, alerts and maintenance windows all apply.
+//!
+//! Results are applied in time order. One that started no later than the
+//! newest result stored for the monitor (read from storage once per task,
+//! so it holds across restarts) is stored in the history but leaves the
+//! state alone, so a stale outcome never overrides a newer one. When a
+//! result does not match the settings a task holds (another agent, or the
+//! monitor held as server-run or paused), the task reloads the monitor
+//! first, as it may have been edited through another node, and drops the
+//! result only if the fresh settings agree. The handle's future resolves
+//! once every result is stored or dropped, and the API remembers the batch
+//! only then. A batch whose reply was lost is sent again; storage keeps one
+//! copy of each agent result, and the stored ones are no newer than the
+//! newest, so sending it again changes nothing. This relies on the agent
+//! sending batches one at a time, in order (see `uptimefish_core::agent`).
+//! Once a monitor's result in a delivery fails to store, that monitor's
+//! later results in it wait for the retry, which applies them in order;
+//! other monitors' results go ahead. Each write that applies an agent's
+//! result checks, in its transaction, that the monitor still runs from that
+//! agent, so a monitor moved after the API checked it takes none and the
+//! result is dropped. Once a transition has committed, though, its result
+//! is appended to the history even if the monitor has moved since. At most
+//! [`MAX_QUEUED_AGENT_RESULTS`] are queued at once; a batch that would pass
+//! that is refused whole.
+//!
+//! With [`EngineConfig::agents_enabled`], the engine also watches whether
+//! each agent is online, marking it offline after three of its shortest
+//! interval without contact (at least two minutes). Going offline raises
+//! no incident: its monitors keep their last state, so their evaluation
+//! pauses, and resumes with the results the agent sends when it returns.
+//! The offline and online marks are recorded once each and logged; no
+//! notification is sent for them yet.
+//!
 //! # Notifications
 //!
 //! Each enabled channel linked to the monitor gets its own task, so a slow or
@@ -101,7 +143,9 @@
 //! schedule.
 //!
 //! [`Failure::HeartbeatOverdue`]: uptimefish_core::Failure::HeartbeatOverdue
+//! [`MonitorRecord::location`]: uptimefish_storage::MonitorRecord::location
 
+mod agents;
 mod alert;
 mod clock;
 mod config;
@@ -120,7 +164,7 @@ mod windows;
 pub use clock::{Clock, MonotonicClock, SystemClock};
 pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
 pub use engine::{Engine, EngineError};
-pub use handle::{EngineHandle, EngineStats};
+pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};
 pub use retry::RetryPolicy;
 pub use tokio_util::sync::CancellationToken;

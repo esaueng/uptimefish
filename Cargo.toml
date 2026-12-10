@@ -45,6 +45,9 @@ tempfile = "3.27.0"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "matched-path", "query", "tokio", "tracing"] }
 getrandom = "0.4.3"
+# Already in the tree through tower-http's gzip support; the API inflates
+# agents' gzip request bodies with it, under a size cap.
+flate2 = "1.1.11"
 http-body-util = "0.1.5"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "0.5.3", default-features = false }

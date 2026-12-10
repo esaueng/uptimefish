@@ -39,6 +39,10 @@ pub(crate) struct Applied {
     /// Whether the check result was stored, for the
     /// `check_results_stored` counter. A result still to be appended is not stored yet.
     pub stored: bool,
+    /// Whether storage refused an agent's result because the monitor no
+    /// longer runs from that agent. Nothing was written and the state is
+    /// as it was; the result is dropped, as sending it again cannot help.
+    pub refused: bool,
 }
 
 impl Applied {
@@ -46,7 +50,22 @@ impl Applied {
         alert: None,
         append_result: false,
         stored: false,
+        refused: false,
     };
+
+    /// What a failed write leaves: nothing, or a refusal to note.
+    fn failed(error: &StorageError) -> Self {
+        Self {
+            refused: is_refusal(error),
+            ..Self::NOTHING
+        }
+    }
+}
+
+/// Whether `error` is storage refusing an agent's result for a monitor
+/// that has since moved off that agent.
+pub(crate) fn is_refusal(error: &StorageError) -> bool {
+    matches!(error, StorageError::Conflict(ConflictKind::NotAssigned))
 }
 
 /// Applies `outcome`, observed at `at`, to `state` and persists the change
@@ -60,6 +79,9 @@ pub(crate) async fn observe(
     at: Timestamp,
 ) -> Applied {
     let monitor = &record.monitor;
+    // An agent's result is written only while the monitor still runs from
+    // that agent; see `Store`.
+    let on = result.map(|r| r.location).filter(|l| l.is_agent());
     let mut next = *state;
     let transition = next.observe(outcome, at, monitor.failure_threshold);
     match transition {
@@ -83,7 +105,7 @@ pub(crate) async fn observe(
                 // observation is not counted; the next one retries.
                 Err(error) => {
                     tracing::warn!(%error, "could not store the observation");
-                    Applied::NOTHING
+                    Applied::failed(&error)
                 }
             }
         }
@@ -94,7 +116,7 @@ pub(crate) async fn observe(
                 resolved_at: None,
                 cause,
             };
-            match store.open_incident(&incident, &next).await {
+            match store.open_incident(&incident, &next, on).await {
                 Ok(opened) => {
                     *state = next;
                     tracing::info!(incident = %opened.id, cause = %cause, "monitor down");
@@ -109,6 +131,7 @@ pub(crate) async fn observe(
                         )),
                         append_result: result.is_some(),
                         stored: false,
+                        refused: false,
                     }
                 }
                 Err(StorageError::Conflict(ConflictKind::OpenIncident)) => {
@@ -125,18 +148,18 @@ pub(crate) async fn observe(
                         }
                         Err(error) => {
                             tracing::warn!(%error, "could not store the observation");
-                            Applied::NOTHING
+                            Applied::failed(&error)
                         }
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not open an incident; will retry");
-                    Applied::NOTHING
+                    Applied::failed(&error)
                 }
             }
         }
         Some(Transition::Recovered { at, down_since }) => {
-            match store.resolve_incident(monitor.id, at, &next).await {
+            match store.resolve_incident(monitor.id, at, &next, on).await {
                 Ok(resolved) => {
                     *state = next;
                     let started_at = resolved.map_or(down_since, |r| r.incident.started_at);
@@ -155,11 +178,12 @@ pub(crate) async fn observe(
                         )),
                         append_result: result.is_some(),
                         stored: false,
+                        refused: false,
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not resolve the incident; will retry");
-                    Applied::NOTHING
+                    Applied::failed(&error)
                 }
             }
         }
@@ -182,11 +206,16 @@ async fn save(
 /// Appends the result of a transition whose write has committed. If this
 /// fails, the result is missing from history but the saved state still
 /// counts it. Returns whether a result was stored.
+///
+/// An agent's result is appended even if its monitor has moved off the
+/// agent since the transition committed: the transition was written while
+/// the agent ran it, so the check belongs in the history and uptime. Sent
+/// again, it is still stored once.
 pub(crate) async fn append(store: &dyn Store, result: Option<&CheckResult>) -> bool {
     let Some(result) = result else {
         return false;
     };
-    match store.append_result(result).await {
+    match store.append_applied_result(result).await {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(%error, "could not store the check result");

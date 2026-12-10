@@ -5,7 +5,15 @@
 //! the two without this crate depending on the engine: the server passes an
 //! implementation that forwards to it, and tests pass a recorder.
 
-use uptimefish_core::{MonitorId, Timestamp};
+use std::future::Future;
+use std::pin::Pin;
+
+use uptimefish_core::{CheckResult, MonitorId, Timestamp};
+
+/// Resolves once a push agent's results are handled: `true` when every one
+/// was stored (and applied, if newest) or deliberately dropped, `false`
+/// when any was not, so the agent must send the batch again.
+pub type AgentResultsHandled = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// Receives changes the API has already committed to storage. Calls must
 /// return quickly; an implementation that needs to do work queues it.
@@ -23,6 +31,19 @@ pub trait MonitorEvents: Send + Sync + 'static {
     /// A maintenance window was created, changed, ended or deleted. Reload
     /// the current windows. Engines that poll for them may ignore it.
     fn maintenance_changed(&self) {}
+
+    /// Results a push agent sent, already checked: each is for a monitor
+    /// assigned to the agent at its `location`, in the agent's account,
+    /// within the accepted time window, and each monitor's results come
+    /// oldest first. Apply them as the monitor's observations, and resolve
+    /// the returned future once they are stored. The API forgets the batch
+    /// only after `true`; storing an agent's result again must be harmless.
+    /// The default handles nothing and answers `false`, for engines without
+    /// agents.
+    fn agent_results(&self, results: Vec<CheckResult>) -> AgentResultsHandled {
+        let _ = results;
+        Box::pin(std::future::ready(false))
+    }
 }
 
 /// Ignores every event, for tools and tests that run no engine.

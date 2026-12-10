@@ -18,6 +18,12 @@ const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR NO KEY UPDA
 // Keeps the monitor from being deleted until the transaction ends, and finds
 // nothing once a concurrent delete commits.
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1 FOR KEY SHARE";
+// Reads where the monitor runs, for an agent's result, and keeps that from
+// changing until the transaction ends: moving a monitor updates its row,
+// which waits for this lock, and a move that committed first is what the
+// read finds, as a locking read sees the newest row.
+const LOCK_MONITOR_LOCATION: &str =
+    "SELECT location_id FROM monitors WHERE id = $1 FOR NO KEY UPDATE";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1 FOR NO KEY UPDATE";
 // Blocks other writes to users until the transaction ends, and conflicts
 // with itself, so two first-run setups cannot both see an empty table and
@@ -30,6 +36,9 @@ const LOCK_USERS: &str = "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE";
 const LOCK_SUBSCRIBER: &str =
     "SELECT 1 FROM status_page_subscribers WHERE id = $1 FOR NO KEY UPDATE";
 const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1 FOR NO KEY UPDATE";
+// Serializes token changes and deletion of one agent, so two new tokens
+// cannot both see room for one more.
+const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)): the time now, unlike `now()`, the

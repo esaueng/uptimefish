@@ -38,11 +38,15 @@
 //! [`dashboard`] for the batched reads behind the monitor list and status
 //! pages, and [`maintenance`] for how maintenance windows affect results.
 //!
+//! Push agents (see [`Agent`]) are an account's own check locations. A
+//! monitor assigned to one, [`MonitorRecord::location`], runs only there.
+//!
 //! Monitors can be organised in groups and tagged (see [`MonitorGroup`] and
 //! [`Tag`]), and status pages list them in sections and take email
 //! subscribers (see [`Subscriber`]).
 
 mod account;
+mod agent;
 mod calendar;
 mod channel;
 mod claim;
@@ -68,6 +72,7 @@ pub use account::{
     Account, ApiToken, DEFAULT_ACCOUNT_NAME, MAX_NAME_BYTES, NewApiToken, NewUser, Role, Session,
     User, UserUpdate,
 };
+pub use agent::{Agent, AgentLiveness, AgentMark, AgentToken, MAX_ACTIVE_AGENT_TOKENS};
 pub use calendar::month_bounds;
 pub use channel::{
     Channel, ChannelConfig, ChannelInput, Delivery, DeliveryKey, EMAIL_KIND, NewDelivery,
@@ -81,8 +86,8 @@ pub use email_book::EmailBook;
 pub use error::{ConflictKind, Result, StorageError};
 pub use group::{MAX_LABELS, MonitorGroup, Tag};
 pub use id::{
-    AccountId, ApiTokenId, ChannelId, DeliveryId, IncidentId, MaintenanceId, MonitorGroupId,
-    NoteId, SectionId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
+    AccountId, AgentTokenId, ApiTokenId, ChannelId, DeliveryId, IncidentId, MaintenanceId,
+    MonitorGroupId, NoteId, SectionId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 pub use incident::{IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
 pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};

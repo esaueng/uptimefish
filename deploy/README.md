@@ -224,6 +224,7 @@ uptimefish check-config
 | `auth.session_idle_hours` | `168` | `UPTIMEFISH_AUTH_SESSION_IDLE_HOURS` |
 | `auth.session_absolute_days` | `30` | `UPTIMEFISH_AUTH_SESSION_ABSOLUTE_DAYS` |
 | `auth.subscription_link_hours` | `48` | `UPTIMEFISH_AUTH_SUBSCRIPTION_LINK_HOURS` |
+| `agents.enabled` | `false`; push agents and their endpoints | `UPTIMEFISH_AGENTS_ENABLED` |
 | `log.level` | `info` | `UPTIMEFISH_LOG_LEVEL` |
 | `log.format` | `text` | `UPTIMEFISH_LOG_FORMAT` |
 | `witness.url` | unset, no witness client | `UPTIMEFISH_WITNESS_URL` |

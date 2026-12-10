@@ -29,17 +29,20 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use uptimefish_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{
+    CheckResult, Incident, LocationId, Monitor, MonitorId, MonitorState, Timestamp,
+};
 
 use crate::account::{Account, ApiToken, NewApiToken, NewUser, Session, User, UserUpdate};
+use crate::agent::{Agent, AgentLiveness, AgentMark, AgentToken};
 use crate::channel::{Channel, ChannelInput, Delivery, NewDelivery};
 use crate::claim::ClaimClock;
 use crate::dashboard::{MonitorSummary, RollupBucket, SearchHit};
 use crate::error::Result;
 use crate::group::{MonitorGroup, Tag};
 use crate::id::{
-    AccountId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId, NoteId, SessionId,
-    StatusPageId, SubscriberId, TagId, UserId,
+    AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
+    NoteId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::incident::{IncidentNote, IncidentRecord};
 use crate::maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
@@ -227,6 +230,123 @@ pub trait Storage: Send + Sync + 'static {
     /// Every monitor that is not paused, across all accounts, for the engine.
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>>;
 
+    /// [`create_monitor`](Self::create_monitor), running from `location`:
+    /// one of the account's agents, or `None` for the server's own nodes.
+    /// The monitor is stored with its location in one write, so it never
+    /// exists without it. `NotFound`, storing nothing, if the agent is not
+    /// in `account`.
+    async fn create_monitor_at(
+        &self,
+        account: AccountId,
+        monitor: &Monitor,
+        ping_token: Option<&TokenHash>,
+        location: Option<LocationId>,
+        now: Timestamp,
+    ) -> Result<MonitorRecord>;
+
+    /// Moves a monitor to one of the account's agents, or back to the
+    /// server's own nodes with `None`. `NotFound`, changing nothing, if the
+    /// monitor or the agent is not in `account`.
+    async fn set_monitor_location(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        location: Option<LocationId>,
+        now: Timestamp,
+    ) -> Result<MonitorRecord>;
+
+    // Push agents. See the `agent` module.
+
+    /// `Invalid` if the name is empty or too long.
+    async fn create_agent(&self, account: AccountId, name: &str, now: Timestamp) -> Result<Agent>;
+
+    async fn agent(&self, account: AccountId, id: LocationId) -> Result<Agent>;
+
+    async fn agents(&self, account: AccountId) -> Result<Vec<Agent>>;
+
+    /// For [`Limits::allow_new_agent`](uptimefish_core::Limits::allow_new_agent).
+    async fn count_agents(&self, account: AccountId) -> Result<u32>;
+
+    /// Also deletes its tokens and remembered batch ids; its results stay
+    /// with their monitors. `Conflict(InUse)`, changing nothing, while a
+    /// monitor is assigned to it.
+    async fn delete_agent(&self, account: AccountId, id: LocationId) -> Result<()>;
+
+    /// Stores a new token for the agent. `Conflict(TooManyTokens)`, storing
+    /// nothing, if it already has
+    /// [`MAX_ACTIVE_AGENT_TOKENS`](crate::MAX_ACTIVE_AGENT_TOKENS) that are
+    /// not revoked; `Conflict(Token)` if the hash is in use. Concurrent
+    /// calls cannot both pass the check.
+    async fn create_agent_token(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+        token: &TokenHash,
+        now: Timestamp,
+    ) -> Result<AgentToken>;
+
+    /// The agent's tokens, revoked or not, oldest first.
+    async fn agent_tokens(&self, account: AccountId, agent: LocationId) -> Result<Vec<AgentToken>>;
+
+    /// Stops a token working at once. Revoking it again keeps the first
+    /// time.
+    async fn revoke_agent_token(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+        id: AgentTokenId,
+        now: Timestamp,
+    ) -> Result<()>;
+
+    /// The token with this hash, if it is not revoked, and its agent.
+    async fn agent_by_token(&self, token: &TokenHash) -> Result<Option<(AgentToken, Agent)>>;
+
+    /// Records an authenticated call from the agent with `token` at `now`.
+    /// Times never move back. `NotFound` if the agent is gone.
+    async fn touch_agent(
+        &self,
+        agent: LocationId,
+        token: AgentTokenId,
+        now: Timestamp,
+    ) -> Result<()>;
+
+    /// The monitors assigned to the agent, paused or not, by id.
+    async fn agent_monitors(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+    ) -> Result<Vec<MonitorRecord>>;
+
+    /// Whether the agent's batch id is remembered: sent, handled and not
+    /// yet pruned.
+    async fn agent_batch_seen(&self, agent: LocationId, batch_id: &str) -> Result<bool>;
+
+    /// Remembers a batch id the agent sent. `true` if it is new, `false` if
+    /// the agent sent it before and it has not been pruned.
+    async fn record_agent_batch(
+        &self,
+        agent: LocationId,
+        batch_id: &str,
+        now: Timestamp,
+    ) -> Result<bool>;
+
+    /// Forgets batch ids received before `before`.
+    async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64>;
+
+    /// Every agent, across accounts, with its shortest active monitor
+    /// interval, for the engine.
+    async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>>;
+
+    /// Marks the agent offline or online again, unless it is already marked
+    /// so. Returns `true` only to the call that changed it, so of several
+    /// engines one acts on each change.
+    ///
+    /// An offline mark is written only while the agent's last contact is
+    /// still exactly the one the caller read, so a decision made from a
+    /// stale read is not written once the agent has called again, and an
+    /// agent never seen is never marked offline. See [`AgentMark`].
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool>;
+
     // Check results and aggregates. See the `results` module for how rollups
     // work.
 
@@ -238,6 +358,11 @@ pub trait Storage: Send + Sync + 'static {
     /// a maintenance window: they are stored flagged, and the rollups count
     /// them as maintenance checks, so no uptime figure includes them.
     async fn append_maintenance_results(&self, results: &[CheckResult]) -> Result<()>;
+
+    /// When the newest stored result for the monitor started, from any
+    /// location, or `None` without results. For the engine, which keeps an
+    /// agent's late results from overriding newer ones across restarts.
+    async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>>;
 
     /// Raw results in `range`, newest first.
     async fn results(
@@ -322,6 +447,46 @@ pub trait Storage: Send + Sync + 'static {
     /// then the result is `None`.
     async fn resolve_incident(
         &self,
+        monitor: MonitorId,
+        at: Timestamp,
+        state: &MonitorState,
+    ) -> Result<Option<IncidentRecord>>;
+
+    // An agent's results. The API checks that a monitor runs from the agent
+    // before it takes the agent's results, but the monitor can move before
+    // the engine writes them. So each of these writes checks it again, in
+    // its own transaction, and commits only while the monitor still runs
+    // from that agent; a move waits for it. Otherwise it writes nothing and
+    // fails with `Conflict(NotAssigned)`.
+
+    /// One result of the agent at `result.location`, like
+    /// [`append_results`](Self::append_results), or
+    /// [`append_maintenance_results`](Self::append_maintenance_results) if
+    /// `maintenance`. Skipped if the monitor is gone.
+    async fn append_agent_result(&self, result: &CheckResult, maintenance: bool) -> Result<()>;
+
+    /// [`record_observation`](Self::record_observation) for a result of the
+    /// agent at `result.location`.
+    async fn record_agent_observation(
+        &self,
+        result: &CheckResult,
+        state: &MonitorState,
+    ) -> Result<()>;
+
+    /// [`open_incident`](Self::open_incident) for a result of `agent`.
+    /// `NotFound` if the monitor is gone.
+    async fn open_agent_incident(
+        &self,
+        agent: LocationId,
+        incident: &Incident,
+        state: &MonitorState,
+    ) -> Result<IncidentRecord>;
+
+    /// [`resolve_incident`](Self::resolve_incident) for a result of
+    /// `agent`. `NotFound` if the monitor is gone.
+    async fn resolve_agent_incident(
+        &self,
+        agent: LocationId,
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,

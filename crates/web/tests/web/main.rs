@@ -3,6 +3,7 @@
 
 mod harness;
 
+mod agents;
 mod assets;
 mod auth;
 mod design;

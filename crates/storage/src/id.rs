@@ -87,3 +87,7 @@ id_type!(
     /// Identifies an email subscriber of a status page.
     SubscriberId
 );
+id_type!(
+    /// Identifies a push agent's token.
+    AgentTokenId
+);

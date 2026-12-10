@@ -1,5 +1,5 @@
-//! In-memory rate limits for logins, heartbeat pings and status-page
-//! subscriptions.
+//! In-memory rate limits for logins, heartbeat pings, status-page
+//! subscriptions and push agents.
 //!
 //! Each limiter is a set of token buckets keyed by IP address, email or
 //! token hash. A bucket holds up to `capacity` tokens and refills at
@@ -33,6 +33,12 @@ pub(crate) const PINGS_PER_TOKEN: (u32, Duration) = (10, Duration::from_secs(60)
 pub(crate) const SUBSCRIBE_PER_IP: (u32, Duration) = (10, Duration::from_secs(3600));
 /// Status-page subscription requests per page, from everyone.
 pub(crate) const SUBSCRIBE_PER_PAGE: (u32, Duration) = (100, Duration::from_secs(3600));
+/// Calls to the agent endpoints per client IP address, authenticated or
+/// not.
+pub(crate) const AGENT_CALLS_PER_IP: (u32, Duration) = (600, Duration::from_secs(60));
+/// Calls to the agent endpoints per agent. An agent fetching its
+/// configuration and sending results every few seconds stays far below it.
+pub(crate) const AGENT_CALLS_PER_AGENT: (u32, Duration) = (120, Duration::from_secs(60));
 /// Most buckets one limiter keeps.
 pub(crate) const MAX_KEYS: usize = 10_000;
 
@@ -45,6 +51,9 @@ pub(crate) struct Limiters {
     pub ping_token: RateLimiter<[u8; 32]>,
     pub subscribe_ip: RateLimiter<IpAddr>,
     pub subscribe_page: RateLimiter<u64>,
+    pub agent_ip: RateLimiter<IpAddr>,
+    /// Keyed by the agent's location id.
+    pub agent: RateLimiter<u64>,
 }
 
 impl Default for Limiters {
@@ -56,6 +65,8 @@ impl Default for Limiters {
             ping_token: RateLimiter::new(PINGS_PER_TOKEN, MAX_KEYS),
             subscribe_ip: RateLimiter::new(SUBSCRIBE_PER_IP, MAX_KEYS),
             subscribe_page: RateLimiter::new(SUBSCRIBE_PER_PAGE, MAX_KEYS),
+            agent_ip: RateLimiter::new(AGENT_CALLS_PER_IP, MAX_KEYS),
+            agent: RateLimiter::new(AGENT_CALLS_PER_AGENT, MAX_KEYS),
         }
     }
 }

@@ -6,7 +6,7 @@
 //! `create_monitor` is ignored. Limits and settings validation are the API's
 //! job, not this crate's.
 
-use uptimefish_core::{Monitor, Timestamp};
+use uptimefish_core::{LocationId, Monitor, Timestamp};
 
 use crate::id::{AccountId, MonitorGroupId};
 
@@ -24,4 +24,9 @@ pub struct MonitorRecord {
     pub has_ping_token: bool,
     /// When the last heartbeat ping arrived.
     pub last_ping_at: Option<Timestamp>,
+    /// The account's agent it runs from, or `None` to run from the server's
+    /// own nodes. Set with
+    /// [`create_monitor_at`](crate::Storage::create_monitor_at) or
+    /// [`set_monitor_location`](crate::Storage::set_monitor_location).
+    pub location: Option<LocationId>,
 }

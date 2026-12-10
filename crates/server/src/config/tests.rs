@@ -68,6 +68,9 @@ fn defaults_alone_give_a_local_instance() {
     assert_eq!(config.log.level, "info");
     assert_eq!(config.log.format, LogFormat::Text);
     assert!(config.witness.is_none());
+    assert!(!config.agents.enabled);
+    assert!(!config.api_config().agents_enabled);
+    assert!(!config.engine_config().agents_enabled);
 
     // An empty file is the same as none.
     assert_eq!(format!("{:?}", load("").unwrap()), format!("{config:?}"));
@@ -117,6 +120,9 @@ fn reads_every_key_from_a_file() {
         session_idle_hours = 12
         session_absolute_days = 7
         subscription_link_hours = 24
+
+        [agents]
+        enabled = true
 
         [log]
         level = "debug"
@@ -168,6 +174,9 @@ fn reads_every_key_from_a_file() {
         Some(HeaderName::from_static("x-forwarded-for"))
     );
     assert!(api.allow_signup);
+    assert!(config.agents.enabled);
+    assert!(api.agents_enabled);
+    assert!(config.engine_config().agents_enabled);
     assert_eq!(
         config.engine_config().public_base_url.unwrap().as_str(),
         "https://uptime.example.com/"
@@ -189,6 +198,7 @@ fn the_environment_overrides_the_file() {
             ("UPTIMEFISH_SERVER_LISTEN", "127.0.0.1:9100"),
             ("UPTIMEFISH_CHECKS_MAX_CONCURRENT", "8"),
             ("UPTIMEFISH_AUTH_ALLOW_SIGNUP", "true"),
+            ("UPTIMEFISH_AGENTS_ENABLED", "true"),
             ("UPTIMEFISH_SMTP_HOST", "mail.internal"),
             ("UPTIMEFISH_SMTP_SECURITY", "none"),
             ("UPTIMEFISH_SMTP_FROM", "alerts@example.com"),
@@ -200,6 +210,7 @@ fn the_environment_overrides_the_file() {
     assert_eq!(config.server.listen, "127.0.0.1:9100".parse().unwrap());
     assert_eq!(config.checks.max_concurrent, 8);
     assert!(config.auth.allow_signup);
+    assert!(config.agents.enabled);
     assert_eq!(config.smtp.as_ref().unwrap().port, 25);
     assert_eq!(
         config.database,
@@ -356,6 +367,7 @@ fn bad_values_name_their_key() {
             "smtp.security",
         ),
         ("[auth]\nallow_signup = \"yes\"", "auth.allow_signup"),
+        ("[agents]\nenabled = 1", "agents.enabled"),
         ("[log]\nformat = \"xml\"", "log.format"),
         ("[log]\nlevel = \"[[[\"", "log.level"),
     ];
@@ -574,6 +586,8 @@ fn the_redacted_toml_loads_back() {
         [witness]
         url = "https://witness.example.workers.dev"
         token = "node-a-token"
+        [agents]
+        enabled = true
         "#,
     )
     .unwrap();
