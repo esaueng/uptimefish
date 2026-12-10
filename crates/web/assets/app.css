@@ -649,6 +649,7 @@ input:hover, select:hover, textarea:hover { border-color: var(--muted); }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; border-color: transparent; }
 ::placeholder { color: var(--muted); opacity: 1; }
 .has-error input, .has-error select, .has-error textarea { border-color: var(--down); }
+input[type="file"] { max-width: 100%; font: inherit; color: var(--text-2); }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--text); width: 14px; height: 14px; margin: 0; }
 .field.check { grid-template-columns: auto 1fr; align-items: start; gap: var(--s2); }
 .field.check input { margin-top: 2px; }

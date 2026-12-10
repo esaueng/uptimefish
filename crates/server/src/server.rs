@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use uptimefish_api::mesh::Tailscale;
+use uptimefish_api::mesh::{Tailscale, Twingate};
 use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
 use uptimefish_checker::Checker;
 use uptimefish_engine::{Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock};
@@ -175,6 +175,11 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         api = api.clone().with_tailscale(tailscale.clone());
         (socket.clone(), tailscale)
     });
+    let twingate = config.checks.twingate_interface.as_ref().map(|interface| {
+        let twingate = Twingate::new(interface.clone(), config.checks.twingate_key_path.clone());
+        api = api.clone().with_twingate(twingate.clone());
+        twingate
+    });
     let listen = config.server.listen;
     let listener = TcpListener::bind(listen)
         .await
@@ -218,14 +223,24 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     );
 
     // Started once nothing else can fail, so a failed start leaves no
-    // watcher behind to open the network to the tailnet. It ends at
-    // shutdown, closing the network again; shutdown waits for it.
+    // watcher behind to open the network to a mesh. They end at shutdown,
+    // closing the network again; shutdown waits for them.
     let tailscale_watch = tailscale.map(|(socket, tailscale)| {
         tracing::info!(socket = %socket.display(), "watching tailscaled");
         tokio::spawn(crate::tailscale::watch(
             socket,
             config.checks.network.clone(),
             tailscale,
+            api_clock.clone(),
+            shutdown.clone(),
+        ))
+    });
+    let twingate_watch = twingate.map(|twingate| {
+        tracing::info!(interface = %twingate.view().interface, "following twingate's routes");
+        tokio::spawn(crate::twingate::watch(
+            crate::twingate::Tables::default(),
+            config.checks.network.clone(),
+            twingate,
             api_clock,
             shutdown.clone(),
         ))
@@ -248,7 +263,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let task = tokio::spawn(supervise(
         tokio::spawn(http),
         tokio::spawn(engine_task),
-        tailscale_watch,
+        [tailscale_watch, twingate_watch],
         shutdown.clone(),
         witness,
         database,
@@ -269,7 +284,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
 async fn supervise(
     mut http: JoinHandle<io::Result<()>>,
     mut engine: JoinHandle<Result<(), EngineError>>,
-    tailscale_watch: Option<JoinHandle<()>>,
+    mesh_watches: [Option<JoinHandle<()>>; 2],
     shutdown: CancellationToken,
     witness: Option<Witness>,
     database: Database,
@@ -295,10 +310,10 @@ async fn supervise(
     if let Some(witness) = witness {
         witness.shut_down().await;
     }
-    if let Some(watch) = tailscale_watch {
-        // It stops at once on cancellation, clearing the tailnet's ranges.
+    for watch in mesh_watches.into_iter().flatten() {
+        // Each stops at once on cancellation, clearing its mesh's ranges.
         if let Err(error) = watch.await {
-            tracing::error!(%error, "the tailscale watcher panicked");
+            tracing::error!(%error, "a VPN mesh watcher panicked");
         }
     }
     close_within(database.close(), CLOSE_TIMEOUT).await;
@@ -385,8 +400,15 @@ mod tests {
             let store = uptimefish_storage::SqliteStore::open_in_memory()
                 .await
                 .unwrap();
-            let result =
-                supervise(http, engine, None, shutdown, None, Database::Sqlite(store)).await;
+            let result = supervise(
+                http,
+                engine,
+                [None, None],
+                shutdown,
+                None,
+                Database::Sqlite(store),
+            )
+            .await;
             assert!(result.is_ok(), "{result:?}");
         }
     }
@@ -408,7 +430,7 @@ mod tests {
         let result = supervise(
             http,
             engine,
-            None,
+            [None, None],
             shutdown.clone(),
             None,
             Database::Sqlite(store),

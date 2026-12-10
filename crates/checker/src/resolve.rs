@@ -9,19 +9,25 @@
 //! system resolver, whose own cache (systemd-resolved keeps about 4,096
 //! entries) is far too small for that. The policy filters every answer,
 //! cached or not.
+//!
+//! The resolver follows changes to `/etc/resolv.conf`, as getaddrinfo
+//! does: a VPN client such as Twingate's may point it at its own resolvers
+//! after Uptime Fish has started, and names it serves must then resolve
+//! through them rather than through public DNS. A change drops the cache.
 
 use std::cmp::Reverse;
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::op::Query;
 use hickory_resolver::proto::rr::{Name, RecordType};
-use hickory_resolver::{Hosts, TokioResolver, system_conf};
+use hickory_resolver::{Hosts, TokioResolver};
 use reqwest::dns::{Addrs, Resolve, Resolving};
 use tokio::net::TcpStream;
 use uptimefish_core::Failure;
@@ -86,11 +92,92 @@ pub(crate) struct Targets {
 }
 
 struct Cached {
-    resolver: TokioResolver,
-    /// The hosts file, read when the resolver is built.
+    /// `None` while the DNS configuration has changed to one that cannot
+    /// be used: lookups then fail rather than go to the old servers.
+    resolver: RwLock<Option<TokioResolver>>,
+    /// The hosts file, read when the checker is built.
     hosts: Hosts,
     /// The address precedence table, from `/etc/gai.conf` when it has one.
     precedence: Precedence,
+    /// Where the configuration came from, to follow its changes. `None`
+    /// keeps the resolver as built.
+    reload: Option<Reload>,
+}
+
+/// The system path of the DNS configuration.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// Largest DNS configuration read. glibc reads only the first few name
+/// servers and search domains, so a real resolv.conf is a few hundred
+/// bytes; a larger file counts as one that cannot be used.
+const MAX_RESOLV_CONF_BYTES: u64 = 64 << 10;
+
+/// Why a DNS configuration file was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    Unreadable,
+    TooLarge,
+}
+
+/// The file at `path`, unless it cannot be read or is larger than
+/// [`MAX_RESOLV_CONF_BYTES`].
+fn read_conf(path: &std::path::Path) -> Result<Vec<u8>, Unread> {
+    use std::io::Read;
+    let mut content = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| Unread::Unreadable)?
+        .take(MAX_RESOLV_CONF_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|_| Unread::Unreadable)?;
+    if content.len() as u64 > MAX_RESOLV_CONF_BYTES {
+        return Err(Unread::TooLarge);
+    }
+    Ok(content)
+}
+
+/// The system DNS configuration as hickory reads it, with resolv.conf
+/// read no larger than [`MAX_RESOLV_CONF_BYTES`].
+pub(crate) fn system_conf() -> Option<(ResolverConfig, ResolverOpts)> {
+    if READS_RESOLV_CONF {
+        parse_resolv_conf(&read_conf(std::path::Path::new(RESOLV_CONF)).ok()?)
+    } else {
+        hickory_resolver::system_conf::read_system_conf().ok()
+    }
+}
+
+/// Least time between two looks at the DNS configuration. A change applies
+/// to lookups from then on, within this long.
+const RELOAD_EVERY: Duration = Duration::from_secs(2);
+
+/// Parses a DNS configuration file.
+type Parse = fn(&[u8]) -> Option<(ResolverConfig, ResolverOpts)>;
+
+/// Rebuilds the resolver when its configuration file changes.
+struct Reload {
+    path: PathBuf,
+    parse: Parse,
+    every: Duration,
+    positive_ttl_cap: Duration,
+    negative_ttl_cap: Duration,
+    seen: Mutex<Seen>,
+}
+
+/// The file's content the resolver was last built from, and when it was
+/// last read.
+struct Seen {
+    content: Option<Vec<u8>>,
+    read_at: Instant,
+}
+
+/// The system's resolv.conf, parsed as hickory reads it.
+#[cfg(all(unix, not(any(target_os = "android", target_vendor = "apple"))))]
+fn parse_resolv_conf(data: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+    hickory_resolver::system_conf::parse_resolv_conf(data).ok()
+}
+
+#[cfg(not(all(unix, not(any(target_os = "android", target_vendor = "apple")))))]
+fn parse_resolv_conf(_data: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+    None
 }
 
 /// Whether the system DNS configuration is resolv.conf, which getaddrinfo
@@ -106,15 +193,29 @@ impl Targets {
     /// Caches lookups when the system DNS configuration is resolv.conf and
     /// can be read, and otherwise resolves with getaddrinfo.
     pub(crate) fn new(network: Network) -> Self {
-        let cached = READS_RESOLV_CONF
-            .then(system_conf::read_system_conf)
-            .and_then(Result::ok)
-            .and_then(|(config, options)| {
-                let hosts = Hosts::from_system().unwrap_or_default();
-                let precedence = std::fs::read_to_string("/etc/gai.conf").map_or_else(
-                    |_| Precedence::default(),
-                    |conf| Precedence::from_gai_conf(&conf),
-                );
+        Self::following_conf(network, std::path::Path::new(RESOLV_CONF))
+    }
+
+    /// As [`Targets::new`], with the DNS configuration at `path`.
+    fn following_conf(network: Network, path: &std::path::Path) -> Self {
+        let system = || {
+            let hosts = Hosts::from_system().unwrap_or_default();
+            let precedence = std::fs::read_to_string("/etc/gai.conf").map_or_else(
+                |_| Precedence::default(),
+                |conf| Precedence::from_gai_conf(&conf),
+            );
+            (hosts, precedence)
+        };
+        let reload =
+            |content| Reload::new(path.to_owned(), parse_resolv_conf, RELOAD_EVERY, content);
+        let read = if READS_RESOLV_CONF {
+            read_conf(path)
+        } else {
+            Err(Unread::Unreadable)
+        };
+        let cached = match read {
+            Ok(content) => parse_resolv_conf(&content).and_then(|(config, options)| {
+                let (hosts, precedence) = system();
                 Cached::new(
                     config,
                     options,
@@ -122,8 +223,21 @@ impl Targets {
                     precedence,
                     POSITIVE_TTL_CAP,
                     NEGATIVE_TTL_CAP,
+                    Some(reload(Some(content))),
                 )
-            });
+            }),
+            // As when it grows on a reload: checks by host name fail until
+            // it can be used, rather than have getaddrinfo read it whole.
+            Err(Unread::TooLarge) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the DNS configuration is larger than {MAX_RESOLV_CONF_BYTES} bytes and cannot be used; checks by host name fail until it can"
+                );
+                let (hosts, precedence) = system();
+                Some(Cached::unusable(hosts, precedence, reload(None)))
+            }
+            Err(Unread::Unreadable) => None,
+        };
         Self {
             network,
             cached: cached.map(Arc::new),
@@ -152,6 +266,12 @@ impl Targets {
                     .collect();
                 (addrs, false)
             }
+            // While the configuration cannot be used, getaddrinfo is not
+            // handed it either; an address is used as it is.
+            Some(cached) if cached.resolver().is_none() => match host.parse::<IpAddr>() {
+                Ok(ip) => (vec![SocketAddr::new(ip, port)], true),
+                Err(_) => return Err(ResolveError::Dns),
+            },
             _ => (system_lookup(host, port).await?, true),
         };
         if addrs.is_empty() {
@@ -196,33 +316,127 @@ impl Resolve for Targets {
     }
 }
 
+/// A caching resolver for `config`, capped as described at
+/// [`POSITIVE_TTL_CAP`] and [`NEGATIVE_TTL_CAP`].
+fn build_resolver(
+    config: ResolverConfig,
+    mut options: ResolverOpts,
+    positive_ttl_cap: Duration,
+    negative_ttl_cap: Duration,
+) -> Option<TokioResolver> {
+    options.cache_size = CACHE_ENTRIES;
+    options.positive_max_ttl = Some(positive_ttl_cap);
+    options.negative_max_ttl = Some(negative_ttl_cap);
+    // Both families in parallel, as getaddrinfo asks for them, AAAA
+    // first: see `order` for the order.
+    options.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+    // The hosts file is consulted in `lookup` instead, as glibc's `files`
+    // source is: a name it lists is answered from it alone.
+    options.use_hosts_file = ResolveHosts::Never;
+    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(options)
+        .build()
+        .ok()
+}
+
+impl Reload {
+    /// Follows the file at `path`, whose current `content` the resolver
+    /// is built from; `None` when there is none to build it from.
+    fn new(path: PathBuf, parse: Parse, every: Duration, content: Option<Vec<u8>>) -> Self {
+        Self {
+            path,
+            parse,
+            every,
+            positive_ttl_cap: POSITIVE_TTL_CAP,
+            negative_ttl_cap: NEGATIVE_TTL_CAP,
+            seen: Mutex::new(Seen {
+                content,
+                read_at: Instant::now(),
+            }),
+        }
+    }
+
+    /// Rebuilds the resolver in `slot` if the file changed since it was
+    /// last read, at most every `every`; content that cannot be used leaves
+    /// no resolver. A lookup that comes while another is rebuilding waits
+    /// for the new resolver rather than use the old one.
+    fn refresh(&self, slot: &RwLock<Option<TokioResolver>>) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.read_at.elapsed() < self.every {
+            return;
+        }
+        seen.read_at = Instant::now();
+        // A small file, read at most every few seconds.
+        let content = read_conf(&self.path).ok();
+        if content == seen.content {
+            return;
+        }
+        let resolver = content.as_deref().and_then(|content| {
+            let (config, options) = (self.parse)(content)?;
+            build_resolver(
+                config,
+                options,
+                self.positive_ttl_cap,
+                self.negative_ttl_cap,
+            )
+        });
+        match &resolver {
+            Some(_) => tracing::info!(
+                path = %self.path.display(),
+                "the DNS configuration changed; checks now resolve with it"
+            ),
+            None => tracing::warn!(
+                path = %self.path.display(),
+                "the DNS configuration changed and cannot be used; checks by host name fail until it can"
+            ),
+        }
+        // Swapping drops the old resolver and its cache: answers from the
+        // old servers are not reused. It happens before `seen` is let go,
+        // so no lookup finds the file read but the old resolver in place.
+        *slot.write().unwrap_or_else(PoisonError::into_inner) = resolver;
+        seen.content = content;
+    }
+}
+
 impl Cached {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: ResolverConfig,
-        mut options: ResolverOpts,
+        options: ResolverOpts,
         hosts: Hosts,
         precedence: Precedence,
         positive_ttl_cap: Duration,
         negative_ttl_cap: Duration,
+        reload: Option<Reload>,
     ) -> Option<Self> {
-        options.cache_size = CACHE_ENTRIES;
-        options.positive_max_ttl = Some(positive_ttl_cap);
-        options.negative_max_ttl = Some(negative_ttl_cap);
-        // Both families in parallel, as getaddrinfo asks for them, AAAA
-        // first: see `order` for the order.
-        options.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
-        // The hosts file is consulted in `lookup` instead, as glibc's `files`
-        // source is: a name it lists is answered from it alone.
-        options.use_hosts_file = ResolveHosts::Never;
-        let resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
-            .with_options(options)
-            .build()
-            .ok()?;
+        let resolver = build_resolver(config, options, positive_ttl_cap, negative_ttl_cap)?;
         Some(Self {
-            resolver,
+            resolver: RwLock::new(Some(resolver)),
             hosts,
             precedence,
+            reload,
         })
+    }
+
+    /// No resolver until the configuration `reload` follows can be used.
+    const fn unusable(hosts: Hosts, precedence: Precedence, reload: Reload) -> Self {
+        Self {
+            resolver: RwLock::new(None),
+            hosts,
+            precedence,
+            reload: Some(reload),
+        }
+    }
+
+    /// The resolver to use now, rebuilt first if the configuration changed.
+    fn resolver(&self) -> Option<TokioResolver> {
+        if let Some(reload) = &self.reload {
+            reload.refresh(&self.resolver);
+        }
+        self.resolver
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
@@ -234,10 +448,10 @@ impl Cached {
         if let Some(ips) = self.hosts_file(&name) {
             return Ok(ips);
         }
+        let resolver = self.resolver().ok_or(ResolveError::Dns)?;
         // Localhost names get loopback addresses from hickory itself, without
         // a query (RFC 6761).
-        let lookup = self
-            .resolver
+        let lookup = resolver
             .lookup_ip(name)
             .await
             .map_err(|_| ResolveError::Dns)?;
@@ -570,12 +784,221 @@ mod tests {
             Precedence::default(),
             positive_ttl_cap,
             negative_ttl_cap,
+            None,
         )
         .unwrap();
         Targets {
             network,
             cached: Some(Arc::new(cached)),
         }
+    }
+
+    /// The resolver configuration a test's "resolv.conf" names: just the
+    /// port of a local upstream, since resolv.conf cannot give one.
+    fn parse_port(content: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+        let port: u16 = std::str::from_utf8(content).ok()?.trim().parse().ok()?;
+        let mut server = NameServerConfig::udp_and_tcp(Ipv4Addr::LOCALHOST.into());
+        for connection in &mut server.connections {
+            connection.port = port;
+        }
+        Some((
+            ResolverConfig::from_parts(None, vec![], vec![server]),
+            ResolverOpts::default(),
+        ))
+    }
+
+    /// Targets resolving with the upstream whose port the file at `path`
+    /// names, following its changes every `every`.
+    fn following(path: &std::path::Path, network: Network, every: Duration) -> Targets {
+        following_with(path, network, every, parse_port)
+    }
+
+    fn following_with(
+        path: &std::path::Path,
+        network: Network,
+        every: Duration,
+        parse: Parse,
+    ) -> Targets {
+        let content = std::fs::read(path).unwrap();
+        let (config, options) = parse_port(&content).unwrap();
+        let reload = Reload::new(path.to_owned(), parse, every, Some(content));
+        let cached = Cached::new(
+            config,
+            options,
+            Hosts::default(),
+            Precedence::default(),
+            POSITIVE_TTL_CAP,
+            NEGATIVE_TTL_CAP,
+            Some(reload),
+        )
+        .unwrap();
+        Targets {
+            network,
+            cached: Some(Arc::new(cached)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_dns_configuration_is_followed_and_drops_the_cache() {
+        let (first, first_questions, first_server) = upstream().await;
+        let (second, second_questions, second_server) = upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        std::fs::write(&conf, first.port().to_string()).unwrap();
+        let every = Duration::from_millis(200);
+        let network = Network::listed(Vec::new());
+        let targets = following(&conf, network.clone(), every);
+
+        assert!(targets.addrs("mixed.test", 80).await.is_ok());
+        assert_eq!(first_questions.count("mixed.test.", RecordType::A), 1);
+
+        std::fs::write(&conf, second.port().to_string()).unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        // The new servers answer, and the old servers' cached answer is
+        // not reused.
+        assert!(targets.addrs("mixed.test", 80).await.is_ok());
+        assert_eq!(first_questions.count("mixed.test.", RecordType::A), 1);
+        assert_eq!(second_questions.count("mixed.test.", RecordType::A), 1);
+        // The policy still filters every answer, cached or not.
+        for _ in 0..2 {
+            assert_eq!(
+                targets.addrs("private.test", 80).await,
+                Err(ResolveError::Blocked)
+            );
+        }
+        assert!(network.set_extra(vec!["10.0.0.0/8".parse().unwrap()]));
+        assert!(targets.addrs("private.test", 80).await.is_ok());
+        assert_eq!(second_questions.count("private.test.", RecordType::A), 1);
+        assert_eq!(first_questions.count("private.test.", RecordType::A), 0);
+
+        // A configuration that cannot be used fails lookups rather than
+        // keep asking the old servers...
+        std::fs::write(&conf, "nameserver?").unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        assert_eq!(targets.addrs("dual.test", 80).await, Err(ResolveError::Dns));
+        // ...as does a missing one...
+        std::fs::remove_file(&conf).unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        assert_eq!(targets.addrs("dual.test", 80).await, Err(ResolveError::Dns));
+        assert_eq!(first_questions.count("dual.test.", RecordType::A), 0);
+        assert_eq!(second_questions.count("dual.test.", RecordType::A), 0);
+        // ...until a usable one is back. Literals never needed DNS.
+        assert_eq!(
+            targets.addrs("192.0.2.7", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        std::fs::write(&conf, first.port().to_string()).unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        assert_eq!(
+            targets.addrs("dual.test", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        assert_eq!(first_questions.count("dual.test.", RecordType::A), 1);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[test]
+    fn a_dns_configuration_too_large_cannot_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize]).unwrap();
+        assert!(read_conf(&conf).is_ok());
+        std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize + 1]).unwrap();
+        assert_eq!(read_conf(&conf), Err(Unread::TooLarge));
+        assert_eq!(
+            read_conf(&dir.path().join("missing")),
+            Err(Unread::Unreadable)
+        );
+    }
+
+    /// A resolv.conf too large at startup leaves checks by host name
+    /// failing, as on a reload, rather than handing it to getaddrinfo.
+    #[cfg(all(unix, not(any(target_os = "android", target_vendor = "apple"))))]
+    #[tokio::test]
+    async fn a_dns_configuration_too_large_at_startup_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        let mut content = b"nameserver 127.0.0.1\n".to_vec();
+        content.resize(MAX_RESOLV_CONF_BYTES as usize + 1, b'#');
+        std::fs::write(&conf, &content).unwrap();
+        let targets = Targets::following_conf(Network::listed(Vec::new()), &conf);
+        let cached = targets.cached.as_ref().expect("cached, not getaddrinfo");
+        assert!(cached.resolver().is_none());
+        assert_eq!(targets.addrs("dual.test", 80).await, Err(ResolveError::Dns));
+        // Nor through getaddrinfo, which a name ending in a digit would
+        // otherwise go to; an address needs no configuration.
+        assert_eq!(
+            targets.addrs("localhost.3", 80).await,
+            Err(ResolveError::Dns)
+        );
+        assert_eq!(targets.addrs("3service", 80).await, Err(ResolveError::Dns));
+        // getaddrinfo would read this as 127.0.0.1, and the policy would
+        // then block it; failing with a DNS error shows it was not asked.
+        assert_eq!(targets.addrs("127.1", 80).await, Err(ResolveError::Dns));
+        assert_eq!(
+            targets.addrs("192.0.2.7", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        assert!(
+            Targets::following_conf(
+                Network::listed(vec!["192.0.2.0/24".parse().unwrap()]),
+                &conf
+            )
+            .addrs("192.0.2.7", 80)
+            .await
+            .is_ok()
+        );
+
+        // Small enough, it is used.
+        std::fs::write(&conf, b"nameserver 127.0.0.1\n").unwrap();
+        let targets = Targets::following_conf(Network::listed(Vec::new()), &conf);
+        assert!(targets.cached.unwrap().resolver().is_some());
+    }
+
+    /// [`parse_port`], slowly, as if building the resolver took a while.
+    fn parse_port_slowly(content: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+        std::thread::sleep(Duration::from_millis(300));
+        parse_port(content)
+    }
+
+    /// Lookups that come together after a change all use the new servers:
+    /// none takes the old resolver while another is still rebuilding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lookups_during_a_reload_wait_for_the_new_servers() {
+        let (first, first_questions, first_server) = upstream().await;
+        let (second, second_questions, second_server) = upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        std::fs::write(&conf, first.port().to_string()).unwrap();
+        let every = Duration::from_millis(100);
+        let targets = Arc::new(following_with(
+            &conf,
+            Network::listed(Vec::new()),
+            every,
+            parse_port_slowly,
+        ));
+
+        std::fs::write(&conf, second.port().to_string()).unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        let lookups: Vec<_> = (0..16)
+            .map(|n| {
+                let targets = Arc::clone(&targets);
+                tokio::spawn(async move { targets.addrs(&format!("n{n}.mixed.test"), 80).await })
+            })
+            .collect();
+        for lookup in lookups {
+            let _ = lookup.await.unwrap();
+        }
+        assert_eq!(first_questions.total(), 0);
+        assert!(second_questions.total() > 0);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[test]
+    fn the_dns_configuration_is_read_at_most_every_few_seconds() {
+        assert_eq!(RELOAD_EVERY, Duration::from_secs(2));
     }
 
     fn capped(upstream: SocketAddr, network: Network) -> Targets {

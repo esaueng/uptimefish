@@ -6,15 +6,19 @@
 //! self-hosted server can sit in between: public addresses plus the private
 //! ranges its operator lists, such as a VPN mesh.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+/// The source [`Network::set_extra`] sets ranges for.
+pub const DEFAULT_SOURCE: &str = "extra";
+
 /// Where checks may connect.
 ///
 /// Clones of a [`Network::Listed`] share its ranges, so ranges set with
-/// [`Network::set_extra`] apply to every clone from its next check.
+/// [`Network::set_extra_for`] apply to every clone from its next check.
 #[derive(Debug, Clone)]
 pub enum Network {
     /// Globally routable unicast addresses only. For hosted nodes.
@@ -33,18 +37,55 @@ impl Network {
     pub fn listed(ranges: Vec<Cidr>) -> Self {
         Network::Listed(Arc::new(Ranges {
             configured: ranges.into(),
-            extra: RwLock::new(Arc::from([])),
+            extra: RwLock::new(Extra::default()),
         }))
     }
 
-    /// Replaces the ranges added at run time, keeping the configured ones.
-    /// Returns false, changing nothing, unless this is [`Network::Listed`].
+    /// Replaces the run-time ranges of [`DEFAULT_SOURCE`], keeping the
+    /// configured ones and other sources' ranges. Returns false, changing
+    /// nothing, unless this is [`Network::Listed`].
     pub fn set_extra(&self, ranges: Vec<Cidr>) -> bool {
+        self.set_extra_for(DEFAULT_SOURCE, ranges)
+    }
+
+    /// Replaces the ranges `source` added at run time, such as the devices
+    /// a VPN mesh currently reaches. Other sources' ranges and the
+    /// configured ones stay; checks may reach the union of them all.
+    /// Returns false, changing nothing, unless this is [`Network::Listed`].
+    pub fn set_extra_for(&self, source: &'static str, ranges: Vec<Cidr>) -> bool {
         let Network::Listed(listed) = self else {
             return false;
         };
-        *listed.extra.write().unwrap_or_else(PoisonError::into_inner) = ranges.into();
+        let mut extra = listed.extra.write().unwrap_or_else(PoisonError::into_inner);
+        if ranges.is_empty() {
+            extra.by_source.remove(source);
+        } else {
+            extra.by_source.insert(source, ranges.into());
+        }
+        let mut seen = HashSet::new();
+        extra.all = extra
+            .by_source
+            .values()
+            .flat_map(|ranges| ranges.iter().copied())
+            .filter(|range| seen.insert(*range))
+            .collect();
         true
+    }
+
+    /// The ranges `source` set with [`Network::set_extra_for`]; empty for
+    /// other networks.
+    pub fn extra_for(&self, source: &str) -> Arc<[Cidr]> {
+        match self {
+            Network::Listed(listed) => listed
+                .extra
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .by_source
+                .get(source)
+                .cloned()
+                .unwrap_or_else(|| Arc::from([])),
+            Network::Public | Network::Any => Arc::from([]),
+        }
     }
 
     /// The ranges given to [`Network::listed`]; empty for other networks.
@@ -55,7 +96,8 @@ impl Network {
         }
     }
 
-    /// The ranges set with [`Network::set_extra`]; empty for other networks.
+    /// Every source's run-time ranges together, each range once; empty for
+    /// other networks.
     pub fn extra(&self) -> Arc<[Cidr]> {
         match self {
             Network::Listed(listed) => listed.extra(),
@@ -91,16 +133,24 @@ impl Eq for Network {}
 #[derive(Debug)]
 pub struct Ranges {
     configured: Box<[Cidr]>,
-    extra: RwLock<Arc<[Cidr]>>,
+    extra: RwLock<Extra>,
+}
+
+/// Run-time ranges, by source, and their union, which checks read.
+#[derive(Debug, Default)]
+struct Extra {
+    by_source: BTreeMap<&'static str, Arc<[Cidr]>>,
+    all: Arc<[Cidr]>,
 }
 
 impl Ranges {
     fn extra(&self) -> Arc<[Cidr]> {
-        // Writers only swap in a whole slice, so a poisoned lock holds a
+        // Writers only swap in whole slices, so a poisoned lock holds a
         // complete value.
         self.extra
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .all
             .clone()
     }
 
@@ -131,11 +181,22 @@ pub fn is_guarded(ip: IpAddr) -> bool {
     NAT64_LOCAL.contains(ip) || GUARDED.iter().any(|guard| guard.contains(ip))
 }
 
+/// Whether listing `range` would open guarded addresses: it lies wholly
+/// inside a guarded range, such as `169.254.0.0/16` or a mesh resolver's
+/// `/32`, or inside local-use NAT64. A broader range that merely contains
+/// guarded addresses opens none of them.
+pub fn is_guarded_range(range: &Cidr) -> bool {
+    NAT64_LOCAL.covers(range) || GUARDED.iter().any(|guard| guard.covers(range))
+}
+
 /// Addresses a listed range opens only when it lies wholly inside one of
 /// these: the host itself, cloud metadata services, mesh resolvers and
 /// addresses no check should need.
 const GUARDED: &[Cidr] = &[
     Cidr::v4(0x0000_0000, 8),                     // 0.0.0.0/8 "this network"
+    Cidr::v4(0x645f_00fb, 32),                    // 100.95.0.251 Twingate resolver
+    Cidr::v4(0x645f_00fc, 31),                    // 100.95.0.252-253 Twingate resolvers
+    Cidr::v4(0x645f_00fe, 32),                    // 100.95.0.254 Twingate resolver
     Cidr::v4(0x6464_6400, 24), // 100.100.100.0/24 Tailscale resolver, Alibaba Cloud metadata
     Cidr::v4(0x7f00_0000, 8),  // 127.0.0.0/8 loopback
     Cidr::v4(0xa83f_8110, 32), // 168.63.129.16 Azure WireServer and DNS
@@ -171,6 +232,40 @@ impl Cidr {
         }
     }
 
+    /// The range of `len` bits at `network`, checked as a parsed range is:
+    /// no bits set after the prefix, a length of 1 to 32 (IPv4) or 128
+    /// (IPv6), and no IPv6 range that carries IPv4 addresses.
+    pub fn new(network: IpAddr, len: u8) -> Result<Self, CidrError> {
+        let max = if network.is_ipv4() { 32 } else { 128 };
+        if len == 0 || len > max {
+            return Err(CidrError::Length(max));
+        }
+        let cidr = match network {
+            IpAddr::V4(v4) => Cidr::v4(v4.to_bits() & mask_v4(len), len),
+            IpAddr::V6(v6) => Cidr::v6(v6.to_bits() & mask_v6(len), len),
+        };
+        if cidr.network != network {
+            return Err(CidrError::HostBits(cidr));
+        }
+        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) {
+            return Err(CidrError::Embedded);
+        }
+        if NAT64_LOCAL.covers(&cidr) {
+            return Err(CidrError::Nat64Local);
+        }
+        Ok(cidr)
+    }
+
+    /// The range's first address.
+    pub const fn addr(&self) -> IpAddr {
+        self.network
+    }
+
+    /// The prefix length: 32 for one IPv4 address, 128 for one IPv6 one.
+    pub const fn prefix_len(&self) -> u8 {
+        self.len
+    }
+
     /// The range holding just `ip`: a /32 or a /128.
     pub const fn host(ip: IpAddr) -> Self {
         match ip {
@@ -200,8 +295,62 @@ impl Cidr {
     }
 
     /// Whether `other` lies wholly inside this range.
-    fn covers(&self, other: &Cidr) -> bool {
+    pub fn covers(&self, other: &Cidr) -> bool {
         other.len >= self.len && self.contains(other.network)
+    }
+
+    /// Whether the two ranges share any address.
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        self.covers(other) || other.covers(self)
+    }
+
+    /// This range without the addresses in `hole`, as the fewest ranges
+    /// that cover the rest, in address order.
+    pub fn without(&self, hole: &Cidr) -> Vec<Cidr> {
+        if hole.covers(self) {
+            return Vec::new();
+        }
+        if !self.covers(hole) {
+            return vec![*self];
+        }
+        // Split in halves down to the hole's length, keeping the halves the
+        // hole is not in.
+        let mut kept = Vec::new();
+        let mut range = *self;
+        while range.len < hole.len {
+            let (low, high) = range.halves();
+            if low.covers(hole) {
+                kept.push(high);
+                range = low;
+            } else {
+                kept.push(low);
+                range = high;
+            }
+        }
+        kept.sort_by_key(|range| (range.network, range.len));
+        kept
+    }
+
+    /// The two ranges one bit longer that make up this one. Only for
+    /// ranges shorter than a single address.
+    fn halves(&self) -> (Cidr, Cidr) {
+        let len = self.len + 1;
+        match self.network {
+            IpAddr::V4(network) => {
+                let bits = network.to_bits();
+                (
+                    Cidr::v4(bits, len),
+                    Cidr::v4(bits | 1 << (32 - u32::from(len)), len),
+                )
+            }
+            IpAddr::V6(network) => {
+                let bits = network.to_bits();
+                (
+                    Cidr::v6(bits, len),
+                    Cidr::v6(bits | 1 << (128 - u32::from(len)), len),
+                )
+            }
+        }
     }
 }
 
@@ -255,23 +404,7 @@ impl FromStr for Cidr {
             }
             Some(_) => return Err(CidrError::Format),
         };
-        if len == 0 || len > max {
-            return Err(CidrError::Length(max));
-        }
-        let cidr = match address {
-            IpAddr::V4(v4) => Cidr::v4(v4.to_bits() & mask_v4(len), len),
-            IpAddr::V6(v6) => Cidr::v6(v6.to_bits() & mask_v6(len), len),
-        };
-        if cidr.network != address {
-            return Err(CidrError::HostBits(cidr));
-        }
-        if EMBEDDING_V4.iter().any(|range| range.covers(&cidr)) {
-            return Err(CidrError::Embedded);
-        }
-        if NAT64_LOCAL.covers(&cidr) {
-            return Err(CidrError::Nat64Local);
-        }
-        Ok(cidr)
+        Cidr::new(address, len)
     }
 }
 
@@ -613,6 +746,133 @@ mod tests {
 
         assert!(!Network::Public.set_extra(vec!["10.0.0.0/8".parse().unwrap()]));
         assert!(!allows(&Network::Public, "10.0.0.1"));
+    }
+
+    #[test]
+    fn each_source_keeps_its_own_extra_ranges() {
+        let network = listed(&["10.0.0.0/8"]);
+        let clone = network.clone();
+        let cidrs =
+            |list: &[&str]| -> Vec<Cidr> { list.iter().map(|r| r.parse().unwrap()).collect() };
+        assert!(network.set_extra_for("tailscale", cidrs(&["100.80.1.2/32"])));
+        assert!(network.set_extra_for("twingate", cidrs(&["100.96.0.0/12", "100.80.1.2/32"])));
+        assert!(allows(&clone, "100.80.1.2"));
+        assert!(allows(&clone, "100.97.77.47"));
+        // The union lists a range both sources hold once.
+        assert_eq!(clone.extra().len(), 2);
+
+        // One source's update leaves the other's ranges alone.
+        assert!(network.set_extra_for("twingate", Vec::new()));
+        assert!(!allows(&clone, "100.97.77.47"));
+        assert!(allows(&clone, "100.80.1.2"), "tailscale's range stays");
+        assert_eq!(
+            &*clone.extra_for("tailscale"),
+            cidrs(&["100.80.1.2/32"]).as_slice()
+        );
+        assert!(clone.extra_for("twingate").is_empty());
+
+        assert!(network.set_extra_for("twingate", cidrs(&["100.96.0.0/12"])));
+        assert!(network.set_extra_for("tailscale", Vec::new()));
+        assert!(!allows(&clone, "100.80.1.2"));
+        assert!(allows(&clone, "100.97.77.47"), "twingate's range stays");
+        // The default source is a source like any other.
+        assert!(network.set_extra(cidrs(&["192.168.1.0/24"])));
+        assert!(allows(&clone, "192.168.1.9"));
+        assert!(allows(&clone, "100.97.77.47"));
+        assert!(network.set_extra(Vec::new()));
+        assert!(!allows(&clone, "192.168.1.9"));
+        assert!(allows(&clone, "10.1.2.3"), "configured ranges stay");
+
+        assert!(!Network::Public.set_extra_for("twingate", cidrs(&["100.96.0.0/12"])));
+        assert!(Network::Any.extra_for("twingate").is_empty());
+    }
+
+    #[test]
+    fn a_range_without_a_hole_keeps_the_rest() {
+        let cidr = |s: &str| s.parse::<Cidr>().unwrap();
+        let shown =
+            |ranges: Vec<Cidr>| -> Vec<String> { ranges.iter().map(ToString::to_string).collect() };
+        assert_eq!(
+            shown(cidr("172.16.0.0/12").without(&cidr("172.18.0.0/16"))),
+            [
+                "172.16.0.0/15",
+                "172.19.0.0/16",
+                "172.20.0.0/14",
+                "172.24.0.0/13"
+            ]
+        );
+        assert_eq!(
+            shown(cidr("10.0.0.0/30").without(&cidr("10.0.0.3/32"))),
+            ["10.0.0.0/31", "10.0.0.2/32"]
+        );
+        assert!(cidr("10.1.0.0/16").without(&cidr("10.0.0.0/8")).is_empty());
+        assert_eq!(
+            shown(cidr("10.1.0.0/16").without(&cidr("192.168.0.0/16"))),
+            ["10.1.0.0/16"]
+        );
+        assert_eq!(
+            shown(cidr("fd00::/8").without(&cidr("fd00::/9"))),
+            ["fd80::/9"]
+        );
+        assert!(cidr("10.0.0.0/8").overlaps(&cidr("10.1.0.0/16")));
+        assert!(cidr("10.1.0.0/16").overlaps(&cidr("10.0.0.0/8")));
+        assert!(!cidr("10.1.0.0/16").overlaps(&cidr("10.2.0.0/16")));
+    }
+
+    #[test]
+    fn ranges_inside_guarded_ones_are_named() {
+        for range in [
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "100.95.0.251/32",
+            "100.95.0.252/31",
+            "100.100.100.0/24",
+            "127.0.0.0/8",
+            "fe80::/64",
+            "fd7a:115c:a1e0::53/128",
+        ] {
+            assert!(is_guarded_range(&range.parse().unwrap()), "{range}");
+        }
+        for range in [
+            "100.64.0.0/10",
+            "100.96.0.0/12",
+            "100.95.0.0/24",
+            "10.0.0.0/8",
+            "fd00::/8",
+        ] {
+            assert!(!is_guarded_range(&range.parse().unwrap()), "{range}");
+        }
+        // Twingate's resolvers stay guarded inside a broad range.
+        let cgnat = listed(&["100.64.0.0/10"]);
+        for ip in [
+            "100.95.0.251",
+            "100.95.0.252",
+            "100.95.0.253",
+            "100.95.0.254",
+        ] {
+            assert!(is_guarded(ip.parse().unwrap()), "{ip}");
+            assert!(!allows(&cgnat, ip), "{ip}");
+        }
+        assert!(allows(&cgnat, "100.95.0.250"));
+        assert!(allows(&cgnat, "100.95.0.255"));
+    }
+
+    #[test]
+    fn ranges_are_built_as_they_parse() {
+        let v4 = |s: &str| -> IpAddr { s.parse().unwrap() };
+        assert_eq!(
+            Cidr::new(v4("100.96.0.0"), 12),
+            Ok("100.96.0.0/12".parse().unwrap())
+        );
+        assert_eq!(Cidr::new(v4("100.96.0.0"), 0), Err(CidrError::Length(32)));
+        assert_eq!(Cidr::new(v4("100.96.0.0"), 33), Err(CidrError::Length(32)));
+        assert!(matches!(
+            Cidr::new(v4("100.96.0.1"), 12),
+            Err(CidrError::HostBits(_))
+        ));
+        assert_eq!(Cidr::new(v4("::ffff:0:0"), 96), Err(CidrError::Embedded));
+        let range = Cidr::new(v4("fd00::"), 8).unwrap();
+        assert_eq!((range.addr(), range.prefix_len()), (v4("fd00::"), 8));
     }
 
     #[test]

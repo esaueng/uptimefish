@@ -205,6 +205,8 @@ uptimefish check-config
 | `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
 | `checks.allow_cidrs` | none | `UPTIMEFISH_CHECKS_ALLOW_CIDRS` (comma-separated) |
 | `checks.tailscale_socket` | unset | `UPTIMEFISH_CHECKS_TAILSCALE_SOCKET` |
+| `checks.twingate_interface` | unset | `UPTIMEFISH_CHECKS_TWINGATE_INTERFACE` |
+| `checks.twingate_key_path` | unset | `UPTIMEFISH_CHECKS_TWINGATE_KEY_PATH` |
 | `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
@@ -375,8 +377,8 @@ Each entry is a range such as `10.0.0.0/8`, or one address. Keep the list
 as small as what you monitor. Some addresses stay refused even when a listed
 range covers them: loopback, link-local and cloud metadata addresses,
 `0.0.0.0/8`, multicast, reserved space, `100.100.100.0/24` (Tailscale's
-resolver and Alibaba Cloud's metadata service) and the matching IPv6
-addresses. A range opens one of those only when it lies wholly inside it,
+resolver and Alibaba Cloud's metadata service), `100.95.0.251` to
+`100.95.0.254` (Twingate's resolvers) and the matching IPv6 addresses. A range opens one of those only when it lies wholly inside it,
 such as `127.0.0.1/32`. The same rules apply to webhook and chat alert
 addresses, which still need https.
 
@@ -471,6 +473,108 @@ systemd unit needs no change.
 
 Tailscale is a trademark of Tailscale Inc. Uptime Fish is not affiliated
 with or endorsed by Tailscale.
+
+### Twingate
+
+Uptime Fish can check Twingate Resources. A Twingate client, connected as a
+**service account**, runs next to it; checks may reach the private ranges
+that client routes, which hold the Resources the service account may
+reach, and nothing else private. Uptime Fish reads only the kernel's
+routing table: it never talks to the Twingate client, and the client runs
+from Twingate's official image, unchanged.
+
+Service accounts need Twingate's Business or Enterprise plan, and Twingate
+bills each one like a user.
+
+1. In the Twingate Admin Console, under **Team → Services**, add a service
+   account for Uptime Fish. Give it access to only the Resources you
+   monitor. Leave the key for step 3.
+
+2. Start Uptime Fish with the Twingate client beside it:
+
+   ```sh
+   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.twingate.yml up -d
+   ```
+
+   This runs the official `twingate/client` image, which alone gets
+   `NET_ADMIN` and `/dev/net/tun`. A small `network` container (Kubernetes'
+   `pause` image) holds the network both share and publishes the port, so
+   either can restart on its own. Uptime Fish switches to
+   `network = "public"` and follows the routes on the client's `sdwan0`
+   interface. Until it has a key, the client exits and Docker starts it
+   again, waiting up to a minute between tries; `docker compose ps` shows
+   it restarting, which is expected.
+
+3. In the Admin Console, open the service account, choose **Generate Key**
+   and download the key file. As an owner, open **Settings → Private
+   networks** in Uptime Fish and upload it. The client starts with it
+   within about a minute, and the page shows the ranges checks may reach.
+
+Monitor a Resource by the name or address you gave it in Twingate, such as
+`https://wiki.internal.example`. A DNS Resource's name resolves, through
+Twingate's resolvers, to an address in `100.96.0.0/12`, which the client
+routes. Names that are not Resources still resolve to their public
+addresses.
+
+Some things to know:
+
+- **Fails closed.** When the client stops or crashes, its interface and
+  routes vanish, and checks lose access to Twingate within about three
+  seconds. Uptime Fish also follows changes to `/etc/resolv.conf`, which
+  the client points at its resolvers, within two seconds; while the client
+  is down after a crash, names it served stop resolving.
+- **Only what Twingate routes, and only private ranges.** Uptime Fish adds
+  ranges routed through the client's interface that lie wholly inside
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or
+  `fc00::/7`, minus anything a more specific route sends elsewhere, such as
+  the containers' own Docker network. Public addresses are reachable
+  anyway; a default route or a broader range adds nothing; the guarded
+  addresses listed above stay refused. CIDR and IP Resources work the same
+  way, provided the client routes them through its interface; that case has
+  not been tested yet.
+- **The key is a secret.** Whoever holds it can reach the service account's
+  Resources. Uptime Fish writes it to the key file only, readable by its
+  owner alone, and never shows, logs or stores it in the database; the
+  page shows only its network and key id. Back up the `twingate-key`
+  volume as you would a password, or not at all: a new key can always be
+  generated.
+- **Replacing or removing a key.** A client that is already connected keeps
+  its key until it restarts, so after uploading a new key run
+  `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.twingate.yml restart twingate`.
+  **Remove key** empties the key file, so the client cannot connect after
+  its next restart; revoke the key in the Admin Console to cut it off at
+  once. The file is emptied rather than deleted because the client's
+  container mounts it and could not start without it.
+- **Who can change the key.** Only owners can upload or remove it. Uptime
+  Fish's container mounts the key volume read-write for this, so it can
+  choose which service account the client connects as, though it holds no
+  capability and cannot change the client otherwise. To keep the key out
+  of its reach, remove the `twingate-key` mount and
+  `UPTIMEFISH_CHECKS_TWINGATE_KEY_PATH` from Uptime Fish in the Compose
+  file and copy the key into the volume yourself; the page then shows the
+  connection but offers no upload.
+- **Linux only.** The routing table is read from `/proc/net/route` and
+  `/proc/net/ipv6_route`. Elsewhere the page says Twingate is unsupported,
+  and checks reach none of it.
+- **Updating Twingate.** The Compose file pins the client's image. After
+  changing it, check that the page still shows the connection and ranges.
+
+On a host install with Twingate's own client package in headless mode,
+set both of these, or checks keep the default `network = "any"` and reach
+everything whatever Twingate's state:
+
+```toml
+[checks]
+network = "public"
+twingate_interface = "sdwan0"
+```
+
+Set `twingate_key_path` too only if the `uptimefish` user should be able to
+write the client's key file; otherwise give the key to the client as
+Twingate's documentation describes.
+
+Twingate is a trademark of Twingate Inc. Uptime Fish is not affiliated with
+or endorsed by Twingate.
 
 ### TLS certificates
 

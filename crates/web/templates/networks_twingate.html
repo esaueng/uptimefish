@@ -1,0 +1,27 @@
+{#- The Twingate card's status, refreshed while the page is open. The key
+    upload form stays outside it, so a refresh never clears a chosen file. -#}
+<div id="twingate-panel" hx-get="/settings/networks/twingate" hx-trigger="{{ twingate.poll }}" hx-swap="outerHTML" aria-live="polite">
+{% if twingate.network_any %}<p class="notice info">Checks on this server may already reach any address (<code>network = "any"</code>), so Twingate changes nothing for them.</p>{% endif %}
+{% if twingate.kind == "connected" %}
+  <p class="notice success" role="status">Connected through <code>{{ twingate.interface }}</code>.</p>
+  {% if twingate.ranges.is_empty() %}
+  <p>The Twingate client routes no private range checks may use yet.</p>
+  {% else %}
+  <p>Checks may reach {% for range in twingate.ranges %}<code>{{ range }}</code>{% if !loop.last %}, {% endif %}{% endfor %} through Twingate: the addresses of the Resources the service account may reach. A Resource's name resolves to an address there through Twingate's DNS.</p>
+  {% endif %}
+{% else if twingate.kind == "not_connected" %}
+  <p class="notice warn">Not connected: the Twingate client has not set up <code>{{ twingate.interface }}</code>, so checks reach none of Twingate.{% if twingate.key_present %} It connects within about a minute of getting a key; if this stays, check its log with <code>docker compose logs twingate</code>.{% endif %}</p>
+{% else if twingate.kind == "unsupported" %}
+  <p class="notice error">Uptime Fish can follow Twingate's routes on Linux only, so on this system checks reach none of Twingate.</p>
+{% else %}
+  <p>Looking at Twingate…</p>
+{% endif %}
+{% if twingate.key_present %}
+  {% if let Some((network, key_id)) = twingate.key %}
+  <p>Service key for <strong>{{ network }}</strong>, key {{ key_id }}.</p>
+  {% else %}
+  <p>A key file is in place, but it is not a service key Uptime Fish can read.</p>
+  {% endif %}
+{% endif %}
+{% if !twingate.checked.is_empty() %}<p class="meta">Checked {{ twingate.checked }}.</p>{% endif %}
+</div>

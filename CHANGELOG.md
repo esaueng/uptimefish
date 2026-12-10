@@ -18,6 +18,18 @@ cut.
   connected as a tagged device. Owners connect it from **Settings → Private
   networks**, and `GET /api/v1/networks` shows its state.
   `deploy/docker-compose.tailscale.yml` runs Tailscale beside Uptime Fish.
+- Twingate: with `[checks] twingate_interface` set, checks may reach the
+  private ranges a Twingate client routes for its service account's
+  Resources, less any address the machine delivers locally, and nothing
+  else private.
+  Access follows the client's routes within a second. Owners upload the
+  service key from **Settings → Private networks**
+  (`[checks] twingate_key_path`), and
+  `GET /api/v1/networks` has a `twingate` member.
+  `deploy/docker-compose.twingate.yml` runs Twingate's client beside Uptime
+  Fish. Checks now also follow changes to `/etc/resolv.conf` within two
+  seconds, and `100.95.0.251` to `100.95.0.254` (Twingate's resolvers) are
+  guarded like Tailscale's.
 - `/readyz` reports the alert lease as the node last saw it: `witness`
   with `configured`, `reachable` and `lease` (`held`, `lapsed`,
   `not_held` or `unknown`).

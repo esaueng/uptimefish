@@ -1,0 +1,82 @@
+# Adds Twingate to docker-compose.yml, so checks can reach the Resources a
+# Twingate service account may reach:
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.twingate.yml up -d
+#
+# Then open Settings → Private networks in Uptime Fish and upload the
+# service account's key. The twingate container runs Twingate's official
+# client, unchanged; Uptime Fish only reads the routes it sets up. See
+# "Twingate" in deploy/README.md. Twingate is a trademark of Twingate Inc.;
+# Uptime Fish is not affiliated with or endorsed by Twingate.
+
+services:
+  # Holds the network that twingate and uptimefish share, and publishes the
+  # port. Either of them can then restart and come back on the same network.
+  network:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    # Containers that join this network take its hostname.
+    hostname: uptimefish
+    restart: unless-stopped
+    ports:
+      # Loopback only, as in docker-compose.yml.
+      - "127.0.0.1:8080:8080"
+
+  twingate:
+    # Pinned: Uptime Fish follows the routes this client sets up. See
+    # deploy/README.md before updating.
+    image: twingate/client:2026.324.7275@sha256:6b868c3fd395f8b2bc7421359ceab65eda89a5d32884346322a6c533c931ec7b
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        # So `docker compose restart network` restarts this too, onto the
+        # new network.
+        restart: true
+      # Created first, so the key volume starts with the image's empty key
+      # file, which this container mounts.
+      uptimefish:
+        condition: service_started
+    # Without a key the client exits; it is started again, with Docker's
+    # growing delay of up to a minute, until an owner uploads one.
+    restart: unless-stopped
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      # Only the key file, read-only. The image keeps its own settings in
+      # the rest of /etc/twingate. The client reads the key when it starts:
+      # after replacing a key, run `docker compose restart twingate`.
+      - type: volume
+        source: twingate-key
+        target: /etc/twingate/service_key.json
+        read_only: true
+        volume:
+          subpath: service_key.json
+
+  uptimefish:
+    # The port is published by the network service.
+    network_mode: service:network
+    ports: !reset []
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+    environment:
+      # Public addresses plus the private ranges Twingate routes. Add
+      # UPTIMEFISH_CHECKS_ALLOW_CIDRS for other private ranges you monitor.
+      UPTIMEFISH_CHECKS_NETWORK: public
+      UPTIMEFISH_CHECKS_TWINGATE_INTERFACE: sdwan0
+      UPTIMEFISH_CHECKS_TWINGATE_KEY_PATH: /var/lib/uptimefish-twingate/service_key.json
+    volumes:
+      # Read-write, so owners can upload the key from the dashboard. The
+      # trade-off: Uptime Fish can change which service account the client
+      # connects as, though it holds no capability and cannot change the
+      # client otherwise. To keep the key out of Uptime Fish's reach, drop
+      # this mount and UPTIMEFISH_CHECKS_TWINGATE_KEY_PATH, and put the key
+      # in the volume yourself; see deploy/README.md.
+      - twingate-key:/var/lib/uptimefish-twingate
+
+volumes:
+  # Holds just the service key file, empty until an owner uploads a key.
+  twingate-key:

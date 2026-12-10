@@ -45,6 +45,8 @@ pub(super) struct RawChecks {
     pub network: Option<String>,
     pub allow_cidrs: Option<List>,
     pub tailscale_socket: Option<String>,
+    pub twingate_interface: Option<String>,
+    pub twingate_key_path: Option<String>,
     pub max_concurrent: Option<Num<usize>>,
     pub dns_upstream: Option<String>,
     pub location_name: Option<String>,

@@ -40,6 +40,13 @@ network = "any"
 # checks may reach the tailnet devices it can see. See "Tailscale" in
 # deploy/README.md.
 # tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+# The Twingate client's network interface. Checks may reach the private
+# ranges routed through it, which hold the Resources its service account
+# may reach. Linux only. See "Twingate" in deploy/README.md.
+# twingate_interface = "sdwan0"
+# Where an owner's uploaded Twingate service key is written, for the
+# Twingate client to read. Needs twingate_interface. Unset offers no upload.
+# twingate_key_path = "/var/lib/uptimefish-twingate/service_key.json"
 # Most checks in flight at once, 1 to 100000.
 max_concurrent = 256
 # DNS server for DNS checks, as "ip" or "ip:port" (port 53 by default).

@@ -28,6 +28,9 @@ use uptimefish_api::mesh::{Tailscale, TailscalePeer, TailscaleState, TailscaleVi
 use uptimefish_checker::{Cidr, Network, is_guarded};
 use url::Url;
 
+/// The source Tailscale's ranges are set for in the checks' network.
+pub const SOURCE: &str = "tailscale";
+
 const STATUS_REQUEST: &[u8] =
     b"GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n";
 /// Largest status read; a tailnet with thousands of devices stays far below.
@@ -323,7 +326,7 @@ pub async fn watch(
             }
         };
         let count = ranges.len();
-        network.set_extra(ranges);
+        network.set_extra_for(SOURCE, ranges);
         let now_kind = kind(&state);
         if now_kind != last_kind {
             tracing::info!(
@@ -357,7 +360,7 @@ pub async fn watch(
         }
     }
     // Stop reaching the tailnet once nothing watches it.
-    network.set_extra(Vec::new());
+    network.set_extra_for(SOURCE, Vec::new());
 }
 
 #[cfg(test)]
@@ -597,7 +600,7 @@ mod tests {
             }
         });
         let network = Network::listed(Vec::new());
-        network.set_extra(vec!["100.101.1.2/32".parse().unwrap()]);
+        network.set_extra_for(SOURCE, vec!["100.101.1.2/32".parse().unwrap()]);
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(watch(
             path,
@@ -624,7 +627,7 @@ mod tests {
     async fn an_unreachable_tailscaled_allows_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let network = Network::listed(Vec::new());
-        network.set_extra(vec!["100.101.1.2/32".parse().unwrap()]);
+        network.set_extra_for(SOURCE, vec!["100.101.1.2/32".parse().unwrap()]);
         let tailscale = Tailscale::new();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(watch(

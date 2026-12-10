@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
 <section class="card form-grid" aria-labelledby="tailscale-heading">
   <header>
@@ -10,6 +11,43 @@
     {% include "networks_panel.html" %}
   {% else %}
     <p>This server is not set up to use Tailscale. Whoever runs it turns it on by running Tailscale next to Uptime Fish and setting <code>checks.tailscale_socket</code>; the deployment guide's Tailscale section explains how.</p>
+  {% endif %}
+  </div>
+</section>
+<section class="card form-grid" aria-labelledby="twingate-heading">
+  <header>
+    <h2 id="twingate-heading">Twingate</h2>
+    <p>Lets checks reach the Resources a Twingate service account may reach, and nothing else private. Uptime Fish only reads the routes the Twingate client sets up; it never talks to the client.</p>
+  </header>
+  <div class="fields">
+  {% if let Some(twingate) = twingate %}
+    {% if let Some((network, key_id)) = uploaded %}
+    <p class="notice success" role="status">Key uploaded for <strong>{{ network }}</strong> (key {{ key_id }}). A Twingate client waiting for a key connects with it within about a minute. One already running keeps its old key until its container restarts: <code>docker compose restart twingate</code>.</p>
+    {% endif %}
+    {% include "networks_twingate.html" %}
+    {% if key_upload %}
+    {% if let Some(message) = errors.get("key") %}<div class="notice error" role="alert">{{ message }}</div>{% endif %}
+    {% if !twingate.key_present %}
+    <ol class="steps">
+      <li><p>In the Twingate Admin Console, under <strong>Team → Services</strong>, add a service account for Uptime Fish. Give it access to only the Resources you monitor.</p></li>
+      <li><p>Choose <strong>Generate Key</strong> and download the key file. Anyone who holds it can reach those Resources, so treat it as a secret.</p></li>
+      <li><p>Upload it here. The Twingate client next to Uptime Fish starts with it within about a minute; this card updates by itself.</p></li>
+    </ol>
+    {% endif %}
+    <form class="form" method="post" action="/settings/networks/twingate/key" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" novalidate>
+      <div class="field{% if errors.has("key") %} has-error{% endif %}">
+        <label for="f-key">{% if twingate.key_present %}Replace the service key{% else %}Service key file{% endif %}</label>
+        <p class="hint" id="h-key">The <code>.json</code> file Twingate gives you. Uptime Fish writes it to the key file and never shows it again.</p>
+        <input id="f-key" name="key" type="file" accept=".json,application/json" aria-describedby="h-key"{% if errors.has("key") %} aria-invalid="true"{% endif %}>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Upload key</button>
+        {% if twingate.key_present %}<a class="button danger-outline" href="/settings/networks/twingate/key/remove">Remove key</a>{% endif %}
+      </div>
+    </form>
+    {% endif %}
+  {% else %}
+    <p>This server is not set up to use Twingate. Whoever runs it turns it on by running the Twingate client next to Uptime Fish and setting <code>checks.twingate_interface</code>; the deployment guide's Twingate section explains how.</p>
   {% endif %}
   </div>
 </section>

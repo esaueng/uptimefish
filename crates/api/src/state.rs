@@ -13,7 +13,7 @@ use crate::config::ApiConfig;
 use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
-use crate::mesh::Tailscale;
+use crate::mesh::{Tailscale, Twingate};
 
 /// Everything the API needs. Cheap to clone; clones share one storage
 /// handle, dispatcher and set of rate limiters.
@@ -44,6 +44,8 @@ struct Inner {
     link_signer: Arc<tokio::sync::OnceCell<Arc<LinkSigner>>>,
     /// Set when the server watches a tailscaled.
     tailscale: Option<Arc<Tailscale>>,
+    /// Set when the server follows a Twingate interface's routes.
+    twingate: Option<Arc<Twingate>>,
 }
 
 impl ApiState {
@@ -63,6 +65,7 @@ impl ApiState {
                 claim_clock: None,
                 link_signer: Arc::new(tokio::sync::OnceCell::new()),
                 tailscale: None,
+                twingate: None,
             }),
         }
     }
@@ -111,6 +114,16 @@ impl ApiState {
     /// The server's view of Tailscale, if it watches one.
     pub fn tailscale(&self) -> Option<&Arc<Tailscale>> {
         self.inner.tailscale.as_ref()
+    }
+
+    /// Connects the server's view of Twingate, which it keeps current.
+    pub fn with_twingate(self, twingate: Arc<Twingate>) -> Self {
+        self.map(|inner| inner.twingate = Some(twingate))
+    }
+
+    /// The server's view of Twingate, if it follows one.
+    pub fn twingate(&self) -> Option<&Arc<Twingate>> {
+        self.inner.twingate.as_ref()
     }
 
     /// Connects the check engine.

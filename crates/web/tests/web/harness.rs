@@ -194,6 +194,8 @@ pub struct Call<'a> {
     /// Other cookies, such as `uf_theme=light`.
     cookies: Vec<String>,
     form: Option<String>,
+    /// A body of another type, such as a multipart upload.
+    raw: Option<(String, Vec<u8>)>,
     headers: Vec<(String, String)>,
     htmx: bool,
 }
@@ -224,6 +226,12 @@ impl Call<'_> {
         self
     }
 
+    /// Sends `body` as `content_type`, such as a multipart upload.
+    pub fn body(mut self, content_type: &str, body: Vec<u8>) -> Self {
+        self.raw = Some((content_type.to_owned(), body));
+        self
+    }
+
     /// Sends a POST as a plain HTML form would: no htmx header.
     pub fn plain(mut self) -> Self {
         self.htmx = false;
@@ -249,12 +257,16 @@ impl Call<'_> {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        let body = match self.form {
-            Some(form) => {
+        let body = match (self.form, self.raw) {
+            (Some(form), _) => {
                 request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
                 Body::from(form)
             }
-            None => Body::empty(),
+            (None, Some((content_type, raw))) => {
+                request = request.header(header::CONTENT_TYPE, content_type);
+                Body::from(raw)
+            }
+            (None, None) => Body::empty(),
         };
         let mut request = request.body(body).unwrap();
         request
@@ -282,6 +294,7 @@ impl App {
             cookie: None,
             cookies: Vec::new(),
             form: None,
+            raw: None,
             headers: Vec::new(),
             htmx: true,
         }

@@ -106,6 +106,13 @@ pub struct ChecksConfig {
     /// connected as a tagged device, checks may reach its peers. `None`
     /// leaves Tailscale alone.
     pub tailscale_socket: Option<PathBuf>,
+    /// The Twingate client's network interface, such as `sdwan0`. Checks
+    /// may reach the private ranges routed through it. `None` leaves
+    /// Twingate alone.
+    pub twingate_interface: Option<String>,
+    /// Where an owner's uploaded Twingate service key is written, for the
+    /// Twingate client to read. `None` offers no upload.
+    pub twingate_key_path: Option<PathBuf>,
 }
 
 /// `[auth]`.
@@ -354,9 +361,11 @@ impl Config {
             network: {
                 let listed = raw.checks.allow_cidrs.is_some();
                 let ranges = parse_allow_cidrs(raw.checks.allow_cidrs.map(|list| list.0))?;
-                // Tailscale's peers are added at run time, which needs a
-                // listed network even with no ranges of its own.
-                let tailscale = raw.checks.tailscale_socket.is_some();
+                // Tailscale's peers and Twingate's routes are added at run
+                // time, which needs a listed network even with no ranges
+                // of its own.
+                let tailscale = raw.checks.tailscale_socket.is_some()
+                    || raw.checks.twingate_interface.is_some();
                 match raw.checks.network.as_deref().map(str::trim) {
                     None | Some("any") if listed => {
                         return Err(invalid(
@@ -403,6 +412,36 @@ impl Config {
                     }
                 })
                 .transpose()?,
+            twingate_interface: raw
+                .checks
+                .twingate_interface
+                .map(|name| {
+                    let name = name.trim().to_owned();
+                    if is_interface_name(&name) {
+                        Ok(name)
+                    } else {
+                        Err(invalid(
+                            "checks.twingate_interface",
+                            "must be a network interface name, such as sdwan0",
+                        ))
+                    }
+                })
+                .transpose()?,
+            twingate_key_path: raw
+                .checks
+                .twingate_key_path
+                .map(|path| {
+                    let path = PathBuf::from(path.trim());
+                    if path.has_root() && path.file_name().is_some() {
+                        Ok(path)
+                    } else {
+                        Err(invalid(
+                            "checks.twingate_key_path",
+                            "must be an absolute path to a file, such as /var/lib/uptimefish-twingate/service_key.json",
+                        ))
+                    }
+                })
+                .transpose()?,
             location_name: {
                 let name = raw.checks.location_name.unwrap_or_else(|| "local".into());
                 let name = name.trim().to_owned();
@@ -415,6 +454,13 @@ impl Config {
                 name
             },
         };
+
+        if checks.twingate_key_path.is_some() && checks.twingate_interface.is_none() {
+            return Err(invalid(
+                "checks.twingate_key_path",
+                "needs checks.twingate_interface, which follows the key's connection",
+            ));
+        }
 
         const DAY: u64 = 86_400;
         let days = |key, value: Option<Num<u32>>, default| -> Result<Duration, ConfigError> {
@@ -553,6 +599,18 @@ fn parse_base_url(value: Option<&str>) -> Result<Url, ConfigError> {
         return Err(invalid(KEY, "must not have a query string or fragment"));
     }
     Ok(url)
+}
+
+/// Whether `name` can be a Linux network interface's name: 1 to 15
+/// printable ASCII characters, without `/`, `:` or spaces, and not `.` or
+/// `..`.
+fn is_interface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
 fn parse_dns_upstream(value: &str) -> Result<SocketAddr, ConfigError> {
@@ -705,6 +763,16 @@ impl fmt::Display for Redacted<'_> {
                 f,
                 "tailscale_socket = {}",
                 quote(&socket.display().to_string())
+            )?;
+        }
+        if let Some(interface) = &c.checks.twingate_interface {
+            writeln!(f, "twingate_interface = {}", quote(interface))?;
+        }
+        if let Some(path) = &c.checks.twingate_key_path {
+            writeln!(
+                f,
+                "twingate_key_path = {}",
+                quote(&path.display().to_string())
             )?;
         }
         writeln!(f, "\n[retention]")?;
