@@ -9,7 +9,7 @@ use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
 use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
-use hickory_resolver::{NameServerPool, PoolContext, TlsConfig, system_conf};
+use hickory_resolver::{NameServerPool, PoolContext, TlsConfig};
 use uptimefish_core::{DnsCheck, DnsRecordType, Failure};
 
 pub(crate) type Resolver = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
@@ -46,7 +46,7 @@ pub(crate) fn resolver(upstream: Option<SocketAddr>) -> Result<Resolver, Resolve
         }
         None => {
             let (config, options) =
-                system_conf::read_system_conf().map_err(|_| ResolverError::SystemConfig)?;
+                crate::resolve::system_conf().ok_or(ResolverError::SystemConfig)?;
             let (_, _, servers) = config.into_parts();
             if servers.is_empty() {
                 return Err(ResolverError::NoNameServers);

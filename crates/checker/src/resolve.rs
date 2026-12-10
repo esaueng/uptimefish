@@ -112,17 +112,37 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// bytes; a larger file counts as one that cannot be used.
 const MAX_RESOLV_CONF_BYTES: u64 = 64 << 10;
 
-/// The file at `path`, or `None` when it cannot be read or is larger than
+/// Why a DNS configuration file was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    Unreadable,
+    TooLarge,
+}
+
+/// The file at `path`, unless it cannot be read or is larger than
 /// [`MAX_RESOLV_CONF_BYTES`].
-fn read_conf(path: &std::path::Path) -> Option<Vec<u8>> {
+fn read_conf(path: &std::path::Path) -> Result<Vec<u8>, Unread> {
     use std::io::Read;
     let mut content = Vec::new();
     std::fs::File::open(path)
-        .ok()?
+        .map_err(|_| Unread::Unreadable)?
         .take(MAX_RESOLV_CONF_BYTES + 1)
         .read_to_end(&mut content)
-        .ok()?;
-    (content.len() as u64 <= MAX_RESOLV_CONF_BYTES).then_some(content)
+        .map_err(|_| Unread::Unreadable)?;
+    if content.len() as u64 > MAX_RESOLV_CONF_BYTES {
+        return Err(Unread::TooLarge);
+    }
+    Ok(content)
+}
+
+/// The system DNS configuration as hickory reads it, with resolv.conf
+/// read no larger than [`MAX_RESOLV_CONF_BYTES`].
+pub(crate) fn system_conf() -> Option<(ResolverConfig, ResolverOpts)> {
+    if READS_RESOLV_CONF {
+        parse_resolv_conf(&read_conf(std::path::Path::new(RESOLV_CONF)).ok()?)
+    } else {
+        hickory_resolver::system_conf::read_system_conf().ok()
+    }
 }
 
 /// Least time between two looks at the DNS configuration. A change applies
@@ -173,22 +193,29 @@ impl Targets {
     /// Caches lookups when the system DNS configuration is resolv.conf and
     /// can be read, and otherwise resolves with getaddrinfo.
     pub(crate) fn new(network: Network) -> Self {
-        let cached = READS_RESOLV_CONF
-            .then(|| read_conf(std::path::Path::new(RESOLV_CONF)))
-            .flatten()
-            .and_then(|content| {
-                let (config, options) = parse_resolv_conf(&content)?;
-                let hosts = Hosts::from_system().unwrap_or_default();
-                let precedence = std::fs::read_to_string("/etc/gai.conf").map_or_else(
-                    |_| Precedence::default(),
-                    |conf| Precedence::from_gai_conf(&conf),
-                );
-                let reload = Reload::new(
-                    PathBuf::from(RESOLV_CONF),
-                    parse_resolv_conf,
-                    RELOAD_EVERY,
-                    content,
-                );
+        Self::following_conf(network, std::path::Path::new(RESOLV_CONF))
+    }
+
+    /// As [`Targets::new`], with the DNS configuration at `path`.
+    fn following_conf(network: Network, path: &std::path::Path) -> Self {
+        let system = || {
+            let hosts = Hosts::from_system().unwrap_or_default();
+            let precedence = std::fs::read_to_string("/etc/gai.conf").map_or_else(
+                |_| Precedence::default(),
+                |conf| Precedence::from_gai_conf(&conf),
+            );
+            (hosts, precedence)
+        };
+        let reload =
+            |content| Reload::new(path.to_owned(), parse_resolv_conf, RELOAD_EVERY, content);
+        let read = if READS_RESOLV_CONF {
+            read_conf(path)
+        } else {
+            Err(Unread::Unreadable)
+        };
+        let cached = match read {
+            Ok(content) => parse_resolv_conf(&content).and_then(|(config, options)| {
+                let (hosts, precedence) = system();
                 Cached::new(
                     config,
                     options,
@@ -196,9 +223,21 @@ impl Targets {
                     precedence,
                     POSITIVE_TTL_CAP,
                     NEGATIVE_TTL_CAP,
-                    Some(reload),
+                    Some(reload(Some(content))),
                 )
-            });
+            }),
+            // As when it grows on a reload: checks by host name fail until
+            // it can be used, rather than have getaddrinfo read it whole.
+            Err(Unread::TooLarge) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the DNS configuration is larger than {MAX_RESOLV_CONF_BYTES} bytes and cannot be used; checks by host name fail until it can"
+                );
+                let (hosts, precedence) = system();
+                Some(Cached::unusable(hosts, precedence, reload(None)))
+            }
+            Err(Unread::Unreadable) => None,
+        };
         Self {
             network,
             cached: cached.map(Arc::new),
@@ -296,8 +335,8 @@ fn build_resolver(
 
 impl Reload {
     /// Follows the file at `path`, whose current `content` the resolver
-    /// is built from.
-    fn new(path: PathBuf, parse: Parse, every: Duration, content: Vec<u8>) -> Self {
+    /// is built from; `None` when there is none to build it from.
+    fn new(path: PathBuf, parse: Parse, every: Duration, content: Option<Vec<u8>>) -> Self {
         Self {
             path,
             parse,
@@ -305,7 +344,7 @@ impl Reload {
             positive_ttl_cap: POSITIVE_TTL_CAP,
             negative_ttl_cap: NEGATIVE_TTL_CAP,
             seen: Mutex::new(Seen {
-                content: Some(content),
+                content,
                 read_at: Instant::now(),
             }),
         }
@@ -322,7 +361,7 @@ impl Reload {
         }
         seen.read_at = Instant::now();
         // A small file, read at most every few seconds.
-        let content = read_conf(&self.path);
+        let content = read_conf(&self.path).ok();
         if content == seen.content {
             return;
         }
@@ -371,6 +410,16 @@ impl Cached {
             precedence,
             reload,
         })
+    }
+
+    /// No resolver until the configuration `reload` follows can be used.
+    const fn unusable(hosts: Hosts, precedence: Precedence, reload: Reload) -> Self {
+        Self {
+            resolver: RwLock::new(None),
+            hosts,
+            precedence,
+            reload: Some(reload),
+        }
     }
 
     /// The resolver to use now, rebuilt first if the configuration changed.
@@ -766,7 +815,7 @@ mod tests {
     ) -> Targets {
         let content = std::fs::read(path).unwrap();
         let (config, options) = parse_port(&content).unwrap();
-        let reload = Reload::new(path.to_owned(), parse, every, content);
+        let reload = Reload::new(path.to_owned(), parse, every, Some(content));
         let cached = Cached::new(
             config,
             options,
@@ -848,10 +897,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("resolv.conf");
         std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize]).unwrap();
-        assert!(read_conf(&conf).is_some());
+        assert!(read_conf(&conf).is_ok());
         std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize + 1]).unwrap();
-        assert_eq!(read_conf(&conf), None);
-        assert_eq!(read_conf(&dir.path().join("missing")), None);
+        assert_eq!(read_conf(&conf), Err(Unread::TooLarge));
+        assert_eq!(
+            read_conf(&dir.path().join("missing")),
+            Err(Unread::Unreadable)
+        );
+    }
+
+    /// A resolv.conf too large at startup leaves checks by host name
+    /// failing, as on a reload, rather than handing it to getaddrinfo.
+    #[cfg(all(unix, not(any(target_os = "android", target_vendor = "apple"))))]
+    #[tokio::test]
+    async fn a_dns_configuration_too_large_at_startup_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        let mut content = b"nameserver 127.0.0.1\n".to_vec();
+        content.resize(MAX_RESOLV_CONF_BYTES as usize + 1, b'#');
+        std::fs::write(&conf, &content).unwrap();
+        let targets = Targets::following_conf(Network::listed(Vec::new()), &conf);
+        let cached = targets.cached.as_ref().expect("cached, not getaddrinfo");
+        assert!(cached.resolver().is_none());
+        assert_eq!(targets.addrs("dual.test", 80).await, Err(ResolveError::Dns));
+
+        // Small enough, it is used.
+        std::fs::write(&conf, b"nameserver 127.0.0.1\n").unwrap();
+        let targets = Targets::following_conf(Network::listed(Vec::new()), &conf);
+        assert!(targets.cached.unwrap().resolver().is_some());
     }
 
     /// [`parse_port`], slowly, as if building the resolver took a while.

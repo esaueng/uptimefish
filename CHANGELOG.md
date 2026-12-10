@@ -20,7 +20,8 @@ cut.
   `deploy/docker-compose.tailscale.yml` runs Tailscale beside Uptime Fish.
 - Twingate: with `[checks] twingate_interface` set, checks may reach the
   private ranges a Twingate client routes for its service account's
-  Resources, less the client's own addresses, and nothing else private.
+  Resources, less any address the machine delivers locally, and nothing
+  else private.
   Access follows the client's routes within a second. Owners upload the
   service key from **Settings → Private networks**
   (`[checks] twingate_key_path`), and
