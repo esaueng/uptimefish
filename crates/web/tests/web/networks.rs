@@ -231,6 +231,10 @@ async fn each_device_links_to_a_monitor_form_filled_in_with_its_address() {
         form.text
     );
 
+    // Stable ids, so a refresh keeps keyboard focus on the link.
+    assert!(panel.text.contains(r#"<a id="peer-1-http" href="#));
+    assert!(panel.text.contains(r#"<a id="peer-1-tcp" href="#));
+
     let tcp = link_labelled(
         &panel.text,
         "Add a TCP port monitor for nas.tail1234.ts.net",
