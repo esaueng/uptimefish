@@ -715,12 +715,16 @@ addresses and `allow_cidrs`:
 - **Twingate:** the private ranges the client routes through its
   interface, less this machine's own addresses. Linux only.
 
-**One mesh per agent.** Setting both is a configuration error; to check
-both meshes, run two agents, one beside each client. On one machine,
+**One mesh per agent, and one mesh per network namespace.** Setting both
+is a configuration error. To check both meshes, run two agents, each with
+its own client in its own network namespace: two separate Compose
+projects with these overlays, or two machines. Never run both clients
+where one agent's traffic goes: for example, not both on the host's
+network with `network_mode: host`. Where both clients share a network,
 Tailscale's routes take precedence over the routing table the Twingate
 watcher reads, and Twingate's `100.96.0.0/12` lies inside Tailscale's
 `100.64.0.0/10`, so a range allowed for Twingate could reach a tailnet
-device that Tailscale's rules here would not allow.
+device that Tailscale's rules there would not allow.
 
 The guarded addresses stay refused, as on the server. The agent fails
 closed: while the mesh is down, logged out, untagged or unreadable, it

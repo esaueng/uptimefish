@@ -16,15 +16,31 @@ use uptimefish_core::Timestamp;
 fn the_watchers_take_the_apis_clock_at_their_old_paths() {
     let network = Network::listed(Vec::new());
     let shutdown = CancellationToken::new();
-    // Built, not run: this checks the signatures.
+    // Built, not run: this checks the signatures. Each watcher takes both
+    // the API's own clock and any clock behind the trait.
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_unix_millis(0)));
     let tailscale = uptimefish_server::tailscale::watch(
+        PathBuf::from("/var/run/tailscale/tailscaled.sock"),
+        network.clone(),
+        Tailscale::new(),
+        clock.clone(),
+        shutdown.clone(),
+    );
+    let system = uptimefish_server::tailscale::watch(
         PathBuf::from("/var/run/tailscale/tailscaled.sock"),
         network.clone(),
         Tailscale::new(),
         Arc::new(SystemClock),
         shutdown.clone(),
     );
-    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_unix_millis(0)));
+    let twingate_system = uptimefish_server::twingate::watch(
+        uptimefish_server::twingate::Tables::default(),
+        network.clone(),
+        Twingate::new("sdwan0".into(), None),
+        Arc::new(SystemClock),
+        shutdown.clone(),
+    );
+    drop((system, twingate_system));
     let twingate = uptimefish_server::twingate::watch(
         uptimefish_server::twingate::Tables::default(),
         network,

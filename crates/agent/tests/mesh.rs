@@ -164,6 +164,27 @@ const CLOSED: [&str; 6] = [
     "169.254.169.254",
 ];
 
+/// `Config::load` refuses both meshes; `run` refuses them too, for a
+/// caller that sets the second after loading, before any watcher starts.
+#[tokio::test]
+async fn run_refuses_both_meshes() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("tailscaled.sock");
+    let mut config = agent_config(
+        dir.path(),
+        &format!("tailscale_socket = \"{}\"\n", socket.display()),
+    );
+    config.twingate_interface = Some("sdwan0".into());
+    let running = start(config, tables(dir.path()));
+    let result = tokio::time::timeout(Duration::from_secs(10), running.task)
+        .await
+        .expect("run returns at once")
+        .unwrap();
+    assert!(matches!(result, Err(StartError::TwoMeshes)), "{result:?}");
+    // Nothing was opened.
+    assert!(!running.network.allows(ip("100.101.1.2")));
+}
+
 #[tokio::test]
 async fn tailscale_opens_the_agents_network_until_it_stops() {
     let dir = tempfile::tempdir().unwrap();

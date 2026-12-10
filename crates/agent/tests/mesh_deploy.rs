@@ -157,7 +157,7 @@ fn the_readme_documents_the_settings_and_the_overlays() {
         "UPTIMEFISH_AGENT_TAILSCALE_SOCKET",
         "UPTIMEFISH_AGENT_TWINGATE_INTERFACE",
         "### Private networks for the agent",
-        "**One mesh per agent.**",
+        "**One mesh per agent, and one mesh per network namespace.**",
     ] {
         assert!(DEPLOY_README.contains(text), "{text}");
     }

@@ -8,10 +8,13 @@
 # controls first, as "Tailscale" in deploy/README.md describes.
 #
 # Use this or docker-compose.agent.twingate.yml, never both: the agent
-# follows one mesh. To check both, run a second agent for the other.
+# follows one mesh. To check both, run a second agent for the other as its
+# own Compose project (`-p`), so each client has its own network namespace;
+# see "Private networks for the agent" in deploy/README.md.
 #
 # The agent has no dashboard, so sign in from a terminal. This prints the
-# login link to your terminal only; it is never written to a log:
+# login link to your terminal only; it is kept out of the containers' log
+# output (Tailscale's own diagnostic log keeps a copy; see below):
 #
 #   docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.tailscale.yml \
 #     exec tailscale tailscale status

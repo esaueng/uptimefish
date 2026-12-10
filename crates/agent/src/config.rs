@@ -929,7 +929,8 @@ mod tests {
         let config = file(&format!("{MINIMAL}twingate_interface = \"sdwan0\"\n")).unwrap();
         assert_eq!(config.twingate_interface.as_deref(), Some("sdwan0"));
 
-        // Empty means off, in the file as in the environment.
+        // Empty means off in the file. An empty variable counts as unset,
+        // so the file's value applies, as below.
         let config = file(&format!(
             "{MINIMAL}tailscale_socket = \"\"\ntwingate_interface = \" \"\n"
         ))
@@ -991,6 +992,31 @@ mod tests {
                         "UPTIMEFISH_AGENT_TAILSCALE_SOCKET",
                         "/var/run/tailscale/tailscaled.sock",
                     ),
+                    ("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "sdwan0"),
+                ]),
+            )
+            .unwrap_err(),
+            // Split between the file and the environment.
+            Config::from_sources(
+                Some((
+                    Path::new("agent.toml"),
+                    &format!(
+                        "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n"
+                    ),
+                )),
+                vars(&[("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "sdwan0")]),
+            )
+            .unwrap_err(),
+            // An empty variable is unset: the file's socket still applies.
+            Config::from_sources(
+                Some((
+                    Path::new("agent.toml"),
+                    &format!(
+                        "{MINIMAL}tailscale_socket = \"/var/run/tailscale/tailscaled.sock\"\n"
+                    ),
+                )),
+                vars(&[
+                    ("UPTIMEFISH_AGENT_TAILSCALE_SOCKET", ""),
                     ("UPTIMEFISH_AGENT_TWINGATE_INTERFACE", "sdwan0"),
                 ]),
             )

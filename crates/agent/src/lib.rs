@@ -84,6 +84,11 @@ pub enum StartError {
     Checker(#[from] uptimefish_checker::BuildError),
     #[error("could not build the HTTP client")]
     Client(#[source] reqwest::Error),
+    /// `tailscale_socket` and `twingate_interface` were both set, which
+    /// [`Config::load`] refuses; a caller that builds or changes a
+    /// [`Config`] itself gets this instead.
+    #[error("tailscale_socket and twingate_interface cannot both be set: run one agent per mesh")]
+    TwoMeshes,
 }
 
 /// Runs the agent until `shutdown` is cancelled, then pushes what it can
@@ -93,6 +98,11 @@ pub async fn run(
     hooks: Hooks,
     shutdown: CancellationToken,
 ) -> Result<(), StartError> {
+    // Checked here too, before anything starts: `Config`'s fields are
+    // public, so a caller may set both after loading.
+    if config.tailscale_socket.is_some() && config.twingate_interface.is_some() {
+        return Err(StartError::TwoMeshes);
+    }
     let token = read_token(&config.token_file)?;
     let server = Arc::new(Server::new(&config, token).map_err(StartError::Client)?);
     let checker = Arc::new(Checker::new(checker_config(&config))?);
