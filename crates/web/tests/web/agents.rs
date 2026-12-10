@@ -442,17 +442,19 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
             .text
             .contains("save-token --replace</code>, paste the new token")
     );
-    // A second install that met this name is told to pick another, never
-    // to replace the token: that would take another agent's.
+    // A second install that met this name is told to give this server
+    // its own address and make a new token, never to edit the name by hand
+    // or to replace the token: that would take another agent's.
     assert!(
         created
             .text
-            .contains(&format!("such as <code>{name}-2</code>"))
+            .contains("create a new token here, and run the command shown then")
     );
+    assert!(!created.text.contains(&format!("{name}-2")));
     assert!(
         created
             .text
-            .contains("Never use <code>--replace</code> to get past that")
+            .contains("Never use <code>--replace</code> to get past that stop")
     );
     assert!(created.text.contains("docker-compose.agent.yml"));
     // The form is cleared, and the ranges are not kept anywhere.

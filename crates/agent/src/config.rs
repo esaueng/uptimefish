@@ -748,7 +748,7 @@ pub enum SaveTokenError {
     /// install that picked the same volume must not take over the first
     /// agent's.
     #[error(
-        "a token is already saved at {path}, and it was kept. If you are installing a new agent, another agent on this machine already uses this volume: put a new volume and container name in the command instead, never --replace, which would take that agent's token away. If this is the same agent and the token is the one you saved before, skip this step and start its container; to rotate this agent's own token, run save-token --replace"
+        "a token is already saved at {path}, and it was kept. If you are installing a new agent, another agent on this machine already uses this volume: never use --replace, which would take that agent's token away; the new agent's page in Uptime Fish says what to do. If this is the same agent and the token is the one you saved before, skip this step and start its container; to rotate this agent's own token, run save-token --replace"
     )]
     Exists { path: PathBuf },
     #[error("could not write the token file {path}")]
@@ -1395,8 +1395,11 @@ mod tests {
         assert!(shown.contains("--replace"), "{shown}");
         // A new agent that collided is told to pick a new name, not to
         // replace the token another agent uses.
-        assert!(shown.contains("new volume and container name"), "{shown}");
-        assert!(shown.contains("never --replace"), "{shown}");
+        assert!(shown.contains("never use --replace"), "{shown}");
+        assert!(
+            shown.contains("page in Uptime Fish says what to do"),
+            "{shown}"
+        );
         assert!(
             !shown.contains(&second) && !shown.contains(&first),
             "{shown}"
