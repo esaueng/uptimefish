@@ -391,7 +391,9 @@ impl Config {
                 .tailscale_socket
                 .map(|path| {
                     let path = PathBuf::from(path.trim());
-                    if path.is_absolute() {
+                    // `has_root`, not `is_absolute`: the same on Unix, and
+                    // a Windows development build still takes `/var/...`.
+                    if path.has_root() {
                         Ok(path)
                     } else {
                         Err(invalid(

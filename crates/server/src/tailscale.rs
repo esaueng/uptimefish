@@ -21,7 +21,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uptimefish_api::Clock;
@@ -113,16 +112,32 @@ struct Tailnet {
     name: String,
 }
 
+/// Opens tailscaled's socket.
+#[cfg(unix)]
+async fn connect(socket: &Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(socket).await
+}
+
+/// tailscaled's socket is a Unix socket, so elsewhere (a Windows
+/// development build) the status is never readable and the watcher keeps
+/// the tailnet closed.
+#[cfg(not(unix))]
+async fn connect(_socket: &Path) -> std::io::Result<tokio::io::DuplexStream> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "tailscaled's socket needs a Unix system",
+    ))
+}
+
 /// Reads tailscaled's status from its socket.
 pub async fn fetch(socket: &Path) -> Result<Status, StatusError> {
     let read = async {
-        let mut stream =
-            UnixStream::connect(socket)
-                .await
-                .map_err(|source| StatusError::Connect {
-                    path: socket.to_owned(),
-                    source,
-                })?;
+        let mut stream = connect(socket)
+            .await
+            .map_err(|source| StatusError::Connect {
+                path: socket.to_owned(),
+                source,
+            })?;
         stream.write_all(STATUS_REQUEST).await?;
         let mut answer = Vec::new();
         (&mut stream)
@@ -499,6 +514,7 @@ mod tests {
     }
 
     /// Serves one canned answer per connection on a Unix socket.
+    #[cfg(unix)]
     async fn fake_tailscaled(dir: &Path, answer: String) -> PathBuf {
         let path = dir.join("ts.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -517,6 +533,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_watcher_opens_and_closes_the_network_with_tailscale() {
         let dir = tempfile::tempdir().unwrap();
@@ -566,6 +583,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_closes_the_network_without_waiting_for_a_stalled_read() {
         let dir = tempfile::tempdir().unwrap();
