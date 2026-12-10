@@ -162,6 +162,8 @@ impl From<StorageError> for ApiError {
                     ConflictKind::Slug => "slug_taken",
                     ConflictKind::Hostname => "hostname_taken",
                     ConflictKind::Name => "name_taken",
+                    ConflictKind::InUse => "in_use",
+                    ConflictKind::TooManyTokens => "too_many_tokens",
                     _ => "conflict",
                 };
                 Self::conflict(code, kind.to_string())

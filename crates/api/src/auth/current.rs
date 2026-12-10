@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts, OptionalFromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
+use uptimefish_core::agent::AGENT_TOKEN_PREFIX;
 use uptimefish_storage::{AccountId, ApiTokenId, Role, SessionId, TokenHash, User};
 
 use super::session::{expiry, session_token};
@@ -143,16 +144,12 @@ async fn authenticate(
     headers: &HeaderMap,
     activity: bool,
 ) -> Result<Option<CurrentUser>, ApiError> {
-    if let Some(authorization) = headers.get(header::AUTHORIZATION) {
-        // A request that offers a token is judged by it alone.
-        let token = authorization
-            .to_str()
-            .ok()
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token.trim())
-            .filter(|token| !token.is_empty() && token.len() <= MAX_TOKEN_BYTES);
-        let Some(token) = token else {
+    if headers.contains_key(header::AUTHORIZATION) {
+        // A request that offers a token is judged by it alone. An agent's
+        // token authenticates its agent on the agent endpoints only, never
+        // a user.
+        let Some(token) = bearer_token(headers).filter(|t| !t.starts_with(AGENT_TOKEN_PREFIX))
+        else {
             return Ok(None);
         };
         return by_token(state, token).await;
@@ -161,6 +158,19 @@ async fn authenticate(
         Some(token) if token.len() <= MAX_TOKEN_BYTES => by_session(state, token, activity).await,
         _ => Ok(None),
     }
+}
+
+/// The token in an `Authorization: Bearer` header, if it is one this API
+/// could have issued: not empty and at most [`MAX_TOKEN_BYTES`].
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .filter(|token| !token.is_empty() && token.len() <= MAX_TOKEN_BYTES)
 }
 
 async fn by_token(state: &ApiState, token: &str) -> Result<Option<CurrentUser>, ApiError> {

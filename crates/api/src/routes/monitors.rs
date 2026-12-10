@@ -8,6 +8,11 @@
 //! A heartbeat monitor gets a ping token when it is created, or when another
 //! monitor becomes one. The token is returned once, with its ping URL; storage
 //! keeps only its hash, and regenerating it replaces the old one.
+//!
+//! A monitor runs from the server's own nodes unless it is assigned to one
+//! of the account's push agents (`agent`). Only while agents are enabled
+//! can a monitor be assigned to one, and never a heartbeat monitor, which
+//! is pinged rather than checked.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -18,7 +23,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimefish_core::time::millis;
-use uptimefish_core::{Check, Interval, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
 
 use super::List;
@@ -53,6 +58,10 @@ pub(super) struct MonitorInput {
     /// Its tags. Create: defaults to none. Update: left out keeps them.
     #[serde(default)]
     tags: Option<Vec<TagId>>,
+    /// The push agent it runs from, or `null` for the server itself.
+    /// Create: defaults to the server. Update: left out keeps it.
+    #[serde(default, deserialize_with = "present")]
+    agent: Option<Option<LocationId>>,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from one left out (`None`).
@@ -99,6 +108,8 @@ pub(crate) struct MonitorView {
     state: Option<MonitorState>,
     group: Option<MonitorGroupId>,
     tags: Vec<TagId>,
+    /// The push agent it runs from; `null` for the server itself.
+    agent: Option<LocationId>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     ping: Option<PingSecret>,
 }
@@ -127,6 +138,7 @@ impl MonitorView {
         Self {
             group: record.group,
             tags,
+            agent: record.location,
             monitor: record.monitor,
             created_at: record.created_at,
             updated_at: record.updated_at,
@@ -240,6 +252,37 @@ pub(super) async fn list(
     Ok(List::all(views).into_response())
 }
 
+/// Checks that `monitor` may run from `agent`: agents are enabled, the
+/// agent is one of the caller's, and the monitor is not a heartbeat
+/// monitor. Running from the server itself is always allowed.
+async fn check_agent(
+    state: &ApiState,
+    current: &CurrentUser,
+    monitor: &Monitor,
+    agent: Option<LocationId>,
+) -> Result<(), ApiError> {
+    let Some(agent) = agent else {
+        return Ok(());
+    };
+    if !state.config().agents_enabled {
+        return Err(ApiError::invalid("agents are not enabled on this server"));
+    }
+    if is_heartbeat(&monitor.check) {
+        return Err(heartbeat_on_agent());
+    }
+    match state.storage().agent(current.account(), agent).await {
+        Ok(_) => Ok(()),
+        Err(uptimefish_storage::StorageError::NotFound) => {
+            Err(ApiError::invalid(format!("agent {agent} does not exist")))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn heartbeat_on_agent() -> ApiError {
+    ApiError::invalid("a heartbeat monitor is pinged, so it cannot run from an agent")
+}
+
 /// Checks that a group and tags given for a monitor are the caller's,
 /// before anything is written.
 async fn check_labels(
@@ -321,9 +364,10 @@ pub(super) async fn create(
     Json(mut input): Json<MonitorInput>,
 ) -> Result<Response, ApiError> {
     let (group, tags) = (input.group.take(), input.tags.take());
+    let agent = input.agent.take().flatten();
     check_labels(&state, &current, group, tags.as_deref()).await?;
     let monitor = input.into_monitor(MonitorId(0), false);
-    let (mut record, ping) = create_monitor(&state, &current, monitor).await?;
+    let (mut record, ping) = create_monitor_at(&state, &current, monitor, agent).await?;
     apply_labels(&state, &current, &mut record, group, tags.as_deref()).await?;
     let mut tags = tags.unwrap_or_default();
     tags.sort();
@@ -339,12 +383,24 @@ pub(super) async fn create(
 pub async fn create_monitor(
     state: &ApiState,
     current: &CurrentUser,
+    monitor: Monitor,
+) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
+    create_monitor_at(state, current, monitor, None).await
+}
+
+/// [`create_monitor`], running from one of the account's push agents, or
+/// from the server itself with `None`.
+pub async fn create_monitor_at(
+    state: &ApiState,
+    current: &CurrentUser,
     mut monitor: Monitor,
+    agent: Option<LocationId>,
 ) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
     current.require(Role::Admin)?;
     let account = current.account();
     monitor.name = monitor.name.trim().to_owned();
     monitor.validate()?;
+    check_agent(state, current, &monitor, agent).await?;
     let existing = state.storage().count_monitors(account).await?;
     state.config().limits.allow_new(&monitor, existing)?;
     let ping = if is_heartbeat(&monitor.check) {
@@ -354,10 +410,11 @@ pub async fn create_monitor(
     };
     let record = state
         .storage()
-        .create_monitor(
+        .create_monitor_at(
             account,
             &monitor,
             ping.as_ref().map(|(hash, _)| hash),
+            agent,
             state.now(),
         )
         .await?;
@@ -376,6 +433,7 @@ pub(super) async fn update(
 ) -> Result<Response, ApiError> {
     let paused = input.paused;
     let (group, tags) = (input.group.take(), input.tags.take());
+    let agent = input.agent.take();
     // 404 before 422 for another account's monitor.
     state
         .storage()
@@ -383,7 +441,7 @@ pub(super) async fn update(
         .await?;
     check_labels(&state, &current, group, tags.as_deref()).await?;
     let monitor = input.into_monitor(MonitorId(id), false);
-    let (mut record, ping) = update_monitor(&state, &current, monitor, paused).await?;
+    let (mut record, ping) = update_monitor_at(&state, &current, monitor, paused, agent).await?;
     apply_labels(&state, &current, &mut record, group, tags.as_deref()).await?;
     let mut view = view(&state, &current, record).await?;
     view.ping = ping;
@@ -397,8 +455,21 @@ pub(super) async fn update(
 pub async fn update_monitor(
     state: &ApiState,
     current: &CurrentUser,
+    monitor: Monitor,
+    paused: Option<bool>,
+) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
+    update_monitor_at(state, current, monitor, paused, None).await
+}
+
+/// [`update_monitor`], also moving it to one of the account's push agents,
+/// or back to the server itself with `Some(None)`. `None` keeps where it
+/// runs from.
+pub async fn update_monitor_at(
+    state: &ApiState,
+    current: &CurrentUser,
     mut monitor: Monitor,
     paused: Option<bool>,
+    agent: Option<Option<LocationId>>,
 ) -> Result<(MonitorRecord, Option<PingSecret>), ApiError> {
     current.require(Role::Admin)?;
     let account = current.account();
@@ -407,6 +478,14 @@ pub async fn update_monitor(
     monitor.paused = paused.unwrap_or(existing.monitor.paused);
     monitor.validate()?;
     state.config().limits.allow_settings(&monitor)?;
+    let agent = agent.unwrap_or(existing.location);
+    if agent != existing.location {
+        check_agent(state, current, &monitor, agent).await?;
+    } else if agent.is_some() && is_heartbeat(&monitor.check) {
+        // Staying on its agent, which needs no other check, so a monitor
+        // left on one while agents are disabled can still be edited.
+        return Err(heartbeat_on_agent());
+    }
     let now = state.now();
     let heartbeat = is_heartbeat(&monitor.check);
     let ping = if heartbeat && !existing.has_ping_token {
@@ -430,6 +509,12 @@ pub async fn update_monitor(
             .set_ping_token(account, monitor.id, None, now)
             .await?;
         record.has_ping_token = false;
+    }
+    if agent != existing.location {
+        record = state
+            .storage()
+            .set_monitor_location(account, monitor.id, agent, now)
+            .await?;
     }
     state.events().monitor_changed(monitor.id);
     Ok((record, ping.map(|(_, secret)| secret)))

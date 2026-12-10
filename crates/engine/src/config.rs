@@ -40,6 +40,10 @@ pub struct EngineConfig {
     /// is called. Another process's changes, and the emails for a window
     /// that starts, wait at most this long.
     pub maintenance_refresh: Duration,
+    /// Whether push agents are in use, so the engine watches whether they
+    /// are online. Monitors assigned to an agent are never checked here,
+    /// whatever this says.
+    pub agents_enabled: bool,
 }
 
 impl EngineConfig {
@@ -56,10 +60,14 @@ impl EngineConfig {
             limits: Arc::new(Limits::UNLIMITED),
             shutdown_grace: Duration::from_secs(15),
             maintenance_refresh: Duration::from_secs(60),
+            agents_enabled: false,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.location.is_agent() {
+            return Err(ConfigError::AgentLocation);
+        }
         if self.max_concurrent_checks == 0 {
             return Err(ConfigError::NoConcurrency);
         }
@@ -108,6 +116,7 @@ impl fmt::Debug for EngineConfig {
             .field("has_public_base_url", &self.public_base_url.is_some())
             .field("shutdown_grace", &self.shutdown_grace)
             .field("maintenance_refresh", &self.maintenance_refresh)
+            .field("agents_enabled", &self.agents_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -168,6 +177,11 @@ pub enum ConfigError {
     MaintenanceRefresh,
     #[error("public_base_url must be an http or https URL without credentials")]
     BaseUrl,
+    /// Node location ids must be below
+    /// [`AGENT_LOCATION_MIN`](uptimefish_core::AGENT_LOCATION_MIN), which
+    /// starts the ids of agents, so the two never share results.
+    #[error("the node's location id must be below 2^32; higher ids belong to agents")]
+    AgentLocation,
 }
 
 #[cfg(test)]
@@ -194,6 +208,11 @@ mod tests {
         let mut c = config();
         c.retry.max_attempts = 0;
         assert_eq!(c.validate(), Err(ConfigError::NoAttempts));
+        let mut c = config();
+        c.location = LocationId(uptimefish_core::AGENT_LOCATION_MIN);
+        assert_eq!(c.validate(), Err(ConfigError::AgentLocation));
+        c.location = LocationId(uptimefish_core::AGENT_LOCATION_MIN - 1);
+        assert_eq!(c.validate(), Ok(()));
         let mut c = config();
         c.notification_timeout = Duration::ZERO;
         assert_eq!(c.validate(), Err(ConfigError::NotificationTimeout));

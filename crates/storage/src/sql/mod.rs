@@ -10,6 +10,7 @@
 //! suite runs it against each.
 
 mod accounts;
+mod agents;
 mod channels;
 mod dashboard;
 mod groups;
@@ -26,24 +27,26 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use uptimefish_core::{CheckResult, Incident, Monitor, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{
+    CheckResult, Incident, LocationId, Monitor, MonitorId, MonitorState, Timestamp,
+};
 
 use super::{
-    BEGIN_WRITE, Db, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS,
-    SHARE_MONITOR,
+    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER,
+    LOCK_USERS, SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
-    AccountId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId, NoteId, SessionId,
-    StatusPageId, SubscriberId, TagId, UserId,
+    AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
+    NoteId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::{
-    Account, ApiToken, Bucket, Channel, ChannelInput, ClaimClock, DayUptime, Delivery,
-    IncidentNote, IncidentRecord, MaintenanceFilter, MaintenanceInput, MaintenanceWindow,
-    MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken, NewDelivery, NewUser, Page,
-    PageLayout, RollupBucket, SearchHit, SectionInput, Session, StatusPage, StatusPageInput,
-    StatusPageMonitor, StatusPageSection, Storage, Subscriber, SubscriberTarget, Subscription, Tag,
-    TimeRange, TokenHash, Uptime, User, UserUpdate,
+    Account, Agent, AgentLiveness, AgentToken, ApiToken, Bucket, Channel, ChannelInput, ClaimClock,
+    DayUptime, Delivery, IncidentNote, IncidentRecord, MaintenanceFilter, MaintenanceInput,
+    MaintenanceWindow, MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken, NewDelivery,
+    NewUser, Page, PageLayout, RollupBucket, SearchHit, SectionInput, Session, StatusPage,
+    StatusPageInput, StatusPageMonitor, StatusPageSection, Storage, Subscriber, SubscriberTarget,
+    Subscription, Tag, TimeRange, TokenHash, Uptime, User, UserUpdate,
 };
 
 type Pool = sqlx::Pool<Db>;
@@ -303,7 +306,7 @@ impl Storage for Store {
         ping_token: Option<&TokenHash>,
         now: Timestamp,
     ) -> Result<MonitorRecord> {
-        monitors::create(&self.pool, account, monitor, ping_token, now).await
+        monitors::create(&self.pool, account, monitor, ping_token, None, now).await
     }
 
     async fn monitor(&self, account: AccountId, id: MonitorId) -> Result<MonitorRecord> {
@@ -351,6 +354,124 @@ impl Storage for Store {
 
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
         monitors::active(&self.pool).await
+    }
+
+    async fn create_monitor_at(
+        &self,
+        account: AccountId,
+        monitor: &Monitor,
+        ping_token: Option<&TokenHash>,
+        location: Option<LocationId>,
+        now: Timestamp,
+    ) -> Result<MonitorRecord> {
+        monitors::create(&self.pool, account, monitor, ping_token, location, now).await
+    }
+
+    async fn set_monitor_location(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        location: Option<LocationId>,
+        now: Timestamp,
+    ) -> Result<MonitorRecord> {
+        monitors::set_location(&self.pool, account, id, location, now).await
+    }
+
+    async fn create_agent(&self, account: AccountId, name: &str, now: Timestamp) -> Result<Agent> {
+        agents::create(&self.pool, account, name, now).await
+    }
+
+    async fn agent(&self, account: AccountId, id: LocationId) -> Result<Agent> {
+        agents::get(&self.pool, account, id).await
+    }
+
+    async fn agents(&self, account: AccountId) -> Result<Vec<Agent>> {
+        agents::list(&self.pool, account).await
+    }
+
+    async fn count_agents(&self, account: AccountId) -> Result<u32> {
+        agents::count_for(&self.pool, account).await
+    }
+
+    async fn delete_agent(&self, account: AccountId, id: LocationId) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        agents::delete(&mut tx, account, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_agent_token(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+        token: &TokenHash,
+        now: Timestamp,
+    ) -> Result<AgentToken> {
+        let mut tx = self.begin_write().await?;
+        let created = agents::create_token(&mut tx, account, agent, token, now).await?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    async fn agent_tokens(&self, account: AccountId, agent: LocationId) -> Result<Vec<AgentToken>> {
+        let mut conn = self.pool.acquire().await?;
+        agents::tokens(&mut conn, account, agent).await
+    }
+
+    async fn revoke_agent_token(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+        id: AgentTokenId,
+        now: Timestamp,
+    ) -> Result<()> {
+        agents::revoke_token(&self.pool, account, agent, id, now).await
+    }
+
+    async fn agent_by_token(&self, token: &TokenHash) -> Result<Option<(AgentToken, Agent)>> {
+        agents::by_token(&self.pool, token).await
+    }
+
+    async fn touch_agent(
+        &self,
+        agent: LocationId,
+        token: AgentTokenId,
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        agents::touch(&mut tx, agent, token, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn agent_monitors(
+        &self,
+        account: AccountId,
+        agent: LocationId,
+    ) -> Result<Vec<MonitorRecord>> {
+        let mut conn = self.pool.acquire().await?;
+        agents::monitors(&mut conn, account, agent).await
+    }
+
+    async fn record_agent_batch(
+        &self,
+        agent: LocationId,
+        batch_id: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        agents::record_batch(&self.pool, agent, batch_id, now).await
+    }
+
+    async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64> {
+        agents::prune_batches(&self.pool, before).await
+    }
+
+    async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>> {
+        agents::liveness(&self.pool).await
+    }
+
+    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {
+        agents::set_offline(&self.pool, agent, since).await
     }
 
     async fn append_results(&self, batch: &[CheckResult]) -> Result<()> {

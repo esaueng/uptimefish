@@ -93,6 +93,14 @@ session_absolute_days = 30
 # Hours a status-page subscriber's confirmation link works.
 subscription_link_hours = 48
 
+[agents]
+# Push agents: a small program run inside another network (an office, a
+# home lab) that checks the monitors assigned to it and pushes the results
+# here over HTTPS. The server never connects to the agent. While false,
+# the agent endpoints answer 404 and the dashboard hides agents.
+# UPTIMEFISH_AGENTS_ENABLED=true sets it from the environment.
+enabled = false
+
 [log]
 # error, warn, info, debug or trace, or a tracing filter such as
 # "info,tower_http=debug" for a line per request.

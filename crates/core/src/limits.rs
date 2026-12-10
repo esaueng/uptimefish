@@ -20,6 +20,9 @@ pub struct Limits {
     /// Most alert emails per calendar month, or `None` for no limit. Push and
     /// webhook alerts are not counted.
     pub monthly_alert_emails: Option<u32>,
+    /// Most push agents, or `None` for no limit.
+    #[serde(default)]
+    pub max_agents: Option<u32>,
 }
 
 /// A change that would exceed the limits.
@@ -29,6 +32,8 @@ pub enum LimitError {
     TooManyMonitors { max: u32 },
     #[error("the interval must be at least {min}")]
     IntervalTooShort { min: Interval },
+    #[error("the agent limit of {max} is reached")]
+    TooManyAgents { max: u32 },
 }
 
 impl Limits {
@@ -37,6 +42,7 @@ impl Limits {
         max_monitors: None,
         min_interval: Interval::MIN,
         monthly_alert_emails: None,
+        max_agents: None,
     };
 
     /// Whether `monitor` may be added to an account that has `existing` other monitors.
@@ -57,6 +63,14 @@ impl Limits {
             });
         }
         Ok(())
+    }
+
+    /// Whether an account that has `existing` agents may add another.
+    pub fn allow_new_agent(&self, existing: u32) -> Result<(), LimitError> {
+        match self.max_agents {
+            Some(max) if existing >= max => Err(LimitError::TooManyAgents { max }),
+            _ => Ok(()),
+        }
     }
 
     /// Whether another alert email may go out this month after `sent` so far.
@@ -94,6 +108,7 @@ mod tests {
             max_monitors: Some(50),
             min_interval: Interval::from_secs(180).unwrap(),
             monthly_alert_emails: Some(100),
+            max_agents: Some(2),
         };
         assert_eq!(limits.allow_new(&monitor(180), 49), Ok(()));
         assert_eq!(
@@ -106,6 +121,11 @@ mod tests {
                 min: Interval::from_secs(180).unwrap()
             })
         );
+        assert_eq!(limits.allow_new_agent(1), Ok(()));
+        assert_eq!(
+            limits.allow_new_agent(2),
+            Err(LimitError::TooManyAgents { max: 2 })
+        );
         assert!(limits.allow_alert_email(99));
         assert!(!limits.allow_alert_email(100));
     }
@@ -114,5 +134,7 @@ mod tests {
     fn unlimited_account() {
         assert_eq!(Limits::UNLIMITED.allow_new(&monitor(20), u32::MAX), Ok(()));
         assert!(Limits::UNLIMITED.allow_alert_email(u32::MAX));
+        assert_eq!(Limits::UNLIMITED.max_agents, None);
+        assert_eq!(Limits::UNLIMITED.allow_new_agent(u32::MAX), Ok(()));
     }
 }

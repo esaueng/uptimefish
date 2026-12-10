@@ -89,7 +89,7 @@ use axum::routing::{get, post};
 /// The dashboard, status pages and assets. Merge it with the API's router;
 /// see the crate docs.
 pub fn router(state: WebState) -> Router {
-    use pages::{account, auth as login, channels, dashboard, incidents, monitors, public};
+    use pages::{account, agents, auth as login, channels, dashboard, incidents, monitors, public};
     use pages::{maintenance, networks, shell, status_pages, subscriptions, tokens, users};
 
     Router::new()
@@ -120,6 +120,17 @@ pub fn router(state: WebState) -> Router {
         .route(
             "/settings/networks/panel",
             get(networks::panel).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
+        .route("/settings/agents", get(agents::list).post(agents::create))
+        .route("/settings/agents/{id}", get(agents::show))
+        .route("/settings/agents/{id}/tokens", post(agents::create_token))
+        .route(
+            "/settings/agents/{id}/tokens/{token}/revoke",
+            get(agents::confirm_revoke).post(agents::revoke),
+        )
+        .route(
+            "/settings/agents/{id}/delete",
+            get(agents::confirm_delete).post(agents::delete),
         )
         .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))
@@ -211,6 +222,10 @@ pub fn router(state: WebState) -> Router {
             security::csrf_layer,
         ))
         .layer(axum::middleware::from_fn(theme::layer))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            layout::features_layer,
+        ))
         .layer(axum::middleware::map_response(security::headers))
         .layer(axum::extract::DefaultBodyLimit::max(
             state.api().config().max_body_bytes,

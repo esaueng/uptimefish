@@ -1,10 +1,36 @@
 //! What every page's frame needs: its title, the navigation, the theme and
 //! look, and the signed-in user.
 
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
 use uptimefish_api::auth::CurrentUser;
 use uptimefish_storage::Role;
 
+use crate::state::WebState;
 use crate::{assets, theme};
+
+tokio::task_local! {
+    /// Whether push agents are enabled, for the request being handled.
+    static AGENTS: bool;
+}
+
+/// Makes the deployment's optional features available to
+/// [`agents_enabled`] while a request is handled.
+pub(crate) async fn features_layer(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let agents = state.api().config().agents_enabled;
+    AGENTS.scope(agents, next.run(request)).await
+}
+
+/// Whether push agents are enabled: the Agents settings page and a
+/// monitor's "Runs from" choice are shown only then.
+pub(crate) fn agents_enabled() -> bool {
+    AGENTS.try_with(|on| *on).unwrap_or(false)
+}
 
 /// The page frame, `layout` in every template.
 #[derive(Debug, Clone)]
@@ -49,11 +75,12 @@ impl NavUser {
 }
 
 /// The settings pages, shown as tabs under Settings.
-pub(crate) const SETTINGS: [(&str, &str, &str); 5] = [
+pub(crate) const SETTINGS: [(&str, &str, &str); 6] = [
     ("channels", "/channels", "Notification channels"),
     ("tokens", "/tokens", "API tokens"),
     ("users", "/users", "Users"),
     ("networks", "/settings/networks", "Private networks"),
+    ("agents", "/settings/agents", "Agents"),
     ("account", "/account", "Account"),
 ];
 
@@ -117,8 +144,9 @@ impl Layout {
         }
     }
 
-    /// Settings tabs the user may open: viewers see their account and the
-    /// channels list only, and private networks are for owners.
+    /// Settings tabs the user may open: viewers see their account, the
+    /// channels list and agents only, private networks are for owners, and
+    /// agents are shown only while enabled.
     pub(crate) fn settings_tabs(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let admin = self.can_edit();
         let owner = self.user.as_ref().is_some_and(|user| user.role == "owner");
@@ -127,6 +155,7 @@ impl Layout {
             .filter(|(key, _, _)| match *key {
                 "channels" | "account" => true,
                 "networks" => owner,
+                "agents" => agents_enabled(),
                 _ => admin,
             })
             .collect()

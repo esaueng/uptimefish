@@ -75,6 +75,9 @@ pub(crate) struct MonitorForm {
     pub group: String,
     /// Tag names, comma-separated.
     pub tags: String,
+    /// Where it runs from: `server`, or an agent's id. Left out (while
+    /// agents are disabled) keeps where it runs from.
+    pub runs_from: Option<String>,
 }
 
 impl MonitorForm {

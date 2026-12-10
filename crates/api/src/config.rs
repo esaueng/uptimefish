@@ -45,12 +45,16 @@ pub struct ApiConfig {
     pub client_ip_header: Option<HeaderName>,
     /// How long a status-page subscriber's confirmation link works.
     pub subscription_confirm_ttl: Duration,
+    /// Whether push agents may be used. Off, the agent endpoints and the
+    /// agent management endpoints answer 404, and monitors cannot be
+    /// assigned to an agent.
+    pub agents_enabled: bool,
 }
 
 impl ApiConfig {
     /// Safe defaults for `base_url`: no limits, public destinations only, no
     /// open signup, 7-day idle and 30-day absolute sessions, 48-hour
-    /// subscription confirmation links.
+    /// subscription confirmation links, no push agents.
     pub fn new(base_url: Url) -> Self {
         Self {
             base_url,
@@ -64,6 +68,7 @@ impl ApiConfig {
             test_notification_timeout: Duration::from_secs(10),
             client_ip_header: None,
             subscription_confirm_ttl: Duration::from_secs(48 * 3600),
+            agents_enabled: false,
         }
     }
 

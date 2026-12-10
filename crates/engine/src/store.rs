@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use uptimefish_core::{CheckResult, Incident, MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId, MaintenanceWindow,
-    MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
+    AccountId, AgentLiveness, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId,
+    MaintenanceWindow, MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
 };
 
 #[async_trait]
@@ -71,6 +71,11 @@ pub(crate) trait Store: Send + Sync + 'static {
     async fn maintenance_subscribers(&self, id: MaintenanceId) -> Result<Vec<SubscriberTarget>>;
     async fn prune_unconfirmed_subscribers(&self, before: Timestamp) -> Result<u64>;
     async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>>;
+    async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64>;
+    /// Every agent and its shortest active interval.
+    async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>>;
+    /// `true` only for the call that changed the mark.
+    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool>;
 }
 
 /// The engine's view of the shared [`Storage`].
@@ -215,5 +220,17 @@ impl Store for StorageStore {
 
     async fn server_secret(&self, name: &str, candidate: &[u8]) -> Result<Vec<u8>> {
         self.0.server_secret(name, candidate).await
+    }
+
+    async fn prune_agent_batches(&self, before: Timestamp) -> Result<u64> {
+        self.0.prune_agent_batches(before).await
+    }
+
+    async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>> {
+        self.0.agent_liveness().await
+    }
+
+    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {
+        self.0.set_agent_offline(agent, since).await
     }
 }

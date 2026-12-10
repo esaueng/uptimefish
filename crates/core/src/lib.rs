@@ -5,6 +5,7 @@
 //! testable. The checker, storage, API and web crates, and the hosted platform,
 //! all use these types directly instead of defining their own.
 
+pub mod agent;
 pub mod id;
 pub mod incident;
 pub mod limits;
@@ -18,7 +19,7 @@ pub mod time;
 pub use id::{LocationId, MonitorId};
 pub use incident::Incident;
 pub use limits::{LimitError, Limits};
-pub use location::{Location, LocationKind};
+pub use location::{AGENT_LOCATION_MIN, Location, LocationKind};
 pub use monitor::{
     Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, JsonExpect, JsonMatch,
     JsonMiss, KeywordMatch, Monitor, StatusRange, TcpCheck, TlsCheck, ValidationError,

@@ -1,11 +1,12 @@
 //! Connects the API's change notifications to the engine.
 
 use uptimefish_api::MonitorEvents;
-use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_engine::EngineHandle;
 
 /// Forwards what the API commits to the running engine, so edits, pauses,
-/// heartbeat pings and maintenance windows take effect without a restart.
+/// heartbeat pings, maintenance windows and push agents' results take
+/// effect without a restart.
 #[derive(Debug, Clone)]
 pub struct EngineEvents(pub EngineHandle);
 
@@ -24,5 +25,9 @@ impl MonitorEvents for EngineEvents {
 
     fn maintenance_changed(&self) {
         self.0.maintenance_changed();
+    }
+
+    fn agent_results(&self, results: Vec<CheckResult>) {
+        self.0.agent_results(results);
     }
 }

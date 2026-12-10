@@ -52,6 +52,11 @@ pub enum ConflictKind {
     LastOwner,
     /// Another group or tag of the account has this name, ignoring case.
     Name,
+    /// Something still uses the row, such as a monitor assigned to an
+    /// agent that is being deleted.
+    InUse,
+    /// The agent already has as many active tokens as it may.
+    TooManyTokens,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -66,6 +71,8 @@ impl fmt::Display for ConflictKind {
             ConflictKind::Token => "the token is already in use",
             ConflictKind::LastOwner => "the account must keep at least one owner",
             ConflictKind::Name => "an item with this name already exists",
+            ConflictKind::InUse => "the item is still in use",
+            ConflictKind::TooManyTokens => "the agent already has two active tokens",
             ConflictKind::Other => "the change conflicts with existing data",
         })
     }

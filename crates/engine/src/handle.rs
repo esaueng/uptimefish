@@ -6,17 +6,18 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::mpsc;
-use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 
 use crate::ledger::{Ledger, Throughput};
 
 /// A change the API reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Changed(MonitorId),
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
+    AgentResult(Box<CheckResult>),
 }
 
 /// Tells a running engine about changes. Cheap to clone. Calls never block;
@@ -67,6 +68,17 @@ impl EngineHandle {
         self.send(Command::MaintenanceChanged);
     }
 
+    /// Results an agent pushed, already checked by the API: each for a
+    /// monitor assigned to the agent at `result.location`, within the
+    /// accepted time window. Each goes to its monitor's task, which applies
+    /// them in the order given, so pass each monitor's results oldest
+    /// first. See the crate docs on agents.
+    pub fn agent_results(&self, results: impl IntoIterator<Item = CheckResult>) {
+        for result in results {
+            self.send(Command::AgentResult(Box::new(result)));
+        }
+    }
+
     /// Current counters, for a health endpoint.
     pub fn stats(&self) -> EngineStats {
         self.counters.snapshot()
@@ -80,7 +92,7 @@ impl EngineHandle {
     }
 
     fn send(&self, command: Command) {
-        if self.commands.send(command).is_err() {
+        if let Err(mpsc::error::SendError(command)) = self.commands.send(command) {
             tracing::debug!(?command, "engine stopped; change ignored");
         }
     }
@@ -103,7 +115,8 @@ pub struct EngineStats {
     pub notification_failures: u64,
     /// Results of active checks written to storage since start, including
     /// those in maintenance windows. Overdue heartbeats, which are stored
-    /// too, are not counted, and neither is a result whose write failed.
+    /// too, are not counted, and neither is a result whose write failed,
+    /// nor one an agent pushed.
     pub check_results_stored: u64,
     /// The subset of `notifications_sent` that went by email.
     pub emails_sent: u64,
@@ -239,6 +252,15 @@ mod tests {
         handle.monitor_changed(MonitorId(1));
         handle.monitor_removed(MonitorId(2));
         handle.heartbeat(MonitorId(3), Timestamp::from_unix_millis(5));
+        let pushed = uptimefish_core::CheckResult {
+            monitor: MonitorId(4),
+            location: uptimefish_core::LocationId(uptimefish_core::AGENT_LOCATION_MIN),
+            started_at: Timestamp::from_unix_millis(6),
+            elapsed: Duration::from_millis(7),
+            outcome: uptimefish_core::Outcome::Up { status: None },
+            tls_days_remaining: None,
+        };
+        handle.agent_results([pushed.clone()]);
         assert_eq!(rx.try_recv(), Ok(Command::Changed(MonitorId(1))));
         assert_eq!(rx.try_recv(), Ok(Command::Removed(MonitorId(2))));
         assert_eq!(
@@ -248,6 +270,7 @@ mod tests {
                 Timestamp::from_unix_millis(5)
             ))
         );
+        assert_eq!(rx.try_recv(), Ok(Command::AgentResult(Box::new(pushed))));
 
         let window = Duration::from_secs(300);
         assert!(!handle.throughput(window).started);

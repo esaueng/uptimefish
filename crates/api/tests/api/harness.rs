@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uptimefish_api::{ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router};
-use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimefish_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
@@ -34,6 +34,7 @@ pub enum Recorded {
     Removed(MonitorId),
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
+    AgentResults(Vec<CheckResult>),
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +61,10 @@ impl MonitorEvents for Recorder {
 
     fn maintenance_changed(&self) {
         self.0.lock().unwrap().push(Recorded::MaintenanceChanged);
+    }
+
+    fn agent_results(&self, results: Vec<CheckResult>) {
+        self.0.lock().unwrap().push(Recorded::AgentResults(results));
     }
 }
 
@@ -420,7 +425,7 @@ pub struct Call<'a> {
     path: String,
     auth: Auth,
     body: Option<Value>,
-    raw_body: Option<(String, Option<&'static str>)>,
+    raw_body: Option<(Vec<u8>, Option<&'static str>)>,
     headers: Vec<(String, String)>,
     csrf: bool,
     ip: Option<IpAddr>,
@@ -439,7 +444,13 @@ impl Call<'_> {
 
     /// A body sent as is, with an optional content type.
     pub fn raw(mut self, body: impl Into<String>, content_type: Option<&'static str>) -> Self {
-        self.raw_body = Some((body.into(), content_type));
+        self.raw_body = Some((body.into().into_bytes(), content_type));
+        self
+    }
+
+    /// [`Call::raw`] with bytes that need not be text, such as gzip.
+    pub fn bytes(mut self, body: Vec<u8>, content_type: Option<&'static str>) -> Self {
+        self.raw_body = Some((body, content_type));
         self
     }
 

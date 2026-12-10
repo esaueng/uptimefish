@@ -12,7 +12,7 @@ use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use uptimefish_api::actions::{self, PingSecret};
-use uptimefish_core::{Check, MonitorId, Timestamp};
+use uptimefish_core::{Check, LocationId, MonitorId, Timestamp};
 use uptimefish_storage::{
     ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
 };
@@ -254,6 +254,50 @@ struct FormPage {
     /// Existing group and tag names, suggested by the fields.
     groups: Vec<String>,
     tag_names: Vec<String>,
+    /// The account's agents, by id and name, for "Runs from"; `None`
+    /// hides the choice while agents are disabled.
+    agents: Option<Vec<(u64, String)>>,
+}
+
+impl FormPage {
+    /// Whether "Runs from" has `value` chosen: `server` by default.
+    fn runs_from_is(&self, value: &str) -> bool {
+        self.form.runs_from.as_deref().unwrap_or("server") == value
+    }
+}
+
+/// The choices for "Runs from": `None` while agents are disabled.
+async fn agent_choices(
+    state: &WebState,
+    user: &SignedIn,
+) -> Result<Option<Vec<(u64, String)>>, WebError> {
+    if !crate::layout::agents_enabled() {
+        return Ok(None);
+    }
+    let agents = state.api().storage().agents(user.account()).await?;
+    Ok(Some(
+        agents
+            .into_iter()
+            .map(|agent| (agent.id.get(), agent.name))
+            .collect(),
+    ))
+}
+
+/// Where the form says the monitor runs from: `None` when it does not say,
+/// `Some(None)` for this server and `Some(Some(agent))` for an agent.
+fn runs_from(form: &MonitorForm) -> Result<Option<Option<LocationId>>, FieldErrors> {
+    match form.runs_from.as_deref().map(str::trim) {
+        None => Ok(None),
+        Some("" | "server") => Ok(Some(None)),
+        Some(id) => id
+            .parse()
+            .map(|id| Some(Some(LocationId(id))))
+            .map_err(|_| {
+                let mut errors = FieldErrors::default();
+                errors.add("runs_from", "Choose this server or one of your agents.");
+                errors
+            }),
+    }
 }
 
 /// The type-specific fields alone, swapped in when the type changes.
@@ -430,6 +474,14 @@ async fn monitor_page(
             value: format::duration(monitor.timeout),
         });
     }
+    if let Some(agent) = record.location
+        && let Ok(agent) = storage.agent(account, agent).await
+    {
+        settings.push(Figure {
+            label: "Runs from",
+            value: format!("Agent {}", agent.name),
+        });
+    }
     settings.push(Figure {
         label: "Down after",
         value: match monitor.failure_threshold.get() {
@@ -534,6 +586,7 @@ pub(crate) async fn new_form(
 ) -> Result<Response, WebError> {
     user.require_admin()?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
+    let agents = agent_choices(&state, &user).await?;
     html(&FormPage {
         layout: Layout::signed_in("New monitor", "monitors", &user),
         form: query.form(),
@@ -543,6 +596,7 @@ pub(crate) async fn new_form(
         editing: false,
         groups,
         tag_names,
+        agents,
     })
 }
 
@@ -567,6 +621,7 @@ pub(crate) async fn create(
 ) -> Result<Response, WebError> {
     user.require_admin()?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
+    let agents = agent_choices(&state, &user).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -579,10 +634,11 @@ pub(crate) async fn create(
                 editing: false,
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
+                agents: agents.clone(),
             },
         )
     };
-    let (monitor, labels) = match checked(&form, MonitorId(0), false, None, None) {
+    let (monitor, labels, location) = match checked(&form, MonitorId(0), false, None, None) {
         Ok(checked) => checked,
         Err(errors) => return invalid(form, errors),
     };
@@ -590,13 +646,15 @@ pub(crate) async fn create(
     if !full.is_empty() {
         return invalid(form, full);
     }
-    let (record, ping) = match actions::create_monitor(state.api(), &user, monitor).await {
-        Ok(created) => created,
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            return invalid(form, FieldErrors::form(sentence(error.message())));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let location = location.flatten();
+    let (record, ping) =
+        match actions::create_monitor_at(state.api(), &user, monitor, location).await {
+            Ok(created) => created,
+            Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+                return invalid(form, FieldErrors::form(sentence(error.message())));
+            }
+            Err(error) => return Err(error.into()),
+        };
     let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
     let id = record.monitor.id;
     match ping {
@@ -615,16 +673,17 @@ fn checked(
     paused: bool,
     existing: Option<&uptimefish_core::Monitor>,
     current_tags: Option<&str>,
-) -> Result<(uptimefish_core::Monitor, Labels), FieldErrors> {
+) -> Result<(uptimefish_core::Monitor, Labels, Option<Option<LocationId>>), FieldErrors> {
     let monitor = form.to_monitor(id, paused, existing);
     let labels = Labels::parse(&form.group, &form.tags, current_tags);
-    match (monitor, labels) {
-        (Ok(monitor), Ok(labels)) => Ok((monitor, labels)),
-        (Err(mut errors), Err(more)) => {
-            errors.extend(more);
-            Err(errors)
-        }
-        (Err(errors), _) | (_, Err(errors)) => Err(errors),
+    let location = runs_from(form);
+    let mut errors = FieldErrors::default();
+    let monitor = monitor.map_err(|more| errors.extend(more));
+    let labels = labels.map_err(|more| errors.extend(more));
+    let location = location.map_err(|more| errors.extend(more));
+    match (monitor, labels, location) {
+        (Ok(monitor), Ok(labels), Ok(location)) => Ok((monitor, labels, location)),
+        _ => Err(errors),
     }
 }
 
@@ -758,7 +817,13 @@ pub(crate) async fn edit_form(
     let mut form = MonitorForm::from_monitor(&record.monitor);
     (form.group, form.tags) =
         Labels::of(&state, user.account(), record.monitor.id, record.group).await?;
+    form.runs_from = Some(
+        record
+            .location
+            .map_or_else(|| "server".to_owned(), |agent| agent.get().to_string()),
+    );
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
+    let agents = agent_choices(&state, &user).await?;
     html(&FormPage {
         layout: Layout::signed_in(format!("Edit {}", record.monitor.name), "monitors", &user),
         form,
@@ -768,6 +833,7 @@ pub(crate) async fn edit_form(
         editing: true,
         groups,
         tag_names,
+        agents,
     })
 }
 
@@ -787,6 +853,7 @@ pub(crate) async fn update(
         .monitor(user.account(), MonitorId(id))
         .await?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
+    let agents = agent_choices(&state, &user).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -803,12 +870,13 @@ pub(crate) async fn update(
                 editing: true,
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
+                agents: agents.clone(),
             },
         )
     };
     let (_, current_tags) =
         Labels::of(&state, user.account(), existing.monitor.id, existing.group).await?;
-    let (monitor, labels) = match checked(
+    let (monitor, labels, location) = match checked(
         &form,
         MonitorId(id),
         existing.monitor.paused,
@@ -822,13 +890,14 @@ pub(crate) async fn update(
     if !full.is_empty() {
         return invalid(form, full);
     }
-    let (record, ping) = match actions::update_monitor(state.api(), &user, monitor, None).await {
-        Ok(updated) => updated,
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            return invalid(form, FieldErrors::form(sentence(error.message())));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let (record, ping) =
+        match actions::update_monitor_at(state.api(), &user, monitor, None, location).await {
+            Ok(updated) => updated,
+            Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+                return invalid(form, FieldErrors::form(sentence(error.message())));
+            }
+            Err(error) => return Err(error.into()),
+        };
     let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
     let id = record.monitor.id;
     match ping {
@@ -1013,6 +1082,7 @@ mod tests {
                 paused: false,
             },
             group: None,
+            location: None,
             created_at: Timestamp::from_unix_millis(0),
             updated_at: Timestamp::from_unix_millis(0),
             has_ping_token: true,

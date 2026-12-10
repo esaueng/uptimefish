@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimefish_core::{Check, Interval, Monitor, MonitorId, Timestamp};
+use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, Timestamp};
 
-use super::{Pool, id_from, ms, one, sql_id, time};
+use super::{Conn, Pool, id_from, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, MonitorGroupId};
 use crate::{MonitorRecord, TokenHash};
@@ -16,7 +16,7 @@ macro_rules! columns {
     () => {
         "id, account_id, name, check_config, interval_secs, timeout_ms, failure_threshold, \
          paused, ping_token_hash IS NOT NULL AS has_ping_token, last_ping_at, created_at, \
-         updated_at, group_id"
+         updated_at, group_id, location_id"
     };
 }
 
@@ -35,6 +35,7 @@ struct MonitorRow {
     created_at: i64,
     updated_at: i64,
     group_id: Option<i64>,
+    location_id: Option<i64>,
 }
 
 impl MonitorRow {
@@ -66,6 +67,7 @@ impl MonitorRow {
             updated_at: time(self.updated_at),
             has_ping_token: self.has_ping_token,
             last_ping_at: self.last_ping_at.map(time),
+            location: self.location_id.map(|id| LocationId(id_from(id))),
         })
     }
 }
@@ -74,17 +76,22 @@ fn timeout_ms(monitor: &Monitor) -> i64 {
     i64::try_from(monitor.timeout.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// `location`, if set, must be one of the account's agents, or the insert
+/// matches nothing and fails with `NotFound`.
 pub(super) async fn create(
     pool: &Pool,
     account: AccountId,
     monitor: &Monitor,
     ping_token: Option<&TokenHash>,
+    location: Option<LocationId>,
     now: Timestamp,
 ) -> Result<MonitorRecord> {
     let row: MonitorRow = sqlx::query_as(concat!(
         "INSERT INTO monitors (account_id, name, check_config, interval_secs, timeout_ms, \
-         failure_threshold, paused, ping_token_hash, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING ",
+         failure_threshold, paused, ping_token_hash, created_at, updated_at, location_id) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10 \
+         WHERE $10 IS NULL OR EXISTS (SELECT 1 FROM agents WHERE id = $10 AND account_id = $1) \
+         RETURNING ",
         columns!()
     ))
     .bind(sql_id(account.get()))
@@ -96,9 +103,53 @@ pub(super) async fn create(
     .bind(monitor.paused)
     .bind(ping_token.map(|t| t.as_bytes().as_slice()))
     .bind(ms(now))
+    .bind(location.map(|l| sql_id(l.get())))
     .fetch_one(pool)
     .await?;
     row.into_record()
+}
+
+/// `NotFound` unless the monitor, and the agent if one is given, are in
+/// the account.
+pub(super) async fn set_location(
+    pool: &Pool,
+    account: AccountId,
+    id: MonitorId,
+    location: Option<LocationId>,
+    now: Timestamp,
+) -> Result<MonitorRecord> {
+    let row: MonitorRow = sqlx::query_as(concat!(
+        "UPDATE monitors SET location_id = $1, updated_at = $2 \
+         WHERE id = $3 AND account_id = $4 \
+         AND ($1 IS NULL OR EXISTS (SELECT 1 FROM agents WHERE id = $1 AND account_id = $4)) \
+         RETURNING ",
+        columns!()
+    ))
+    .bind(location.map(|l| sql_id(l.get())))
+    .bind(ms(now))
+    .bind(sql_id(id.get()))
+    .bind(sql_id(account.get()))
+    .fetch_one(pool)
+    .await?;
+    row.into_record()
+}
+
+/// The monitors assigned to an agent, paused or not, by id.
+pub(super) async fn assigned_to(
+    conn: &mut Conn,
+    account: AccountId,
+    agent: LocationId,
+) -> Result<Vec<MonitorRecord>> {
+    let rows: Vec<MonitorRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM monitors WHERE location_id = $1 AND account_id = $2 ORDER BY id"
+    ))
+    .bind(sql_id(agent.get()))
+    .bind(sql_id(account.get()))
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(MonitorRow::into_record).collect()
 }
 
 pub(super) async fn get(pool: &Pool, account: AccountId, id: MonitorId) -> Result<MonitorRecord> {

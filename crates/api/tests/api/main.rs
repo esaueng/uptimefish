@@ -2,6 +2,7 @@
 
 mod harness;
 
+mod agents;
 mod auth;
 mod channels;
 mod errors;

@@ -59,6 +59,34 @@
 //! monitor and applies the stored ping again. While a failed reload waits to be retried, the task runs nothing
 //! else, so a pause it has not read yet cannot be ignored.
 //!
+//! # Agents
+//!
+//! A monitor assigned to a push agent ([`MonitorRecord::location`]) is
+//! never checked here and never confirmed by another location: its task
+//! books no slot and no deadline. Only its agent's results move it. The API
+//! checks a pushed batch (the agent's token, the monitor's assignment and
+//! account, the time window) and passes each result to
+//! [`EngineHandle::agent_results`], which routes it to the monitor's task
+//! like a heartbeat, so it goes through the same pipeline as a node's
+//! check: state, incidents, alerts and maintenance windows all apply.
+//!
+//! Results are applied in time order. One that started no later than the
+//! newest the monitor has applied, such as a batch the agent sent again
+//! after a newer one, is stored in the history but leaves the state alone,
+//! so a stale outcome never overrides a newer one. The task drops a result
+//! from any other location, or for a paused monitor, in case the monitor
+//! changed after the API checked it. Results are handed over in memory
+//! after the API records the batch, so a crash in between loses that batch
+//! rather than counting it twice.
+//!
+//! With [`EngineConfig::agents_enabled`], the engine also watches whether
+//! each agent is online, marking it offline after three of its shortest
+//! interval without contact (at least two minutes). Going offline raises
+//! no incident: its monitors keep their last state, so their evaluation
+//! pauses, and resumes with the results the agent sends when it returns.
+//! The offline and online marks are recorded once each and logged; no
+//! notification is sent for them yet.
+//!
 //! # Notifications
 //!
 //! Each enabled channel linked to the monitor gets its own task, so a slow or
@@ -101,7 +129,9 @@
 //! schedule.
 //!
 //! [`Failure::HeartbeatOverdue`]: uptimefish_core::Failure::HeartbeatOverdue
+//! [`MonitorRecord::location`]: uptimefish_storage::MonitorRecord::location
 
+mod agents;
 mod alert;
 mod clock;
 mod config;

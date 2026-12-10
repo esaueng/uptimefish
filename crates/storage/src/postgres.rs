@@ -30,6 +30,9 @@ const LOCK_USERS: &str = "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE";
 const LOCK_SUBSCRIBER: &str =
     "SELECT 1 FROM status_page_subscribers WHERE id = $1 FOR NO KEY UPDATE";
 const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1 FOR NO KEY UPDATE";
+// Serializes token changes and deletion of one agent, so two new tokens
+// cannot both see room for one more.
+const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)): the time now, unlike `now()`, the

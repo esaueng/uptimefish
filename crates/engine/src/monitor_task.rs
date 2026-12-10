@@ -1,9 +1,11 @@
 //! The task that owns one monitor.
 //!
 //! It sleeps until the monitor's next slot or heartbeat deadline, runs the
-//! check, and feeds the result through the pipeline. Reloads, heartbeats and
-//! removal arrive as messages and are handled between checks, so nothing
-//! about one monitor ever runs concurrently.
+//! check, and feeds the result through the pipeline. Reloads, heartbeats,
+//! agents' results and removal arrive as messages and are handled between
+//! checks, so nothing about one monitor ever runs concurrently. A monitor
+//! assigned to an agent has no slot or deadline: only its agent's results
+//! move it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,10 +29,11 @@ use crate::pipeline;
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
 
 /// Messages from the engine to a monitor's task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Msg {
     Reload,
     Heartbeat(Timestamp),
+    AgentResult(Box<CheckResult>),
     Remove,
 }
 
@@ -70,6 +73,8 @@ pub(crate) struct MonitorTask {
     counted: bool,
     /// The active check booked in the ledger, if any.
     booking: Option<Booking>,
+    /// The start of the newest agent result stored since the task started.
+    last_agent_result: Option<Timestamp>,
 }
 
 impl MonitorTask {
@@ -91,6 +96,7 @@ impl MonitorTask {
             deferred: None,
             counted: false,
             booking: None,
+            last_agent_result: None,
         }
     }
 
@@ -127,6 +133,7 @@ impl MonitorTask {
         match msg {
             Some(Msg::Reload) => self.reload().await,
             Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
+            Some(Msg::AgentResult(result)) => self.agent_result(*result).await,
             Some(Msg::Remove) | None => {
                 tracing::debug!("monitor removed");
                 // A deliberate end: the slots not started were never owed.
@@ -300,6 +307,10 @@ impl MonitorTask {
     fn schedule(&self, previous: Option<&MonitorRecord>, now: Timestamp) -> Option<Next> {
         let record = self.record.as_ref()?;
         let monitor = &record.monitor;
+        if record.location.is_some() {
+            // Its agent runs it and pushes the results.
+            return None;
+        }
         match &monitor.check {
             Check::Heartbeat(heartbeat) => {
                 let last = record.last_ping_at.max(self.resumed_at);
@@ -434,6 +445,56 @@ impl MonitorTask {
         self.set_next(next);
     }
 
+    /// A result the monitor's agent pushed.
+    ///
+    /// Results are applied in time order. One that started no later than
+    /// the newest observation the monitor has applied (the newest agent
+    /// result stored by this task, or the times the saved state records,
+    /// which also covers a restart) arrived out of order, as when an agent
+    /// sends an older batch again after a newer one. It is stored in the
+    /// history, so uptime still counts the check, but it does not move the
+    /// state: an old outcome never overrides a newer one, and opens or
+    /// closes no incident.
+    ///
+    /// A result for a monitor that is not loaded, is paused, or is no
+    /// longer assigned to the agent that sent it is dropped. The API checks
+    /// all of this too; checking again here covers a change that lands
+    /// between the two.
+    async fn agent_result(&mut self, result: CheckResult) {
+        let Some(record) = self.record.clone() else {
+            tracing::debug!("agent result for a monitor that is not loaded; dropped");
+            return;
+        };
+        if record.location != Some(result.location) || record.monitor.paused {
+            tracing::debug!("agent result for a monitor not running on that agent; dropped");
+            return;
+        }
+        let at = result.started_at;
+        let newest = self
+            .last_agent_result
+            .max(self.state.since)
+            .max(self.state.last_failure_at);
+        if newest.is_some_and(|newest| at <= newest) {
+            tracing::debug!("agent result older than one applied; stored without applying it");
+            let store = &*self.shared.store;
+            let stored = if self.shared.windows.covers(self.id, at) {
+                store.append_maintenance_result(&result).await
+            } else {
+                store.append_result(&result).await
+            };
+            if let Err(error) = stored {
+                tracing::warn!(%error, "could not store the agent result");
+            }
+            return;
+        }
+        let processed = self
+            .process(&record, Some(&result), &result.outcome, at)
+            .await;
+        if processed.stored {
+            self.last_agent_result = self.last_agent_result.max(Some(at));
+        }
+    }
+
     /// Applies `outcome`, stores it with `result`, if any, and sends any
     /// alert. A transition's alert is handed off before its result is
     /// appended, so a stuck append, cut short at shutdown, cannot lose it.
@@ -447,9 +508,11 @@ impl MonitorTask {
         at: Timestamp,
     ) -> Processed {
         let counters = &self.shared.counters;
-        // Only active checks count, as only they count in the expectation.
+        // Only this node's active checks count, as only they count in the
+        // expectation.
         let counted = &counters.check_results_stored;
-        let active = !matches!(record.monitor.check, Check::Heartbeat(_));
+        let active =
+            !matches!(record.monitor.check, Check::Heartbeat(_)) && record.location.is_none();
         if self.shared.windows.covers(self.id, at) {
             let mut stored = false;
             if let Some(result) = result {

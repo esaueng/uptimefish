@@ -4,6 +4,7 @@
 mod harness;
 
 mod accounts;
+mod agents;
 mod channels;
 mod dashboard;
 mod incidents;

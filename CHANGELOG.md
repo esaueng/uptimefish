@@ -36,6 +36,17 @@ cut.
 - Each Tailscale device listed under **Settings → Private networks** links
   to a new HTTP or TCP port monitor filled in with its address.
   `/monitors/new` takes `name`, `url` and `host` as starting values.
+- Push agents, server side, off unless `[agents] enabled = true`
+  (`UPTIMEFISH_AGENTS_ENABLED`). Owners and admins add agents and their
+  tokens under **Settings → Agents** or `/api/v1/agents`, and a monitor's
+  **Runs from** (`agent` in the API) assigns it to one. An agent fetches its
+  monitors from `GET /api/v1/agent/config` and pushes results to
+  `POST /api/v1/agent/results`; the server never connects to it. An agent
+  counts as offline after three intervals of its shortest monitor (at least
+  two minutes) without a call, and its monitors' state then waits for it.
+  The agent program, and alerts when an agent goes offline, come in later
+  releases. Migration `0005` adds the `agents`, `agent_tokens` and
+  `agent_batches` tables and `monitors.location_id`.
 
 ### Changed
 

@@ -12,6 +12,11 @@ use crate::config::Retention;
 use crate::engine::Shared;
 use crate::store::Store;
 
+/// How long an agent's batch ids are remembered. Far longer than the hour
+/// within which a result is accepted, so a batch sent again is always
+/// recognised while any of it could still be taken.
+pub(crate) const AGENT_BATCH_RETENTION: Duration = Duration::from_secs(86_400);
+
 /// Prunes once at startup, then every `maintenance_interval`.
 pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     let mut ticker = tokio::time::interval(shared.config.maintenance_interval);
@@ -26,8 +31,8 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     }
 }
 
-/// Deletes results, rollups, delivery log entries and unconfirmed
-/// subscribers older than their retention, and expired sessions. Each step
+/// Deletes results, rollups, delivery log entries, unconfirmed subscribers
+/// and agents' batch ids older than their retention, and expired sessions. Each step
 /// runs even if another fails.
 ///
 /// Deliveries from the current UTC month are always kept, whatever the
@@ -43,12 +48,16 @@ pub(crate) async fn prune(store: &dyn Store, now: Timestamp, retention: &Retenti
     let subscribers = store
         .prune_unconfirmed_subscribers(before(now, retention.unconfirmed_subscribers))
         .await;
+    let batches = store
+        .prune_agent_batches(before(now, AGENT_BATCH_RETENTION))
+        .await;
     for (what, outcome) in [
         ("results", results),
         ("rollups", rollups),
         ("deliveries", deliveries),
         ("sessions", sessions),
         ("unconfirmed subscribers", subscribers),
+        ("agent batch ids", batches),
     ] {
         match outcome {
             Ok(0) => {}
