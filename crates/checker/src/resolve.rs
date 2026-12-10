@@ -107,6 +107,24 @@ struct Cached {
 /// The system path of the DNS configuration.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
+/// Largest DNS configuration read. glibc reads only the first few name
+/// servers and search domains, so a real resolv.conf is a few hundred
+/// bytes; a larger file counts as one that cannot be used.
+const MAX_RESOLV_CONF_BYTES: u64 = 64 << 10;
+
+/// The file at `path`, or `None` when it cannot be read or is larger than
+/// [`MAX_RESOLV_CONF_BYTES`].
+fn read_conf(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut content = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_RESOLV_CONF_BYTES + 1)
+        .read_to_end(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_RESOLV_CONF_BYTES).then_some(content)
+}
+
 /// Least time between two looks at the DNS configuration. A change applies
 /// to lookups from then on, within this long.
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
@@ -156,7 +174,7 @@ impl Targets {
     /// can be read, and otherwise resolves with getaddrinfo.
     pub(crate) fn new(network: Network) -> Self {
         let cached = READS_RESOLV_CONF
-            .then(|| std::fs::read(RESOLV_CONF).ok())
+            .then(|| read_conf(std::path::Path::new(RESOLV_CONF)))
             .flatten()
             .and_then(|content| {
                 let (config, options) = parse_resolv_conf(&content)?;
@@ -293,22 +311,20 @@ impl Reload {
         }
     }
 
-    /// A resolver for the file's content if it changed since it was last
-    /// read, at most every `every`: `Some(None)` when the new content
-    /// cannot be used, and `None` when nothing changed or another lookup is
-    /// already looking.
-    fn changed(&self) -> Option<Option<TokioResolver>> {
-        let Ok(mut seen) = self.seen.try_lock() else {
-            return None;
-        };
+    /// Rebuilds the resolver in `slot` if the file changed since it was
+    /// last read, at most every `every`; content that cannot be used leaves
+    /// no resolver. A lookup that comes while another is rebuilding waits
+    /// for the new resolver rather than use the old one.
+    fn refresh(&self, slot: &RwLock<Option<TokioResolver>>) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         if seen.read_at.elapsed() < self.every {
-            return None;
+            return;
         }
         seen.read_at = Instant::now();
         // A small file, read at most every few seconds.
-        let content = std::fs::read(&self.path).ok();
+        let content = read_conf(&self.path);
         if content == seen.content {
-            return None;
+            return;
         }
         let resolver = content.as_deref().and_then(|content| {
             let (config, options) = (self.parse)(content)?;
@@ -329,8 +345,11 @@ impl Reload {
                 "the DNS configuration changed and cannot be used; checks by host name fail until it can"
             ),
         }
+        // Swapping drops the old resolver and its cache: answers from the
+        // old servers are not reused. It happens before `seen` is let go,
+        // so no lookup finds the file read but the old resolver in place.
+        *slot.write().unwrap_or_else(PoisonError::into_inner) = resolver;
         seen.content = content;
-        Some(resolver)
     }
 }
 
@@ -356,13 +375,8 @@ impl Cached {
 
     /// The resolver to use now, rebuilt first if the configuration changed.
     fn resolver(&self) -> Option<TokioResolver> {
-        if let Some(changed) = self.reload.as_ref().and_then(Reload::changed) {
-            // Swapping drops the old resolver and its cache: answers from
-            // the old servers are not reused.
-            *self
-                .resolver
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = changed;
+        if let Some(reload) = &self.reload {
+            reload.refresh(&self.resolver);
         }
         self.resolver
             .read()
@@ -741,9 +755,18 @@ mod tests {
     /// Targets resolving with the upstream whose port the file at `path`
     /// names, following its changes every `every`.
     fn following(path: &std::path::Path, network: Network, every: Duration) -> Targets {
+        following_with(path, network, every, parse_port)
+    }
+
+    fn following_with(
+        path: &std::path::Path,
+        network: Network,
+        every: Duration,
+        parse: Parse,
+    ) -> Targets {
         let content = std::fs::read(path).unwrap();
         let (config, options) = parse_port(&content).unwrap();
-        let reload = Reload::new(path.to_owned(), parse_port, every, content);
+        let reload = Reload::new(path.to_owned(), parse, every, content);
         let cached = Cached::new(
             config,
             options,
@@ -816,6 +839,57 @@ mod tests {
             Err(ResolveError::Blocked)
         );
         assert_eq!(first_questions.count("dual.test.", RecordType::A), 1);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[test]
+    fn a_dns_configuration_too_large_cannot_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize]).unwrap();
+        assert!(read_conf(&conf).is_some());
+        std::fs::write(&conf, vec![b'#'; MAX_RESOLV_CONF_BYTES as usize + 1]).unwrap();
+        assert_eq!(read_conf(&conf), None);
+        assert_eq!(read_conf(&dir.path().join("missing")), None);
+    }
+
+    /// [`parse_port`], slowly, as if building the resolver took a while.
+    fn parse_port_slowly(content: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+        std::thread::sleep(Duration::from_millis(300));
+        parse_port(content)
+    }
+
+    /// Lookups that come together after a change all use the new servers:
+    /// none takes the old resolver while another is still rebuilding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lookups_during_a_reload_wait_for_the_new_servers() {
+        let (first, first_questions, first_server) = upstream().await;
+        let (second, second_questions, second_server) = upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("resolv.conf");
+        std::fs::write(&conf, first.port().to_string()).unwrap();
+        let every = Duration::from_millis(100);
+        let targets = Arc::new(following_with(
+            &conf,
+            Network::listed(Vec::new()),
+            every,
+            parse_port_slowly,
+        ));
+
+        std::fs::write(&conf, second.port().to_string()).unwrap();
+        sleep(every + Duration::from_millis(50)).await;
+        let lookups: Vec<_> = (0..16)
+            .map(|n| {
+                let targets = Arc::clone(&targets);
+                tokio::spawn(async move { targets.addrs(&format!("n{n}.mixed.test"), 80).await })
+            })
+            .collect();
+        for lookup in lookups {
+            let _ = lookup.await.unwrap();
+        }
+        assert_eq!(first_questions.total(), 0);
+        assert!(second_questions.total() > 0);
         first_server.abort();
         second_server.abort();
     }

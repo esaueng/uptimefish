@@ -21,7 +21,14 @@
 //! space (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`,
 //! `fc00::/7`) are added; public addresses are reachable anyway, and a
 //! broader route, such as a full tunnel's `0.0.0.0/1`, adds nothing.
-//! Guarded addresses, such as Twingate's own resolvers, stay closed.
+//! Guarded addresses, such as Twingate's own resolvers, stay closed, and
+//! so do this machine's own addresses, such as the interface's own
+//! `100.96.0.2`: the kernel delivers those locally, to whatever listens on
+//! them, Uptime Fish included, rather than through the tunnel. They are
+//! read from `/proc/net/fib_trie` and `/proc/net/if_inet6`.
+//!
+//! A table too large to read whole, or more routes or pieces than the
+//! limits below, allows nothing rather than part of a picture.
 //! Policy routing (`ip rule`) is not read; the Twingate client does not use
 //! it for IPv4.
 
@@ -43,15 +50,24 @@ pub const SOURCE: &str = "twingate";
 pub const ROUTE_V4: &str = "/proc/net/route";
 /// Every IPv6 route.
 pub const ROUTE_V6: &str = "/proc/net/ipv6_route";
-/// Most ranges allowed; a client routes a handful.
+/// The IPv4 addresses this machine holds, among the routing tries.
+pub const LOCAL_V4: &str = "/proc/net/fib_trie";
+/// The IPv6 addresses this machine holds.
+pub const LOCAL_V6: &str = "/proc/net/if_inet6";
+/// Most ranges allowed, and most pieces worked on at once; a client routes
+/// a handful.
 pub const MAX_RANGES: usize = 10_000;
-/// Largest routing table read.
+/// Most routes through the interface.
+const MAX_INTERFACE_ROUTES: usize = 4_096;
+/// Largest table read; a larger one allows nothing.
 const MAX_TABLE_BYTES: u64 = 8 << 20;
 /// How often to look while the client may be connecting.
 const EAGER: Duration = Duration::from_secs(1);
 /// How often to look otherwise. A client that stops is noticed, and its
-/// ranges closed, within this long.
-const RELAXED: Duration = Duration::from_secs(3);
+/// ranges closed, within this long; until then a check could still leave
+/// through another route. A look reads a few small kernel files, so this
+/// is as short as the eager pace.
+const RELAXED: Duration = Duration::from_secs(1);
 /// How long to stay eager after startup or a request to look.
 const EAGER_FOR: Duration = Duration::from_secs(120);
 /// Least time between two looks, however often they are asked for.
@@ -173,6 +189,44 @@ pub fn parse_v6(text: &str) -> Vec<Route> {
         .collect()
 }
 
+/// The addresses `/proc/net/fib_trie`'s text lists as this machine's own
+/// (`/32 host LOCAL`), in any table.
+pub fn parse_local_v4(text: &str) -> Vec<std::net::IpAddr> {
+    let mut last = None;
+    let mut local = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(address) = line.strip_prefix("|-- ") {
+            last = address.parse::<std::net::Ipv4Addr>().ok();
+        } else if line.starts_with("/32 host LOCAL")
+            && let Some(address) = last
+        {
+            local.push(address.into());
+        }
+    }
+    local.sort_unstable();
+    local.dedup();
+    local
+}
+
+/// The addresses `/proc/net/if_inet6`'s text lists.
+pub fn parse_local_v6(text: &str) -> Vec<std::net::IpAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let hex = line.split_whitespace().next()?;
+            if hex.len() != 32 {
+                return None;
+            }
+            let bits = u128::from_str_radix(hex, 16).ok()?;
+            Some(std::net::Ipv6Addr::from_bits(bits).into())
+        })
+        .collect()
+}
+
+/// Too many routes or pieces to work out what is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooMany;
+
 /// `Some(None)` for a default route, `Some(Some(range))` for another, and
 /// `None` for a range that cannot be listed, such as one carrying IPv4
 /// addresses in IPv6.
@@ -184,11 +238,22 @@ fn destination_of(network: std::net::IpAddr, len: u8) -> Option<Option<Cidr>> {
 }
 
 /// Whether `interface` carries any route, and the ranges checks may reach
-/// through it.
-pub fn allowed(routes: &[Route], interface: &str) -> (bool, Vec<Cidr>) {
+/// through it, less this machine's own addresses in `local`.
+pub fn allowed(
+    routes: &[Route],
+    interface: &str,
+    local: &[std::net::IpAddr],
+) -> Result<(bool, Vec<Cidr>), TooMany> {
     let mut connected = false;
     let mut ranges = Vec::new();
-    for route in routes.iter().filter(|route| route.interface == interface) {
+    let through: Vec<&Route> = routes
+        .iter()
+        .filter(|route| route.interface == interface)
+        .collect();
+    if through.len() > MAX_INTERFACE_ROUTES {
+        return Err(TooMany);
+    }
+    for route in through {
         connected = true;
         let Some(range) = route.destination else {
             continue;
@@ -213,9 +278,29 @@ pub fn allowed(routes: &[Route], interface: &str) -> (bool, Vec<Cidr>) {
                     .iter()
                     .flat_map(|piece| piece.without(&hole))
                     .collect();
+                if pieces.len() > MAX_RANGES {
+                    return Err(TooMany);
+                }
+            }
+        }
+        // The machine's own addresses are delivered locally, not through
+        // the tunnel.
+        for address in local {
+            let hole = Cidr::host(*address);
+            if pieces.iter().any(|piece| piece.covers(&hole)) {
+                pieces = pieces
+                    .iter()
+                    .flat_map(|piece| piece.without(&hole))
+                    .collect();
+                if pieces.len() > MAX_RANGES {
+                    return Err(TooMany);
+                }
             }
         }
         ranges.extend(pieces.into_iter().filter(|piece| !is_guarded_range(piece)));
+        if ranges.len() > MAX_RANGES {
+            return Err(TooMany);
+        }
     }
     ranges.sort_by_key(|range| (range.addr(), range.prefix_len()));
     ranges.dedup();
@@ -225,22 +310,17 @@ pub fn allowed(routes: &[Route], interface: &str) -> (bool, Vec<Cidr>) {
         !all.iter()
             .any(|other| other != range && other.covers(range))
     });
-    if ranges.len() > MAX_RANGES {
-        tracing::warn!(
-            ranges = ranges.len(),
-            allowed = MAX_RANGES,
-            "twingate: more routes than Uptime Fish allows; checks may reach only the first ones"
-        );
-        ranges.truncate(MAX_RANGES);
-    }
-    (connected, ranges)
+    Ok((connected, ranges))
 }
 
-/// Where the routing tables are read from.
+/// Where the routing tables, and the machine's own addresses, are read
+/// from.
 #[derive(Debug, Clone)]
 pub struct Tables {
     pub v4: PathBuf,
     pub v6: PathBuf,
+    pub local_v4: PathBuf,
+    pub local_v6: PathBuf,
 }
 
 impl Default for Tables {
@@ -248,18 +328,27 @@ impl Default for Tables {
         Self {
             v4: PathBuf::from(ROUTE_V4),
             v6: PathBuf::from(ROUTE_V6),
+            local_v4: PathBuf::from(LOCAL_V4),
+            local_v6: PathBuf::from(LOCAL_V6),
         }
     }
 }
 
-/// Reads a routing table, up to [`MAX_TABLE_BYTES`]. A missing IPv6 table
-/// (IPv6 turned off) is empty.
+/// Reads a table whole. A missing IPv6 table (IPv6 turned off) is empty;
+/// one larger than [`MAX_TABLE_BYTES`] is an error, since part of a table
+/// could leave out a route that takes some of a range elsewhere.
 fn read_table(path: &Path, optional: bool) -> io::Result<String> {
     use std::io::Read;
     let mut text = String::new();
     match std::fs::File::open(path) {
         Ok(file) => {
-            file.take(MAX_TABLE_BYTES).read_to_string(&mut text)?;
+            file.take(MAX_TABLE_BYTES + 1).read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_TABLE_BYTES {
+                return Err(io::Error::other(format!(
+                    "{} is larger than {MAX_TABLE_BYTES} bytes",
+                    path.display()
+                )));
+            }
             Ok(text)
         }
         Err(error) if optional && error.kind() == io::ErrorKind::NotFound => Ok(text),
@@ -283,25 +372,33 @@ fn look(tables: &Tables, interface: &str) -> Look {
             error: None,
         };
     }
-    let routes = read_table(&tables.v4, false).and_then(|v4| {
+    let read = read_table(&tables.v4, false).and_then(|v4| {
         let v6 = read_table(&tables.v6, true)?;
+        let local_v4 = read_table(&tables.local_v4, false)?;
+        let local_v6 = read_table(&tables.local_v6, true)?;
         let mut routes = parse_v4(&v4);
         routes.extend(parse_v6(&v6));
-        Ok(routes)
+        let mut local = parse_local_v4(&local_v4);
+        local.extend(parse_local_v6(&local_v6));
+        Ok((routes, local))
     });
-    match routes {
-        Ok(routes) => {
-            let (connected, ranges) = allowed(&routes, interface);
-            Look {
-                state: if connected {
-                    TwingateState::Connected
-                } else {
-                    TwingateState::NotConnected
-                },
-                ranges,
-                error: None,
-            }
-        }
+    let found = read.and_then(|(routes, local)| {
+        allowed(&routes, interface, &local).map_err(|TooMany| {
+            io::Error::other(format!(
+                "more than {MAX_INTERFACE_ROUTES} routes or {MAX_RANGES} ranges through {interface}"
+            ))
+        })
+    });
+    match found {
+        Ok((connected, ranges)) => Look {
+            state: if connected {
+                TwingateState::Connected
+            } else {
+                TwingateState::NotConnected
+            },
+            ranges,
+            error: None,
+        },
         Err(error) => Look {
             state: TwingateState::NotConnected,
             ranges: Vec::new(),
@@ -482,6 +579,85 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
 00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
 ";
 
+    /// The interface's own address, `100.96.0.2`, as the kernel lists it,
+    /// with the container's own and the loopback.
+    const FIB_TRIE: &str = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 100.96.0.0/12 2 0 2
+        |-- 100.96.0.0
+           /12 host UNICAST
+        |-- 100.96.0.3
+           /32 link UNICAST
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     +-- 100.96.0.0/30 2 0 2
+        |-- 100.96.0.2
+           /32 host LOCAL
+     +-- 127.0.0.0/8 2 0 2
+        |-- 127.0.0.1
+           /32 host LOCAL
+     |-- 172.17.0.2
+        /32 host LOCAL
+";
+
+    #[test]
+    fn local_addresses_are_read_from_both_families() {
+        let v4 = parse_local_v4(FIB_TRIE);
+        assert_eq!(
+            v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["100.96.0.2", "127.0.0.1", "172.17.0.2"]
+        );
+        let v6 = parse_local_v6(
+            "fd7a115ca1e0000000000000f2318e0d 03 80 00 80 sdwan0\n\
+             00000000000000000000000000000001 01 80 10 80       lo\n",
+        );
+        assert_eq!(
+            v6.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["fd7a:115c:a1e0::f231:8e0d", "::1"]
+        );
+    }
+
+    /// The kernel delivers traffic for its own address locally, to whatever
+    /// listens there, so the interface's own address is never a Resource.
+    #[test]
+    fn the_machines_own_addresses_are_cut_out() {
+        let routes = parse_v4(ROUTES_V4);
+        let local = parse_local_v4(FIB_TRIE);
+        let (connected, ranges) = allowed(&routes, "sdwan0", &local).unwrap();
+        assert!(connected);
+        let own: std::net::IpAddr = "100.96.0.2".parse().unwrap();
+        let resource: std::net::IpAddr = "100.97.77.47".parse().unwrap();
+        assert!(!ranges.iter().any(|range| range.contains(own)));
+        assert!(ranges.iter().any(|range| range.contains(resource)));
+    }
+
+    #[test]
+    fn too_many_routes_through_the_interface_allow_nothing() {
+        let routes: Vec<Route> = (0..=MAX_INTERFACE_ROUTES)
+            .map(|i| Route {
+                interface: "sdwan0".into(),
+                destination: Some(Cidr::host(
+                    std::net::Ipv4Addr::from_bits(0x0a00_0000 + i as u32).into(),
+                )),
+                metric: 0,
+            })
+            .collect();
+        assert_eq!(allowed(&routes, "sdwan0", &[]), Err(TooMany));
+    }
+
+    #[test]
+    fn a_table_too_large_to_read_whole_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route");
+        std::fs::write(&path, vec![b'x'; MAX_TABLE_BYTES as usize + 1]).unwrap();
+        assert!(read_table(&path, false).is_err());
+        std::fs::write(&path, vec![b'x'; 16]).unwrap();
+        assert_eq!(read_table(&path, false).unwrap().len(), 16);
+    }
+
     fn shown(ranges: &[Cidr]) -> Vec<String> {
         ranges.iter().map(ToString::to_string).collect()
     }
@@ -499,7 +675,7 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
                 .iter()
                 .any(|route| route.interface == "eth0" && route.destination.is_none())
         );
-        let (connected, ranges) = allowed(&routes, "sdwan0");
+        let (connected, ranges) = allowed(&routes, "sdwan0", &[]).unwrap();
         assert!(connected);
         assert_eq!(
             shown(&ranges),
@@ -516,7 +692,7 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
         );
         // Nothing from the link-local, /1, public or other interfaces'
         // routes, and the tun1 route is not ours.
-        let (other, ranges) = allowed(&routes, "tun1");
+        let (other, ranges) = allowed(&routes, "tun1", &[]).unwrap();
         assert!(other);
         assert_eq!(shown(&ranges), ["10.0.0.0/8"]);
     }
@@ -524,7 +700,7 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
     #[test]
     fn ipv6_routes_count_too() {
         let routes = parse_v6(ROUTES_V6);
-        let (connected, ranges) = allowed(&routes, "sdwan0");
+        let (connected, ranges) = allowed(&routes, "sdwan0", &[]).unwrap();
         assert!(connected);
         // The source-specific, local, link-local and public routes add
         // nothing; the fd00::/64 line is malformed (34 digits).
@@ -535,8 +711,11 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
     #[test]
     fn no_interface_allows_nothing() {
         let routes = parse_v4(ROUTES_V4);
-        assert_eq!(allowed(&routes, "sdwan1"), (false, Vec::new()));
-        assert_eq!(allowed(&[], "sdwan0"), (false, Vec::new()));
+        assert_eq!(
+            allowed(&routes, "sdwan1", &[]).unwrap(),
+            (false, Vec::new())
+        );
+        assert_eq!(allowed(&[], "sdwan0", &[]).unwrap(), (false, Vec::new()));
         // A table with only the header, as when the client has stopped.
         assert!(parse_v4("Iface\tDestination\tGateway\n").is_empty());
         assert!(parse_v4("").is_empty());
@@ -553,18 +732,24 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
             route("sdwan0", "10.1.0.0/16", 10),
             route("eth1", "10.1.0.0/16", 5),
         ];
-        assert_eq!(allowed(&routes, "sdwan0"), (true, Vec::new()));
+        assert_eq!(allowed(&routes, "sdwan0", &[]).unwrap(), (true, Vec::new()));
         let routes = [
             route("sdwan0", "10.1.0.0/16", 5),
             route("eth1", "10.1.0.0/16", 10),
         ];
-        assert_eq!(shown(&allowed(&routes, "sdwan0").1), ["10.1.0.0/16"]);
+        assert_eq!(
+            shown(&allowed(&routes, "sdwan0", &[]).unwrap().1),
+            ["10.1.0.0/16"]
+        );
         // A route inside another one listed is listed once.
         let routes = [
             route("sdwan0", "10.1.0.0/16", 5),
             route("sdwan0", "10.1.2.0/24", 5),
         ];
-        assert_eq!(shown(&allowed(&routes, "sdwan0").1), ["10.1.0.0/16"]);
+        assert_eq!(
+            shown(&allowed(&routes, "sdwan0", &[]).unwrap().1),
+            ["10.1.0.0/16"]
+        );
     }
 
     fn view_of(twingate: &Twingate) -> TwingateView {
@@ -579,8 +764,11 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
         let tables = Tables {
             v4: dir.path().join("route"),
             v6: dir.path().join("ipv6_route"),
+            local_v4: dir.path().join("fib_trie"),
+            local_v6: dir.path().join("if_inet6"),
         };
         std::fs::write(&tables.v4, ROUTES_V4).unwrap();
+        std::fs::write(&tables.local_v4, FIB_TRIE).unwrap();
         let key_path = dir.path().join("key/service_key.json");
         std::fs::create_dir(dir.path().join("key")).unwrap();
         let network = Network::listed(Vec::new());
@@ -610,7 +798,11 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
         until(true).await;
         let view = view_of(&twingate);
         assert_eq!(view.state, TwingateState::Connected);
-        assert!(view.ranges.contains(&"100.96.0.0/12".to_owned()));
+        // The /12, less the client's own address.
+        assert!(view.ranges.contains(&"100.97.0.0/16".to_owned()));
+        assert!(!view.ranges.contains(&"100.96.0.0/12".to_owned()));
+        assert!(!network.allows("100.96.0.2".parse().unwrap()));
+        assert!(network.allows("100.96.0.3".parse().unwrap()));
         assert!(view.key_upload);
         assert!(!view.key_present);
         // The key file is created, empty, for a container to mount.
@@ -649,6 +841,8 @@ fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000
             Tables {
                 v4: dir.path().join("missing"),
                 v6: dir.path().join("missing6"),
+                local_v4: dir.path().join("missing_fib"),
+                local_v6: dir.path().join("missing_if6"),
             },
             network.clone(),
             twingate.clone(),
