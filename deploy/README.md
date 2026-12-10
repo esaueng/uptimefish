@@ -410,6 +410,9 @@ Tailscale's settings.
    This runs the official `tailscale/tailscale` image, which alone gets
    `NET_ADMIN` and `/dev/net/tun`. Uptime Fish shares its network, reads its
    socket through a read-only mount, and switches to `network = "public"`.
+   A small `network` container (Kubernetes' `pause` image) holds that shared
+   network and publishes the port, so Tailscale or Uptime Fish can restart
+   on its own and come back on the same network.
    The node runs with `--shields-up`, so no device on the tailnet can
    connect to it, the dashboard included, whatever the access rules say;
    checks' own connections still work. If the shields are turned off, the
