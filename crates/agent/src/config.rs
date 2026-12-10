@@ -103,7 +103,8 @@ impl Default for RetryPolicy {
 /// Log output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogConfig {
-    /// A `tracing` filter, such as `info` or `info,uptimefish_agent=debug`.
+    /// One of [`LOG_LEVELS`], lower case. A plain level, never a filter: it
+    /// applies to Uptime Fish's own crates only.
     pub level: String,
     pub format: LogFormat,
 }
