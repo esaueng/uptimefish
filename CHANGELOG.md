@@ -81,15 +81,17 @@ cut.
   `ghcr.io/esaueng/uptimefish-agent`, tagged like the server's, and a new
   agent or token under **Settings → Agents** comes with a `docker run`
   command that asks for the token, saves it into a volume named after the
-  agent (`uptimefish-agent-<id>`), and starts the agent, in a container of
-  the same name, from the image of the server's version. The token is
+  server and the agent (`uptimefish-agent-<server>-<id>`), and starts the
+  agent, in a container of the same name, from the image of the server's version. The token is
   pasted at a prompt, never part of the command, so it stays out of shell
   history. The forms take the private ranges the agent may reach, checked
   as the agent checks them, to fill in the command; they are not stored,
   and without them the agent checks public addresses only. The command
   uses `server.base_url`, and says so when that is not an `https://`
   address agents can reach. `uptimefish-agent save-token` reads a token
-  with echo off at a terminal, or from standard input otherwise, and
+  with echo off at a terminal, which it always puts back, also on Ctrl-C,
+  `Ctrl+\`, SIGTERM and SIGHUP, while ignoring Ctrl+Z; or from standard
+  input otherwise; and
   writes it atomically as `token_file`, needing no other setting.
   `deploy/docker-compose.agent.yml` now pulls the published image.
 

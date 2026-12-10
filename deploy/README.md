@@ -612,17 +612,17 @@ address agents reach it at.
 
 When you add an agent, or a token for one, under **Settings → Agents**, the
 dashboard shows the token and a command that installs the agent. The
-command holds the agent's id (1 here), the server's `server.base_url`, the
-image of the server's own version and the private ranges you give the form
-(they are not stored), but not the token:
+command holds the server's `server.base_url`, the agent's id (4294967296
+here), the image of the server's own version and the private ranges you
+give the form (they are not stored), but not the token:
 
 ```sh
 docker run --rm -it --network none \
-    -v uptimefish-agent-1:/run/secrets/uptimefish-agent \
+    -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent \
     ghcr.io/esaueng/uptimefish-agent:X.Y.Z save-token \
-  && docker run -d --name uptimefish-agent-1 --restart unless-stopped \
+  && docker run -d --name uptimefish-agent-uptime-example-com-4294967296 --restart unless-stopped \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro \
+    -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent:ro \
     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
     ghcr.io/esaueng/uptimefish-agent:X.Y.Z
@@ -630,7 +630,9 @@ docker run --rm -it --network none \
 
 `uptimefish-agent save-token` asks for the token and reads it with echo
 off when standard input is a terminal (`docker run -it`), and puts the
-terminal back afterwards, also on Ctrl-C. Otherwise it reads standard
+terminal back afterwards, whether it ends with Enter, an error, Ctrl-D,
+Ctrl-C, `Ctrl+\`, SIGTERM or SIGHUP; it ignores Ctrl+Z while it asks, so
+the prompt is never suspended with echo off. Otherwise it reads standard
 input to the end, so `printf '%s\n' "$token" | docker run --rm -i ...
 save-token` works in a script; the token is then in that script, not typed.
 It checks the token and writes it atomically as `token_file` (by default
@@ -641,8 +643,11 @@ does too, and `save-token`, running as that user, can write to it. The
 agent then runs read-only, without capabilities, with the volume mounted
 read-only.
 
-The volume and the container are named `uptimefish-agent-<id>` after the
-agent, so several agents on one machine keep their own tokens. Without
+The volume and the container are named `uptimefish-agent-<server>-<id>`:
+the server's host, and port if it has one, in lowercase letters, digits and
+dashes, at most 24 long, plus a short hash of its path when it is served
+under one, then the agent's id. Agents on one machine keep their own
+tokens, even agents of different servers, whose ids can be the same. Without
 ranges the command leaves out `UPTIMEFISH_AGENT_ALLOW_CIDRS`, and the agent
 checks public addresses only. To rotate the token, run only the
 `save-token` part, the first three lines without the final `\`, paste the
@@ -657,7 +662,7 @@ sudo install -d -m 0700 -o 10001 -g 10001 /srv/uptimefish-agent
 sudo install -m 0400 -o 10001 -g 10001 /dev/stdin /srv/uptimefish-agent/token
 # paste the token, then press Ctrl-D
 
-docker run -d --name uptimefish-agent-1 --restart unless-stopped \
+docker run -d --name uptimefish-agent-uptime-example-com-4294967296 --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
@@ -683,7 +688,7 @@ without contacting the server (with `/srv/uptimefish-agent` in place of
 the volume for a host directory):
 
 ```sh
-docker run --rm -v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro \
+docker run --rm -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
   -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
   ghcr.io/esaueng/uptimefish-agent:X.Y.Z check-config

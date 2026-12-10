@@ -5,8 +5,9 @@
 //! the token with echo off and writes it into a named volume, then starts
 //! the agent with that volume mounted read-only. The token is never part
 //! of the command, so it stays out of shell history. The volume and the
-//! container are named after the agent, so agents installed on one host
-//! keep their own tokens. The private ranges it names are checked as the
+//! container are named after this server and the agent, so agents
+//! installed on one host keep their own tokens, even agents of different
+//! servers, whose ids can be the same. The private ranges it names are checked as the
 //! agent checks its `allow_cidrs`, and are only used to fill in the
 //! command: nothing here is stored.
 
@@ -30,7 +31,8 @@ pub(crate) struct Install {
     pub command: String,
     /// Its first part alone, which saves a new token: for rotating it.
     pub save_command: String,
-    /// The named volume and the container, `uptimefish-agent-<id>`.
+    /// The named volume and the container, `uptimefish-agent-<server>-<id>`
+    /// (see [`docker_name`]).
     pub name: String,
     /// The server URL it names.
     pub server_url: String,
@@ -57,7 +59,7 @@ impl Install {
             )
         };
         let url_insecure = !url_unknown && config.base_url.scheme() != "https";
-        let name = format!("uptimefish-agent-{agent}");
+        let name = docker_name(&config.base_url, agent);
         let image = quote(&format!("{AGENT_IMAGE}:{VERSION}"));
         let save = [
             "docker run --rm -it --network none".to_owned(),
@@ -96,6 +98,48 @@ impl Install {
             public_only: ranges.is_empty(),
         }
     }
+}
+
+/// Longest server part of a [`docker_name`], before any path hash.
+const MAX_SERVER_SLUG: usize = 24;
+
+/// The name of agent `agent`'s volume and container on a Docker host:
+/// `uptimefish-agent-<server>-<id>`. Ids start alike on every server, so
+/// the server's host, and port if given, is part of it, as lowercase
+/// letters, digits and dashes, at most [`MAX_SERVER_SLUG`] long. A server
+/// mounted at a path adds a short hash of it, as two servers can share a
+/// host and port. The whole is a valid Docker volume and container name.
+pub(crate) fn docker_name(base_url: &Url, agent: u64) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut place = base_url.host_str().unwrap_or_default().to_owned();
+    if let Some(port) = base_url.port() {
+        place.push_str(&format!("-{port}"));
+    }
+    let mut slug = String::new();
+    for c in place.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_SERVER_SLUG);
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("server");
+    }
+    let path = base_url.path().trim_end_matches('/');
+    if !path.is_empty() {
+        let digest = Sha256::digest(path.as_bytes());
+        let hash: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+        slug.push('-');
+        slug.push_str(&hash);
+    }
+    format!("uptimefish-agent-{slug}-{agent}")
 }
 
 /// `value` in single quotes for a POSIX shell, a `'` in it closed, escaped
@@ -173,13 +217,22 @@ mod tests {
         let install = Install::new(&config("https://uptime.example.org/fish/"), 7, &ranges);
         assert!(!install.url_unknown && !install.url_insecure && !install.public_only);
         let image = format!("'ghcr.io/esaueng/uptimefish-agent:{VERSION}'");
+        // The path is hashed in.
+        let name = &install.name;
+        assert!(
+            name.starts_with("uptimefish-agent-uptime-example-org-"),
+            "{name}"
+        );
+        assert!(
+            name.ends_with("-7") && name.len() == "uptimefish-agent-uptime-example-org-".len() + 8
+        );
         let expected = format!(
             "docker run --rm -it --network none \\\n\
-             \x20   -v uptimefish-agent-7:/run/secrets/uptimefish-agent \\\n\
+             \x20   -v {name}:/run/secrets/uptimefish-agent \\\n\
              \x20   {image} save-token \\\n\
-             \x20 && docker run -d --name uptimefish-agent-7 --restart unless-stopped \\\n\
+             \x20 && docker run -d --name {name} --restart unless-stopped \\\n\
              \x20   --read-only --cap-drop ALL --security-opt no-new-privileges \\\n\
-             \x20   -v uptimefish-agent-7:/run/secrets/uptimefish-agent:ro \\\n\
+             \x20   -v {name}:/run/secrets/uptimefish-agent:ro \\\n\
              \x20   -e UPTIMEFISH_AGENT_SERVER_URL='https://uptime.example.org/fish' \\\n\
              \x20   -e UPTIMEFISH_AGENT_ALLOW_CIDRS='10.0.0.0/8,192.168.1.5/32' \\\n\
              \x20   {image}"
@@ -189,7 +242,7 @@ mod tests {
             install.save_command,
             format!(
                 "docker run --rm -it --network none \
-                 -v uptimefish-agent-7:/run/secrets/uptimefish-agent {image} save-token"
+                 -v {name}:/run/secrets/uptimefish-agent {image} save-token"
             )
         );
     }
@@ -198,22 +251,82 @@ mod tests {
     fn each_agent_gets_its_own_volume_and_container() {
         let one = Install::new(&config("https://u.example"), 1, &[]);
         let two = Install::new(&config("https://u.example"), 2, &[]);
-        assert_eq!(one.name, "uptimefish-agent-1");
+        assert_eq!(one.name, "uptimefish-agent-u-example-1");
         assert!(
             one.command
-                .contains("-v uptimefish-agent-1:/run/secrets/uptimefish-agent \\")
+                .contains("-v uptimefish-agent-u-example-1:/run/secrets/uptimefish-agent \\")
         );
         assert!(
             one.command
-                .contains("-v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro")
+                .contains("-v uptimefish-agent-u-example-1:/run/secrets/uptimefish-agent:ro")
         );
-        assert!(one.command.contains("--name uptimefish-agent-1 "));
-        assert!(!one.command.contains("uptimefish-agent-2"));
-        assert!(two.command.contains("--name uptimefish-agent-2 "));
-        assert!(two.save_command.contains("-v uptimefish-agent-2:"));
+        assert!(one.command.contains("--name uptimefish-agent-u-example-1 "));
+        assert!(!one.command.contains("uptimefish-agent-u-example-2"));
+        assert!(two.command.contains("--name uptimefish-agent-u-example-2 "));
+        assert!(
+            two.save_command
+                .contains("-v uptimefish-agent-u-example-2:")
+        );
         // Never the shared name of before.
         assert!(!one.command.contains("uptimefish-agent:/"));
         assert!(!one.command.contains("--name uptimefish-agent "));
+    }
+
+    /// What Docker takes as a volume or container name.
+    fn valid_docker_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+            && name.len() <= 63
+    }
+
+    #[test]
+    fn agents_of_different_servers_get_different_names() {
+        // Every new database gives its first agent the same id.
+        let id = 4_294_967_296;
+        let names: Vec<String> = [
+            "https://uptime.example.com",
+            "https://uptime.example.com/",
+            "https://status.example.com",
+            "https://uptime.example.com:8443",
+            "https://uptime.example.com/fish",
+            "https://uptime.example.com/fish/",
+            "https://uptime.example.com/other",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://ÜPTIME.example",
+            "https://a-very-long-host-name-for-uptime-fish.departments.example.com:65535/x",
+        ]
+        .iter()
+        .map(|url| docker_name(&url.parse().unwrap(), id))
+        .collect();
+        for name in &names {
+            assert!(valid_docker_name(name), "{name}");
+            assert!(name.starts_with("uptimefish-agent-"), "{name}");
+            assert!(name.ends_with("-4294967296"), "{name}");
+            assert!(!name.contains("--"), "{name}");
+        }
+        assert_eq!(names[0], "uptimefish-agent-uptime-example-com-4294967296");
+        assert_eq!(names[0], names[1], "a trailing slash is the same server");
+        assert_eq!(names[4], names[5]);
+        let distinct: std::collections::BTreeSet<&String> = [0, 2, 3, 4, 6, 7, 8, 9]
+            .iter()
+            .map(|&i| &names[i])
+            .collect();
+        assert_eq!(distinct.len(), 8, "{names:?}");
+        assert_eq!(names[7], "uptimefish-agent-localhost-8080-4294967296");
+        assert_eq!(names[9], "uptimefish-agent-1-8080-4294967296");
+        assert_eq!(
+            names[10],
+            "uptimefish-agent-xn-ptime-jva-example-4294967296"
+        );
+        // The placeholder case names this server's own address.
+        let install = Install::new(&config("http://localhost:8080"), id, &[]);
+        assert!(install.url_unknown);
+        assert!(valid_docker_name(&install.name));
+        // A server's part is capped.
+        assert!(names[11].len() <= "uptimefish-agent-".len() + 24 + 7 + 11);
     }
 
     #[test]

@@ -214,19 +214,98 @@ mod at_a_terminal {
         );
     }
 
+    fn signal(child: &Child, signal: Signal) {
+        kill_process(Pid::from_raw(child.id() as i32).unwrap(), signal).unwrap();
+    }
+
     #[test]
-    fn ctrl_c_at_the_prompt_turns_echo_back_on() {
+    fn every_signal_that_ends_the_prompt_turns_echo_back_on() {
+        for (sent, code) in [
+            (Signal::INT, 130),
+            (Signal::QUIT, 131),
+            (Signal::TERM, 143),
+            (Signal::HUP, 129),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("token");
+            let (_keyboard, terminal) = pty();
+            let (child, _, received) = start(&terminal, &path);
+            assert!(!echoes(&terminal));
+            signal(&child, sent);
+            let (status, _) = finish(child, &received);
+            assert_eq!(status.code(), Some(code), "{sent:?}");
+            assert!(echoes(&terminal), "{sent:?} left echo off");
+            assert!(!path.exists());
+        }
+    }
+
+    /// Whether the process is stopped, as by Ctrl+Z.
+    fn stopped(child: &Child) -> bool {
+        std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            .ok()
+            .and_then(|stat| {
+                // The state follows the command name, in parentheses.
+                let after = stat.rsplit_once(") ")?.1;
+                after.chars().next()
+            })
+            .is_some_and(|state| state == 'T' || state == 't')
+    }
+
+    #[test]
+    fn ctrl_z_at_the_prompt_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        let (_keyboard, terminal) = pty();
+        let (mut keyboard, terminal) = pty();
         let (child, _, received) = start(&terminal, &path);
-        assert!(!echoes(&terminal));
-        let pid = Pid::from_raw(child.id() as i32).unwrap();
-        kill_process(pid, Signal::INT).unwrap();
-        let (status, _) = finish(child, &received);
-        assert_eq!(status.code(), Some(130));
-        assert!(echoes(&terminal), "echo was not turned back on");
-        assert!(!path.exists());
+        signal(&child, Signal::TSTP);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!stopped(&child), "suspended at the prompt");
+        let token = format!("uwa_{}", "Gh78".repeat(16));
+        keyboard.write_all(format!("{token}\n").as_bytes()).unwrap();
+        let (status, shown) = finish(child, &received);
+        assert!(status.success(), "{shown}");
+        assert!(echoes(&terminal));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{token}\n")
+        );
+    }
+
+    /// A signal at any moment, before, while and after echo goes off,
+    /// leaves echo on: the handlers are in place before the settings are
+    /// touched, and the change and a handler's exit never interleave.
+    #[test]
+    fn a_signal_at_any_moment_leaves_echo_on() {
+        let mut handled = 0;
+        for attempt in 0u64..60 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("token");
+            let (_keyboard, terminal) = pty();
+            let child = Command::new(AGENT)
+                .arg("save-token")
+                .env_clear()
+                .env("UPTIMEFISH_AGENT_TOKEN_FILE", &path)
+                .stdin(terminal.try_clone().unwrap())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // From at once to well after the prompt.
+            std::thread::sleep(Duration::from_micros(attempt * attempt * 4));
+            let sent = [Signal::INT, Signal::QUIT, Signal::TERM, Signal::HUP][attempt as usize % 4];
+            signal(&child, sent);
+            let (_, never) = mpsc::channel();
+            let (status, _) = finish(child, &never);
+            if status.code().is_some_and(|code| code >= 129) {
+                handled += 1;
+            }
+            assert!(
+                echoes(&terminal),
+                "{sent:?} after {} µs left echo off ({status})",
+                attempt * attempt * 4
+            );
+        }
+        assert!(handled > 0, "no signal reached a handler");
     }
 
     #[test]

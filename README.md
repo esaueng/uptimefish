@@ -94,15 +94,15 @@ out to the server; the server never connects to it.
 3. Run that command on a machine with Docker inside the network, and paste
    the token when it asks; it is not echoed, and never part of the
    command. It saves the token into a Docker volume named after the
-   agent, then starts the agent with it:
+   server and the agent, then starts the agent with it:
 
    ```sh
    docker run --rm -it --network none \
-       -v uptimefish-agent-1:/run/secrets/uptimefish-agent \
+       -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent \
        ghcr.io/esaueng/uptimefish-agent:X.Y.Z save-token \
-     && docker run -d --name uptimefish-agent-1 --restart unless-stopped \
+     && docker run -d --name uptimefish-agent-uptime-example-com-4294967296 --restart unless-stopped \
        --read-only --cap-drop ALL --security-opt no-new-privileges \
-       -v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro \
+       -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent:ro \
        -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
        -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
        ghcr.io/esaueng/uptimefish-agent:X.Y.Z

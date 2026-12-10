@@ -8,14 +8,15 @@
 # Save the agent's token into a named volume, pasting it at the prompt,
 # then run the agent read-only, without capabilities, with that volume
 # mounted read-only. Settings -> Agents shows this command, filled in, with
-# each new token; it names the volume and container after the agent:
+# each new token; it names the volume and container after the server
+# and the agent:
 #
 #   docker run --rm -it --network none \
-#     -v uptimefish-agent-1:/run/secrets/uptimefish-agent \
+#     -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent \
 #     ghcr.io/esaueng/uptimefish-agent save-token
-#   docker run -d --name uptimefish-agent-1 --restart unless-stopped \
+#   docker run -d --name uptimefish-agent-uptime-example-com-4294967296 --restart unless-stopped \
 #     --read-only --cap-drop ALL --security-opt no-new-privileges \
-#     -v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro \
+#     -v uptimefish-agent-uptime-example-com-4294967296:/run/secrets/uptimefish-agent:ro \
 #     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
 #     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
 #     ghcr.io/esaueng/uptimefish-agent

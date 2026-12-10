@@ -54,4 +54,4 @@ tokio = { workspace = true, features = ["net", "test-util"] }
 
 # A pseudo-terminal for the save-token prompt test.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["process", "pty"] }
+rustix = { workspace = true, features = ["pty"] }
