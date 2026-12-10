@@ -41,9 +41,17 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 
+# Echo off while save-token reads a token from a terminal.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 # A fake server for the HTTP tests, and the real one for the end-to-end test.
 axum.workspace = true
 uptimefish-server = { path = "../server" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
+
+# A pseudo-terminal for the save-token prompt test.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process", "pty"] }

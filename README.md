@@ -91,17 +91,18 @@ out to the server; the server never connects to it.
    is shown once, with a command that installs the agent.
 2. Create monitors in the dashboard as usual and set **Runs from** to the
    agent. Its monitors are checked only by the agent, never by the server.
-3. Run that command on a machine with Docker inside the network. It saves
-   the token into a Docker volume, then starts the agent with it:
+3. Run that command on a machine with Docker inside the network, and paste
+   the token when it asks; it is not echoed, and never part of the
+   command. It saves the token into a Docker volume named after the
+   agent, then starts the agent with it:
 
    ```sh
-   printf '%s\n' 'uwa_...' \
-     | docker run --rm -i --network none \
-       -v uptimefish-agent:/run/secrets/uptimefish-agent \
+   docker run --rm -it --network none \
+       -v uptimefish-agent-1:/run/secrets/uptimefish-agent \
        ghcr.io/esaueng/uptimefish-agent:X.Y.Z save-token \
-     && docker run -d --name uptimefish-agent --restart unless-stopped \
+     && docker run -d --name uptimefish-agent-1 --restart unless-stopped \
        --read-only --cap-drop ALL --security-opt no-new-privileges \
-       -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+       -v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro \
        -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
        -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
        ghcr.io/esaueng/uptimefish-agent:X.Y.Z

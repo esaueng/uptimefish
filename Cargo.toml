@@ -24,6 +24,8 @@ uptimefish-web = { path = "crates/web" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs"] }
 httpdate = "1.0.3"
+# Turns terminal echo off while the agent's save-token reads a token.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
 lettre = { version = "0.11.25", default-features = false, features = ["aws-lc-rs", "builder", "rustls-platform-verifier", "smtp-transport", "tokio1-rustls"] }
 ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

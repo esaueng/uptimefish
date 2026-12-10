@@ -117,11 +117,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The image waits for the binaries, so a failed binary build publishes
-  # nothing at all.
+  # The server image waits for the binaries and the agent image, so a failed
+  # binary or agent build publishes no server image and never moves its
+  # `latest`. The dashboard's install command names the agent image of the
+  # server's own version, so that image must exist first. An agent image
+  # pushed before the server image then fails is harmless: nothing names it
+  # until the server image of that version exists, and a re-run overwrites
+  # its tags.
   image:
     name: image
-    needs: [verify, binaries]
+    needs: [verify, binaries, agent-image]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -178,7 +183,7 @@ jobs:
           push-to-registry: true
 
   # The push agent's image, with the same tags and provenance as the
-  # server's. It too waits for the binaries.
+  # server's. It waits for the binaries, and the server image waits for it.
   agent-image:
     name: agent image
     needs: [verify, binaries]

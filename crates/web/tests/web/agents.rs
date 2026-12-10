@@ -97,7 +97,9 @@ async fn owners_add_an_agent_and_see_its_token_once() {
     created.ok();
     let token = shown_token(&created.text);
     let command = install_command(&created.text);
-    assert!(command.contains(&format!("'{token}'")), "{command}");
+    // The token is pasted at the prompt, never part of the command, so it
+    // stays out of shell history.
+    assert!(!command.contains(&token), "{command}");
     assert!(
         created.text.contains("Office &#60;NAS&#62;")
             || created.text.contains("Office &lt;NAS&gt;")
@@ -402,18 +404,20 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     created.ok();
     let token = shown_token(&created.text);
     let command = install_command(&created.text);
+    let account = app.account_of(crate::harness::OWNER).await;
+    let id = app.store.agents(account).await.unwrap()[0].id.get();
+    let name = format!("uptimefish-agent-{id}");
     let image = format!(
         "'ghcr.io/esaueng/uptimefish-agent:{}'",
         env!("CARGO_PKG_VERSION")
     );
     let expected = [
-        format!("printf '%s\\n' '{token}' \\"),
-        "  | docker run --rm -i --network none \\".to_owned(),
-        "    -v uptimefish-agent:/run/secrets/uptimefish-agent \\".to_owned(),
+        "docker run --rm -it --network none \\".to_owned(),
+        format!("    -v {name}:/run/secrets/uptimefish-agent \\"),
         format!("    {image} save-token \\"),
-        "  && docker run -d --name uptimefish-agent --restart unless-stopped \\".to_owned(),
+        format!("  && docker run -d --name {name} --restart unless-stopped \\"),
         "    --read-only --cap-drop ALL --security-opt no-new-privileges \\".to_owned(),
-        "    -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \\".to_owned(),
+        format!("    -v {name}:/run/secrets/uptimefish-agent:ro \\"),
         format!(
             "    -e UPTIMEFISH_AGENT_SERVER_URL='{}' \\",
             crate::harness::BASE
@@ -423,10 +427,15 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     ]
     .join("\n");
     assert_eq!(command, expected);
+    assert!(!command.contains(&token));
+    // The token has its own box, and the page says to paste it when asked.
+    assert!(created.text.contains("paste the token above"));
     // https and real ranges: nothing to warn about.
     assert!(!created.text.contains("id=\"install-url\""));
-    assert!(!created.text.contains("id=\"install-ranges\""));
-    assert!(created.text.contains("don’t save it anywhere"));
+    assert!(!created.text.contains("id=\"install-public-only\""));
+    assert!(created.text.contains(&format!(
+        "run only <code>docker run --rm -it --network none -v {name}:/run/secrets/uptimefish-agent"
+    )));
     assert!(created.text.contains("docker-compose.agent.yml"));
     // The form is cleared, and the ranges are not kept anywhere.
     assert!(
@@ -436,8 +445,6 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
         "{}",
         created.text
     );
-    let account = app.account_of(crate::harness::OWNER).await;
-    let id = app.store.agents(account).await.unwrap()[0].id.get();
     let shown = app
         .get(&format!("/settings/agents/{id}"))
         .cookie(&owner)
@@ -448,7 +455,8 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     assert!(!shown.text.contains("install-command"));
     assert!(shown.text.contains("Private ranges it may reach"));
 
-    // A new token without ranges: a placeholder to change.
+    // A new token without ranges: the agent reaches public addresses
+    // only, and no range is put in for it.
     let second = app
         .post(&format!("/settings/agents/{id}/tokens"))
         .cookie(&owner)
@@ -458,13 +466,131 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     second.ok();
     let token = shown_token(&second.text);
     let command = install_command(&second.text);
-    assert!(command.contains(&format!("'{token}'")), "{command}");
-    assert!(
-        command.contains("UPTIMEFISH_AGENT_ALLOW_CIDRS='192.168.1.0/24'"),
-        "{command}"
+    assert!(!command.contains(&token), "{command}");
+    assert!(!command.contains("ALLOW_CIDRS"), "{command}");
+    assert!(command.contains(&format!("--name {name} ")), "{command}");
+    assert!(second.text.contains("id=\"install-public-only\""));
+    assert!(second.text.contains("check public addresses only"));
+}
+
+#[tokio::test]
+async fn agents_on_one_machine_get_their_own_volume_and_container() {
+    let app = enabled().await;
+    let owner = app.setup().await;
+    let mut names = Vec::new();
+    for agent in ["office", "lab"] {
+        let created = app
+            .post("/settings/agents")
+            .cookie(&owner)
+            .form(&[("name", agent)])
+            .send()
+            .await;
+        created.ok();
+        let command = install_command(&created.text);
+        let start = command.find("--name ").unwrap() + "--name ".len();
+        let name: String = command[start..].chars().take_while(|c| *c != ' ').collect();
+        assert!(
+            command.contains(&format!("-v {name}:/run/secrets/uptimefish-agent \\")),
+            "{command}"
+        );
+        assert!(
+            command.contains(&format!("-v {name}:/run/secrets/uptimefish-agent:ro")),
+            "{command}"
+        );
+        names.push(name);
+    }
+    let account = app.account_of(crate::harness::OWNER).await;
+    let mut ids: Vec<u64> = app
+        .store
+        .agents(account)
+        .await
+        .unwrap()
+        .iter()
+        .map(|agent| agent.id.get())
+        .collect();
+    ids.sort_unstable();
+    let mut expected: Vec<String> = ids
+        .iter()
+        .map(|id| format!("uptimefish-agent-{id}"))
+        .collect();
+    names.sort();
+    expected.sort();
+    assert_eq!(names, expected);
+}
+
+#[tokio::test]
+async fn a_new_token_needs_a_form_that_reads() {
+    let app = enabled().await;
+    let owner = app.setup().await;
+    let account = app.account_of(crate::harness::OWNER).await;
+    let agent = app
+        .store
+        .create_agent(account, "nas", app.now())
+        .await
+        .unwrap();
+    let path = format!("/settings/agents/{}/tokens", agent.id.get());
+    let form = "application/x-www-form-urlencoded";
+    for (content_type, body, status) in [
+        // Two values for one field.
+        (
+            form,
+            b"ranges=10.0.0.0/8&ranges=10.1.0.0/16".to_vec(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Not UTF-8.
+        (
+            form,
+            b"ranges=%ff%fe".to_vec(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Not a form at all.
+        (
+            "application/json",
+            b"{\"ranges\":\"\"}".to_vec(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        // Larger than any form may be.
+        (
+            form,
+            format!("ranges={}", "1".repeat(70 * 1024)).into_bytes(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let refused = app
+            .post(&path)
+            .cookie(&owner)
+            .body(content_type, body.clone())
+            .send()
+            .await;
+        assert_eq!(
+            refused.status,
+            status,
+            "{}",
+            String::from_utf8_lossy(&body[..body.len().min(60)])
+        );
+        assert!(!refused.text.contains("class=\"secret\""));
+        assert!(
+            app.store
+                .agent_tokens(account, agent.id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a token was made"
+        );
+    }
+    // No body at all, as from a page served before the form had fields, is
+    // still a request for a token.
+    let made = app.post(&path).cookie(&owner).send().await;
+    made.ok();
+    shown_token(&made.text);
+    assert_eq!(
+        app.store
+            .agent_tokens(account, agent.id)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
-    assert!(second.text.contains("id=\"install-ranges\""));
-    assert!(second.text.contains("Change <code>192.168.1.0/24</code>"));
 }
 
 #[tokio::test]

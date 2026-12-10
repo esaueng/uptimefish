@@ -9,10 +9,11 @@
 
 use askama::Template;
 use axum::Form;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use uptimefish_api::actions::{self, AgentSummary};
 use uptimefish_checker::Cidr;
@@ -80,8 +81,8 @@ pub(crate) struct NewSecret {
 }
 
 impl NewSecret {
-    fn new(state: &WebState, agent: String, token: String, ranges: &[Cidr]) -> Self {
-        let install = Install::new(state.api().config(), &token, ranges);
+    fn new(state: &WebState, id: u64, agent: String, token: String, ranges: &[Cidr]) -> Self {
+        let install = Install::new(state.api().config(), id, ranges);
         Self {
             agent,
             token,
@@ -103,6 +104,15 @@ pub(crate) struct AgentForm {
 pub(crate) struct TokenForm {
     /// The private ranges for the install command. Not stored.
     ranges: String,
+}
+
+/// A non-empty new-token body, read as [`Form`] reads one.
+async fn token_form(headers: HeaderMap, body: Bytes) -> Result<TokenForm, FormRejection> {
+    let mut request = Request::new(Body::from(body));
+    *request.method_mut() = Method::POST;
+    *request.headers_mut() = headers;
+    let Form(form) = Form::<TokenForm>::from_request(request, &()).await?;
+    Ok(form)
 }
 
 /// The form's ranges, or an error for its `ranges` field.
@@ -241,7 +251,13 @@ pub(crate) async fn create(
     };
     match actions::create_agent(state.api(), &user, &form.name).await {
         Ok((agent, _, secret)) => {
-            let created = Some(NewSecret::new(&state, agent.name, secret, &ranges));
+            let created = Some(NewSecret::new(
+                &state,
+                agent.id.get(),
+                agent.name,
+                secret,
+                &ranges,
+            ));
             html(
                 &list_page(
                     &state,
@@ -279,12 +295,22 @@ pub(crate) async fn create_token(
     State(state): State<WebState>,
     user: SignedIn,
     Path(id): Path<String>,
-    form: Result<Form<TokenForm>, FormRejection>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, WebError> {
     let id = LocationId(path_id(&id)?);
-    // The ranges only fill in the command, so a post without a form, such
-    // as from a page served before there was one, still makes a token.
-    let form = form.map(|Form(form)| form).unwrap_or_default();
+    // A post with no body at all, such as from a page served before the
+    // form had fields, still makes a token: the ranges only fill in the
+    // command. Any other body must be a form that reads, or nothing is
+    // made.
+    let form = if body.is_empty() {
+        TokenForm::default()
+    } else {
+        match token_form(headers, body).await {
+            Ok(form) => form,
+            Err(rejection) => return Ok(rejection.into_response()),
+        }
+    };
     let ranges = match form_ranges(&form.ranges) {
         Ok(ranges) => ranges,
         Err(errors) => {
@@ -299,6 +325,7 @@ pub(crate) async fn create_token(
             let mut page = agent_page(&state, &user, id, FieldErrors::default(), None).await?;
             page.created = Some(NewSecret::new(
                 &state,
+                page.agent.id,
                 page.agent.name.clone(),
                 secret,
                 &ranges,

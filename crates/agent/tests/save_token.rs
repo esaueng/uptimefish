@@ -94,3 +94,153 @@ fn the_config_files_token_file_is_used() {
         format!("{token}\n")
     );
 }
+
+/// At a terminal, as `docker run -it` gives it, save-token prompts for the
+/// token with echo off and puts the terminal back afterwards.
+#[cfg(unix)]
+mod at_a_terminal {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    use super::AGENT;
+
+    const PROMPT: &str = "Paste the agent token: ";
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A pseudo-terminal: the side a person types into, and the side the
+    /// program reads.
+    fn pty() -> (File, File) {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = open(
+            name.as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .unwrap();
+        (File::from(master), File::from(slave))
+    }
+
+    fn echoes(terminal: &File) -> bool {
+        tcgetattr(terminal)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO)
+    }
+
+    /// Starts save-token reading from `terminal`, and returns once it has
+    /// shown its prompt, with what it wrote to standard error so far and a
+    /// channel for the rest.
+    fn start(terminal: &File, token_file: &std::path::Path) -> (Child, String, mpsc::Receiver<u8>) {
+        let mut child = Command::new(AGENT)
+            .arg("save-token")
+            .env_clear()
+            .env("UPTIMEFISH_AGENT_TOKEN_FILE", token_file)
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (bytes, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0u8];
+            while stderr.read(&mut byte).is_ok_and(|n| n == 1) {
+                if bytes.send(byte[0]).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + WAIT;
+        let mut shown = Vec::new();
+        while !shown.ends_with(PROMPT.as_bytes()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match received.recv_timeout(left) {
+                Ok(byte) => shown.push(byte),
+                Err(_) => {
+                    let _ = child.kill();
+                    panic!("no prompt: {}", String::from_utf8_lossy(&shown));
+                }
+            }
+        }
+        (child, String::from_utf8(shown).unwrap(), received)
+    }
+
+    fn finish(mut child: Child, received: &mpsc::Receiver<u8>) -> (ExitStatus, String) {
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("save-token did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The reader thread ends with the pipe.
+        let rest: Vec<u8> = received.iter().collect();
+        (status, String::from_utf8_lossy(&rest).into_owned())
+    }
+
+    #[test]
+    fn the_token_is_pasted_with_echo_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let (mut keyboard, terminal) = pty();
+        assert!(echoes(&terminal));
+        let (child, _, received) = start(&terminal, &path);
+        assert!(!echoes(&terminal), "echo is still on at the prompt");
+
+        let token = format!("uwa_{}", "Ef56".repeat(16));
+        keyboard.write_all(format!("{token}\n").as_bytes()).unwrap();
+        let (status, shown) = finish(child, &received);
+        assert!(status.success(), "{shown}");
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(echoes(&terminal), "echo was not turned back on");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{token}\n")
+        );
+    }
+
+    #[test]
+    fn ctrl_c_at_the_prompt_turns_echo_back_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let (_keyboard, terminal) = pty();
+        let (child, _, received) = start(&terminal, &path);
+        assert!(!echoes(&terminal));
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        kill_process(pid, Signal::INT).unwrap();
+        let (status, _) = finish(child, &received);
+        assert_eq!(status.code(), Some(130));
+        assert!(echoes(&terminal), "echo was not turned back on");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_bad_paste_still_turns_echo_back_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let (mut keyboard, terminal) = pty();
+        let (child, _, received) = start(&terminal, &path);
+        keyboard.write_all(b"not-a-token\n").unwrap();
+        let (status, shown) = finish(child, &received);
+        assert!(!status.success());
+        assert!(shown.contains("does not hold an agent token"), "{shown}");
+        assert!(!shown.contains("not-a-token"), "{shown}");
+        assert!(echoes(&terminal));
+        assert!(!path.exists());
+    }
+}

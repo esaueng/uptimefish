@@ -100,7 +100,9 @@ jobs:
           test "$(docker image inspect uptimefish-agent:ci --format '{{.Config.User}}')" = "10001:10001"
       # The dashboard's install command: save-token writes the token into a
       # new named volume, as the agent's user, and the agent then reads it
-      # from that volume mounted read-only.
+      # from that volume mounted read-only. There is no terminal here, so
+      # the token is piped in; the prompt with echo off is tested in
+      # crates/agent/tests/save_token.rs.
       - name: Save a token and check the configuration
         run: |
           volume=uptimefish-agent-ci

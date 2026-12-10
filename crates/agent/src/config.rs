@@ -42,8 +42,9 @@ pub const DEFAULT_TOKEN_FILE: &str = "/run/secrets/uptimefish-agent/token";
 pub const TOKEN_FILE_VAR: &str = "UPTIMEFISH_AGENT_TOKEN_FILE";
 /// The most `max_concurrent` may be.
 pub const MAX_CONCURRENT: usize = 1024;
-/// Longest token file read. A token is far shorter.
-const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+/// Longest token file, or token on standard input, read. A token is far
+/// shorter.
+pub const MAX_TOKEN_BYTES: u64 = 4096;
 
 /// Shortest and longest pull and push intervals, in seconds. The server
 /// counts an agent offline after two minutes without a call, so neither
@@ -636,22 +637,20 @@ enum Malformed {
     NotAnAgentToken,
 }
 
-/// Up to one byte more than [`MAX_TOKEN_FILE_BYTES`] from `input`, so an
+/// Up to one byte more than [`MAX_TOKEN_BYTES`] from `input`, so an
 /// over-long one is noticed without reading all of it.
 fn read_bounded(input: impl io::Read) -> io::Result<Vec<u8>> {
     use std::io::Read;
 
     let mut bytes = Vec::new();
-    input
-        .take(MAX_TOKEN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    input.take(MAX_TOKEN_BYTES + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
 /// A token from what was read: one line, `uwa_` and letters and digits,
 /// with surrounding whitespace ignored.
 fn parse_token(bytes: Vec<u8>) -> Result<Token, Malformed> {
-    if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+    if bytes.len() as u64 > MAX_TOKEN_BYTES {
         return Err(Malformed::TooLarge);
     }
     let text = String::from_utf8(bytes).map_err(|_| Malformed::NotAnAgentToken)?;

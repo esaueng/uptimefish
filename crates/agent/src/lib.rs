@@ -27,6 +27,8 @@
 
 pub mod clock;
 pub mod config;
+#[cfg(unix)]
+pub mod terminal;
 
 mod backoff;
 mod buffer;

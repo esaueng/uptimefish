@@ -6,7 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use uptimefish_agent::config::{CONFIG_VAR, Config, read_token, save_token, token_file_location};
+use uptimefish_agent::config::{
+    CONFIG_VAR, Config, MAX_TOKEN_BYTES, SaveTokenError, read_token, save_token,
+    token_file_location,
+};
 use uptimefish_agent::{Hooks, VERSION, init_logging, report, run};
 
 /// Runs an Uptime Fish server's checks inside this network and pushes the
@@ -137,10 +140,15 @@ fn save_token_command(config: Option<&std::path::Path>) -> ExitCode {
         }
     };
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprintln!("paste the agent token (uwa_...), then press Enter and Ctrl-D");
-    }
-    match save_token(stdin.lock(), &path) {
+    // At a terminal, as `docker run -it` gives it, the token is pasted at
+    // a prompt with echo off, and one line is enough. Otherwise, as in a
+    // pipe or a script, it is read to the end.
+    let saved = if stdin.is_terminal() {
+        read_from_terminal().and_then(|line| save_token(line.as_slice(), &path))
+    } else {
+        save_token(stdin.lock(), &path)
+    };
+    match saved {
         Ok(()) => {
             eprintln!("token saved to {}", path.display());
             ExitCode::SUCCESS
@@ -150,6 +158,20 @@ fn save_token_command(config: Option<&std::path::Path>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// One line from the terminal, not echoed.
+#[cfg(unix)]
+fn read_from_terminal() -> Result<Vec<u8>, SaveTokenError> {
+    uptimefish_agent::terminal::read_secret_line("Paste the agent token: ", MAX_TOKEN_BYTES)
+        .map_err(SaveTokenError::Input)
+}
+
+#[cfg(not(unix))]
+fn read_from_terminal() -> Result<Vec<u8>, SaveTokenError> {
+    Err(SaveTokenError::Input(std::io::Error::other(
+        "cannot turn off echo here: pipe the token in instead",
+    )))
 }
 
 /// SIGTERM and Ctrl-C (SIGINT).

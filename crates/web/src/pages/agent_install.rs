@@ -1,11 +1,14 @@
 //! The command shown with a new agent token, which installs the agent with
 //! Docker.
 //!
-//! It pipes the token into the agent image's `save-token`, which writes it
-//! into a named volume, then starts the agent with that volume mounted
-//! read-only. The private ranges it names are checked as the agent checks
-//! its `allow_cidrs`, and are only used to fill in the command: nothing
-//! here is stored.
+//! It runs the agent image's `save-token` at the terminal, which asks for
+//! the token with echo off and writes it into a named volume, then starts
+//! the agent with that volume mounted read-only. The token is never part
+//! of the command, so it stays out of shell history. The volume and the
+//! container are named after the agent, so agents installed on one host
+//! keep their own tokens. The private ranges it names are checked as the
+//! agent checks its `allow_cidrs`, and are only used to fill in the
+//! command: nothing here is stored.
 
 use uptimefish_api::ApiConfig;
 use uptimefish_checker::{Cidr, CidrError, is_guarded_range};
@@ -18,10 +21,6 @@ pub(crate) const AGENT_IMAGE: &str = "ghcr.io/esaueng/uptimefish-agent";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Shown when this server's address is not known.
 pub(crate) const PLACEHOLDER_URL: &str = "https://uptime.example.com";
-/// Shown when no range is given.
-pub(crate) const PLACEHOLDER_RANGES: &str = "192.168.1.0/24";
-/// The named volume that holds the token.
-const VOLUME: &str = "uptimefish-agent";
 /// Where the image looks for the token's directory.
 const TOKEN_DIR: &str = "/run/secrets/uptimefish-agent";
 
@@ -29,6 +28,10 @@ const TOKEN_DIR: &str = "/run/secrets/uptimefish-agent";
 pub(crate) struct Install {
     /// The command, one shell command over several lines.
     pub command: String,
+    /// Its first part alone, which saves a new token: for rotating it.
+    pub save_command: String,
+    /// The named volume and the container, `uptimefish-agent-<id>`.
+    pub name: String,
     /// The server URL it names.
     pub server_url: String,
     /// The URL is a placeholder: `server.base_url` names this machine
@@ -36,14 +39,15 @@ pub(crate) struct Install {
     pub url_unknown: bool,
     /// The URL is plain `http`, which the agent refuses.
     pub url_insecure: bool,
-    /// The ranges are a placeholder, to be changed.
-    pub ranges_placeholder: bool,
+    /// No range was given, so the agent reaches public addresses only.
+    pub public_only: bool,
 }
 
 impl Install {
-    /// The command that saves `token` and starts the agent against this
-    /// server, allowed to reach `ranges`.
-    pub(crate) fn new(config: &ApiConfig, token: &str, ranges: &[Cidr]) -> Self {
+    /// The command that asks for the token of agent `agent`, saves it,
+    /// and starts the agent against this server, allowed to reach
+    /// `ranges` besides public addresses.
+    pub(crate) fn new(config: &ApiConfig, agent: u64, ranges: &[Cidr]) -> Self {
         let (server_url, url_unknown) = if names_this_machine(&config.base_url) {
             (PLACEHOLDER_URL.to_owned(), true)
         } else {
@@ -53,39 +57,43 @@ impl Install {
             )
         };
         let url_insecure = !url_unknown && config.base_url.scheme() != "https";
-        let ranges_placeholder = ranges.is_empty();
-        let ranges = if ranges_placeholder {
-            PLACEHOLDER_RANGES.to_owned()
-        } else {
-            ranges
-                .iter()
-                .map(Cidr::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        };
+        let name = format!("uptimefish-agent-{agent}");
         let image = quote(&format!("{AGENT_IMAGE}:{VERSION}"));
-        let command = [
-            format!("printf '%s\\n' {} \\", quote(token)),
-            "  | docker run --rm -i --network none \\".to_owned(),
-            format!("    -v {VOLUME}:{TOKEN_DIR} \\"),
-            format!("    {image} save-token \\"),
-            "  && docker run -d --name uptimefish-agent --restart unless-stopped \\".to_owned(),
+        let save = [
+            "docker run --rm -it --network none".to_owned(),
+            format!("-v {name}:{TOKEN_DIR}"),
+            format!("{image} save-token"),
+        ];
+        let mut command = vec![
+            format!("{} \\", save[0]),
+            format!("    {} \\", save[1]),
+            format!("    {} \\", save[2]),
+            format!("  && docker run -d --name {name} --restart unless-stopped \\"),
             "    --read-only --cap-drop ALL --security-opt no-new-privileges \\".to_owned(),
-            format!("    -v {VOLUME}:{TOKEN_DIR}:ro \\"),
+            format!("    -v {name}:{TOKEN_DIR}:ro \\"),
             format!(
                 "    -e UPTIMEFISH_AGENT_SERVER_URL={} \\",
                 quote(&server_url)
             ),
-            format!("    -e UPTIMEFISH_AGENT_ALLOW_CIDRS={} \\", quote(&ranges)),
-            format!("    {image}"),
-        ]
-        .join("\n");
+        ];
+        // Without ranges the agent reaches public addresses only: no
+        // range is put in for the user to forget to change.
+        if !ranges.is_empty() {
+            let ranges: Vec<String> = ranges.iter().map(Cidr::to_string).collect();
+            command.push(format!(
+                "    -e UPTIMEFISH_AGENT_ALLOW_CIDRS={} \\",
+                quote(&ranges.join(","))
+            ));
+        }
+        command.push(format!("    {image}"));
         Self {
-            command,
+            command: command.join("\n"),
+            save_command: save.join(" "),
+            name,
             server_url,
             url_unknown,
             url_insecure,
-            ranges_placeholder,
+            public_only: ranges.is_empty(),
         }
     }
 }
@@ -159,27 +167,69 @@ mod tests {
         ApiConfig::new(base_url.parse().unwrap())
     }
 
-    const TOKEN: &str = "uwa_0123456789abcdef";
-
     #[test]
     fn the_command_saves_the_token_then_runs_the_agent() {
         let ranges = parse_ranges("10.0.0.0/8, 192.168.1.5").unwrap();
-        let install = Install::new(&config("https://uptime.example.org/fish/"), TOKEN, &ranges);
-        assert!(!install.url_unknown && !install.url_insecure && !install.ranges_placeholder);
+        let install = Install::new(&config("https://uptime.example.org/fish/"), 7, &ranges);
+        assert!(!install.url_unknown && !install.url_insecure && !install.public_only);
         let image = format!("'ghcr.io/esaueng/uptimefish-agent:{VERSION}'");
         let expected = format!(
-            "printf '%s\\n' 'uwa_0123456789abcdef' \\\n\
-             \x20 | docker run --rm -i --network none \\\n\
-             \x20   -v uptimefish-agent:/run/secrets/uptimefish-agent \\\n\
+            "docker run --rm -it --network none \\\n\
+             \x20   -v uptimefish-agent-7:/run/secrets/uptimefish-agent \\\n\
              \x20   {image} save-token \\\n\
-             \x20 && docker run -d --name uptimefish-agent --restart unless-stopped \\\n\
+             \x20 && docker run -d --name uptimefish-agent-7 --restart unless-stopped \\\n\
              \x20   --read-only --cap-drop ALL --security-opt no-new-privileges \\\n\
-             \x20   -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \\\n\
+             \x20   -v uptimefish-agent-7:/run/secrets/uptimefish-agent:ro \\\n\
              \x20   -e UPTIMEFISH_AGENT_SERVER_URL='https://uptime.example.org/fish' \\\n\
              \x20   -e UPTIMEFISH_AGENT_ALLOW_CIDRS='10.0.0.0/8,192.168.1.5/32' \\\n\
              \x20   {image}"
         );
         assert_eq!(install.command, expected);
+        assert_eq!(
+            install.save_command,
+            format!(
+                "docker run --rm -it --network none \
+                 -v uptimefish-agent-7:/run/secrets/uptimefish-agent {image} save-token"
+            )
+        );
+    }
+
+    #[test]
+    fn each_agent_gets_its_own_volume_and_container() {
+        let one = Install::new(&config("https://u.example"), 1, &[]);
+        let two = Install::new(&config("https://u.example"), 2, &[]);
+        assert_eq!(one.name, "uptimefish-agent-1");
+        assert!(
+            one.command
+                .contains("-v uptimefish-agent-1:/run/secrets/uptimefish-agent \\")
+        );
+        assert!(
+            one.command
+                .contains("-v uptimefish-agent-1:/run/secrets/uptimefish-agent:ro")
+        );
+        assert!(one.command.contains("--name uptimefish-agent-1 "));
+        assert!(!one.command.contains("uptimefish-agent-2"));
+        assert!(two.command.contains("--name uptimefish-agent-2 "));
+        assert!(two.save_command.contains("-v uptimefish-agent-2:"));
+        // Never the shared name of before.
+        assert!(!one.command.contains("uptimefish-agent:/"));
+        assert!(!one.command.contains("--name uptimefish-agent "));
+    }
+
+    #[test]
+    fn without_ranges_the_agent_reaches_public_addresses_only() {
+        let install = Install::new(&config("https://u.example"), 1, &[]);
+        assert!(install.public_only);
+        assert!(
+            !install.command.contains("ALLOW_CIDRS"),
+            "{}",
+            install.command
+        );
+        assert!(!install.command.contains("192.168."), "{}", install.command);
+        assert!(install.command.ends_with(&format!(
+            "UPTIMEFISH_AGENT_SERVER_URL='https://u.example' \\\n    \
+             'ghcr.io/esaueng/uptimefish-agent:{VERSION}'"
+        )));
     }
 
     #[test]
@@ -188,7 +238,7 @@ mod tests {
         assert_eq!(quote("it's $(x) `y`"), r"'it'\''s $(x) `y`'");
         assert_eq!(quote(""), "''");
         // A base URL with a quote in its path stays one literal word.
-        let install = Install::new(&config("https://uptime.example/a'b"), TOKEN, &[]);
+        let install = Install::new(&config("https://uptime.example/a'b"), 1, &[]);
         assert!(
             install
                 .command
@@ -208,7 +258,7 @@ mod tests {
             "http://[::1]:8080",
             "http://0.0.0.0:8080",
         ] {
-            let install = Install::new(&config(local), TOKEN, &[]);
+            let install = Install::new(&config(local), 1, &[]);
             assert!(install.url_unknown, "{local}");
             assert!(!install.url_insecure, "{local}");
             assert_eq!(install.server_url, PLACEHOLDER_URL);
@@ -218,13 +268,9 @@ mod tests {
                     .contains(&format!("UPTIMEFISH_AGENT_SERVER_URL='{PLACEHOLDER_URL}'"))
             );
         }
-        let install = Install::new(&config("http://uptime.lan:8080/"), TOKEN, &[]);
+        let install = Install::new(&config("http://uptime.lan:8080/"), 1, &[]);
         assert!(install.url_insecure && !install.url_unknown);
         assert_eq!(install.server_url, "http://uptime.lan:8080");
-        assert!(install.ranges_placeholder);
-        assert!(install.command.contains(&format!(
-            "UPTIMEFISH_AGENT_ALLOW_CIDRS='{PLACEHOLDER_RANGES}'"
-        )));
     }
 
     #[test]

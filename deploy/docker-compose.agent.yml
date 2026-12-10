@@ -7,6 +7,12 @@
 # Settings -> Agents on the server also shows a plain `docker run` command
 # that installs the agent with its token; this file is the Compose way.
 #
+# It runs one agent: its project name, uptimefish-agent, and its token
+# directory, deploy/secrets/agent, are fixed. For a second agent on the
+# same machine, use the dashboard's command, which names the volume and
+# container after the agent, or a copy of this file with another `name:`
+# and token directory.
+#
 # 1. Add an agent under Settings -> Agents on the server and copy its token
 #    (uwa_...). Save it as `token` in a directory only the agent's user,
 #    UID 10001, can read:
