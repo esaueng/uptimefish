@@ -933,6 +933,9 @@ mod tests {
             Err(ResolveError::Dns)
         );
         assert_eq!(targets.addrs("3service", 80).await, Err(ResolveError::Dns));
+        // getaddrinfo would read this as 127.0.0.1, and the policy would
+        // then block it; failing with a DNS error shows it was not asked.
+        assert_eq!(targets.addrs("127.1", 80).await, Err(ResolveError::Dns));
         assert_eq!(
             targets.addrs("192.0.2.7", 80).await,
             Err(ResolveError::Blocked)
