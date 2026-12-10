@@ -14,6 +14,8 @@ Files in this directory:
 | `.env.example` | Optional settings for the Postgres compose file. |
 | `uptimefish.service` | A hardened systemd unit for the binary. |
 | `config.example.toml` | Every configuration key, with its default. |
+| `Dockerfile.agent` | The push agent's image. Build from the repository root. |
+| `docker-compose.agent.yml` | The push agent, run inside the network it checks. |
 
 ## Quick start
 
@@ -590,6 +592,116 @@ So the host or image needs CA certificates. The distroless image ships
 Debian's `ca-certificates`, and a server install usually has them. To trust
 a private CA for HTTP checks, add it to the system store. In Docker, mount a
 bundle over `/etc/ssl/certs/ca-certificates.crt`.
+
+## Push agent
+
+`uptimefish-agent` checks monitors from inside a network the server cannot
+reach, such as an office LAN, and pushes the results to the server. It
+only connects out, over HTTPS; nothing connects to it. Turn agents on in
+the server with `[agents] enabled = true`, add one under **Settings →
+Agents**, and set a monitor's **Runs from** to it.
+
+### Running the agent
+
+No agent image is published yet. Build one from the repository root:
+
+```sh
+docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
+```
+
+Save the agent's token (`uwa_...`) in a file readable by UID 10001, the
+image's user, and run the image read-only, without capabilities, with the
+token mounted:
+
+```sh
+sudo install -d -m 0700 -o 10001 -g 10001 /srv/uptimefish-agent
+sudo install -m 0400 -o 10001 -g 10001 /dev/stdin /srv/uptimefish-agent/token
+# paste the token, then press Ctrl-D
+
+docker run -d --name uptimefish-agent --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+  -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+  -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+  uptimefish-agent
+```
+
+Or use [`docker-compose.agent.yml`](docker-compose.agent.yml), whose
+comments walk through the same steps. Without Docker, build the binary with
+`cargo build --release -p uptimefish-agent` and run
+`uptimefish-agent --config /etc/uptimefish-agent.toml` as an unprivileged
+user.
+
+Check the settings, the token file and the effective network policy
+without contacting the server:
+
+```sh
+docker run --rm -v /srv/uptimefish-agent/token:/run/secrets/uptimefish-agent-token:ro \
+  -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+  -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+  uptimefish-agent check-config
+```
+
+### Agent configuration
+
+A TOML file given by `--config` or `UPTIMEFISH_AGENT_CONFIG`, and
+`UPTIMEFISH_AGENT_<KEY>` variables, which win over the file. The file has
+no sections. Unknown keys are errors and an empty variable counts as
+unset, as for the server.
+
+| Key | Default | Environment variable |
+| --- | --- | --- |
+| `server_url` | required; `https://` | `UPTIMEFISH_AGENT_SERVER_URL` |
+| `token_file` | required; `/run/secrets/uptimefish-agent-token` in the image | `UPTIMEFISH_AGENT_TOKEN_FILE` |
+| `allow_insecure_http` | `false` | `UPTIMEFISH_AGENT_ALLOW_INSECURE_HTTP` |
+| `network` | `public`, the only value | `UPTIMEFISH_AGENT_NETWORK` |
+| `allow_cidrs` | none | `UPTIMEFISH_AGENT_ALLOW_CIDRS` (comma-separated) |
+| `pull_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PULL_INTERVAL_SECS` |
+| `push_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PUSH_INTERVAL_SECS` |
+| `max_concurrent` | `32`; 1 to 1024 | `UPTIMEFISH_AGENT_MAX_CONCURRENT` |
+| `log_level` | `info` | `UPTIMEFISH_AGENT_LOG_LEVEL` |
+| `log_format` | `text`; or `json` | `UPTIMEFISH_AGENT_LOG_FORMAT` |
+
+The token is only ever read from `token_file`, never from the command line
+or a setting, and never appears in logs or errors. When the server refuses
+it, the agent logs that the token was revoked or is wrong and retries every
+five minutes, reading the file again each time, so writing a new token to
+the file is enough. `allow_insecure_http = true` allows a plain `http://`
+`server_url` for local testing; the token and results then cross the
+network unencrypted, and the agent warns about it at startup.
+
+### What the agent may reach
+
+The server decides which monitors the agent runs; the agent decides where
+they may connect. Checks may reach public addresses and the ranges in
+`allow_cidrs`, and nothing else private, whatever monitors the server
+sends. The rules are those of `checks.network = "public"` with
+`allow_cidrs` on the server (see
+[Which addresses checks may reach](#which-addresses-checks-may-reach)):
+loopback, link-local and cloud metadata addresses stay refused even when a
+listed range covers them, unless the range lies wholly inside one, such as
+`127.0.0.1/32`. The policy is applied to the addresses a name resolves to
+and at every redirect, so a monitor, a DNS answer or a redirect cannot get
+around it. A check refused by the policy reports `blocked_address`.
+
+The agent also validates every monitor it receives, runs at most 2000,
+and skips heartbeat monitors, which need no agent.
+
+### How it runs
+
+- It fetches its monitors every `pull_interval_secs`, with the list's ETag,
+  and applies added, changed and removed monitors at once.
+- Checks run on the same schedule slots a server would use, at most
+  `max_concurrent` at a time.
+- Results are pushed every `push_interval_secs`, or as soon as 1000 are
+  waiting, gzip-compressed. A batch keeps its id until the server answers
+  200, so a retry is never counted twice.
+- While the server cannot be reached, results wait in memory: up to
+  100000, and none older than 55 minutes, which the server would refuse.
+  The oldest go first, and the agent logs how many it dropped.
+- Failed calls are retried with jittered exponential backoff up to five
+  minutes, or after the server's `Retry-After` on 429 and 503.
+- On SIGTERM it pushes what it holds, for up to ten seconds, and exits.
 
 ## Behind a reverse proxy
 

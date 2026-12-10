@@ -8,8 +8,9 @@
 //!
 //! Hosted nodes use [`Network::Public`], which refuses private, loopback,
 //! link-local and other special addresses at every redirect hop and after
-//! DNS resolution for HTTP, TCP and TLS. Agents use [`Network::Any`], and a
-//! self-hosted server may use [`Network::Listed`] to add private ranges. DNS
+//! DNS resolution for HTTP, TCP and TLS. Agents and self-hosted servers may
+//! use [`Network::Listed`] to add private ranges; a self-hosted server may
+//! also use [`Network::Any`]. DNS
 //! checks send questions to the node's resolver and compare the answers.
 
 use std::error::Error;

@@ -3090,6 +3090,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "uptimefish-agent"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "clap",
+ "flate2",
+ "getrandom 0.4.3",
+ "httpdate",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uptimefish-checker",
+ "uptimefish-core",
+ "uptimefish-server",
+ "url",
+]
+
+[[package]]
 name = "uptimefish-api"
 version = "0.3.0"
 dependencies = [

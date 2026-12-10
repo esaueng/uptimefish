@@ -1,0 +1,179 @@
+//! `uptimefish-agent`: run checks inside a private network for an Uptime
+//! Fish server, or check the configuration.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+use uptimefish_agent::config::{CONFIG_VAR, Config, read_token};
+use uptimefish_agent::{Hooks, VERSION, init_logging, report, run};
+
+/// Runs an Uptime Fish server's checks inside this network and pushes the
+/// results back.
+#[derive(Debug, Parser)]
+#[command(name = "uptimefish-agent", version, about)]
+struct Cli {
+    /// The TOML config file. Without one, UPTIMEFISH_AGENT_<KEY>
+    /// environment variables apply.
+    #[arg(long, global = true, env = CONFIG_VAR, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the agent (the default).
+    Run,
+    /// Validate the configuration and the token file, and show the
+    /// effective network policy, without contacting the server.
+    CheckConfig,
+    /// Print the version.
+    Version,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Run);
+    if let Command::Version = command {
+        println!("uptimefish-agent {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+    let config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: invalid configuration: {}", report(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Command::CheckConfig = command {
+        return check_config(&config);
+    }
+
+    init_logging(&config.log);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: could not start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let shutdown = CancellationToken::new();
+        let mut signals = Signals::install().map_err(|e| format!("cannot handle signals: {e}"))?;
+        let on_signal = shutdown.clone();
+        tokio::spawn(async move {
+            signals.recv().await;
+            tracing::info!(
+                "shutdown requested; pushing what is left. Signal again to stop at once"
+            );
+            on_signal.cancel();
+            signals.recv().await;
+            tracing::warn!("stopping at once");
+            std::process::exit(1);
+        });
+        run(config, Hooks::default(), shutdown)
+            .await
+            .map_err(|e| report(&e))
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "exiting");
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints the effective configuration and policy. Reads the token file to
+/// check it, but never prints the token.
+fn check_config(config: &Config) -> ExitCode {
+    println!("{config}");
+    println!();
+    println!("# network policy");
+    for line in config.describe_network() {
+        println!("#   {line}");
+    }
+    if config.is_insecure() {
+        eprintln!(
+            "warning: server_url is plain http: the token and results would cross the network \
+             unencrypted. For local testing only"
+        );
+    }
+    match read_token(&config.token_file) {
+        Ok(_) => {
+            eprintln!("token file OK");
+            eprintln!("configuration OK");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {}", report(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// SIGTERM and Ctrl-C (SIGINT).
+struct Signals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    #[cfg(unix)]
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(unix)]
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_cli_is_well_formed() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["uptimefish-agent"]).unwrap();
+        assert!(cli.command.is_none());
+        let cli = Cli::try_parse_from(["uptimefish-agent", "check-config", "--config", "a.toml"])
+            .unwrap();
+        assert!(matches!(cli.command, Some(Command::CheckConfig)));
+        // There is no way to pass the token on the command line.
+        assert!(Cli::try_parse_from(["uptimefish-agent", "--token", "uwa_x"]).is_err());
+    }
+}
