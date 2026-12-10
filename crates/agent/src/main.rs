@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use uptimefish_agent::config::{CONFIG_VAR, Config, read_token};
+use uptimefish_agent::config::{CONFIG_VAR, Config, read_token, save_token, token_file_location};
 use uptimefish_agent::{Hooks, VERSION, init_logging, report, run};
 
 /// Runs an Uptime Fish server's checks inside this network and pushes the
@@ -30,6 +30,9 @@ enum Command {
     /// Validate the configuration and the token file, and show the
     /// effective network policy, without contacting the server.
     CheckConfig,
+    /// Read one token from standard input and save it as the token file,
+    /// replacing any token there. Needs no other setting.
+    SaveToken,
     /// Print the version.
     Version,
 }
@@ -40,6 +43,9 @@ fn main() -> ExitCode {
     if let Command::Version = command {
         println!("uptimefish-agent {VERSION}");
         return ExitCode::SUCCESS;
+    }
+    if let Command::SaveToken = command {
+        return save_token_command(cli.config.as_deref());
     }
     let config = match Config::load(cli.config.as_deref()) {
         Ok(config) => config,
@@ -119,6 +125,33 @@ fn check_config(config: &Config) -> ExitCode {
     }
 }
 
+/// Saves the token piped in. Never prints it.
+fn save_token_command(config: Option<&std::path::Path>) -> ExitCode {
+    use std::io::IsTerminal;
+
+    let path = match token_file_location(config) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: invalid configuration: {}", report(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("paste the agent token (uwa_...), then press Enter and Ctrl-D");
+    }
+    match save_token(stdin.lock(), &path) {
+        Ok(()) => {
+            eprintln!("token saved to {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {}", report(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// SIGTERM and Ctrl-C (SIGINT).
 struct Signals {
     #[cfg(unix)]
@@ -173,6 +206,10 @@ mod tests {
         let cli = Cli::try_parse_from(["uptimefish-agent", "check-config", "--config", "a.toml"])
             .unwrap();
         assert!(matches!(cli.command, Some(Command::CheckConfig)));
+        let cli = Cli::try_parse_from(["uptimefish-agent", "save-token"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::SaveToken)));
+        // save-token takes the token on standard input alone.
+        assert!(Cli::try_parse_from(["uptimefish-agent", "save-token", "uwa_x"]).is_err());
         // There is no way to pass the token on the command line.
         assert!(Cli::try_parse_from(["uptimefish-agent", "--token", "uwa_x"]).is_err());
     }

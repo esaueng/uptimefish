@@ -3311,6 +3311,7 @@ dependencies = [
  "tower",
  "tracing",
  "uptimefish-api",
+ "uptimefish-checker",
  "uptimefish-core",
  "uptimefish-notify",
  "uptimefish-storage",

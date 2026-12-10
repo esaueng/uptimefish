@@ -34,7 +34,12 @@ pub const ENV_PREFIX: &str = "UPTIMEFISH_AGENT_";
 /// The config file's path, like `--config`.
 pub const CONFIG_VAR: &str = "UPTIMEFISH_AGENT_CONFIG";
 /// Most ranges in `allow_cidrs`, as on the server.
-pub const MAX_ALLOW_CIDRS: usize = 256;
+pub use uptimefish_core::agent::MAX_ALLOW_CIDRS;
+/// `token_file` when neither the config file nor the environment sets it:
+/// the file `token` in the directory the image mounts.
+pub const DEFAULT_TOKEN_FILE: &str = "/run/secrets/uptimefish-agent/token";
+/// Sets `token_file`.
+pub const TOKEN_FILE_VAR: &str = "UPTIMEFISH_AGENT_TOKEN_FILE";
 /// The most `max_concurrent` may be.
 pub const MAX_CONCURRENT: usize = 1024;
 /// Longest token file read. A token is far shorter.
@@ -607,40 +612,230 @@ pub enum TokenError {
 /// Reads the agent token from `path`. Surrounding whitespace, such as the
 /// newline an editor adds, is ignored.
 pub fn read_token(path: &Path) -> Result<Token, TokenError> {
-    use std::io::Read;
-
     let read = |source| TokenError::Read {
         path: path.to_owned(),
         source,
     };
     let file = std::fs::File::open(path).map_err(read)?;
+    let bytes = read_bounded(file).map_err(read)?;
+    parse_token(bytes).map_err(|malformed| {
+        let path = path.to_owned();
+        match malformed {
+            Malformed::TooLarge => TokenError::TooLarge { path },
+            Malformed::Empty => TokenError::Empty { path },
+            Malformed::NotAnAgentToken => TokenError::NotAnAgentToken { path },
+        }
+    })
+}
+
+/// What is wrong with a would-be token. Never carries the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Malformed {
+    TooLarge,
+    Empty,
+    NotAnAgentToken,
+}
+
+/// Up to one byte more than [`MAX_TOKEN_FILE_BYTES`] from `input`, so an
+/// over-long one is noticed without reading all of it.
+fn read_bounded(input: impl io::Read) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
     let mut bytes = Vec::new();
-    file.take(MAX_TOKEN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(read)?;
+    input
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A token from what was read: one line, `uwa_` and letters and digits,
+/// with surrounding whitespace ignored.
+fn parse_token(bytes: Vec<u8>) -> Result<Token, Malformed> {
     if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
-        return Err(TokenError::TooLarge {
-            path: path.to_owned(),
-        });
+        return Err(Malformed::TooLarge);
     }
-    let text = String::from_utf8(bytes).map_err(|_| TokenError::NotAnAgentToken {
-        path: path.to_owned(),
-    })?;
+    let text = String::from_utf8(bytes).map_err(|_| Malformed::NotAnAgentToken)?;
     let token = text.trim();
     if token.is_empty() {
-        return Err(TokenError::Empty {
-            path: path.to_owned(),
-        });
+        return Err(Malformed::Empty);
     }
     let well_formed = token
         .strip_prefix(AGENT_TOKEN_PREFIX)
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()));
     if !well_formed {
-        return Err(TokenError::NotAnAgentToken {
-            path: path.to_owned(),
-        });
+        return Err(Malformed::NotAnAgentToken);
     }
     Ok(Token(token.to_owned()))
+}
+
+/// Where `save-token` writes: `UPTIMEFISH_AGENT_TOKEN_FILE` if set, else
+/// `token_file` from the config file at `path`, if any, else
+/// [`DEFAULT_TOKEN_FILE`]. Reads nothing else, so it needs no `server_url`
+/// or any other setting `run` needs.
+pub fn token_file_location(path: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    let text = match path {
+        Some(path) => Some(
+            std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                path: path.to_owned(),
+                source,
+            })?,
+        ),
+        None => None,
+    };
+    token_file_from_sources(path.zip(text.as_deref()), std::env::var_os(TOKEN_FILE_VAR))
+}
+
+/// [`token_file_location`] from a file's text and the variable's value.
+pub fn token_file_from_sources(
+    file: Option<(&Path, &str)>,
+    var: Option<OsString>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(value) = var {
+        let value = value.into_string().map_err(|_| ConfigError::Env {
+            var: TOKEN_FILE_VAR.to_owned(),
+            reason: "the value is not valid UTF-8".into(),
+        })?;
+        let value = value.trim();
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if let Some((path, text)) = file {
+        let table = text.parse::<toml::Table>().map_err(|error| {
+            let line = error
+                .span()
+                .map_or(1, |span| text[..span.start].matches('\n').count() + 1);
+            ConfigError::Syntax {
+                path: path.to_owned(),
+                line,
+                message: error.message().trim().to_owned(),
+            }
+        })?;
+        match table.get("token_file") {
+            None => {}
+            Some(toml::Value::String(value)) if !value.trim().is_empty() => {
+                return Ok(PathBuf::from(value.trim()));
+            }
+            Some(toml::Value::String(_)) => {}
+            Some(_) => {
+                return Err(ConfigError::Shape {
+                    origin: format!("{}: token_file", path.display()),
+                    message: "expected a path".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(PathBuf::from(DEFAULT_TOKEN_FILE))
+}
+
+/// Why `save-token` could not save the token. Never includes it.
+#[derive(Debug, Error)]
+pub enum SaveTokenError {
+    #[error("could not read the token from standard input")]
+    Input(#[source] io::Error),
+    #[error("standard input is larger than a token")]
+    TooLarge,
+    #[error(
+        "standard input is empty: pipe the token in, such as printf '%s\\n' 'uwa_...' | uptimefish-agent save-token"
+    )]
+    Empty,
+    #[error(
+        "standard input does not hold an agent token: it must start with {AGENT_TOKEN_PREFIX} and be one line of letters and digits. Create one under Settings, Agents"
+    )]
+    NotAnAgentToken,
+    #[error("the token file {path} must name a file in a directory")]
+    NotAFile { path: PathBuf },
+    #[error("could not write the token file {path}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Reads one token from `input` and writes it to `path`, replacing any
+/// token there. Checks it as [`read_token`] does first, so a file it
+/// writes always reads back.
+///
+/// The write is atomic: the token goes to a new file in the same
+/// directory, mode 0400, which is flushed to disk and then renamed over
+/// `path`. An agent reading the directory sees the old token or the new
+/// one, never part of one.
+pub fn save_token(input: impl io::Read, path: &Path) -> Result<(), SaveTokenError> {
+    let bytes = read_bounded(input).map_err(SaveTokenError::Input)?;
+    let token = parse_token(bytes).map_err(|malformed| match malformed {
+        Malformed::TooLarge => SaveTokenError::TooLarge,
+        Malformed::Empty => SaveTokenError::Empty,
+        Malformed::NotAnAgentToken => SaveTokenError::NotAnAgentToken,
+    })?;
+    let not_a_file = || SaveTokenError::NotAFile {
+        path: path.to_owned(),
+    };
+    let name = path.file_name().ok_or_else(not_a_file)?;
+    let dir = match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
+        Some(dir) => dir,
+        None => return Err(not_a_file()),
+    };
+    let write = |source| SaveTokenError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    let mut temp_name = OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", temp_suffix()));
+    let temp = dir.join(temp_name);
+    let written = write_new(&temp, token.expose()).and_then(|()| {
+        std::fs::rename(&temp, path)?;
+        sync_dir(dir)
+    });
+    if let Err(source) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(write(source));
+    }
+    Ok(())
+}
+
+/// Creates `path`, which must not exist, readable by its owner alone, and
+/// writes `token` and a newline to it, flushed to disk.
+fn write_new(path: &Path, token: &str) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o400);
+    }
+    let mut file = options.open(path)?;
+    // The umask can only take bits away, but say it outright.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    }
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()
+}
+
+/// Flushes a rename in `dir` to disk.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// A name part no other writer is using: the process id and a random
+/// number.
+fn temp_suffix() -> String {
+    let random = getrandom::u64().unwrap_or_default();
+    format!("{}.{random:016x}", std::process::id())
 }
 
 /// A whole number, written as a number or a string.
@@ -1144,5 +1339,143 @@ mod tests {
             read_token(&dir.path().join("missing")),
             Err(TokenError::Read { .. })
         ));
+    }
+
+    fn token(fill: &str) -> String {
+        format!("uwa_{}", fill.repeat(16))
+    }
+
+    /// The directory's entries, so a test can see no temporary file is
+    /// left behind.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_saved_token_reads_back_and_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let first = token("ab12");
+        save_token(format!("{first}\n").as_bytes(), &path).unwrap();
+        assert_eq!(read_token(&path).unwrap().expose(), first);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{first}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o400, "{mode:o}");
+        }
+
+        // Over a read-only file it already wrote, with surrounding space.
+        let second = token("cd34");
+        save_token(format!("  {second}\r\n").as_bytes(), &path).unwrap();
+        assert_eq!(read_token(&path).unwrap().expose(), second);
+        assert_eq!(entries(dir.path()), ["token"]);
+    }
+
+    #[test]
+    fn a_bad_token_is_refused_without_touching_the_file_or_showing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let kept = token("ab12");
+        save_token(kept.as_bytes(), &path).unwrap();
+        for (input, expected) in [
+            ("uw_secretvalue".to_owned(), "does not hold an agent token"),
+            ("secretvalue\n".to_owned(), "does not hold an agent token"),
+            ("uwa_has space".to_owned(), "does not hold an agent token"),
+            (
+                "uwa_secretvalue\nuwa_other".to_owned(),
+                "does not hold an agent token",
+            ),
+            ("uwa_".to_owned(), "does not hold an agent token"),
+            ("".to_owned(), "is empty"),
+            (" \n".to_owned(), "is empty"),
+            (
+                format!("uwa_{}", "secretvalue".repeat(400)),
+                "larger than a token",
+            ),
+        ] {
+            let error = save_token(input.as_bytes(), &path).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("secretvalue"), "{shown}");
+            assert!(!shown.contains("has space"), "{shown}");
+        }
+        let error = save_token(&[0xff, 0xfe][..], &path).unwrap_err();
+        assert!(matches!(error, SaveTokenError::NotAnAgentToken));
+        assert_eq!(read_token(&path).unwrap().expose(), kept);
+        assert_eq!(entries(dir.path()), ["token"]);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind_and_does_not_show_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = token("ab12");
+        // A directory where the file should go: the rename fails.
+        let path = dir.path().join("token");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), "x").unwrap();
+        let error = save_token(secret.as_bytes(), &path).unwrap_err();
+        assert!(matches!(error, SaveTokenError::Write { .. }), "{error:?}");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert_eq!(entries(dir.path()), ["token"]);
+
+        // A missing directory.
+        let missing = dir.path().join("nowhere").join("token");
+        let error = save_token(secret.as_bytes(), &missing).unwrap_err();
+        assert!(matches!(error, SaveTokenError::Write { .. }), "{error:?}");
+        assert!(error.to_string().contains("nowhere"), "{error}");
+
+        let error = save_token(secret.as_bytes(), Path::new("/")).unwrap_err();
+        assert!(
+            matches!(error, SaveTokenError::NotAFile { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_token_file_comes_from_the_environment_the_file_or_the_default() {
+        let file = |text| Some((Path::new("agent.toml"), text));
+        let var = |value: &str| Some(OsString::from(value));
+        assert_eq!(
+            token_file_from_sources(None, None).unwrap(),
+            PathBuf::from(DEFAULT_TOKEN_FILE)
+        );
+        assert_eq!(
+            token_file_from_sources(None, var("")).unwrap(),
+            PathBuf::from(DEFAULT_TOKEN_FILE),
+            "an empty variable is unset"
+        );
+        // Needs nothing else the agent's run needs, and ignores it.
+        let text = "token_file = \"/etc/agent/token\"\nlog_level = \"nonsense\"\n";
+        assert_eq!(
+            token_file_from_sources(file(text), None).unwrap(),
+            PathBuf::from("/etc/agent/token")
+        );
+        assert_eq!(
+            token_file_from_sources(file(text), var("/run/t/token")).unwrap(),
+            PathBuf::from("/run/t/token"),
+            "the environment wins, as for run"
+        );
+        assert_eq!(
+            token_file_from_sources(file("server_url = \"https://u.example\"\n"), None).unwrap(),
+            PathBuf::from(DEFAULT_TOKEN_FILE)
+        );
+        assert!(token_file_from_sources(file("token_file = 3\n"), None).is_err());
+        assert!(matches!(
+            token_file_from_sources(file("token_file = \n"), None),
+            Err(ConfigError::Syntax { line: 1, .. })
+        ));
+        // The image's default matches `run`'s, set by the image.
+        assert!(DEFAULT_TOKEN_FILE.ends_with("/token"));
     }
 }

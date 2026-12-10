@@ -605,15 +605,45 @@ Agents**, and set a monitor's **Runs from** to it.
 
 ### Running the agent
 
-No agent image is published yet. Build one from the repository root:
+Each release publishes the agent's image, `ghcr.io/esaueng/uptimefish-agent`,
+for `linux/amd64` and `linux/arm64`, tagged like the server's. The agent
+needs an `https://` address for the server, so set `server.base_url` to the
+address agents reach it at.
+
+When you add an agent, or a token for one, under **Settings → Agents**, the
+dashboard shows a command that installs it, filled in with the token, the
+server's `server.base_url`, the image of the server's own version and the
+private ranges you give the form (they are not stored):
 
 ```sh
-docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
+printf '%s\n' 'uwa_...' \
+  | docker run --rm -i --network none \
+    -v uptimefish-agent:/run/secrets/uptimefish-agent \
+    ghcr.io/esaueng/uptimefish-agent:X.Y.Z save-token \
+  && docker run -d --name uptimefish-agent --restart unless-stopped \
+    --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+    -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+    -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+    ghcr.io/esaueng/uptimefish-agent:X.Y.Z
 ```
 
-Save the agent's token (`uwa_...`) as `token` in a directory readable only
-by UID 10001, the image's user, and run the image read-only, without
-capabilities, with that directory mounted read-only:
+`uptimefish-agent save-token` reads one token from standard input, checks
+it, and writes it atomically as `token_file` (by default
+`/run/secrets/uptimefish-agent/token`), mode 0400. It needs no other
+setting and never prints the token. In the image that directory belongs to
+the agent's user, UID 10001, mode 0700, so a new named volume mounted there
+does too, and `save-token`, running as that user, can write to it. The
+agent then runs read-only, without capabilities, with the volume mounted
+read-only.
+
+The command holds the token: run it, and don't save it in a script or a
+note. To rotate the token, run only the part before `&&` with the new
+token, then revoke the old one; the agent reads the file again when the
+server refuses the old token, with no restart.
+
+To keep the token in a directory on the host instead, readable only by UID
+10001, mount that directory read-only:
 
 ```sh
 sudo install -d -m 0700 -o 10001 -g 10001 /srv/uptimefish-agent
@@ -625,23 +655,31 @@ docker run -d --name uptimefish-agent --restart unless-stopped \
   -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
   -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
-  uptimefish-agent
+  ghcr.io/esaueng/uptimefish-agent:X.Y.Z
 ```
 
 Or use [`docker-compose.agent.yml`](docker-compose.agent.yml), whose
-comments walk through the same steps. Without Docker, build the binary with
+comments walk through the same steps. To run an unreleased version, build
+the image from the repository root:
+
+```sh
+docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
+```
+
+Without Docker, build the binary with
 `cargo build --release -p uptimefish-agent` and run
 `uptimefish-agent --config /etc/uptimefish-agent.toml` as an unprivileged
 user.
 
 Check the settings, the token file and the effective network policy
-without contacting the server:
+without contacting the server (with `/srv/uptimefish-agent` in place of
+the volume for a host directory):
 
 ```sh
-docker run --rm -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+docker run --rm -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \
   -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
   -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
-  uptimefish-agent check-config
+  ghcr.io/esaueng/uptimefish-agent:X.Y.Z check-config
 ```
 
 ### Agent configuration
@@ -654,7 +692,7 @@ unset, as for the server.
 | Key | Default | Environment variable |
 | --- | --- | --- |
 | `server_url` | required; `https://` | `UPTIMEFISH_AGENT_SERVER_URL` |
-| `token_file` | required; `/run/secrets/uptimefish-agent/token` in the image | `UPTIMEFISH_AGENT_TOKEN_FILE` |
+| `token_file` | required; `/run/secrets/uptimefish-agent/token` in the image, and for `save-token` | `UPTIMEFISH_AGENT_TOKEN_FILE` |
 | `allow_insecure_http` | `false` | `UPTIMEFISH_AGENT_ALLOW_INSECURE_HTTP` |
 | `network` | `public`, the only value | `UPTIMEFISH_AGENT_NETWORK` |
 | `allow_cidrs` | none | `UPTIMEFISH_AGENT_ALLOW_CIDRS` (comma-separated) |

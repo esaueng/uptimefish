@@ -77,6 +77,17 @@ cut.
   `uptimefish_server::twingate` still work, and the watchers take the
   API's `Clock`, which moved to `uptimefish_core::clock` and is still
   re-exported as `uptimefish_api::{Clock, ManualClock, SystemClock}`.
+- One-command agent install. Each release publishes the agent's image,
+  `ghcr.io/esaueng/uptimefish-agent`, tagged like the server's, and a new
+  agent or token under **Settings → Agents** comes with a `docker run`
+  command that saves the token into a named volume and starts the agent
+  from the image of the server's version. The forms take the private
+  ranges the agent may reach, checked as the agent checks them, to fill in
+  the command; they are not stored. The command uses `server.base_url`,
+  and says so when that is not an `https://` address agents can reach.
+  `uptimefish-agent save-token` reads a token from standard input and
+  writes it atomically as `token_file`, needing no other setting.
+  `deploy/docker-compose.agent.yml` now pulls the published image.
 
 ### Changed
 

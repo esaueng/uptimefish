@@ -87,19 +87,24 @@ office, a NAS at home. A push agent runs inside that network and reaches
 out to the server; the server never connects to it.
 
 1. Turn agents on with `[agents] enabled = true` and add one under
-   **Settings → Agents**. Its token is shown once.
+   **Settings → Agents**, with the private ranges it may reach. Its token
+   is shown once, with a command that installs the agent.
 2. Create monitors in the dashboard as usual and set **Runs from** to the
    agent. Its monitors are checked only by the agent, never by the server.
-3. Run `uptimefish-agent` inside the network with the token in a file:
+3. Run that command on a machine with Docker inside the network. It saves
+   the token into a Docker volume, then starts the agent with it:
 
    ```sh
-   docker buildx build -f deploy/Dockerfile.agent -t uptimefish-agent .
-   docker run -d --name uptimefish-agent --restart unless-stopped \
-     --read-only --cap-drop ALL --security-opt no-new-privileges \
-     -v /srv/uptimefish-agent:/run/secrets/uptimefish-agent:ro \
-     -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
-     -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
-     uptimefish-agent
+   printf '%s\n' 'uwa_...' \
+     | docker run --rm -i --network none \
+       -v uptimefish-agent:/run/secrets/uptimefish-agent \
+       ghcr.io/esaueng/uptimefish-agent:X.Y.Z save-token \
+     && docker run -d --name uptimefish-agent --restart unless-stopped \
+       --read-only --cap-drop ALL --security-opt no-new-privileges \
+       -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \
+       -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+       -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+       ghcr.io/esaueng/uptimefish-agent:X.Y.Z
    ```
 
    It pulls its monitors over HTTPS, checks them, and pushes the results

@@ -16,13 +16,7 @@
   </dl>
 </section>
 <section class="card flush">
-  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2>
-  {% if layout.can_edit() && can_add_token %}
-  <form method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false">
-    <button type="submit" class="button small">{% call i::icon("key") %}{% endcall %}New token</button>
-  </form>
-  {% endif %}
-  </div>
+  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
   <p class="meta">At most two tokens work at once, so a new one can be put in place before the old one is revoked.</p>
   {% if tokens.is_empty() %}<p class="menu-empty">No tokens.</p>{% else %}
   <div class="table-wrap">
@@ -42,6 +36,17 @@
   </div>
   {% endif %}
 </section>
+{% if layout.can_edit() && can_add_token %}
+<section class="card form-grid">
+  <header><h2>New token</h2><p>For a new install, or to rotate this agent’s token. It is shown once, with a command that installs the agent with it.</p></header>
+  <div class="fields">
+  <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" novalidate>
+    {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. Comma-separated, such as 192.168.1.0/24, 10.0.0.0/8. Only fills in the install command; it is not stored.", errors) %}{% endcall %}
+    <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}New token</button></div>
+  </form>
+  </div>
+</section>
+{% endif %}
 {% if layout.can_edit() %}
 <div class="form-actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
 {% endif %}

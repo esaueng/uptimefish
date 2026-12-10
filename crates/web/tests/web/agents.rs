@@ -19,6 +19,32 @@ fn shown_token(text: &str) -> String {
     token
 }
 
+/// Undoes the HTML escaping of text in a page.
+fn unescape(text: &str) -> String {
+    text.replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#34;", "\"")
+        .replace("&quot;", "\"")
+        .replace("&#60;", "<")
+        .replace("&lt;", "<")
+        .replace("&#62;", ">")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
+}
+
+/// The install command a page shows with a new token, as it would be
+/// pasted.
+#[track_caller]
+fn install_command(text: &str) -> String {
+    let marker = "<pre class=\"snippet install-command\"";
+    let start = text.find(marker).expect("an install command is shown");
+    let rest = &text[start..];
+    let start = rest.find("<code>").unwrap() + "<code>".len();
+    let end = rest.find("</code>").unwrap();
+    unescape(&rest[start..end])
+}
+
 /// An HTTP monitor's form fields, running from `runs_from`.
 fn monitor_form<'a>(name: &'a str, runs_from: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
@@ -70,7 +96,8 @@ async fn owners_add_an_agent_and_see_its_token_once() {
         .await;
     created.ok();
     let token = shown_token(&created.text);
-    assert!(created.text.contains("later release"), "{}", created.text);
+    let command = install_command(&created.text);
+    assert!(command.contains(&format!("'{token}'")), "{command}");
     assert!(
         created.text.contains("Office &#60;NAS&#62;")
             || created.text.contains("Office &lt;NAS&gt;")
@@ -357,4 +384,180 @@ async fn a_form_without_the_choice_keeps_where_a_monitor_runs_from() {
     let monitor = app.store.monitors(account).await.unwrap().remove(0);
     assert_eq!(monitor.monitor.name, "printer 2");
     assert_eq!(monitor.location, Some(agent));
+}
+
+#[tokio::test]
+async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
+    let app = enabled().await;
+    let owner = app.setup().await;
+    let created = app
+        .post("/settings/agents")
+        .cookie(&owner)
+        .form(&[
+            ("name", "nas"),
+            ("ranges", " 10.0.0.0/8, 192.168.1.5 ,10.0.0.0/8"),
+        ])
+        .send()
+        .await;
+    created.ok();
+    let token = shown_token(&created.text);
+    let command = install_command(&created.text);
+    let image = format!(
+        "'ghcr.io/esaueng/uptimefish-agent:{}'",
+        env!("CARGO_PKG_VERSION")
+    );
+    let expected = [
+        format!("printf '%s\\n' '{token}' \\"),
+        "  | docker run --rm -i --network none \\".to_owned(),
+        "    -v uptimefish-agent:/run/secrets/uptimefish-agent \\".to_owned(),
+        format!("    {image} save-token \\"),
+        "  && docker run -d --name uptimefish-agent --restart unless-stopped \\".to_owned(),
+        "    --read-only --cap-drop ALL --security-opt no-new-privileges \\".to_owned(),
+        "    -v uptimefish-agent:/run/secrets/uptimefish-agent:ro \\".to_owned(),
+        format!(
+            "    -e UPTIMEFISH_AGENT_SERVER_URL='{}' \\",
+            crate::harness::BASE
+        ),
+        "    -e UPTIMEFISH_AGENT_ALLOW_CIDRS='10.0.0.0/8,192.168.1.5/32' \\".to_owned(),
+        format!("    {image}"),
+    ]
+    .join("\n");
+    assert_eq!(command, expected);
+    // https and real ranges: nothing to warn about.
+    assert!(!created.text.contains("id=\"install-url\""));
+    assert!(!created.text.contains("id=\"install-ranges\""));
+    assert!(created.text.contains("don’t save it anywhere"));
+    assert!(created.text.contains("docker-compose.agent.yml"));
+    // The form is cleared, and the ranges are not kept anywhere.
+    assert!(
+        created
+            .text
+            .contains("id=\"f-ranges\" name=\"ranges\" type=\"text\" value=\"\""),
+        "{}",
+        created.text
+    );
+    let account = app.account_of(crate::harness::OWNER).await;
+    let id = app.store.agents(account).await.unwrap()[0].id.get();
+    let shown = app
+        .get(&format!("/settings/agents/{id}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    shown.ok();
+    assert!(!shown.text.contains("192.168.1.5"));
+    assert!(!shown.text.contains("install-command"));
+    assert!(shown.text.contains("Private ranges it may reach"));
+
+    // A new token without ranges: a placeholder to change.
+    let second = app
+        .post(&format!("/settings/agents/{id}/tokens"))
+        .cookie(&owner)
+        .form(&[("ranges", "")])
+        .send()
+        .await;
+    second.ok();
+    let token = shown_token(&second.text);
+    let command = install_command(&second.text);
+    assert!(command.contains(&format!("'{token}'")), "{command}");
+    assert!(
+        command.contains("UPTIMEFISH_AGENT_ALLOW_CIDRS='192.168.1.0/24'"),
+        "{command}"
+    );
+    assert!(second.text.contains("id=\"install-ranges\""));
+    assert!(second.text.contains("Change <code>192.168.1.0/24</code>"));
+}
+
+#[tokio::test]
+async fn ranges_the_agent_would_refuse_are_shown_inline_and_add_nothing() {
+    let app = enabled().await;
+    let owner = app.setup().await;
+    let account = app.account_of(crate::harness::OWNER).await;
+    for (ranges, says) in [
+        ("10.0.0.0/8, nope", "nope: expected an address"),
+        ("10.0.0.1/8", "the range is 10.0.0.0/8"),
+        ("0.0.0.0/0", "the prefix length must be 1 to 32"),
+        ("169.254.169.254", "lies inside a guarded range"),
+        ("127.0.0.0/8", "lies inside a guarded range"),
+    ] {
+        let refused = app
+            .post("/settings/agents")
+            .cookie(&owner)
+            .form(&[("name", "nas"), ("ranges", ranges)])
+            .send()
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{ranges}");
+        assert!(refused.text.contains("id=\"e-ranges\""), "{ranges}");
+        assert!(refused.text.contains(says), "{ranges}: {}", refused.text);
+        // What was typed is kept.
+        assert!(refused.text.contains("value=\"nas\""));
+        assert!(!refused.text.contains("install-command"));
+    }
+    let many: Vec<String> = (0..=256)
+        .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+        .collect();
+    let refused = app
+        .post("/settings/agents")
+        .cookie(&owner)
+        .form(&[("name", "nas"), ("ranges", many.join(",").as_str())])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("List at most 256 ranges."));
+    assert!(app.store.agents(account).await.unwrap().is_empty());
+
+    // The same on the agent's page, and no token is made.
+    let agent = app
+        .store
+        .create_agent(account, "nas", app.now())
+        .await
+        .unwrap();
+    let id = agent.id.get();
+    let refused = app
+        .post(&format!("/settings/agents/{id}/tokens"))
+        .cookie(&owner)
+        .form(&[("ranges", "192.168.1.0/24, fd7a:115c:a1e0::53")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("id=\"e-ranges\""));
+    assert!(refused.text.contains("lies inside a guarded range"));
+    assert!(
+        refused
+            .text
+            .contains("value=\"192.168.1.0/24, fd7a:115c:a1e0::53\"")
+    );
+    assert!(!refused.text.contains("class=\"secret\""));
+    assert!(
+        app.store
+            .agent_tokens(account, agent.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn viewers_cannot_make_tokens_even_with_bad_ranges() {
+    let app = enabled().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let account = app.account_of(crate::harness::OWNER).await;
+    let agent = app
+        .store
+        .create_agent(account, "nas", app.now())
+        .await
+        .unwrap();
+    for (path, form) in [
+        (
+            "/settings/agents".to_owned(),
+            vec![("name", "x"), ("ranges", "nope")],
+        ),
+        (
+            format!("/settings/agents/{}/tokens", agent.id.get()),
+            vec![("ranges", "nope")],
+        ),
+    ] {
+        let response = app.post(&path).cookie(&viewer).form(&form).send().await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");
+    }
 }

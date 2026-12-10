@@ -70,8 +70,65 @@ jobs:
           docker logs uptimefish-ci
           test "$(docker inspect uptimefish-ci --format '{{.State.ExitCode}}')" = 0
 
-  # Pushes to main also cross-build arm64, so a release tag doesn't find a
-  # broken arm64 build. Nothing is pushed.
+  # The push agent's image, amd64 only like the server's.
+  agent-image:
+    name: agent image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.agent
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: uptimefish-agent:ci
+          build-args: |
+            REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=docker-agent-amd64
+          cache-to: type=gha,scope=docker-agent-amd64,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm uptimefish-agent:ci version
+          docker image inspect uptimefish-agent:ci \
+            --format 'user={{.Config.User}} size={{.Size}}'
+          test "$(docker image inspect uptimefish-agent:ci --format '{{.Config.User}}')" = "10001:10001"
+      # The dashboard's install command: save-token writes the token into a
+      # new named volume, as the agent's user, and the agent then reads it
+      # from that volume mounted read-only.
+      - name: Save a token and check the configuration
+        run: |
+          volume=uptimefish-agent-ci
+          trap 'docker volume rm -f "$volume" >/dev/null 2>&1 || true' EXIT
+          docker volume create "$volume"
+          # Well-formed, and known to no server.
+          token="uwa_$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          out="$(printf '%s\n' "$token" | docker run --rm -i --network none \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$volume:/run/secrets/uptimefish-agent" \
+            uptimefish-agent:ci save-token 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          case "$out" in
+            *"$token"*) echo "::error::save-token printed the token"; exit 1 ;;
+          esac
+          dir="$(docker volume inspect "$volume" --format '{{.Mountpoint}}')"
+          test "$(sudo stat -c '%u:%g %a' "$dir")" = "10001:10001 700"
+          test "$(sudo stat -c '%u:%g %a' "$dir/token")" = "10001:10001 400"
+          docker run --rm --network none \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$volume:/run/secrets/uptimefish-agent:ro" \
+            -e UPTIMEFISH_AGENT_SERVER_URL=https://uptime.example.com \
+            -e UPTIMEFISH_AGENT_ALLOW_CIDRS=192.168.1.0/24 \
+            uptimefish-agent:ci check-config
+          docker volume rm "$volume"
+
+  # Pushes to main also cross-build arm64, server and agent, so a release
+  # tag doesn't find a broken arm64 build. Nothing is pushed.
   image-arm64:
     name: image (arm64)
     if: github.event_name == 'push'
@@ -90,3 +147,11 @@ jobs:
           push: false
           cache-from: type=gha,scope=docker-arm64
           cache-to: type=gha,scope=docker-arm64,mode=max
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.agent
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha,scope=docker-agent-arm64
+          cache-to: type=gha,scope=docker-agent-arm64,mode=max
