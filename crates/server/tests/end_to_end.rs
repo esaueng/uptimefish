@@ -119,6 +119,76 @@ impl Mock {
     }
 }
 
+/// A start that fails leaves no tailscale watcher behind to open the
+/// network to the tailnet, while a start that succeeds opens it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_start_leaves_the_tailnet_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    // A connected, tagged node with one peer, on every connection.
+    let socket = dir.path().join("tailscaled.sock");
+    let tailscaled = tokio::net::UnixListener::bind(&socket).unwrap();
+    let status = json!({
+        "BackendState": "Running",
+        "AuthURL": "",
+        "Self": {"HostName": "uptimefish", "TailscaleIPs": ["100.64.0.5"],
+                 "Tags": ["tag:uptimefish"], "Online": true},
+        "CurrentTailnet": {"Name": "example.github"},
+        "Peer": {"nodekey:b": {"HostName": "nas", "TailscaleIPs": ["100.101.1.2"],
+                               "Online": true}}
+    });
+    let answer = format!("HTTP/1.0 200 OK\r\n\r\n{status}");
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = tailscaled.accept().await.unwrap();
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let config_for = |listen: SocketAddr| {
+        let toml = format!(
+            "[server]\nlisten = \"{listen}\"\n[log]\nlevel = \"warn\"\n\
+             [checks]\nnetwork = \"public\"\ntailscale_socket = \"{}\"\n",
+            socket.display()
+        );
+        let mut config = Config::from_sources(
+            Some((std::path::Path::new("test.toml"), &toml)),
+            Vec::new(),
+            |_| unreachable!(),
+            || DatabaseUrl::SqliteMemory,
+        )
+        .unwrap();
+        config.database = DatabaseUrl::Sqlite(dir.path().join("uptimefish.db"));
+        config
+    };
+    let nas = "100.101.1.2".parse().unwrap();
+
+    // The address is taken, so the start fails after setting up the rest.
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config_for(taken.local_addr().unwrap());
+    assert!(server::start(&config, Hooks::default()).await.is_err());
+    // Long enough for a leftover watcher to read the status many times.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!config.checks.network.allows(nas), "nothing opened it");
+
+    // The same socket opens the network for a server that starts.
+    let config = config_for("127.0.0.1:0".parse().unwrap());
+    let running = server::start(&config, Hooks::default()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !config.checks.network.allows(nas) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(config.checks.network.allows(nas), "the watcher opened it");
+    running.shutdown().await.unwrap();
+    assert!(!config.checks.network.allows(nas), "shutdown closed it");
+}
+
 /// A running server and a signed-in client.
 struct Harness {
     running: Running,

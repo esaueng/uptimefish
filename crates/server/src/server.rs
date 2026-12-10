@@ -170,19 +170,10 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .with_clock(api_clock.clone())
         .with_events(Arc::new(EngineEvents(handle.clone())));
     let shutdown = CancellationToken::new();
-    // Ends at shutdown, closing the network to the tailnet; shutdown waits
-    // for it.
-    let tailscale_watch = config.checks.tailscale_socket.as_ref().map(|socket| {
+    let tailscale = config.checks.tailscale_socket.as_ref().map(|socket| {
         let tailscale = Tailscale::new();
         api = api.clone().with_tailscale(tailscale.clone());
-        tracing::info!(socket = %socket.display(), "watching tailscaled");
-        tokio::spawn(crate::tailscale::watch(
-            socket.clone(),
-            config.checks.network.clone(),
-            tailscale,
-            api_clock,
-            shutdown.clone(),
-        ))
+        (socket.clone(), tailscale)
     });
     let engine_running = Arc::new(AtomicBool::new(true));
     let app = app::router(
@@ -224,6 +215,20 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         None => None,
     };
     let witness_state = witness.as_ref().map(Witness::state);
+
+    // Started once nothing else can fail, so a failed start leaves no
+    // watcher behind to open the network to the tailnet. It ends at
+    // shutdown, closing the network again; shutdown waits for it.
+    let tailscale_watch = tailscale.map(|(socket, tailscale)| {
+        tracing::info!(socket = %socket.display(), "watching tailscaled");
+        tokio::spawn(crate::tailscale::watch(
+            socket,
+            config.checks.network.clone(),
+            tailscale,
+            api_clock,
+            shutdown.clone(),
+        ))
+    });
 
     let http = axum::serve(
         listener,
