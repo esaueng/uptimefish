@@ -266,6 +266,12 @@ impl Targets {
                     .collect();
                 (addrs, false)
             }
+            // While the configuration cannot be used, getaddrinfo is not
+            // handed it either; an address is used as it is.
+            Some(cached) if cached.resolver().is_none() => match host.parse::<IpAddr>() {
+                Ok(ip) => (vec![SocketAddr::new(ip, port)], true),
+                Err(_) => return Err(ResolveError::Dns),
+            },
             _ => (system_lookup(host, port).await?, true),
         };
         if addrs.is_empty() {
@@ -920,6 +926,26 @@ mod tests {
         let cached = targets.cached.as_ref().expect("cached, not getaddrinfo");
         assert!(cached.resolver().is_none());
         assert_eq!(targets.addrs("dual.test", 80).await, Err(ResolveError::Dns));
+        // Nor through getaddrinfo, which a name ending in a digit would
+        // otherwise go to; an address needs no configuration.
+        assert_eq!(
+            targets.addrs("localhost.3", 80).await,
+            Err(ResolveError::Dns)
+        );
+        assert_eq!(targets.addrs("3service", 80).await, Err(ResolveError::Dns));
+        assert_eq!(
+            targets.addrs("192.0.2.7", 80).await,
+            Err(ResolveError::Blocked)
+        );
+        assert!(
+            Targets::following_conf(
+                Network::listed(vec!["192.0.2.0/24".parse().unwrap()]),
+                &conf
+            )
+            .addrs("192.0.2.7", 80)
+            .await
+            .is_ok()
+        );
 
         // Small enough, it is used.
         std::fs::write(&conf, b"nameserver 127.0.0.1\n").unwrap();

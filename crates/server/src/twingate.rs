@@ -149,23 +149,30 @@ pub fn parse_v4(text: &str) -> Vec<Route> {
 /// rejecting, not the host's own addresses and not source-specific.
 pub fn parse_v6(text: &str) -> Vec<Route> {
     v6_entries(text)
-        .filter(|(flags, _)| flags & (RTF_REJECT | RTF_LOCAL | RTF_ANYCAST) == 0)
-        .map(|(_, route)| route)
+        .filter(|(flags, source_specific, _)| {
+            !source_specific && flags & (RTF_REJECT | RTF_LOCAL | RTF_ANYCAST) == 0
+        })
+        .map(|(_, _, route)| route)
         .collect()
 }
+
+/// Every address the kernel delivers locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllLocal;
 
 /// The ranges `/proc/net/ipv6_route`'s text delivers locally: the host's
-/// own addresses, and any prefix routed to it as local.
-pub fn parse_local_v6_routes(text: &str) -> Vec<Cidr> {
+/// own addresses, anycast addresses, and any prefix routed to it as local,
+/// whatever sources the route is for.
+pub fn parse_local_v6_routes(text: &str) -> Result<Vec<Cidr>, AllLocal> {
     v6_entries(text)
-        .filter(|(flags, _)| flags & RTF_LOCAL != 0)
-        .filter_map(|(_, route)| route.destination)
+        .filter(|(flags, _, _)| flags & (RTF_LOCAL | RTF_ANYCAST) != 0)
+        .map(|(_, _, route)| route.destination.ok_or(AllLocal))
         .collect()
 }
 
-/// Each up route in `/proc/net/ipv6_route`'s text that is not
-/// source-specific, with its flags.
-fn v6_entries(text: &str) -> impl Iterator<Item = (u32, Route)> + '_ {
+/// Each up route in `/proc/net/ipv6_route`'s text, with its flags and
+/// whether it is only for some sources.
+fn v6_entries(text: &str) -> impl Iterator<Item = (u32, bool, Route)> + '_ {
     text.lines().filter_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let [
@@ -187,9 +194,7 @@ fn v6_entries(text: &str) -> impl Iterator<Item = (u32, Route)> + '_ {
         if flags & RTF_UP == 0 {
             return None;
         }
-        if u8::from_str_radix(source_len, 16).ok()? != 0 {
-            return None;
-        }
+        let source_specific = u8::from_str_radix(source_len, 16).ok()? != 0;
         let len = u8::from_str_radix(len, 16).ok()?;
         if destination.len() != 32 || len > 128 {
             return None;
@@ -199,6 +204,7 @@ fn v6_entries(text: &str) -> impl Iterator<Item = (u32, Route)> + '_ {
         let network = std::net::Ipv6Addr::from_bits(bits & mask);
         Some((
             flags,
+            source_specific,
             Route {
                 interface: interface.to_owned(),
                 destination: destination_of(network.into(), len)?,
@@ -211,7 +217,7 @@ fn v6_entries(text: &str) -> impl Iterator<Item = (u32, Route)> + '_ {
 /// The ranges `/proc/net/fib_trie`'s text lists as delivered locally
 /// (`LOCAL`), in any table: the machine's own addresses, and the whole of a
 /// prefix given to the loopback interface or routed to it as local.
-pub fn parse_local_v4(text: &str) -> Vec<Cidr> {
+pub fn parse_local_v4(text: &str) -> Result<Vec<Cidr>, AllLocal> {
     let mut last = None;
     let mut local = Vec::new();
     for line in text.lines() {
@@ -223,15 +229,18 @@ pub fn parse_local_v4(text: &str) -> Vec<Cidr> {
         let mut fields = line.split_whitespace();
         if let (Some(len), Some(_scope), Some("LOCAL"), Some(address)) =
             (fields.next(), fields.next(), fields.next(), last)
-            && let Some(len) = len.strip_prefix('/').and_then(|len| len.parse().ok())
-            && let Ok(range) = Cidr::new(address.into(), len)
+            && let Some(len) = len.strip_prefix('/').and_then(|len| len.parse::<u8>().ok())
         {
-            local.push(range);
+            match destination_of(address.into(), len) {
+                Some(Some(range)) => local.push(range),
+                Some(None) => return Err(AllLocal),
+                None => {}
+            }
         }
     }
     local.sort_by_key(|range| (range.addr(), range.prefix_len()));
     local.dedup();
-    local
+    Ok(local)
 }
 
 /// The addresses `/proc/net/if_inet6`'s text lists, each a single-address
@@ -408,9 +417,10 @@ fn look(tables: &Tables, interface: &str) -> Look {
         let local_v6 = read_table(&tables.local_v6, v6.is_empty())?;
         let mut routes = parse_v4(&v4);
         routes.extend(parse_v6(&v6));
-        let mut local = parse_local_v4(&local_v4);
+        let all_local = |AllLocal| io::Error::other("every address is delivered locally");
+        let mut local = parse_local_v4(&local_v4).map_err(all_local)?;
         local.extend(parse_local_v6(&local_v6));
-        local.extend(parse_local_v6_routes(&v6));
+        local.extend(parse_local_v6_routes(&v6).map_err(all_local)?);
         Ok((routes, local))
     });
     let found = read.and_then(|(routes, local)| {
@@ -649,7 +659,7 @@ Local:
 
     #[test]
     fn local_addresses_are_read_from_both_families() {
-        let v4 = parse_local_v4(FIB_TRIE);
+        let v4 = parse_local_v4(FIB_TRIE).unwrap();
         assert_eq!(
             shown(&v4),
             [
@@ -665,14 +675,37 @@ Local:
              00000000000000000000000000000001 01 80 10 80       lo\n",
         );
         assert_eq!(shown(&v6), ["fd7a:115c:a1e0::f231:8e0d/128", "::1/128"]);
-        // Local routes in the IPv6 table: an address, and a prefix routed
-        // to the machine as local (flags carry RTF_LOCAL, 0x80000000).
+        // Local routes in the IPv6 table: an address, a prefix routed to
+        // the machine as local (RTF_LOCAL, 0x80000000), one only for some
+        // sources, and an anycast address (RTF_ANYCAST, 0x00100000).
         let routes = parse_local_v6_routes(
             "fd000000000000000000000000000002 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000002 00000000 80200001       lo\n\
              fd000000000000050000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 80000001       lo\n\
+             fd000000000000060000000000000000 40 00000000000000000000000000000000 01 00000000000000000000000000000000 00000000 00000001 00000000 80000001       lo\n\
+             fd000000000000070000000000000000 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 00100001       lo\n\
              fd000000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001   sdwan0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&routes),
+            [
+                "fd00::2/128",
+                "fd00:0:0:5::/64",
+                "fd00:0:0:6::/64",
+                "fd00:0:0:7::/128"
+            ]
         );
-        assert_eq!(shown(&routes), ["fd00::2/128", "fd00:0:0:5::/64"]);
+        // A local route for everything leaves nothing to allow.
+        assert_eq!(
+            parse_local_v6_routes(
+                "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 80000001       lo\n"
+            ),
+            Err(AllLocal)
+        );
+        assert_eq!(
+            parse_local_v4("Local:\n  |-- 0.0.0.0\n     /0 host LOCAL\n"),
+            Err(AllLocal)
+        );
     }
 
     /// The kernel delivers traffic for its own address locally, to whatever
@@ -680,7 +713,7 @@ Local:
     #[test]
     fn the_machines_own_addresses_are_cut_out() {
         let routes = parse_v4(ROUTES_V4);
-        let local = parse_local_v4(FIB_TRIE);
+        let local = parse_local_v4(FIB_TRIE).unwrap();
         let (connected, ranges) = allowed(&routes, "sdwan0", &local).unwrap();
         assert!(connected);
         let reachable = |address: &str| {
@@ -721,6 +754,7 @@ Local:
 
     /// With IPv6 routes but no IPv6 address list, an address of the
     /// machine's inside a range could not be cut out, so nothing is allowed.
+    #[cfg(target_os = "linux")]
     #[test]
     fn ipv6_routes_without_the_address_list_allow_nothing() {
         let dir = tempfile::tempdir().unwrap();
