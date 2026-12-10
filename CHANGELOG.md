@@ -19,6 +19,13 @@ cut.
   networks**, and `GET /api/v1/networks` shows its state.
   `deploy/docker-compose.tailscale.yml` runs Tailscale beside Uptime Fish.
 
+### Changed
+
+- `deploy/uptimefish.service` raises the open-file limit to 65536
+  (`LimitNOFILE`). systemd's default of 1024 can run out with many checks
+  in flight. Copy the line into an installed unit, then run
+  `systemctl daemon-reload` and restart the service.
+
 ## 0.3.0 - 2026-12-09
 
 ### Added
