@@ -64,10 +64,8 @@ mod email_quota;
 mod error;
 mod events;
 mod extract;
-pub mod mesh;
 mod routes;
 mod state;
-pub mod twingate_key;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::ApiConfig;
@@ -76,3 +74,10 @@ pub use error::ApiError;
 pub use events::{AgentResultsHandled, MonitorEvents, NoopMonitorEvents};
 pub use routes::router;
 pub use state::ApiState;
+
+/// Twingate service key files. Moved to [`uptimefish_mesh::twingate_key`];
+/// this path stays.
+pub use uptimefish_mesh::twingate_key;
+/// What the server last saw of each VPN mesh. Moved to
+/// [`uptimefish_mesh::view`], which the push agent shares; this path stays.
+pub use uptimefish_mesh::view as mesh;

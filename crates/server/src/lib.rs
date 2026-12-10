@@ -48,12 +48,13 @@ pub mod events;
 pub mod logging;
 mod secret;
 pub mod server;
-pub mod tailscale;
-pub mod twingate;
 pub mod witness;
 
 pub use config::Config;
 pub use secret::Secret;
+/// The mesh watchers, moved to [`uptimefish_mesh`], which the push agent
+/// shares; these paths stay.
+pub use uptimefish_mesh::{tailscale, twingate};
 
 /// This build's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

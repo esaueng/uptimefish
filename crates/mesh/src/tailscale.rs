@@ -23,10 +23,11 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uptimefish_api::Clock;
-use uptimefish_api::mesh::{Tailscale, TailscalePeer, TailscaleState, TailscaleView};
 use uptimefish_checker::{Cidr, Network, is_guarded};
 use url::Url;
+
+use crate::Clock;
+use crate::view::{Tailscale, TailscalePeer, TailscaleState, TailscaleView};
 
 /// The source Tailscale's ranges are set for in the checks' network.
 pub const SOURCE: &str = "tailscale";
@@ -549,7 +550,7 @@ mod tests {
             socket,
             network.clone(),
             tailscale.clone(),
-            Arc::new(uptimefish_api::SystemClock),
+            Arc::new(crate::SystemClock),
             shutdown.clone(),
         ));
         let nas: IpAddr = "100.101.1.2".parse().unwrap();
@@ -606,7 +607,7 @@ mod tests {
             path,
             network.clone(),
             Tailscale::new(),
-            Arc::new(uptimefish_api::SystemClock),
+            Arc::new(crate::SystemClock),
             shutdown.clone(),
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -634,7 +635,7 @@ mod tests {
             dir.path().join("missing.sock"),
             network.clone(),
             tailscale.clone(),
-            Arc::new(uptimefish_api::SystemClock),
+            Arc::new(crate::SystemClock),
             shutdown.clone(),
         ));
         for _ in 0..200 {

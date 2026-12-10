@@ -15,6 +15,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 uptimefish-core = { path = "crates/core" }
 uptimefish-checker = { path = "crates/checker" }
+uptimefish-mesh = { path = "crates/mesh" }
 uptimefish-notify = { path = "crates/notify" }
 uptimefish-storage = { path = "crates/storage" }
 uptimefish-api = { path = "crates/api" }

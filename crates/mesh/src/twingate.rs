@@ -39,10 +39,11 @@ use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uptimefish_api::Clock;
-use uptimefish_api::mesh::{Twingate, TwingateState, TwingateView};
-use uptimefish_api::twingate_key;
 use uptimefish_checker::{Cidr, Network, is_guarded_range};
+
+use crate::Clock;
+use crate::twingate_key;
+use crate::view::{Twingate, TwingateState, TwingateView};
 
 /// The source Twingate's ranges are set for in the checks' network.
 pub const SOURCE: &str = "twingate";
@@ -902,7 +903,7 @@ Local:
             tables.clone(),
             network.clone(),
             twingate.clone(),
-            Arc::new(uptimefish_api::SystemClock),
+            Arc::new(crate::SystemClock),
             shutdown.clone(),
         ));
         let resource: std::net::IpAddr = "100.97.77.47".parse().unwrap();
@@ -969,7 +970,7 @@ Local:
             },
             network.clone(),
             twingate.clone(),
-            Arc::new(uptimefish_api::SystemClock),
+            Arc::new(crate::SystemClock),
             shutdown.clone(),
         ));
         for _ in 0..200 {
