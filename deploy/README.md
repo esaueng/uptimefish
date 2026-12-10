@@ -659,15 +659,17 @@ unset, as for the server.
 | `pull_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PULL_INTERVAL_SECS` |
 | `push_interval_secs` | `60`; 5 to 60 | `UPTIMEFISH_AGENT_PUSH_INTERVAL_SECS` |
 | `max_concurrent` | `32`; 1 to 1024 | `UPTIMEFISH_AGENT_MAX_CONCURRENT` |
-| `log_level` | `info` | `UPTIMEFISH_AGENT_LOG_LEVEL` |
+| `log_level` | `info`; off, error, warn, info, debug or trace | `UPTIMEFISH_AGENT_LOG_LEVEL` |
 | `log_format` | `text`; or `json` | `UPTIMEFISH_AGENT_LOG_FORMAT` |
 
 The token is only ever read from `token_file`, never from the command line
 or a setting, and never appears in logs or errors. Nor does any free text
 the server sends, such as agent and monitor names, which the server could
 use to echo the token back: the agent logs ids and counts instead. For the
-same reason the HTTP libraries (`h2`, `hyper`, `reqwest`, `rustls`) log at
-`warn` at most, whatever `log_level` says. When the
+same reason only the agent's own code logs: `log_level` is a plain level
+(`off`, `error`, `warn`, `info`, `debug` or `trace`) and applies to it
+alone, while the HTTP, TLS and DNS libraries, which log what peers send,
+are always off. When the
 server refuses the token, the agent logs that it was revoked or is wrong
 and retries every five minutes, reading the file again each time. To
 rotate it, write the new token to a file in the same directory and rename

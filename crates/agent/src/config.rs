@@ -21,10 +21,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use thiserror::Error;
-use tracing_subscriber::EnvFilter;
 use uptimefish_checker::{Cidr, CidrError, Network, is_guarded_range};
 use uptimefish_core::agent::AGENT_TOKEN_PREFIX;
 use url::Url;
+
+/// The levels `log_level` takes.
+pub const LOG_LEVELS: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
 
 /// Every environment variable the agent reads starts with this.
 pub const ENV_PREFIX: &str = "UPTIMEFISH_AGENT_";
@@ -272,8 +274,21 @@ impl Config {
                 ));
             }
         };
-        let level = raw.log_level.unwrap_or_else(|| "info".into());
-        EnvFilter::try_new(&level).map_err(|error| invalid("log_level", error.to_string()))?;
+        // A plain level, not a filter: it applies to Uptime Fish's own
+        // crates only (see `logging::filter`).
+        let level = match raw.log_level.as_deref().map(str::trim) {
+            None => "info".to_owned(),
+            Some(level) => {
+                let level = level.to_ascii_lowercase();
+                if !LOG_LEVELS.contains(&level.as_str()) {
+                    return Err(invalid(
+                        "log_level",
+                        "expected off, error, warn, info, debug or trace",
+                    ));
+                }
+                level
+            }
+        };
         let format = match raw.log_format.as_deref().map(str::trim) {
             None | Some("text") => LogFormat::Text,
             Some("json") => LogFormat::Json,
@@ -787,6 +802,8 @@ mod tests {
             ("max_concurrent", "1025"),
             ("log_format", "\"xml\""),
             ("log_level", "\"info,[\""),
+            ("log_level", "\"debug,h2=trace\""),
+            ("log_level", "\"h2[poll]=trace\""),
             ("allow_insecure_http", "\"maybe\""),
         ] {
             assert!(

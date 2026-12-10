@@ -6,26 +6,24 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{LogConfig, LogFormat};
 
-/// The crates that carry the server's bytes, held at `warn` whatever
-/// `log_level` says. At `debug` they log frames as they arrive, an HTTP/2
-/// `GOAWAY`'s debug data among them, and the server could put the token
-/// there.
-const QUIET: [&str; 6] = [
-    "h2",
-    "hyper",
-    "hyper_util",
-    "reqwest",
-    "rustls",
-    "tokio_rustls",
-];
+/// The crates whose events are logged. Every other crate is off: the
+/// HTTP, TLS and DNS libraries log what peers send at debug and even warn
+/// (an HTTP/2 `GOAWAY`'s debug data, a PING's payload, whole DNS answers),
+/// and a malicious server could put the token there.
+const OURS: [&str; 3] = ["uptimefish_agent", "uptimefish_checker", "uptimefish_core"];
 
-/// `level`, as validated with the config, with the [`QUIET`] crates held
-/// at `warn`. A later directive for the same target replaces an earlier
-/// one, so these win even over one that names them.
+/// Our crates at `level`, one of [`LOG_LEVELS`](crate::config::LOG_LEVELS),
+/// and nothing else. `level` is a plain level, never a filter, so no
+/// directive can turn another crate back on.
 pub(crate) fn filter(level: &str) -> EnvFilter {
-    let mut filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
-    for target in QUIET {
-        if let Ok(directive) = format!("{target}=warn").parse() {
+    let level = if crate::config::LOG_LEVELS.contains(&level) {
+        level
+    } else {
+        "info"
+    };
+    let mut filter = EnvFilter::new("off");
+    for target in OURS {
+        if let Ok(directive) = format!("{target}={level}").parse() {
             filter = filter.add_directive(directive);
         }
     }
@@ -79,23 +77,30 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "h2::codec::framed_read", "received GoAway uwa_secret");
-            tracing::trace!(target: "hyper::proto", "uwa_secret");
-            tracing::debug!(target: "reqwest::connect", "uwa_secret");
-            tracing::warn!(target: "h2", "a warning shows");
-            tracing::debug!(target: "uptimefish_agent", "our own debug shows");
+            tracing::warn!(target: "h2::proto::ping_pong", "unsolicited ping uwa_secret");
+            tracing::error!(target: "hyper::proto", "uwa_secret");
+            tracing::debug!(target: "hickory_net::error", "uwa_secret");
+            tracing::warn!(target: "uptimefish_agent", "our own warning shows");
+            tracing::debug!(target: "uptimefish_agent::client", "our own debug shows");
         });
         String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// The HTTP crates' frame logs never show, even at `debug` or when
-    /// named, so the server cannot echo the token into the agent's logs.
+    /// Only our own crates log, at any level: the libraries that handle
+    /// what peers send never do, so nothing a server sends reaches the log.
     #[test]
-    fn the_http_crates_stay_quiet_at_any_level() {
-        for level in ["debug", "trace", "debug,h2=trace,hyper=trace"] {
+    fn only_our_crates_log() {
+        for level in ["error", "warn", "info", "debug", "trace"] {
             let text = logged(level);
             assert!(!text.contains("uwa_secret"), "{level}: {text}");
-            assert!(text.contains("a warning shows"), "{level}: {text}");
-            assert!(text.contains("our own debug shows"), "{level}: {text}");
         }
+        assert!(logged("warn").contains("our own warning shows"));
+        assert!(!logged("info").contains("our own debug shows"));
+        assert!(logged("debug").contains("our own debug shows"));
+        assert_eq!(logged("off"), "");
+        // Not a level: treated as info, never as a filter.
+        let text = logged("debug,h2=trace");
+        assert!(!text.contains("uwa_secret"), "{text}");
+        assert!(text.contains("our own warning shows"));
     }
 }
