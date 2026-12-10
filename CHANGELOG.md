@@ -92,7 +92,10 @@ cut.
   with echo off at a terminal, which it always puts back, also on Ctrl-C,
   `Ctrl+\`, SIGTERM and SIGHUP, while ignoring Ctrl+Z; or from standard
   input otherwise; and
-  writes it atomically as `token_file`, needing no other setting.
+  writes it atomically as `token_file`, needing no other setting. It
+  never replaces a token already saved unless given `--replace`, as the
+  rotation command shown with the token is, so a second install that
+  lands on the same volume stops instead of taking over an agent.
   `deploy/docker-compose.agent.yml` now pulls the published image.
 
 ### Changed

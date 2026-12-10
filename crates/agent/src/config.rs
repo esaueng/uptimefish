@@ -744,6 +744,13 @@ pub enum SaveTokenError {
     NotAnAgentToken,
     #[error("the token file {path} must name a file in a directory")]
     NotAFile { path: PathBuf },
+    /// Without `--replace`, a token already there is kept: a second
+    /// install that picked the same volume must not take over the first
+    /// agent's.
+    #[error(
+        "a token is already saved at {path}, so this volume belongs to an agent already. To replace that agent's token, run save-token --replace"
+    )]
+    Exists { path: PathBuf },
     #[error("could not write the token file {path}")]
     Write {
         path: PathBuf,
@@ -752,15 +759,18 @@ pub enum SaveTokenError {
     },
 }
 
-/// Reads one token from `input` and writes it to `path`, replacing any
-/// token there. Checks it as [`read_token`] does first, so a file it
-/// writes always reads back.
+/// Reads one token from `input` and writes it to `path`. Checks it as
+/// [`read_token`] does first, so a file it writes always reads back.
+///
+/// With `replace`, a token already at `path` is replaced; without it, one
+/// there stays and this fails with [`SaveTokenError::Exists`].
 ///
 /// The write is atomic: the token goes to a new file in the same
 /// directory, mode 0400, which is flushed to disk and then renamed over
-/// `path`. An agent reading the directory sees the old token or the new
+/// `path`, or, without `replace`, linked to `path`, which fails if `path`
+/// exists. An agent reading the directory sees the old token or the new
 /// one, never part of one.
-pub fn save_token(input: impl io::Read, path: &Path) -> Result<(), SaveTokenError> {
+pub fn save_token(input: impl io::Read, path: &Path, replace: bool) -> Result<(), SaveTokenError> {
     let bytes = read_bounded(input).map_err(SaveTokenError::Input)?;
     let token = parse_token(bytes).map_err(|malformed| match malformed {
         Malformed::TooLarge => SaveTokenError::TooLarge,
@@ -785,14 +795,29 @@ pub fn save_token(input: impl io::Read, path: &Path) -> Result<(), SaveTokenErro
     temp_name.push(format!(".{}.tmp", temp_suffix()));
     let temp = dir.join(temp_name);
     let written = write_new(&temp, token.expose()).and_then(|()| {
-        std::fs::rename(&temp, path)?;
+        if replace {
+            std::fs::rename(&temp, path)?;
+        } else {
+            // A link is made only if `path` does not exist, atomically.
+            let linked = std::fs::hard_link(&temp, path);
+            let _ = std::fs::remove_file(&temp);
+            linked?;
+        }
         sync_dir(dir)
     });
-    if let Err(source) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(write(source));
+    match written {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let _ = std::fs::remove_file(&temp);
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                Err(SaveTokenError::Exists {
+                    path: path.to_owned(),
+                })
+            } else {
+                Err(write(source))
+            }
+        }
     }
-    Ok(())
 }
 
 /// Creates `path`, which must not exist, readable by its owner alone, and
@@ -1355,12 +1380,36 @@ mod tests {
         names
     }
 
+    /// Two installs that chose the same volume: the second must not take
+    /// over the first agent's token unless asked to replace it.
+    #[test]
+    fn a_saved_token_stays_unless_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let first = token("cd34");
+        let second = token("ef56");
+        save_token(format!("{first}\n").as_bytes(), &path, false).unwrap();
+        let error = save_token(format!("{second}\n").as_bytes(), &path, false).unwrap_err();
+        assert!(matches!(error, SaveTokenError::Exists { .. }), "{error}");
+        let shown = error.to_string();
+        assert!(shown.contains("--replace"), "{shown}");
+        assert!(
+            !shown.contains(&second) && !shown.contains(&first),
+            "{shown}"
+        );
+        assert_eq!(read_token(&path).unwrap().expose(), first);
+        assert_eq!(entries(dir.path()), ["token"]);
+        save_token(format!("{second}\n").as_bytes(), &path, true).unwrap();
+        assert_eq!(read_token(&path).unwrap().expose(), second);
+        assert_eq!(entries(dir.path()), ["token"]);
+    }
+
     #[test]
     fn a_saved_token_reads_back_and_replaces_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         let first = token("ab12");
-        save_token(format!("{first}\n").as_bytes(), &path).unwrap();
+        save_token(format!("{first}\n").as_bytes(), &path, false).unwrap();
         assert_eq!(read_token(&path).unwrap().expose(), first);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1375,7 +1424,7 @@ mod tests {
 
         // Over a read-only file it already wrote, with surrounding space.
         let second = token("cd34");
-        save_token(format!("  {second}\r\n").as_bytes(), &path).unwrap();
+        save_token(format!("  {second}\r\n").as_bytes(), &path, true).unwrap();
         assert_eq!(read_token(&path).unwrap().expose(), second);
         assert_eq!(entries(dir.path()), ["token"]);
     }
@@ -1385,7 +1434,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         let kept = token("ab12");
-        save_token(kept.as_bytes(), &path).unwrap();
+        save_token(kept.as_bytes(), &path, true).unwrap();
         for (input, expected) in [
             ("uw_secretvalue".to_owned(), "does not hold an agent token"),
             ("secretvalue\n".to_owned(), "does not hold an agent token"),
@@ -1402,13 +1451,13 @@ mod tests {
                 "larger than a token",
             ),
         ] {
-            let error = save_token(input.as_bytes(), &path).unwrap_err();
+            let error = save_token(input.as_bytes(), &path, true).unwrap_err();
             let shown = format!("{error} {error:?}");
             assert!(shown.contains(expected), "{shown}");
             assert!(!shown.contains("secretvalue"), "{shown}");
             assert!(!shown.contains("has space"), "{shown}");
         }
-        let error = save_token(&[0xff, 0xfe][..], &path).unwrap_err();
+        let error = save_token(&[0xff, 0xfe][..], &path, true).unwrap_err();
         assert!(matches!(error, SaveTokenError::NotAnAgentToken));
         assert_eq!(read_token(&path).unwrap().expose(), kept);
         assert_eq!(entries(dir.path()), ["token"]);
@@ -1422,7 +1471,7 @@ mod tests {
         let path = dir.path().join("token");
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("inside"), "x").unwrap();
-        let error = save_token(secret.as_bytes(), &path).unwrap_err();
+        let error = save_token(secret.as_bytes(), &path, true).unwrap_err();
         assert!(matches!(error, SaveTokenError::Write { .. }), "{error:?}");
         let shown = format!("{error} {error:?}");
         assert!(!shown.contains(&secret), "{shown}");
@@ -1430,11 +1479,11 @@ mod tests {
 
         // A missing directory.
         let missing = dir.path().join("nowhere").join("token");
-        let error = save_token(secret.as_bytes(), &missing).unwrap_err();
+        let error = save_token(secret.as_bytes(), &missing, true).unwrap_err();
         assert!(matches!(error, SaveTokenError::Write { .. }), "{error:?}");
         assert!(error.to_string().contains("nowhere"), "{error}");
 
-        let error = save_token(secret.as_bytes(), Path::new("/")).unwrap_err();
+        let error = save_token(secret.as_bytes(), Path::new("/"), true).unwrap_err();
         assert!(
             matches!(error, SaveTokenError::NotAFile { .. }),
             "{error:?}"

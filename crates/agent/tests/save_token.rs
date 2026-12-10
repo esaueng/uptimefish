@@ -75,6 +75,32 @@ fn the_token_is_saved_with_nothing_else_configured_and_never_shown() {
     );
 }
 
+/// A second install into the same volume keeps the first agent's token;
+/// `--replace`, as rotating does, replaces it.
+#[test]
+fn a_saved_token_is_replaced_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    let vars = [("UPTIMEFISH_AGENT_TOKEN_FILE", path.as_path())];
+    let first = format!("uwa_{}", "Ab12".repeat(16));
+    let second = format!("uwa_{}", "Cd34".repeat(16));
+    assert!(save_token(&first, &vars, &[]).status.success());
+    let output = save_token(&second, &vars, &[]);
+    assert!(!output.status.success());
+    assert!(shown(&output).contains("--replace"), "{}", shown(&output));
+    assert!(!shown(&output).contains(&second), "{}", shown(&output));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{first}\n")
+    );
+    let output = save_token(&second, &vars, &["--replace"]);
+    assert!(output.status.success(), "{}", shown(&output));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{second}\n")
+    );
+}
+
 #[test]
 fn the_config_files_token_file_is_used() {
     let dir = tempfile::tempdir().unwrap();

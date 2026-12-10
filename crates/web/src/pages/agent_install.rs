@@ -90,7 +90,10 @@ impl Install {
         command.push(format!("    {image}"));
         Self {
             command: command.join("\n"),
-            save_command: save.join(" "),
+            // Rotating replaces the token the volume holds; installing
+            // never does, so a second install that picked the same name
+            // stops rather than take over the first agent's token.
+            save_command: format!("{} --replace", save.join(" ")),
             name,
             server_url,
             url_unknown,
@@ -108,9 +111,14 @@ const MAX_SERVER_SLUG: usize = 24;
 /// server, so the name tells servers apart twice over: `<server>` is the
 /// host, and port if given, as lowercase letters, digits and dashes, at
 /// most [`MAX_SERVER_SLUG`] long, for people to read; `<hash>` is a short
-/// hash of the host, port and path in full, since the readable part can
-/// lose them (a long host cut short, `a.b` and `a-b` alike, a path left
-/// out). The whole is a valid Docker volume and container name.
+/// hash of the scheme, host, port and path in full, since the readable
+/// part can lose them (a long host cut short, `a.b` and `a-b` alike, a
+/// path left out). The whole is a valid Docker volume and container name.
+///
+/// A short hash can still meet another, and servers left at the default
+/// `http://localhost:8080` all get one name. So the name is not relied on
+/// alone: the install command's `save-token` keeps a token already in the
+/// volume, and only rotating passes `--replace`.
 pub(crate) fn docker_name(base_url: &Url, agent: u64) -> String {
     use sha2::{Digest, Sha256};
 
@@ -136,12 +144,13 @@ pub(crate) fn docker_name(base_url: &Url, agent: u64) -> String {
         slug.push_str("server");
     }
     let server = format!(
-        "{host}:{}{}",
+        "{}://{host}:{}{}",
+        base_url.scheme(),
         base_url.port_or_known_default().unwrap_or_default(),
         base_url.path().trim_end_matches('/')
     );
     let digest = Sha256::digest(server.as_bytes());
-    let hash: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+    let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
     format!("uptimefish-agent-{slug}-{hash}-{agent}")
 }
 
@@ -227,7 +236,7 @@ mod tests {
             "{name}"
         );
         assert!(
-            name.ends_with("-7") && name.len() == "uptimefish-agent-uptime-example-org-".len() + 8
+            name.ends_with("-7") && name.len() == "uptimefish-agent-uptime-example-org-".len() + 10
         );
         let expected = format!(
             "docker run --rm -it --network none \\\n\
@@ -245,38 +254,43 @@ mod tests {
             install.save_command,
             format!(
                 "docker run --rm -it --network none \
-                 -v {name}:/run/secrets/uptimefish-agent {image} save-token"
+                 -v {name}:/run/secrets/uptimefish-agent {image} save-token --replace"
             )
         );
+        // Installing never replaces a token; rotating does.
+        assert!(!install.command.contains("--replace"));
     }
 
     #[test]
     fn each_agent_gets_its_own_volume_and_container() {
         let one = Install::new(&config("https://u.example"), 1, &[]);
         let two = Install::new(&config("https://u.example"), 2, &[]);
-        assert_eq!(one.name, "uptimefish-agent-u-example-d75628-1");
+        assert_eq!(one.name, "uptimefish-agent-u-example-cbbee0bd-1");
         assert!(
             one.command.contains(
-                "-v uptimefish-agent-u-example-d75628-1:/run/secrets/uptimefish-agent \\"
+                "-v uptimefish-agent-u-example-cbbee0bd-1:/run/secrets/uptimefish-agent \\"
             )
         );
         assert!(
             one.command.contains(
-                "-v uptimefish-agent-u-example-d75628-1:/run/secrets/uptimefish-agent:ro"
+                "-v uptimefish-agent-u-example-cbbee0bd-1:/run/secrets/uptimefish-agent:ro"
             )
         );
         assert!(
             one.command
-                .contains("--name uptimefish-agent-u-example-d75628-1 ")
+                .contains("--name uptimefish-agent-u-example-cbbee0bd-1 ")
         );
-        assert!(!one.command.contains("uptimefish-agent-u-example-d75628-2"));
+        assert!(
+            !one.command
+                .contains("uptimefish-agent-u-example-cbbee0bd-2")
+        );
         assert!(
             two.command
-                .contains("--name uptimefish-agent-u-example-d75628-2 ")
+                .contains("--name uptimefish-agent-u-example-cbbee0bd-2 ")
         );
         assert!(
             two.save_command
-                .contains("-v uptimefish-agent-u-example-d75628-2:")
+                .contains("-v uptimefish-agent-u-example-cbbee0bd-2:")
         );
         // Never the shared name of before.
         assert!(!one.command.contains("uptimefish-agent:/"));
@@ -326,7 +340,7 @@ mod tests {
         }
         assert_eq!(
             names[0],
-            "uptimefish-agent-uptime-example-com-f05601-4294967296"
+            "uptimefish-agent-uptime-example-com-76b2793b-4294967296"
         );
         assert_eq!(names[0], names[1], "a trailing slash is the same server");
         assert_eq!(names[4], names[5]);
@@ -343,19 +357,19 @@ mod tests {
         assert_eq!(readable(&names[14]), readable(&names[15]));
         assert_eq!(
             names[7],
-            "uptimefish-agent-localhost-8080-8b1fdc-4294967296"
+            "uptimefish-agent-localhost-8080-a76d8c3e-4294967296"
         );
-        assert_eq!(names[9], "uptimefish-agent-1-8080-10bfd6-4294967296");
+        assert_eq!(names[9], "uptimefish-agent-1-8080-23f440d8-4294967296");
         assert_eq!(
             names[10],
-            "uptimefish-agent-xn-ptime-jva-example-e85687-4294967296"
+            "uptimefish-agent-xn-ptime-jva-example-7e25a476-4294967296"
         );
         // The placeholder case names this server's own address.
         let install = Install::new(&config("http://localhost:8080"), id, &[]);
         assert!(install.url_unknown);
         assert!(valid_docker_name(&install.name));
         // A server's part is capped.
-        assert!(names[11].len() <= "uptimefish-agent-".len() + 24 + 7 + 11);
+        assert!(names[11].len() <= "uptimefish-agent-".len() + 24 + 9 + 11);
     }
 
     #[test]
