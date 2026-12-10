@@ -382,6 +382,10 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
         json!({"configured": false, "sent": 0, "failures": 0,
                "last_sent_at": null, "last_failure_at": null}),
     );
+    assert_eq!(
+        ready["witness"],
+        json!({"configured": false, "reachable": null, "lease": null}),
+    );
 
     let channel = app
         .call(
@@ -688,6 +692,17 @@ async fn the_witness_lease_is_taken_at_start_and_released_at_shutdown() {
     .await
     .expect("the lease is acquired")
     .unwrap();
+    let ready: Value = reqwest::get(format!("http://{}/readyz", running.local_addr()))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ready["witness"],
+        json!({"configured": true, "reachable": true, "lease": "held"}),
+        "{ready}"
+    );
 
     running.shutdown().await.unwrap();
     let requests = mock.requests.lock().unwrap().clone();

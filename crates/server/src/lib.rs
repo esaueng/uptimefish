@@ -37,7 +37,8 @@
 //!
 //! `GET /healthz` (from the API) answers while the process serves requests.
 //! `GET /readyz` checks that storage answers and the engine runs, reports
-//! the engine's counters, and answers 503 otherwise or while shutting down.
+//! the engine's counters and the alert lease, and answers 503 otherwise or
+//! while shutting down.
 
 pub mod app;
 pub mod commands;
