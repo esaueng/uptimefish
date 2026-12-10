@@ -448,7 +448,7 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     assert!(
         created
             .text
-            .contains("create a new token here, and run the command shown then")
+            .contains("set <code>server.base_url</code> on this server to its own address, create a new token here, and run the command shown then")
     );
     assert!(!created.text.contains(&format!("{name}-2")));
     assert!(
