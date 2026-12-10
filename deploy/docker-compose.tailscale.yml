@@ -8,11 +8,24 @@
 # Uptime Fish only reads its status. See "Tailscale" in deploy/README.md.
 
 services:
+  # Holds the network that tailscale and uptimefish share, and publishes the
+  # port. Either of them can then restart and come back on the same network.
+  # Without it, uptimefish joined the tailscale container's network directly,
+  # and a restart of that container left uptimefish with no network at all.
+  network:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    restart: unless-stopped
+    ports:
+      # Loopback only, as in docker-compose.yml.
+      - "127.0.0.1:8080:8080"
+
   tailscale:
     # Pinned: Uptime Fish reads tailscaled's local status, which Tailscale
     # does not promise to keep stable. See deploy/README.md before updating.
     image: tailscale/tailscale:v1.104.7
-    hostname: uptimefish
+    network_mode: service:network
+    depends_on:
+      - network
     restart: unless-stopped
     # Starts tailscaled directly rather than through the image's startup
     # program, which gives up on a login that takes over a minute and logs
@@ -52,7 +65,7 @@ services:
             pause=10
             if ! tailscale --socket="$$sock" status >/dev/null 2>&1 \
               || ! tailscale --socket="$$sock" debug prefs 2>/dev/null | grep -q '"ShieldsUp": true'; then
-              tailscale --socket="$$sock" up --reset --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 \
+              tailscale --socket="$$sock" up --reset --hostname=uptimefish --advertise-tags=tag:uptimefish --shields-up --timeout=0 >/dev/null 2>&1 \
                 || { echo "tailscale up failed with exit status $$?" >&2; pause=1; }
             fi
             sleep "$$pause"
@@ -67,15 +80,13 @@ services:
       - /dev/net/tun:/dev/net/tun
     cap_add:
       - NET_ADMIN
-    ports:
-      # Uptime Fish shares this container's network, so its port is
-      # published here. Loopback only, as in docker-compose.yml.
-      - "127.0.0.1:8080:8080"
 
   uptimefish:
-    network_mode: service:tailscale
+    # The port is published by the network service.
+    network_mode: service:network
     ports: !reset []
     depends_on:
+      - network
       - tailscale
     environment:
       # Public addresses plus the tailnet devices Tailscale allows. Add

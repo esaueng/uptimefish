@@ -217,3 +217,66 @@ fn the_login_link_stays_out_of_the_log() {
     assert!(output.contains("login link hidden"), "{output}");
     assert!(!output.contains("stub-secret"), "{output}");
 }
+
+/// Each service's top-level keys, by service name, from the Compose file's
+/// two-space indented `services:` block.
+fn services() -> Vec<(String, Vec<String>)> {
+    let mut services: Vec<(String, Vec<String>)> = Vec::new();
+    let mut inside = false;
+    for line in COMPOSE.lines() {
+        if line == "services:" {
+            inside = true;
+            continue;
+        }
+        if inside && !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+            break;
+        }
+        if !inside || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':'))
+            && !name.starts_with(' ')
+        {
+            services.push((name.to_owned(), Vec::new()));
+            continue;
+        }
+        if let (Some(rest), Some((_, keys))) = (line.strip_prefix("    "), services.last_mut())
+            && !rest.starts_with(' ')
+            && !rest.starts_with('-')
+        {
+            keys.push(rest.to_owned());
+        }
+    }
+    services
+}
+
+/// A restart of the container that owns a shared network leaves the others
+/// on it with only loopback until they restart too, so neither Tailscale
+/// nor Uptime Fish may own it: a holder that never restarts on its own does.
+#[test]
+fn tailscale_and_uptimefish_share_a_network_neither_owns() {
+    let services = services();
+    let keys = |name: &str| -> &Vec<String> {
+        &services
+            .iter()
+            .find(|(service, _)| service == name)
+            .unwrap_or_else(|| panic!("no {name} service"))
+            .1
+    };
+    for joiner in ["tailscale", "uptimefish"] {
+        let keys = keys(joiner);
+        assert!(
+            keys.iter().any(|k| k == "network_mode: service:network"),
+            "{joiner} must join the network service: {keys:?}"
+        );
+        // Docker refuses a hostname on a container that joins another's
+        // network; Tailscale's device name comes from `up --hostname`.
+        assert!(!keys.iter().any(|k| k.starts_with("hostname:")), "{joiner}");
+    }
+    assert!(keys("uptimefish").iter().any(|k| k == "ports: !reset []"));
+    assert!(!keys("tailscale").iter().any(|k| k.starts_with("ports:")));
+    let holder = keys("network");
+    assert!(holder.iter().any(|k| k == "ports:"));
+    assert!(!holder.iter().any(|k| k.starts_with("network_mode:")));
+    assert!(entrypoint().contains("up --reset --hostname=uptimefish "));
+}
