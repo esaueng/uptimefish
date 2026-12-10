@@ -1,7 +1,7 @@
 //! The handle the API uses to tell the engine about changes, and its stats.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +21,13 @@ pub(crate) enum Command {
     AgentResult(Box<CheckResult>, AgentAck),
 }
 
+/// The most agent results the engine holds queued or in progress at once,
+/// across all agents: ten full batches. A batch that would take it past
+/// this is refused whole, before any of it is queued, so a storage outage
+/// or a flood of retries cannot grow the queue without bound. The agent
+/// sends it again later.
+pub const MAX_QUEUED_AGENT_RESULTS: usize = 10 * uptimefish_core::agent::MAX_BATCH_RESULTS;
+
 /// One agent result's share of its batch's confirmation. The monitor's
 /// task calls [`AgentAck::done`] once it has handled the result. Dropped
 /// without that, as when the engine stops first, the batch counts as not
@@ -29,6 +36,9 @@ pub(crate) enum Command {
 pub(crate) struct AgentAck {
     batch: Arc<BatchAck>,
     done: bool,
+    /// The handle's count of agent results queued or in progress, which
+    /// this one leaves when it is dropped.
+    queued: Arc<AtomicUsize>,
 }
 
 /// Answers the batch's waiter once every [`AgentAck`] is gone: `true` if
@@ -50,6 +60,14 @@ impl AgentAck {
         }
         self.done = true;
     }
+
+    /// Whether a result of the same delivery has already failed to store.
+    /// A task then leaves its later results unapplied, so the whole batch
+    /// is sent again and applied in order: applying a later result after an
+    /// earlier one failed would make the retried earlier one look stale.
+    pub(crate) fn batch_failed(&self) -> bool {
+        self.batch.failed.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for AgentAck {
@@ -57,6 +75,7 @@ impl Drop for AgentAck {
         if !self.done {
             self.batch.failed.store(true, Ordering::SeqCst);
         }
+        self.queued.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -88,6 +107,9 @@ pub struct EngineHandle {
     commands: mpsc::UnboundedSender<Command>,
     counters: Arc<Counters>,
     ledger: Arc<Ledger>,
+    /// Agent results queued or in progress, at most
+    /// [`MAX_QUEUED_AGENT_RESULTS`].
+    agent_queue: Arc<AtomicUsize>,
 }
 
 impl EngineHandle {
@@ -100,6 +122,7 @@ impl EngineHandle {
             commands,
             counters,
             ledger,
+            agent_queue: Arc::default(),
         }
     }
 
@@ -139,24 +162,61 @@ impl EngineHandle {
     /// Storing a result twice is harmless: storage keeps one copy of an
     /// agent's result, and a result no newer than one applied changes no
     /// state.
+    ///
+    /// If taking the results would leave more than
+    /// [`MAX_QUEUED_AGENT_RESULTS`] queued or in progress, none is queued
+    /// and the future resolves to `false` at once.
     pub fn agent_results(
         &self,
         results: impl IntoIterator<Item = CheckResult>,
     ) -> impl Future<Output = bool> + Send + 'static {
+        let results: Vec<CheckResult> = results.into_iter().collect();
         let (reply, handled) = oneshot::channel();
-        let batch = Arc::new(BatchAck {
-            failed: AtomicBool::new(false),
-            reply: Mutex::new(Some(reply)),
-        });
-        for result in results {
-            let ack = AgentAck {
-                batch: batch.clone(),
-                done: false,
-            };
-            self.send(Command::AgentResult(Box::new(result), ack));
+        if self.reserve_agent_results(results.len()) {
+            let batch = Arc::new(BatchAck {
+                failed: AtomicBool::new(false),
+                reply: Mutex::new(Some(reply)),
+            });
+            for result in results {
+                let ack = AgentAck {
+                    batch: batch.clone(),
+                    done: false,
+                    queued: self.agent_queue.clone(),
+                };
+                self.send(Command::AgentResult(Box::new(result), ack));
+            }
+        } else {
+            tracing::warn!(
+                results = results.len(),
+                "too many agent results queued; batch refused"
+            );
+            drop(reply);
         }
-        drop(batch);
         async move { handled.await.unwrap_or(false) }
+    }
+
+    /// Counts `count` more agent results as queued, unless that would pass
+    /// [`MAX_QUEUED_AGENT_RESULTS`]. Each [`AgentAck`] gives its place back
+    /// when dropped.
+    fn reserve_agent_results(&self, count: usize) -> bool {
+        let mut queued = self.agent_queue.load(Ordering::SeqCst);
+        loop {
+            let Some(total) = queued
+                .checked_add(count)
+                .filter(|&total| total <= MAX_QUEUED_AGENT_RESULTS)
+            else {
+                return false;
+            };
+            match self.agent_queue.compare_exchange_weak(
+                queued,
+                total,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => queued = now,
+            }
+        }
     }
 
     /// Current counters, for a health endpoint.
@@ -407,5 +467,59 @@ mod tests {
         handle.monitor_changed(MonitorId(1));
         // And agent results are not confirmed.
         assert!(!block_on(handle.agent_results([pushed])));
+    }
+
+    #[test]
+    fn agent_results_past_the_queue_cap_are_refused_before_queuing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ledger = Arc::new(Ledger::new(Arc::new(crate::SystemClock)));
+        let handle = EngineHandle::new(tx, Arc::default(), ledger);
+        let pushed = |at| uptimefish_core::CheckResult {
+            monitor: MonitorId(1),
+            location: uptimefish_core::LocationId(uptimefish_core::AGENT_LOCATION_MIN),
+            started_at: Timestamp::from_unix_millis(at),
+            elapsed: Duration::from_millis(7),
+            outcome: uptimefish_core::Outcome::Up { status: None },
+            tls_days_remaining: None,
+        };
+        let batch = |n: usize| (0..n).map(|i| pushed(i as i64)).collect::<Vec<_>>();
+
+        // The engine is stuck: nothing it is given is handled yet.
+        let held = handle.agent_results(batch(MAX_QUEUED_AGENT_RESULTS - 1));
+        let mut acks: Vec<AgentAck> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(Command::AgentResult(_, ack)) => Some(ack),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(acks.len(), MAX_QUEUED_AGENT_RESULTS - 1);
+        // Two more would pass the cap: refused at once, nothing queued.
+        assert!(!block_on(handle.agent_results(batch(2))));
+        assert!(rx.try_recv().is_err(), "nothing queued");
+        // One more fits.
+        let last = handle.agent_results(batch(1));
+        let Ok(Command::AgentResult(_, ack)) = rx.try_recv() else {
+            panic!("queued");
+        };
+        // Full: a clone of the handle is held to the same cap.
+        assert!(!block_on(handle.clone().agent_results(batch(1))));
+        assert!(rx.try_recv().is_err());
+
+        // As results are handled, room comes back.
+        ack.done(true);
+        assert!(block_on(last));
+        acks.pop().unwrap().done(true);
+        let next = handle.agent_results(batch(2));
+        let (Ok(Command::AgentResult(_, a)), Ok(Command::AgentResult(_, b))) =
+            (rx.try_recv(), rx.try_recv())
+        else {
+            panic!("queued");
+        };
+        a.done(true);
+        b.done(true);
+        assert!(block_on(next));
+        // Dropped unhandled, as when the engine stops, they leave too.
+        drop(acks);
+        assert!(!block_on(held));
+        assert_eq!(handle.agent_queue.load(Ordering::SeqCst), 0);
     }
 }

@@ -43,7 +43,9 @@ cut.
   monitors from `GET /api/v1/agent/config` and pushes results to
   `POST /api/v1/agent/results`, which answers once the results are stored
   (503 `retry_later` otherwise, so the agent sends the batch again; each
-  result is stored once); the server never connects to it. An agent
+  result is stored once, and a copy of a batch still being stored, or a
+  batch past the 10,000 results the server queues, is turned away the
+  same way); the server never connects to it. An agent
   counts as offline after three intervals of its shortest monitor (at least
   two minutes) without a call, and its monitors' state then waits for it.
   The agent program, and alerts when an agent goes offline, come in later

@@ -45,6 +45,19 @@ pub struct AgentToken {
     pub revoked_at: Option<Timestamp>,
 }
 
+/// A change to an agent's offline mark, for
+/// [`Storage::set_agent_offline`](crate::Storage::set_agent_offline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMark {
+    /// Offline since `since`, decided from a read that found the agent's
+    /// last contact at `seen`. Written only while the last contact is still
+    /// exactly `seen`, so any call from the agent that commits after the
+    /// read refuses it.
+    Offline { seen: Timestamp, since: Timestamp },
+    /// Online again.
+    Online,
+}
+
 /// An agent with what the engine needs to tell whether it is offline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLiveness {

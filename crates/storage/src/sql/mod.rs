@@ -3,7 +3,8 @@
 //! This module is compiled twice, once inside [`crate::sqlite`] and once
 //! inside [`crate::postgres`], each of which defines `Db` (the sqlx database
 //! type), `BEGIN_WRITE` (the statement that starts a write transaction) and
-//! the row-locking statements `LOCK_MONITOR`, `SHARE_MONITOR` and `LOCK_PAGE`
+//! the row-locking statements `LOCK_MONITOR`, `SHARE_MONITOR`,
+//! `LOCK_MONITOR_LOCATION` and `LOCK_PAGE`
 //! before including it with `#[path]`. Every query is plain SQL both
 //! databases accept, with `$1`-style parameters, so one copy of the code
 //! serves both without generic sqlx bounds or macros, and the shared test
@@ -32,8 +33,8 @@ use uptimefish_core::{
 };
 
 use super::{
-    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_PAGE, LOCK_SUBSCRIBER,
-    LOCK_USERS, SHARE_MONITOR,
+    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_MONITOR_LOCATION, LOCK_PAGE,
+    LOCK_SUBSCRIBER, LOCK_USERS, SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
@@ -41,12 +42,12 @@ use crate::id::{
     NoteId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::{
-    Account, Agent, AgentLiveness, AgentToken, ApiToken, Bucket, Channel, ChannelInput, ClaimClock,
-    DayUptime, Delivery, IncidentNote, IncidentRecord, MaintenanceFilter, MaintenanceInput,
-    MaintenanceWindow, MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken, NewDelivery,
-    NewUser, Page, PageLayout, RollupBucket, SearchHit, SectionInput, Session, StatusPage,
-    StatusPageInput, StatusPageMonitor, StatusPageSection, Storage, Subscriber, SubscriberTarget,
-    Subscription, Tag, TimeRange, TokenHash, Uptime, User, UserUpdate,
+    Account, Agent, AgentLiveness, AgentMark, AgentToken, ApiToken, Bucket, Channel, ChannelInput,
+    ClaimClock, DayUptime, Delivery, IncidentNote, IncidentRecord, MaintenanceFilter,
+    MaintenanceInput, MaintenanceWindow, MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken,
+    NewDelivery, NewUser, Page, PageLayout, RollupBucket, SearchHit, SectionInput, Session,
+    StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, Storage, Subscriber,
+    SubscriberTarget, Subscription, Tag, TimeRange, TokenHash, Uptime, User, UserUpdate,
 };
 
 type Pool = sqlx::Pool<Db>;
@@ -474,8 +475,8 @@ impl Storage for Store {
         agents::liveness(&self.pool).await
     }
 
-    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {
-        agents::set_offline(&self.pool, agent, since).await
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool> {
+        agents::set_offline(&self.pool, agent, mark).await
     }
 
     async fn append_results(&self, batch: &[CheckResult]) -> Result<()> {
@@ -607,6 +608,63 @@ impl Storage for Store {
         state: &MonitorState,
     ) -> Result<Option<IncidentRecord>> {
         let mut tx = self.begin_write().await?;
+        let record = incidents::resolve(&mut tx, monitor, at).await?;
+        incidents::save_state(&mut tx, monitor, state).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn append_agent_result(&self, result: &CheckResult, maintenance: bool) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        if results::lock_assigned(&mut tx, result.monitor, result.location).await? {
+            results::append(&mut tx, result, maintenance).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_agent_observation(
+        &self,
+        result: &CheckResult,
+        state: &MonitorState,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        if !results::lock_assigned(&mut tx, result.monitor, result.location).await? {
+            return Err(StorageError::NotFound);
+        }
+        results::append(&mut tx, result, false).await?;
+        incidents::save_state(&mut tx, result.monitor, state).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn open_agent_incident(
+        &self,
+        agent: LocationId,
+        incident: &Incident,
+        state: &MonitorState,
+    ) -> Result<IncidentRecord> {
+        let mut tx = self.begin_write().await?;
+        if !results::lock_assigned(&mut tx, incident.monitor, agent).await? {
+            return Err(StorageError::NotFound);
+        }
+        let record = incidents::open(&mut tx, incident).await?;
+        incidents::save_state(&mut tx, incident.monitor, state).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn resolve_agent_incident(
+        &self,
+        agent: LocationId,
+        monitor: MonitorId,
+        at: Timestamp,
+        state: &MonitorState,
+    ) -> Result<Option<IncidentRecord>> {
+        let mut tx = self.begin_write().await?;
+        if !results::lock_assigned(&mut tx, monitor, agent).await? {
+            return Err(StorageError::NotFound);
+        }
         let record = incidents::resolve(&mut tx, monitor, at).await?;
         incidents::save_state(&mut tx, monitor, state).await?;
         tx.commit().await?;

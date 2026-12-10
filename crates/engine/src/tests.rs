@@ -19,9 +19,10 @@ use uptimefish_core::{
 };
 use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimefish_storage::{
-    AccountId, Agent, AgentLiveness, Channel, ChannelId, ConflictKind, DELIVERY_LOG_RETRIES,
-    IncidentId, IncidentRecord, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery,
-    Result, StatusPageId, StorageError, Subscriber, SubscriberId, SubscriberTarget,
+    AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ConflictKind,
+    DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord, MaintenanceId, MaintenanceWindow,
+    MonitorRecord, NewDelivery, Result, StatusPageId, StorageError, Subscriber, SubscriberId,
+    SubscriberTarget,
 };
 use url::Url;
 
@@ -131,6 +132,20 @@ fn already_stored(results: &[CheckResult], result: &CheckResult) -> bool {
 #[derive(Default)]
 struct FakeStore(Mutex<StoreInner>);
 
+/// As storage does: a write for an agent's result needs the monitor, if it
+/// still exists, to run from that agent still.
+fn check_assigned(s: &StoreInner, monitor: MonitorId, on: LocationId) -> Result<()> {
+    if !on.is_agent() {
+        return Ok(());
+    }
+    match s.monitors.get(&monitor) {
+        Some(record) if record.location != Some(on) => {
+            Err(StorageError::Conflict(ConflictKind::NotAssigned))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl FakeStore {
     fn with<T>(&self, f: impl FnOnce(&mut StoreInner) -> T) -> T {
         f(&mut self.0.lock().unwrap())
@@ -231,6 +246,7 @@ impl Store for FakeStore {
                 s.fail_append -= 1;
                 return Err(backend());
             }
+            check_assigned(s, result.monitor, result.location)?;
             if s.monitors.contains_key(&result.monitor) && !already_stored(&s.results, result) {
                 s.results.push(result.clone());
             }
@@ -251,6 +267,7 @@ impl Store for FakeStore {
                 s.fail_record -= 1;
                 return Err(backend());
             }
+            check_assigned(s, result.monitor, result.location)?;
             if !s.monitors.contains_key(&result.monitor) {
                 return Err(StorageError::NotFound);
             }
@@ -266,11 +283,15 @@ impl Store for FakeStore {
         &self,
         incident: &Incident,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<IncidentRecord> {
         self.with(|s| {
             if s.fail_open_incident > 0 {
                 s.fail_open_incident -= 1;
                 return Err(backend());
+            }
+            if let Some(on) = on {
+                check_assigned(s, incident.monitor, on)?;
             }
             let open = s
                 .incidents
@@ -295,11 +316,15 @@ impl Store for FakeStore {
         id: MonitorId,
         at: Timestamp,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<Option<IncidentRecord>> {
         self.with(|s| {
             if s.fail_resolve > 0 {
                 s.fail_resolve -= 1;
                 return Err(backend());
+            }
+            if let Some(on) = on {
+                check_assigned(s, id, on)?;
             }
             Self::save(s, id, state);
             let Some(open) = s
@@ -388,11 +413,12 @@ impl Store for FakeStore {
 
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
         self.with(|s| {
+            check_assigned(s, result.monitor, result.location)?;
             if !already_stored(&s.maintenance_results, result) {
                 s.maintenance_results.push(result.clone());
             }
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
@@ -514,18 +540,22 @@ impl Store for FakeStore {
         })
     }
 
-    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool> {
         Ok(self.with(|s| {
             let Some(liveness) = s.agents.iter_mut().find(|l| l.agent.id == agent) else {
                 return false;
             };
             // As storage does: an offline mark needs the last contact to be
-            // before it still.
-            if let Some(since) = since
-                && !liveness.agent.last_seen_at.is_some_and(|seen| seen < since)
-            {
-                return false;
-            }
+            // the one read still.
+            let since = match mark {
+                AgentMark::Offline { seen, since } => {
+                    if liveness.agent.last_seen_at != Some(seen) {
+                        return false;
+                    }
+                    Some(since)
+                }
+                AgentMark::Online => None,
+            };
             let mark = &mut liveness.agent.offline_since;
             if mark.is_some() == since.is_some() {
                 return false;
@@ -3840,6 +3870,87 @@ async fn an_agent_result_that_could_not_be_stored_is_not_confirmed() {
     engine.stop().await;
     // An engine that has stopped confirms nothing.
     assert!(!handle.agent_results([pushed(1, now, up())]).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_agent_result_fails_to_store_the_later_ones_wait_for_the_retry() {
+    // Two failures open an incident. The first one's write fails, so the
+    // second must not be applied in its place: the retried first would then
+    // look older than what was applied, and the outage would never open.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 2), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    let batch = [pushed(1, ts(t), down()), pushed(1, ts(t + 20_000), down())];
+    h.store.with(|s| s.fail_record = 1);
+    assert!(!engine.handle.agent_results(batch.clone()).await);
+    assert!(h.store.results(1).is_empty(), "the later one is left too");
+    assert_eq!(h.store.state(1), MonitorState::new());
+
+    // The retry applies both, in order.
+    assert!(engine.handle.agent_results(batch).await);
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Down);
+    assert_eq!(state.consecutive_failures, 2);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.results(1).len(), 2);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_result_for_a_monitor_moved_since_the_api_took_it_is_dropped() {
+    // The API found the monitor on the agent and handed its results on; it
+    // moves before the engine writes them. Storage refuses each write, and
+    // the results are dropped as handled, leaving state and history alone.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    let t = h.clock.now().as_unix_millis();
+    assert!(engine.handle.agent_results([pushed(1, ts(t), up())]).await);
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Up);
+    // Moved through another node: this engine still holds it as the
+    // agent's, so nothing makes it reload before writing.
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    let late = [
+        // Newer, and down: would open an incident.
+        pushed(1, ts(t + 20_000), down()),
+        // No newer than one applied: history only.
+        pushed(1, ts(t), up()),
+    ];
+    assert!(engine.handle.agent_results(late.clone()).await);
+    assert_eq!(h.store.state(1), state);
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.store.results(1).len(), 1);
+
+    // Back on the agent with one already open: a recovery is refused too.
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(AGENT);
+    });
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 40_000), down())])
+            .await
+    );
+    assert_eq!(h.store.incidents().len(), 1);
+    h.store
+        .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = None);
+    let down = h.store.state(1);
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(1, ts(t + 60_000), up())])
+            .await
+    );
+    assert_eq!(h.store.state(1), down);
+    assert!(h.store.incidents()[0].is_open());
+    engine.stop().await;
 }
 
 fn liveness(id: LocationId, last_seen: Option<Timestamp>, shortest: Option<u32>) -> AgentLiveness {

@@ -544,6 +544,14 @@ and answers 200:
   nothing. Sending again is always safe: storage keeps one copy of each
   result (same monitor, agent and `started_at`), and a result already
   stored changes no state.
+- A batch that timed out stays with the server until it is stored. While
+  it does, the same batch id from the same agent is answered 503
+  `retry_later` with `Retry-After` at once, and nothing more is queued;
+  send it again later. The server also holds at most 10,000 agent results
+  queued at once, across all agents, and answers a batch that would pass
+  that 503 `retry_later` before taking any of it.
+- A result for a monitor that moves off the agent after the batch was
+  checked is dropped, writing nothing; it still counts as taken.
 - Each result is `outcome` and `tls_days_remaining` as a check result has
   them, with `started_at` in Unix milliseconds and `elapsed` in
   milliseconds. Results are checked one by one; refused ones are listed in

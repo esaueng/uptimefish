@@ -57,6 +57,8 @@ pub enum ConflictKind {
     InUse,
     /// The agent already has as many active tokens as it may.
     TooManyTokens,
+    /// The monitor no longer runs from the agent whose result this is.
+    NotAssigned,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -73,6 +75,7 @@ impl fmt::Display for ConflictKind {
             ConflictKind::Name => "an item with this name already exists",
             ConflictKind::InUse => "the item is still in use",
             ConflictKind::TooManyTokens => "the agent already has two active tokens",
+            ConflictKind::NotAssigned => "the monitor no longer runs from that agent",
             ConflictKind::Other => "the change conflicts with existing data",
         })
     }

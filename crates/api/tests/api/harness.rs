@@ -38,7 +38,11 @@ pub enum Recorded {
 }
 
 #[derive(Debug, Default)]
-pub struct Recorder(Mutex<Vec<Recorded>>, Mutex<AgentReply>);
+pub struct Recorder(
+    Mutex<Vec<Recorded>>,
+    Mutex<AgentReply>,
+    Mutex<Vec<tokio::sync::oneshot::Sender<bool>>>,
+);
 
 /// How the recorder answers agent results, standing in for the engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,8 +52,8 @@ pub enum AgentReply {
     Handled,
     /// Could not be stored.
     Failed,
-    /// Never answers.
-    Hang,
+    /// Answers only once [`Recorder::release`] is called.
+    Hold,
 }
 
 impl Recorder {
@@ -60,6 +64,13 @@ impl Recorder {
     /// Sets how agent results are answered from now on.
     pub fn agent_reply(&self, reply: AgentReply) {
         *self.1.lock().unwrap() = reply;
+    }
+
+    /// Answers every batch held so far with `handled`.
+    pub fn release(&self, handled: bool) {
+        for held in self.2.lock().unwrap().drain(..) {
+            let _ = held.send(handled);
+        }
     }
 }
 
@@ -85,7 +96,11 @@ impl MonitorEvents for Recorder {
         match *self.1.lock().unwrap() {
             AgentReply::Handled => Box::pin(std::future::ready(true)),
             AgentReply::Failed => Box::pin(std::future::ready(false)),
-            AgentReply::Hang => Box::pin(std::future::pending()),
+            AgentReply::Hold => {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                self.2.lock().unwrap().push(reply);
+                Box::pin(async move { answer.await.unwrap_or(false) })
+            }
         }
     }
 }

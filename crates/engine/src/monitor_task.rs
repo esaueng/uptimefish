@@ -137,7 +137,11 @@ impl MonitorTask {
             Some(Msg::Reload) => self.reload().await,
             Some(Msg::Heartbeat(at)) => self.heartbeat(at).await,
             Some(Msg::AgentResult(result, ack)) => {
-                let handled = self.agent_result(*result).await;
+                // Once a result of this delivery failed, applying a later
+                // one would leave the failed one, when it is sent again,
+                // looking older than what was applied, so it would never
+                // move the state. Leave the rest for the retry instead.
+                let handled = !ack.batch_failed() && self.agent_result(*result).await;
                 ack.done(handled);
             }
             Some(Msg::Remove) | None => {
@@ -520,6 +524,10 @@ impl MonitorTask {
             };
             return match stored {
                 Ok(()) => true,
+                Err(error) if pipeline::is_refusal(&error) => {
+                    self.moved_off_agent().await;
+                    true
+                }
                 Err(error) => {
                     tracing::warn!(%error, "could not store the agent result");
                     false
@@ -532,7 +540,19 @@ impl MonitorTask {
         if processed.stored {
             self.newest_result = Some(stored_newest.max(Some(at)));
         }
+        if processed.refused {
+            self.moved_off_agent().await;
+            return true;
+        }
         processed.stored
+    }
+
+    /// Storage refused an agent's result: the monitor moved off the agent
+    /// after the API took it, so it is dropped, as sending it again cannot
+    /// help. Reloads the monitor, whose settings here are stale.
+    async fn moved_off_agent(&mut self) {
+        tracing::debug!("monitor no longer runs from the agent; its result is dropped");
+        self.reload().await;
     }
 
     /// Applies `outcome`, stores it with `result`, if any, and sends any
@@ -555,10 +575,14 @@ impl MonitorTask {
             !matches!(record.monitor.check, Check::Heartbeat(_)) && record.location.is_none();
         if self.shared.windows.covers(self.id, at) {
             let mut stored = false;
+            let mut refused = false;
             if let Some(result) = result {
                 match self.shared.store.append_maintenance_result(result).await {
                     Ok(()) => stored = true,
-                    Err(error) => tracing::warn!(%error, "could not store the check result"),
+                    Err(error) => {
+                        refused = pipeline::is_refusal(&error);
+                        tracing::warn!(%error, "could not store the check result");
+                    }
                 }
             }
             if stored && active {
@@ -568,17 +592,24 @@ impl MonitorTask {
             return Processed {
                 applied: false,
                 stored,
+                refused,
             };
         }
         let store = &*self.shared.store;
         let state = &mut self.state;
         let applied = pipeline::observe(store, record, state, result, outcome, at).await;
         let mut stored = applied.stored;
+        let mut refused = applied.refused;
         if let Some(alert) = applied.alert {
             self.shared.alerts.dispatch(alert);
         }
-        if applied.append_result && pipeline::append(store, result).await {
-            stored = true;
+        if applied.append_result {
+            // The transition committed while the monitor still ran from the
+            // result's agent. If it has moved since, the result is left out
+            // of history, as when the append fails, and is not sent again.
+            let appended = pipeline::append(store, result).await;
+            stored |= appended.stored;
+            refused |= appended.refused;
         }
         if stored && active {
             Counters::add(counted, 1);
@@ -586,6 +617,7 @@ impl MonitorTask {
         Processed {
             applied: true,
             stored,
+            refused,
         }
     }
 
@@ -640,6 +672,9 @@ struct Processed {
     applied: bool,
     /// Whether the check result, if any, was stored.
     stored: bool,
+    /// Whether storage refused an agent's result, as the monitor no longer
+    /// runs from that agent. See [`pipeline::Applied::refused`].
+    refused: bool,
 }
 
 impl Drop for MonitorTask {

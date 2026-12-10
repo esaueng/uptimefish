@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use uptimefish_core::{
-    AGENT_LOCATION_MIN, CheckResult, Interval, LocationId, MonitorId, MonitorState, Outcome,
+    AGENT_LOCATION_MIN, CheckResult, Failure, Incident, Interval, LocationId, MonitorId,
+    MonitorState, Outcome, Timestamp,
 };
 use uptimefish_storage::{
-    AgentTokenId, ConflictKind, MAX_ACTIVE_AGENT_TOKENS, Page, Storage, StorageError, TimeRange,
-    TokenHash,
+    AgentMark, AgentTokenId, ConflictKind, MAX_ACTIVE_AGENT_TOKENS, Page, Storage, StorageError,
+    TimeRange, TokenHash,
 };
 
 use crate::harness::{BASE, DAY, HOUR, MINUTE, account, monitor, now, suite, ts};
@@ -25,7 +26,18 @@ suite!(
     concurrent_tokens_respect_the_cap,
     agent_results_are_stored_once,
     a_stale_liveness_read_does_not_mark_a_live_agent_offline,
+    an_agents_writes_are_refused_once_its_monitor_moves,
 );
+
+fn not_assigned<T: std::fmt::Debug>(result: Result<T, StorageError>) {
+    assert!(
+        matches!(
+            result,
+            Err(StorageError::Conflict(ConflictKind::NotAssigned))
+        ),
+        "expected Conflict(NotAssigned), got {result:?}"
+    );
+}
 
 fn not_found<T: std::fmt::Debug>(result: Result<T, StorageError>) {
     assert!(
@@ -328,7 +340,7 @@ async fn liveness_and_offline_marks(store: Arc<dyn Storage>) {
         "paused monitors do not count"
     );
 
-    // Last heard from at 10; offline marks need a contact before them.
+    // Last heard from at 10; offline marks need that contact unchanged.
     let token = store
         .create_agent_token(acme.id, idle.id, &TokenHash::of("idle"), ts(1))
         .await
@@ -337,13 +349,13 @@ async fn liveness_and_offline_marks(store: Arc<dyn Storage>) {
     // Only the first mark of each change wins.
     assert!(
         store
-            .set_agent_offline(idle.id, Some(ts(50)))
+            .set_agent_offline(idle.id, offline(ts(10), ts(50)))
             .await
             .unwrap()
     );
     assert!(
         !store
-            .set_agent_offline(idle.id, Some(ts(60)))
+            .set_agent_offline(idle.id, offline(ts(10), ts(60)))
             .await
             .unwrap()
     );
@@ -351,15 +363,25 @@ async fn liveness_and_offline_marks(store: Arc<dyn Storage>) {
         store.agent(acme.id, idle.id).await.unwrap().offline_since,
         Some(ts(50))
     );
-    assert!(store.set_agent_offline(idle.id, None).await.unwrap());
-    assert!(!store.set_agent_offline(idle.id, None).await.unwrap());
+    assert!(
+        store
+            .set_agent_offline(idle.id, AgentMark::Online)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_agent_offline(idle.id, AgentMark::Online)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         store.agent(acme.id, idle.id).await.unwrap().offline_since,
         None
     );
     assert!(
         !store
-            .set_agent_offline(LocationId(1), Some(ts(1)))
+            .set_agent_offline(LocationId(1), offline(ts(1), ts(2)))
             .await
             .unwrap()
     );
@@ -561,9 +583,14 @@ async fn agent_results_are_stored_once(store: Arc<dyn Storage>) {
     );
 }
 
+fn offline(seen: Timestamp, since: Timestamp) -> AgentMark {
+    AgentMark::Offline { seen, since }
+}
+
 /// The watcher reads an agent's last contact, finds it silent and marks it
 /// offline since the time that silence crossed the limit. If the agent
-/// called in between, the mark must not be written.
+/// called in between, the mark must not be written, even when that call's
+/// time is itself still before the mark (a clock behind, or a slow commit).
 async fn a_stale_liveness_read_does_not_mark_a_live_agent_offline(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
@@ -581,14 +608,15 @@ async fn a_stale_liveness_read_does_not_mark_a_live_agent_offline(store: Arc<dyn
     let seen = read[0].agent.last_seen_at.unwrap();
     assert_eq!(seen, ts(10_000));
     let since = ts(seen.as_unix_millis() + 120_000);
-    // The agent calls before the watcher writes.
+    // The agent calls before the watcher writes, at a time still before
+    // the mark.
     store
-        .touch_agent(agent.id, token.id, ts(200_000))
+        .touch_agent(agent.id, token.id, ts(20_000))
         .await
         .unwrap();
     assert!(
         !store
-            .set_agent_offline(agent.id, Some(since))
+            .set_agent_offline(agent.id, offline(seen, since))
             .await
             .unwrap()
     );
@@ -598,11 +626,17 @@ async fn a_stale_liveness_read_does_not_mark_a_live_agent_offline(store: Arc<dyn
     );
 
     // Silent since: the next read's mark is written.
-    let seen = store.agent(acme.id, agent.id).await.unwrap().last_seen_at;
-    let since = ts(seen.unwrap().as_unix_millis() + 120_000);
+    let seen = store
+        .agent(acme.id, agent.id)
+        .await
+        .unwrap()
+        .last_seen_at
+        .unwrap();
+    assert_eq!(seen, ts(20_000));
+    let since = ts(seen.as_unix_millis() + 120_000);
     assert!(
         store
-            .set_agent_offline(agent.id, Some(since))
+            .set_agent_offline(agent.id, offline(seen, since))
             .await
             .unwrap()
     );
@@ -615,8 +649,106 @@ async fn a_stale_liveness_read_does_not_mark_a_live_agent_offline(store: Arc<dyn
     let never = store.create_agent(acme.id, "New", now()).await.unwrap();
     assert!(
         !store
-            .set_agent_offline(never.id, Some(ts(1)))
+            .set_agent_offline(never.id, offline(ts(0), ts(1)))
             .await
             .unwrap()
+    );
+}
+
+/// The engine writes an agent's result after reading that the monitor runs
+/// from the agent. If the monitor moves in between, every write for that
+/// result is refused and leaves state, incidents and history as they were.
+async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let other = store.create_agent(acme.id, "Lab", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let threshold = 1.try_into().unwrap();
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + DAY));
+    let history = async || {
+        store
+            .results(acme.id, id, all, Page::first(100))
+            .await
+            .unwrap()
+            .len()
+    };
+    let incident = |at| Incident {
+        monitor: id,
+        started_at: ts(at),
+        resolved_at: None,
+        cause: Failure::Timeout,
+    };
+
+    // While it runs from the agent, each write goes through.
+    let up = result(id, agent.id, BASE + MINUTE, true);
+    let mut state = MonitorState::new();
+    state.observe(&up.outcome, up.started_at, threshold);
+    store.record_agent_observation(&up, &state).await.unwrap();
+    store
+        .append_agent_result(&result(id, agent.id, BASE + 2 * MINUTE, true), false)
+        .await
+        .unwrap();
+    let down = result(id, agent.id, BASE + 3 * MINUTE, false);
+    state.observe(&down.outcome, down.started_at, threshold);
+    store
+        .open_agent_incident(agent.id, &incident(BASE + 3 * MINUTE), &state)
+        .await
+        .unwrap();
+    assert_eq!(history().await, 2);
+    let saved = store.account_states(acme.id).await.unwrap();
+    assert_eq!(saved, vec![(id, state)]);
+
+    // The engine's read: still on the agent.
+    let read = store.monitor(acme.id, id).await.unwrap();
+    assert_eq!(read.location, Some(agent.id));
+    // Moved before the engine writes, to another agent and to the server.
+    for moved_to in [Some(other.id), None] {
+        store
+            .set_monitor_location(acme.id, id, moved_to, now())
+            .await
+            .unwrap();
+        let mut next = state;
+        let later = result(id, agent.id, BASE + 4 * MINUTE, true);
+        next.observe(&later.outcome, later.started_at, threshold);
+        not_assigned(store.record_agent_observation(&later, &next).await);
+        not_assigned(store.append_agent_result(&later, false).await);
+        not_assigned(store.append_agent_result(&later, true).await);
+        not_assigned(
+            store
+                .resolve_agent_incident(agent.id, id, later.started_at, &next)
+                .await,
+        );
+        not_assigned(
+            store
+                .open_agent_incident(agent.id, &incident(BASE + 5 * MINUTE), &next)
+                .await,
+        );
+        assert_eq!(history().await, 2, "no result written");
+        assert_eq!(store.account_states(acme.id).await.unwrap(), saved);
+        let open = store.open_incident_for(acme.id, id).await.unwrap();
+        assert_eq!(open.unwrap().incident.started_at, ts(BASE + 3 * MINUTE));
+    }
+
+    // Node results are written as before.
+    let node = result(id, LocationId(1), BASE + 6 * MINUTE, true);
+    store
+        .append_results(std::slice::from_ref(&node))
+        .await
+        .unwrap();
+    assert_eq!(history().await, 3);
+
+    // A monitor that is gone: its result is skipped, the rest not found.
+    store.delete_monitor(acme.id, id).await.unwrap();
+    store.append_agent_result(&up, false).await.unwrap();
+    not_found(store.record_agent_observation(&up, &state).await);
+    not_found(
+        store
+            .open_agent_incident(agent.id, &incident(BASE), &state)
+            .await,
     );
 }

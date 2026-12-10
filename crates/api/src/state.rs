@@ -14,6 +14,7 @@ use crate::email_quota::EmailPauses;
 use crate::error::ApiError;
 use crate::events::{MonitorEvents, NoopMonitorEvents};
 use crate::mesh::{Tailscale, Twingate};
+use crate::routes::agent::BatchesInFlight;
 
 /// Everything the API needs. Cheap to clone; clones share one storage
 /// handle, dispatcher and set of rate limiters.
@@ -36,6 +37,8 @@ struct Inner {
     clock: Arc<dyn Clock>,
     events: Arc<dyn MonitorEvents>,
     limiters: Arc<Limiters>,
+    /// Agent batches the engine is still working on.
+    agent_batches: Arc<BatchesInFlight>,
     user_changes: Arc<tokio::sync::Mutex<()>>,
     email_book: Arc<tokio::sync::Mutex<EmailBook>>,
     email_pauses: EmailPauses,
@@ -59,6 +62,7 @@ impl ApiState {
                 clock: Arc::new(SystemClock),
                 events: Arc::new(NoopMonitorEvents),
                 limiters: Arc::new(Limiters::default()),
+                agent_batches: Arc::default(),
                 user_changes: Arc::new(tokio::sync::Mutex::new(())),
                 email_book: Arc::default(),
                 email_pauses: EmailPauses::default(),
@@ -162,6 +166,10 @@ impl ApiState {
 
     pub(crate) fn limiters(&self) -> &Limiters {
         &self.inner.limiters
+    }
+
+    pub(crate) fn agent_batches(&self) -> &Arc<BatchesInFlight> {
+        &self.inner.agent_batches
     }
 
     /// Signs and checks subscriber links, with the key every process of

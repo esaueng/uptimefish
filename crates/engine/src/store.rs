@@ -8,10 +8,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, AgentLiveness, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId,
+    AccountId, AgentLiveness, AgentMark, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId,
     MaintenanceWindow, MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
 };
 
+/// Writes that go with an agent's result (its `location` is an agent) are
+/// made only while the monitor still runs from that agent, checked in the
+/// write's own transaction, and otherwise fail with
+/// `Conflict(NotAssigned)`, writing nothing. For the incident writes, which
+/// carry no result, `on` names the agent. Other results are written as
+/// before.
 #[async_trait]
 pub(crate) trait Store: Send + Sync + 'static {
     /// Monitors that are not paused, for startup.
@@ -32,18 +38,22 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// Appends a result and saves the state it led to together: both or
     /// neither.
     async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()>;
-    /// Opens an incident and saves the state together.
+    /// Opens an incident and saves the state together, for a result of
+    /// the agent `on`, if any.
     async fn open_incident(
         &self,
         incident: &Incident,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<IncidentRecord>;
-    /// Resolves the open incident, if any, and saves the state together.
+    /// Resolves the open incident, if any, and saves the state together,
+    /// for a result of the agent `on`, if any.
     async fn resolve_incident(
         &self,
         id: MonitorId,
         at: Timestamp,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<Option<IncidentRecord>>;
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>>;
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<()>;
@@ -77,7 +87,7 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// Every agent and its shortest active interval.
     async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>>;
     /// `true` only for the call that changed the mark.
-    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool>;
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool>;
 }
 
 /// The engine's view of the shared [`Storage`].
@@ -123,6 +133,9 @@ impl Store for StorageStore {
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
+        if result.location.is_agent() {
+            return self.0.append_agent_result(result, false).await;
+        }
         self.0.append_results(std::slice::from_ref(result)).await
     }
 
@@ -131,6 +144,9 @@ impl Store for StorageStore {
     }
 
     async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()> {
+        if result.location.is_agent() {
+            return self.0.record_agent_observation(result, state).await;
+        }
         self.0.record_observation(result, state).await
     }
 
@@ -138,8 +154,12 @@ impl Store for StorageStore {
         &self,
         incident: &Incident,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<IncidentRecord> {
-        self.0.open_incident(incident, state).await
+        match on {
+            Some(agent) => self.0.open_agent_incident(agent, incident, state).await,
+            None => self.0.open_incident(incident, state).await,
+        }
     }
 
     async fn resolve_incident(
@@ -147,8 +167,12 @@ impl Store for StorageStore {
         id: MonitorId,
         at: Timestamp,
         state: &MonitorState,
+        on: Option<LocationId>,
     ) -> Result<Option<IncidentRecord>> {
-        self.0.resolve_incident(id, at, state).await
+        match on {
+            Some(agent) => self.0.resolve_agent_incident(agent, id, at, state).await,
+            None => self.0.resolve_incident(id, at, state).await,
+        }
     }
 
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>> {
@@ -182,6 +206,9 @@ impl Store for StorageStore {
     }
 
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
+        if result.location.is_agent() {
+            return self.0.append_agent_result(result, true).await;
+        }
         self.0
             .append_maintenance_results(std::slice::from_ref(result))
             .await
@@ -236,7 +263,7 @@ impl Store for StorageStore {
         self.0.newest_result_at(monitor).await
     }
 
-    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool> {
-        self.0.set_agent_offline(agent, since).await
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool> {
+        self.0.set_agent_offline(agent, mark).await
     }
 }

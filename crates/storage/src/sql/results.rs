@@ -6,11 +6,31 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
 
-use super::{Conn, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
+use super::{Conn, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
-use crate::error::{Result, StorageError};
+use crate::error::{ConflictKind, Result, StorageError};
 use crate::results::{Totals, bucket_width, daily_window, uses_rollups};
 use crate::{Bucket, DayUptime, Page, TimeRange, Uptime};
+
+/// Locks the monitor for a write that goes with an agent's result and
+/// checks that it still runs from `agent`, so the write commits only while
+/// it does: a move waits for the lock until the transaction ends. `false`
+/// if the monitor is gone, `Conflict(NotAssigned)` if it runs elsewhere.
+pub(super) async fn lock_assigned(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    agent: LocationId,
+) -> Result<bool> {
+    let location: Option<Option<i64>> = sqlx::query_scalar(LOCK_MONITOR_LOCATION)
+        .bind(sql_id(monitor.get()))
+        .fetch_optional(&mut *conn)
+        .await?;
+    match location {
+        None => Ok(false),
+        Some(Some(location)) if location == sql_id(agent.get()) => Ok(true),
+        Some(_) => Err(StorageError::Conflict(ConflictKind::NotAssigned)),
+    }
+}
 
 /// Inserts one result, unless its monitor is gone, and adds it to its hour's
 /// rollup. Takes a shared lock on the monitor first, so a concurrent delete

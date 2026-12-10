@@ -7,7 +7,9 @@ use super::{Conn, Db, LOCK_AGENT, Pool, count, id_from, lock_row, ms, one, sql_i
 use crate::account::check_name;
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{AccountId, AgentTokenId};
-use crate::{Agent, AgentLiveness, AgentToken, MAX_ACTIVE_AGENT_TOKENS, MonitorRecord, TokenHash};
+use crate::{
+    Agent, AgentLiveness, AgentMark, AgentToken, MAX_ACTIVE_AGENT_TOKENS, MonitorRecord, TokenHash,
+};
 
 macro_rules! agent_columns {
     () => {
@@ -355,31 +357,27 @@ pub(super) async fn liveness(pool: &Pool) -> Result<Vec<AgentLiveness>> {
         .collect()
 }
 
-/// Marks the agent offline since `since`, or online with `None`, if it is
-/// not marked so already. `true` only for the call that changed it.
+/// Applies `mark` to the agent if it is not marked so already. `true` only
+/// for the call that changed it.
 ///
-/// The offline mark also needs the last contact to be before `since`: the
-/// caller computed `since` from the last contact it read, and a call from
-/// the agent since then moves `last_seen_at` past it (contacts are written
-/// with the time of the call, which is after the read that found the agent
-/// silent). A NULL last contact never matches.
-pub(super) async fn set_offline(
-    pool: &Pool,
-    agent: LocationId,
-    since: Option<Timestamp>,
-) -> Result<bool> {
-    let done = match since {
-        Some(since) => {
+/// An offline mark is a compare-and-swap on the last contact the caller
+/// read: a call from the agent since then changes `last_seen_at`, whatever
+/// time it carries, and the mark is refused. A NULL last contact never
+/// matches, so an agent never seen is never marked offline.
+pub(super) async fn set_offline(pool: &Pool, agent: LocationId, mark: AgentMark) -> Result<bool> {
+    let done = match mark {
+        AgentMark::Offline { seen, since } => {
             sqlx::query(
                 "UPDATE agents SET offline_since = $1 \
-                 WHERE id = $2 AND offline_since IS NULL AND last_seen_at < $1",
+                 WHERE id = $2 AND offline_since IS NULL AND last_seen_at = $3",
             )
             .bind(ms(since))
             .bind(sql_id(agent.get()))
+            .bind(ms(seen))
             .execute(pool)
             .await?
         }
-        None => {
+        AgentMark::Online => {
             sqlx::query(
                 "UPDATE agents SET offline_since = NULL \
                  WHERE id = $1 AND offline_since IS NOT NULL",

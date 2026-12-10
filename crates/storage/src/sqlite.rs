@@ -20,6 +20,7 @@ const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 // transactions run one at a time.
 const LOCK_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
 const SHARE_MONITOR: &str = "SELECT 1 FROM monitors WHERE id = $1";
+const LOCK_MONITOR_LOCATION: &str = "SELECT location_id FROM monitors WHERE id = $1";
 const LOCK_PAGE: &str = "SELECT 1 FROM status_pages WHERE id = $1";
 const LOCK_USERS: &str = "SELECT 1";
 const LOCK_SUBSCRIBER: &str = "SELECT 1 FROM status_page_subscribers WHERE id = $1";

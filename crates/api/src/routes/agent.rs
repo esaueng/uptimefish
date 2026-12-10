@@ -13,19 +13,21 @@
 //! [`MAX_BATCH_JSON_BYTES`] once a gzip body is inflated, so a small
 //! compressed body cannot expand without limit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use uptimefish_core::agent::{
     AgentConfig, AgentInfo, AgentResult, BatchReply, MAX_BATCH_BODY_BYTES, MAX_BATCH_JSON_BYTES,
     MAX_BATCH_RESULTS, RejectReason, Rejected, ResultBatch, valid_batch_id,
 };
-use uptimefish_core::{CheckResult, MonitorId};
+use uptimefish_core::{CheckResult, LocationId, MonitorId};
 
 use crate::auth::CurrentAgent;
 use crate::auth::token::hex;
@@ -151,6 +153,14 @@ pub(super) async fn results(
         }
     }
 
+    // One copy of a batch at a time. A request that gave up waiting leaves
+    // its results with the engine, and the claim with them until the engine
+    // is done, so the agent's retries meanwhile queue nothing more.
+    let Some(claim) = state.agent_batches().claim(agent.id, &batch.batch_id) else {
+        return Err(retry_later(
+            "this batch is still being processed; send it again later",
+        ));
+    };
     let duplicate = || {
         axum::Json(BatchReply {
             accepted: 0,
@@ -178,21 +188,28 @@ pub(super) async fn results(
     // process stops in between, the agent sends the batch again, which is
     // harmless: storage keeps one copy of each agent result, and the engine
     // applies none that is no newer than one already applied.
-    if !accepted.is_empty() {
+    let _claim = if accepted.is_empty() {
+        claim
+    } else {
         let handled = state.events().agent_results(accepted);
+        let (done, waited) = oneshot::channel();
+        tokio::spawn(async move {
+            let handled = handled.await;
+            // Back to the request, which keeps the claim until it has
+            // recorded the batch; if it stopped waiting, the claim is
+            // dropped here, now that the engine is done with the batch.
+            let _ = done.send((handled, claim));
+        });
         let timeout = state.config().agent_results_timeout;
-        if !tokio::time::timeout(timeout, handled)
-            .await
-            .unwrap_or(false)
-        {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "retry_later",
-                "the results could not be stored yet; send the batch again",
-            )
-            .with_retry_after(RETRY_AFTER));
+        match tokio::time::timeout(timeout, waited).await {
+            Ok(Ok((true, claim))) => claim,
+            _ => {
+                return Err(retry_later(
+                    "the results could not be stored yet; send the batch again",
+                ));
+            }
         }
-    }
+    };
     if !state
         .storage()
         .record_agent_batch(agent.id, &batch.batch_id, now)
@@ -207,6 +224,49 @@ pub(super) async fn results(
 /// How long an agent should wait before sending a batch the server could
 /// not store.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A 503 that asks the agent to send the batch again after [`RETRY_AFTER`].
+fn retry_later(message: &'static str) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "retry_later", message)
+        .with_retry_after(RETRY_AFTER)
+}
+
+/// Batches being processed, by agent and batch id, so a copy of one sent
+/// while the first is still with the engine (as after the first request
+/// timed out) is turned away instead of queued again. Each entry lasts
+/// until the engine is done with its batch. The engine's cap on queued
+/// results, and each agent's rate limit, bound how many there are.
+#[derive(Debug, Default)]
+pub(crate) struct BatchesInFlight(Mutex<HashSet<(LocationId, String)>>);
+
+impl BatchesInFlight {
+    /// Claims the batch, or `None` if it is being processed already.
+    fn claim(self: &Arc<Self>, agent: LocationId, batch_id: &str) -> Option<BatchClaim> {
+        let key = (agent, batch_id.to_owned());
+        let mut batches = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !batches.insert(key.clone()) {
+            return None;
+        }
+        Some(BatchClaim {
+            batches: self.clone(),
+            key,
+        })
+    }
+}
+
+/// Holds a batch in [`BatchesInFlight`] until dropped.
+#[derive(Debug)]
+struct BatchClaim {
+    batches: Arc<BatchesInFlight>,
+    key: (LocationId, String),
+}
+
+impl Drop for BatchClaim {
+    fn drop(&mut self) {
+        let mut batches = self.batches.0.lock().unwrap_or_else(|e| e.into_inner());
+        batches.remove(&self.key);
+    }
+}
 
 /// Why `result` is refused, if it is.
 fn check(

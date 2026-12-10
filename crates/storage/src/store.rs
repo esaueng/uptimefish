@@ -34,7 +34,7 @@ use uptimefish_core::{
 };
 
 use crate::account::{Account, ApiToken, NewApiToken, NewUser, Session, User, UserUpdate};
-use crate::agent::{Agent, AgentLiveness, AgentToken};
+use crate::agent::{Agent, AgentLiveness, AgentMark, AgentToken};
 use crate::channel::{Channel, ChannelInput, Delivery, NewDelivery};
 use crate::claim::ClaimClock;
 use crate::dashboard::{MonitorSummary, RollupBucket, SearchHit};
@@ -337,16 +337,15 @@ pub trait Storage: Send + Sync + 'static {
     /// interval, for the engine.
     async fn agent_liveness(&self) -> Result<Vec<AgentLiveness>>;
 
-    /// Marks the agent offline since `since`, or online again with `None`,
-    /// unless it is already marked so. Returns `true` only to the call that
-    /// changed it, so of several engines one acts on each change.
+    /// Marks the agent offline or online again, unless it is already marked
+    /// so. Returns `true` only to the call that changed it, so of several
+    /// engines one acts on each change.
     ///
     /// An offline mark is written only while the agent's last contact is
-    /// still before `since`, which the caller derives from the last contact
-    /// it read. So a decision made from a stale read is not written once
-    /// the agent has called again, and an agent never seen is never marked
-    /// offline.
-    async fn set_agent_offline(&self, agent: LocationId, since: Option<Timestamp>) -> Result<bool>;
+    /// still exactly the one the caller read, so a decision made from a
+    /// stale read is not written once the agent has called again, and an
+    /// agent never seen is never marked offline. See [`AgentMark`].
+    async fn set_agent_offline(&self, agent: LocationId, mark: AgentMark) -> Result<bool>;
 
     // Check results and aggregates. See the `results` module for how rollups
     // work.
@@ -448,6 +447,46 @@ pub trait Storage: Send + Sync + 'static {
     /// then the result is `None`.
     async fn resolve_incident(
         &self,
+        monitor: MonitorId,
+        at: Timestamp,
+        state: &MonitorState,
+    ) -> Result<Option<IncidentRecord>>;
+
+    // An agent's results. The API checks that a monitor runs from the agent
+    // before it takes the agent's results, but the monitor can move before
+    // the engine writes them. So each of these writes checks it again, in
+    // its own transaction, and commits only while the monitor still runs
+    // from that agent; a move waits for it. Otherwise it writes nothing and
+    // fails with `Conflict(NotAssigned)`.
+
+    /// One result of the agent at `result.location`, like
+    /// [`append_results`](Self::append_results), or
+    /// [`append_maintenance_results`](Self::append_maintenance_results) if
+    /// `maintenance`. Skipped if the monitor is gone.
+    async fn append_agent_result(&self, result: &CheckResult, maintenance: bool) -> Result<()>;
+
+    /// [`record_observation`](Self::record_observation) for a result of the
+    /// agent at `result.location`.
+    async fn record_agent_observation(
+        &self,
+        result: &CheckResult,
+        state: &MonitorState,
+    ) -> Result<()>;
+
+    /// [`open_incident`](Self::open_incident) for a result of `agent`.
+    /// `NotFound` if the monitor is gone.
+    async fn open_agent_incident(
+        &self,
+        agent: LocationId,
+        incident: &Incident,
+        state: &MonitorState,
+    ) -> Result<IncidentRecord>;
+
+    /// [`resolve_incident`](Self::resolve_incident) for a result of
+    /// `agent`. `NotFound` if the monitor is gone.
+    async fn resolve_agent_incident(
+        &self,
+        agent: LocationId,
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,

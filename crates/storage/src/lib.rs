@@ -72,7 +72,7 @@ pub use account::{
     Account, ApiToken, DEFAULT_ACCOUNT_NAME, MAX_NAME_BYTES, NewApiToken, NewUser, Role, Session,
     User, UserUpdate,
 };
-pub use agent::{Agent, AgentLiveness, AgentToken, MAX_ACTIVE_AGENT_TOKENS};
+pub use agent::{Agent, AgentLiveness, AgentMark, AgentToken, MAX_ACTIVE_AGENT_TOKENS};
 pub use calendar::month_bounds;
 pub use channel::{
     Channel, ChannelConfig, ChannelInput, Delivery, DeliveryKey, EMAIL_KIND, NewDelivery,

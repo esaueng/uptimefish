@@ -27,7 +27,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uptimefish_core::Timestamp;
 use uptimefish_core::agent::{AgentStatus, agent_status, offline_after};
-use uptimefish_storage::AgentLiveness;
+use uptimefish_storage::{AgentLiveness, AgentMark};
 
 use crate::engine::Shared;
 use crate::store::Store;
@@ -72,21 +72,22 @@ pub(crate) async fn watch(store: &dyn Store, now: Timestamp) -> Vec<(AgentLivene
         let agent = &liveness.agent;
         let status = agent_status(agent.last_seen_at, liveness.shortest_interval, now);
         let change = match (status, agent.offline_since) {
-            (AgentStatus::Offline, None) => {
-                let since = agent
-                    .last_seen_at
-                    .unwrap_or(now)
-                    .saturating_add(offline_after(liveness.shortest_interval));
-                Change::Offline(since)
-            }
+            // An agent never seen is never offline, so it has a last contact.
+            (AgentStatus::Offline, None) => match agent.last_seen_at {
+                Some(seen) => {
+                    Change::Offline(seen.saturating_add(offline_after(liveness.shortest_interval)))
+                }
+                None => continue,
+            },
             (AgentStatus::Online | AgentStatus::NeverSeen, Some(_)) => Change::Online,
             _ => continue,
         };
-        let since = match change {
-            Change::Offline(since) => Some(since),
-            Change::Online => None,
+        let mark = match (change, agent.last_seen_at) {
+            (Change::Offline(since), Some(seen)) => AgentMark::Offline { seen, since },
+            (Change::Offline(_), None) => continue,
+            (Change::Online, _) => AgentMark::Online,
         };
-        match store.set_agent_offline(agent.id, since).await {
+        match store.set_agent_offline(agent.id, mark).await {
             Ok(true) => {
                 match change {
                     Change::Offline(_) => tracing::warn!(

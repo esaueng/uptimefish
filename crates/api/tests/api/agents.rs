@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use uptimefish_core::{LocationId, MonitorId};
 
 use crate::harness::{
-    AgentReply, App, Auth, Recorded, app, app_with, heartbeat_monitor, http_monitor,
+    AgentReply, App, Auth, Recorded, Response, app, app_with, heartbeat_monitor, http_monitor,
 };
 
 const CONFIG: &str = "/api/v1/agent/config";
@@ -66,6 +66,36 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
+}
+
+/// The batches of results the API handed to the engine in `events`.
+fn agent_batches(events: &[Recorded]) -> Vec<&Vec<uptimefish_core::CheckResult>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Recorded::AgentResults(results) => Some(results),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Posts `sent` until it is no longer turned away as still being processed:
+/// the engine's answer reaches the API on another task, which then lets the
+/// batch go.
+async fn post_once_free(app: &App, token: &Auth, sent: &Value) -> Response {
+    for _ in 0..100 {
+        let response = app
+            .post(RESULTS)
+            .auth(token)
+            .json(sent.clone())
+            .send()
+            .await;
+        if response.status != StatusCode::SERVICE_UNAVAILABLE {
+            return response;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the batch stayed in flight");
 }
 
 /// Results the API handed to the engine, by monitor and location.
@@ -1019,15 +1049,81 @@ async fn a_batch_the_engine_does_not_confirm_in_time_is_not_remembered() {
     let (nas, token) = agent(&app, &owner, "nas").await;
     let printer = monitor_on(&app, &owner, "printer", nas).await;
     let sent = batch("slow", vec![result(&app, printer, Duration::ZERO)]);
-    app.events.agent_reply(AgentReply::Hang);
+    app.events.agent_reply(AgentReply::Hold);
+    let slow = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(sent.clone())
+        .send()
+        .await;
+    slow.expect(StatusCode::SERVICE_UNAVAILABLE, "retry_later");
+    assert!(slow.headers.get("retry-after").is_some());
+    app.events.release(true);
+    // Once the engine is done, the batch is taken again: it was never
+    // remembered as seen.
+    app.events.agent_reply(AgentReply::Handled);
+    let taken = post_once_free(&app, &token, &sent).await;
+    taken.expect(StatusCode::OK, "");
+    assert_eq!(taken.body["duplicate"], false);
+}
+
+/// A request that timed out leaves its batch with the engine. Until the
+/// engine is done with it, the same batch sent again is turned away without
+/// queuing anything more, so retries cannot pile up.
+#[tokio::test]
+async fn a_batch_still_being_processed_is_not_queued_again() {
+    let app = app_with(|config| {
+        config.agents_enabled = true;
+        config.agent_results_timeout = Duration::from_millis(50);
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    let printer = monitor_on(&app, &owner, "printer", nas).await;
+    let sent = batch("stuck", vec![result(&app, printer, Duration::ZERO)]);
+    app.events.take();
+    app.events.agent_reply(AgentReply::Hold);
     app.post(RESULTS)
         .auth(&token)
         .json(sent.clone())
         .send()
         .await
         .expect(StatusCode::SERVICE_UNAVAILABLE, "retry_later");
+    assert_eq!(agent_batches(&app.events.take()).len(), 1);
+    for _ in 0..3 {
+        let again = app
+            .post(RESULTS)
+            .auth(&token)
+            .json(sent.clone())
+            .send()
+            .await;
+        again.expect(StatusCode::SERVICE_UNAVAILABLE, "retry_later");
+        assert!(again.headers.get("retry-after").is_some());
+    }
+    assert!(
+        agent_batches(&app.events.take()).is_empty(),
+        "nothing queued while the first is processed"
+    );
+    // Another batch from the same agent is not held up.
     app.events.agent_reply(AgentReply::Handled);
-    let taken = app.post(RESULTS).auth(&token).json(sent).send().await;
+    let other = batch("other", vec![result(&app, printer, Duration::from_secs(1))]);
+    app.post(RESULTS)
+        .auth(&token)
+        .json(other)
+        .send()
+        .await
+        .expect(StatusCode::OK, "");
+    app.events.take();
+
+    // The engine finishes the first: the claim goes with it, and the batch
+    // is taken again.
+    app.events.release(true);
+    let taken = post_once_free(&app, &token, &sent).await;
     taken.expect(StatusCode::OK, "");
     assert_eq!(taken.body["duplicate"], false);
+    assert_eq!(agent_batches(&app.events.take()).len(), 1);
+    // And remembered now.
+    let again = app.post(RESULTS).auth(&token).json(sent).send().await;
+    again.expect(StatusCode::OK, "");
+    assert_eq!(again.body["duplicate"], true);
 }
