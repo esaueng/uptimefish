@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::mesh::TwingateKey;
+use crate::view::TwingateKey;
 
 /// Largest key file accepted. Twingate's are about 530 bytes.
 pub const MAX_KEY_BYTES: usize = 16 * 1024;

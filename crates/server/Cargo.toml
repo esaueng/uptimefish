@@ -20,6 +20,7 @@ uptimefish-api.workspace = true
 uptimefish-checker.workspace = true
 uptimefish-core.workspace = true
 uptimefish-engine.workspace = true
+uptimefish-mesh.workspace = true
 uptimefish-notify.workspace = true
 uptimefish-storage.workspace = true
 uptimefish-web.workspace = true

@@ -181,6 +181,7 @@ async fn an_agent_runs_its_monitors_and_the_server_stores_the_results() {
         agent_config,
         Hooks {
             clock: Some(Arc::new(AheadClock { offset })),
+            ..Hooks::default()
         },
         shutdown.clone(),
     ));

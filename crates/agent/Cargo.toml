@@ -15,11 +15,13 @@ workspace = true
 name = "uptimefish-agent"
 path = "src/main.rs"
 
-# Only the wire types and the checker. Never storage, the engine, the API or
-# the server: the agent runs in a customer's network and needs none of them.
+# Only the wire types, the checker and the mesh watchers. Never storage, the
+# engine, the API or the server: the agent runs in a customer's network and
+# needs none of them.
 [dependencies]
 uptimefish-core.workspace = true
 uptimefish-checker.workspace = true
+uptimefish-mesh.workspace = true
 clap.workspace = true
 # Compresses result batches.
 flate2.workspace = true

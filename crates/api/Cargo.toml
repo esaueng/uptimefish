@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 uptimefish-core.workspace = true
+uptimefish-mesh.workspace = true
 uptimefish-notify.workspace = true
 uptimefish-storage.workspace = true
 argon2.workspace = true

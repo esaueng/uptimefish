@@ -3111,6 +3111,7 @@ dependencies = [
  "tracing-subscriber",
  "uptimefish-checker",
  "uptimefish-core",
+ "uptimefish-mesh",
  "uptimefish-server",
  "url",
 ]
@@ -3134,6 +3135,7 @@ dependencies = [
  "tower",
  "tracing",
  "uptimefish-core",
+ "uptimefish-mesh",
  "uptimefish-notify",
  "uptimefish-storage",
  "url",
@@ -3208,6 +3210,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "uptimefish-mesh"
+version = "0.3.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uptimefish-checker",
+ "uptimefish-core",
+ "url",
+]
+
+[[package]]
 name = "uptimefish-notify"
 version = "0.3.0"
 dependencies = [
@@ -3251,6 +3270,7 @@ dependencies = [
  "uptimefish-checker",
  "uptimefish-core",
  "uptimefish-engine",
+ "uptimefish-mesh",
  "uptimefish-notify",
  "uptimefish-storage",
  "uptimefish-web",

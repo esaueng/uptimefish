@@ -64,5 +64,7 @@ services:
     # addresses only the host itself routes, such as a VPN the host runs,
     # use the host's network instead:
     # network_mode: host
+    # To check devices on a Tailscale tailnet or Twingate Resources, add
+    # docker-compose.agent.tailscale.yml or docker-compose.agent.twingate.yml.
     # On SIGTERM the agent pushes what it holds, within ten seconds.
     stop_grace_period: 20s

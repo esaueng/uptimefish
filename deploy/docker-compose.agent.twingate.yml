@@ -1,0 +1,81 @@
+# Adds Twingate to docker-compose.agent.yml, so the agent's checks can reach
+# the Resources a Twingate service account may reach:
+#
+#   docker compose -f deploy/docker-compose.agent.yml -f deploy/docker-compose.agent.twingate.yml up -d
+#
+# The twingate container runs Twingate's official client, unchanged; the
+# agent only reads the routes it sets up, and never sees the service key.
+#
+# Use this or docker-compose.agent.tailscale.yml, never both: the agent
+# follows one mesh. To check both, run a second agent for the other as its
+# own Compose project (`-p`), so each client has its own network namespace;
+# see "Private networks for the agent" in deploy/README.md.
+#
+# 1. In the Twingate Admin Console, add a service account with access to
+#    only the Resources you monitor, generate a key and save it as
+#    deploy/secrets/twingate/service_key.json, readable by root alone:
+#
+#      sudo install -d -m 0700 deploy/secrets/twingate
+#      sudo install -m 0600 /path/to/downloaded-key.json deploy/secrets/twingate/service_key.json
+#
+#    The key is a secret: whoever holds it can reach the service account's
+#    Resources. deploy/secrets/ is ignored by git and left out of image
+#    builds.
+#
+# 2. Start both with the command above. See "Private networks for the
+#    agent" in deploy/README.md. Twingate is a trademark of Twingate Inc.;
+#    Uptime Fish is not affiliated with or endorsed by Twingate.
+
+services:
+  # Holds the network that twingate and the agent share, so either can
+  # restart and come back on the same network. It publishes no ports:
+  # nothing connects to the agent.
+  network:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    # Containers that join this network take its hostname.
+    hostname: uptimefish-agent
+    restart: unless-stopped
+
+  twingate:
+    # Pinned, as in docker-compose.twingate.yml: the agent follows the
+    # routes this client sets up. See deploy/README.md before updating.
+    image: twingate/client:2026.324.7275@sha256:6b868c3fd395f8b2bc7421359ceab65eda89a5d32884346322a6c533c931ec7b
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        # So `docker compose restart network` restarts this too, onto the
+        # new network.
+        restart: true
+    restart: unless-stopped
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      # Only the key file, read-only. The image keeps its own settings in
+      # the rest of /etc/twingate. The client reads the key when it starts,
+      # and a mounted file keeps showing the old key after the host renames
+      # a new one over it: after replacing the key, recreate the container
+      # with `up -d --force-recreate twingate`.
+      # Not created if missing, so a missing key fails here rather than
+      # mounting an empty directory.
+      - type: bind
+        source: ./secrets/twingate/service_key.json
+        target: /etc/twingate/service_key.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+  agent:
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+    environment:
+      # The private ranges Twingate routes, on top of public addresses and
+      # UPTIMEFISH_AGENT_ALLOW_CIDRS. Set that to "" to reach only
+      # Twingate's Resources. Nothing of Twingate is reachable while the
+      # client is down.
+      UPTIMEFISH_AGENT_TWINGATE_INTERFACE: sdwan0

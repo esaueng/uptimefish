@@ -18,6 +18,12 @@
 //! redirect, so neither a monitor nor a DNS answer nor a redirect chosen by
 //! a compromised server can reach anything else. Monitors from the server
 //! are also validated, capped in number, and refused if passive.
+//!
+//! An agent set up to follow Tailscale or Twingate also reaches what that
+//! mesh allows at the time: the Tailscale addresses of the peers a tagged
+//! node sees, or the private ranges routed through Twingate's interface.
+//! The same watchers as the server's add them, under the same guarded-range
+//! rules, and add nothing while the mesh is down, untagged or unreadable.
 
 pub mod clock;
 pub mod config;
@@ -26,6 +32,7 @@ mod backoff;
 mod buffer;
 mod client;
 mod logging;
+mod mesh;
 mod monitors;
 mod scheduler;
 
@@ -64,6 +71,8 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 pub struct Hooks {
     /// The clock for the schedule and results. Default: the system clock.
     pub clock: Option<Arc<dyn Clock>>,
+    /// Where Twingate's routes are read from. Default: `/proc/net`.
+    pub twingate_tables: Option<uptimefish_mesh::twingate::Tables>,
 }
 
 /// The agent could not start.
@@ -75,6 +84,11 @@ pub enum StartError {
     Checker(#[from] uptimefish_checker::BuildError),
     #[error("could not build the HTTP client")]
     Client(#[source] reqwest::Error),
+    /// `tailscale_socket` and `twingate_interface` were both set, which
+    /// [`Config::load`] refuses; a caller that builds or changes a
+    /// [`Config`] itself gets this instead.
+    #[error("tailscale_socket and twingate_interface cannot both be set: run one agent per mesh")]
+    TwoMeshes,
 }
 
 /// Runs the agent until `shutdown` is cancelled, then pushes what it can
@@ -84,6 +98,11 @@ pub async fn run(
     hooks: Hooks,
     shutdown: CancellationToken,
 ) -> Result<(), StartError> {
+    // Checked here too, before anything starts: `Config`'s fields are
+    // public, so a caller may set both after loading.
+    if config.tailscale_socket.is_some() && config.twingate_interface.is_some() {
+        return Err(StartError::TwoMeshes);
+    }
     let token = read_token(&config.token_file)?;
     let server = Arc::new(Server::new(&config, token).map_err(StartError::Client)?);
     let checker = Arc::new(Checker::new(checker_config(&config))?);
@@ -107,6 +126,13 @@ pub async fn run(
         version = VERSION,
         server = %config.server_url,
         "starting uptimefish-agent"
+    );
+    // Started once nothing else can fail, so a failed start leaves no
+    // watcher behind. They end at shutdown, closing their ranges again.
+    let meshes = mesh::Meshes::start(
+        &config,
+        hooks.twingate_tables.unwrap_or_default(),
+        &shutdown,
     );
 
     let buffer = Arc::new(Mutex::new(Buffer::new(buffer::CAPACITY)));
@@ -140,6 +166,7 @@ pub async fn run(
     // the pusher's final push.
     let _ = fetching.await;
     let _ = pushing.await;
+    meshes.stopped().await;
     tracing::info!("stopped");
     Ok(())
 }

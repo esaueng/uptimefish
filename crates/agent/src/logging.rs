@@ -10,7 +10,12 @@ use crate::config::{LogConfig, LogFormat};
 /// HTTP, TLS and DNS libraries log what peers send at debug and even warn
 /// (an HTTP/2 `GOAWAY`'s debug data, a PING's payload, whole DNS answers),
 /// and a malicious server could put the token there.
-const OURS: [&str; 3] = ["uptimefish_agent", "uptimefish_checker", "uptimefish_core"];
+const OURS: [&str; 4] = [
+    "uptimefish_agent",
+    "uptimefish_checker",
+    "uptimefish_core",
+    "uptimefish_mesh",
+];
 
 /// Our crates at `level`, one of [`LOG_LEVELS`](crate::config::LOG_LEVELS),
 /// and nothing else. `level` is a plain level, never a filter, so no
@@ -82,6 +87,7 @@ mod tests {
             tracing::debug!(target: "hickory_net::error", "uwa_secret");
             tracing::warn!(target: "uptimefish_agent", "our own warning shows");
             tracing::debug!(target: "uptimefish_agent::client", "our own debug shows");
+            tracing::info!(target: "uptimefish_mesh::tailscale", "the mesh watcher shows");
         });
         String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
     }
@@ -95,6 +101,8 @@ mod tests {
             assert!(!text.contains("uwa_secret"), "{level}: {text}");
         }
         assert!(logged("warn").contains("our own warning shows"));
+        assert!(logged("info").contains("the mesh watcher shows"));
+        assert!(!logged("warn").contains("the mesh watcher shows"));
         assert!(!logged("info").contains("our own debug shows"));
         assert!(logged("debug").contains("our own debug shows"));
         assert_eq!(logged("off"), "");
