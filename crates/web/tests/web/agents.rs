@@ -437,6 +437,23 @@ async fn a_new_token_comes_with_a_command_that_installs_the_agent() {
     assert!(created.text.contains(&format!(
         "run only <code>docker run --rm -it --network none -v {name}:/run/secrets/uptimefish-agent"
     )));
+    assert!(
+        created
+            .text
+            .contains("save-token --replace</code>, paste the new token")
+    );
+    // A second install that met this name is told to pick another, never
+    // to replace the token: that would take another agent's.
+    assert!(
+        created
+            .text
+            .contains(&format!("such as <code>{name}-2</code>"))
+    );
+    assert!(
+        created
+            .text
+            .contains("Never use <code>--replace</code> to get past that")
+    );
     assert!(created.text.contains("docker-compose.agent.yml"));
     // The form is cleared, and the ranges are not kept anywhere.
     assert!(

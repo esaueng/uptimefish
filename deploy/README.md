@@ -652,7 +652,10 @@ keep their own tokens, even agents of different servers, whose ids can be
 the same. Should two installs still pick one name (two servers both left
 at the default `http://localhost:8080`, say), the second stops at
 `save-token`, which never replaces a token already in the volume, and the
-first agent keeps its token. Without
+first agent keeps its token. Then give the new agent a name of its own,
+such as the same name with `-2` added, in both places in the command,
+and run it again. Never use `--replace` to get past that stop: it would
+take the other agent's token away. Without
 ranges the command leaves out `UPTIMEFISH_AGENT_ALLOW_CIDRS`, and the agent
 checks public addresses only. To rotate the token, run only the
 `save-token` part, the first three lines without the final `\`, with
