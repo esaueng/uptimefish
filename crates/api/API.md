@@ -389,6 +389,29 @@ for older clients) and `subscriptions_available`: subscriptions are on
 A subscriber is `{id, email, confirmed, created_at, confirmed_at}`; only
 confirmed subscribers get email.
 
+## Private networks (owner)
+
+| Method and path | Role | Result |
+|---|---|---|
+| `GET /networks` | owner | `{tailscale}` |
+
+`tailscale` is `null` unless the server watches a tailscaled
+(`checks.tailscale_socket`). Otherwise it is `{state, checked_at, ...}`,
+where `checked_at` is when the server last looked (`null` before the first
+look) and `state` is one of:
+
+- `checking`, `unreachable`, `starting`, `stopped` or `needs_approval`.
+- `needs_login`, with `login_url`: an https link that joins this server to
+  the tailnet of whoever opens it, or `null` until the login starts. Treat
+  it as a secret.
+- `untagged`, with `tailnet` and `host_name`: connected as a person, so
+  checks reach none of the tailnet.
+- `connected`, with `tailnet`, `host_name`, `dns_name`, `addresses`, `tags`
+  and `peers: [{host_name, dns_name, addresses, online, os}]`: the devices
+  checks may reach, at those addresses only.
+
+Asking also makes the server look again within seconds.
+
 ## Public routes
 
 ### Status pages and subscriptions: `/api/v1/public/...`

@@ -7,6 +7,7 @@ pub(crate) mod groups;
 mod incidents;
 pub(crate) mod maintenance;
 pub(crate) mod monitors;
+mod networks;
 pub(crate) mod pages;
 mod ping;
 pub(crate) mod public;
@@ -56,6 +57,7 @@ pub fn router(state: ApiState) -> Router {
             "/users/{id}",
             get(users::get).patch(users::update).delete(users::delete),
         )
+        .route("/networks", get(networks::show))
         .route("/tokens", get(tokens::list).post(tokens::create))
         .route("/tokens/{id}", axum::routing::delete(tokens::delete))
         .route("/monitors", get(monitors::list).post(monitors::create))

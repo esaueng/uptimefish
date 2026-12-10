@@ -21,6 +21,11 @@ impl SignedIn {
     pub(crate) fn require_admin(&self) -> Result<(), WebError> {
         Ok(self.0.require(Role::Admin)?)
     }
+
+    /// 403 unless the user is an owner.
+    pub(crate) fn require_owner(&self) -> Result<(), WebError> {
+        Ok(self.0.require(Role::Owner)?)
+    }
 }
 
 impl std::ops::Deref for SignedIn {

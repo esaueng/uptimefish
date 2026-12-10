@@ -376,6 +376,9 @@ p:last-child { margin-bottom: 0; }
 
 code, kbd, .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 code { font-size: 0.92em; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r1); padding: 1px 5px; word-break: break-all; }
+pre.snippet { font-family: var(--mono); font-size: var(--fs-sm); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r2); padding: var(--s2) var(--s3); margin: 0 0 var(--s3); overflow-x: auto; white-space: pre; }
+.steps { margin: 0 0 var(--s3); padding-left: 1.4em; }
+.steps > li { margin-bottom: var(--s3); }
 kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: var(--r1); padding: 0 4px; line-height: 16px; background: var(--surface); }
 
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r1); }

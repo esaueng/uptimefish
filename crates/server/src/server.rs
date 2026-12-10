@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uptimefish_api::mesh::Tailscale;
 use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
 use uptimefish_checker::Checker;
 use uptimefish_engine::{Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock};
@@ -165,10 +166,15 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?;
     let handle = engine.handle();
 
-    let api = ApiState::new(storage.clone(), dispatcher, config.api_config())
-        .with_clock(api_clock)
+    let mut api = ApiState::new(storage.clone(), dispatcher, config.api_config())
+        .with_clock(api_clock.clone())
         .with_events(Arc::new(EngineEvents(handle.clone())));
     let shutdown = CancellationToken::new();
+    let tailscale = config.checks.tailscale_socket.as_ref().map(|socket| {
+        let tailscale = Tailscale::new();
+        api = api.clone().with_tailscale(tailscale.clone());
+        (socket.clone(), tailscale)
+    });
     let engine_running = Arc::new(AtomicBool::new(true));
     let app = app::router(
         api,
@@ -210,6 +216,20 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     };
     let witness_state = witness.as_ref().map(Witness::state);
 
+    // Started once nothing else can fail, so a failed start leaves no
+    // watcher behind to open the network to the tailnet. It ends at
+    // shutdown, closing the network again; shutdown waits for it.
+    let tailscale_watch = tailscale.map(|(socket, tailscale)| {
+        tracing::info!(socket = %socket.display(), "watching tailscaled");
+        tokio::spawn(crate::tailscale::watch(
+            socket,
+            config.checks.network.clone(),
+            tailscale,
+            api_clock,
+            shutdown.clone(),
+        ))
+    });
+
     let http = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -227,6 +247,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let task = tokio::spawn(supervise(
         tokio::spawn(http),
         tokio::spawn(engine_task),
+        tailscale_watch,
         shutdown.clone(),
         witness,
         database,
@@ -247,6 +268,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
 async fn supervise(
     mut http: JoinHandle<io::Result<()>>,
     mut engine: JoinHandle<Result<(), EngineError>>,
+    tailscale_watch: Option<JoinHandle<()>>,
     shutdown: CancellationToken,
     witness: Option<Witness>,
     database: Database,
@@ -271,6 +293,12 @@ async fn supervise(
     // The engine has stopped, so alerts have too; the lease can go.
     if let Some(witness) = witness {
         witness.shut_down().await;
+    }
+    if let Some(watch) = tailscale_watch {
+        // It stops at once on cancellation, clearing the tailnet's ranges.
+        if let Err(error) = watch.await {
+            tracing::error!(%error, "the tailscale watcher panicked");
+        }
     }
     close_within(database.close(), CLOSE_TIMEOUT).await;
 
@@ -356,7 +384,8 @@ mod tests {
             let store = uptimefish_storage::SqliteStore::open_in_memory()
                 .await
                 .unwrap();
-            let result = supervise(http, engine, shutdown, None, Database::Sqlite(store)).await;
+            let result =
+                supervise(http, engine, None, shutdown, None, Database::Sqlite(store)).await;
             assert!(result.is_ok(), "{result:?}");
         }
     }
@@ -378,6 +407,7 @@ mod tests {
         let result = supervise(
             http,
             engine,
+            None,
             shutdown.clone(),
             None,
             Database::Sqlite(store),

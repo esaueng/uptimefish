@@ -101,6 +101,14 @@ pub async fn app() -> App {
 
 /// An app whose API configuration `configure` changes first.
 pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
+    app_with_state(configure, |state| state).await
+}
+
+/// An app whose API state `change` extends, such as with a Tailscale view.
+pub async fn app_with_state(
+    configure: impl FnOnce(&mut ApiConfig),
+    change: impl FnOnce(ApiState) -> ApiState,
+) -> App {
     let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
     let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
     config.network = Network::Any;
@@ -114,8 +122,9 @@ pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     )
     .unwrap();
     let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
-    let state =
-        ApiState::new(store.clone(), Arc::new(dispatcher), config).with_clock(clock.clone());
+    let state = change(
+        ApiState::new(store.clone(), Arc::new(dispatcher), config).with_clock(clock.clone()),
+    );
     // As the server combines them.
     let router =
         uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state)));

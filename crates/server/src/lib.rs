@@ -47,6 +47,7 @@ pub mod events;
 pub mod logging;
 mod secret;
 pub mod server;
+pub mod tailscale;
 pub mod witness;
 
 pub use config::Config;

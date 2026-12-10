@@ -36,6 +36,10 @@ network = "any"
 # a VPN mesh. Loopback and cloud metadata addresses stay refused unless a
 # range lies wholly inside them. At most 256 ranges.
 # allow_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+# tailscaled's socket. While that node is connected as a tagged device,
+# checks may reach the tailnet devices it can see. See "Tailscale" in
+# deploy/README.md.
+# tailscale_socket = "/var/run/tailscale/tailscaled.sock"
 # Most checks in flight at once, 1 to 100000.
 max_concurrent = 256
 # DNS server for DNS checks, as "ip" or "ip:port" (port 53 by default).

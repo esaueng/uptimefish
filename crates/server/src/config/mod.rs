@@ -102,6 +102,10 @@ pub struct ChecksConfig {
     pub dns_upstream: Option<SocketAddr>,
     /// This node's name, for logs. Default `local`.
     pub location_name: String,
+    /// tailscaled's socket, to read its status from. While the node is
+    /// connected as a tagged device, checks may reach its peers. `None`
+    /// leaves Tailscale alone.
+    pub tailscale_socket: Option<PathBuf>,
 }
 
 /// `[auth]`.
@@ -350,6 +354,9 @@ impl Config {
             network: {
                 let listed = raw.checks.allow_cidrs.is_some();
                 let ranges = parse_allow_cidrs(raw.checks.allow_cidrs.map(|list| list.0))?;
+                // Tailscale's peers are added at run time, which needs a
+                // listed network even with no ranges of its own.
+                let tailscale = raw.checks.tailscale_socket.is_some();
                 match raw.checks.network.as_deref().map(str::trim) {
                     None | Some("any") if listed => {
                         return Err(invalid(
@@ -358,7 +365,7 @@ impl Config {
                         ));
                     }
                     None | Some("any") => Network::Any,
-                    Some("public") if ranges.is_empty() => Network::Public,
+                    Some("public") if ranges.is_empty() && !tailscale => Network::Public,
                     Some("public") => Network::listed(ranges),
                     Some(_) => return Err(invalid("checks.network", "expected public or any")),
                 }
@@ -378,6 +385,23 @@ impl Config {
                 .dns_upstream
                 .as_deref()
                 .map(parse_dns_upstream)
+                .transpose()?,
+            tailscale_socket: raw
+                .checks
+                .tailscale_socket
+                .map(|path| {
+                    let path = PathBuf::from(path.trim());
+                    // `has_root`, not `is_absolute`: the same on Unix, and
+                    // a Windows development build still takes `/var/...`.
+                    if path.has_root() {
+                        Ok(path)
+                    } else {
+                        Err(invalid(
+                            "checks.tailscale_socket",
+                            "must be an absolute path, such as /var/run/tailscale/tailscaled.sock",
+                        ))
+                    }
+                })
                 .transpose()?,
             location_name: {
                 let name = raw.checks.location_name.unwrap_or_else(|| "local".into());
@@ -676,6 +700,13 @@ impl fmt::Display for Redacted<'_> {
             writeln!(f, "dns_upstream = {}", quote(&dns.to_string()))?;
         }
         writeln!(f, "location_name = {}", quote(&c.checks.location_name))?;
+        if let Some(socket) = &c.checks.tailscale_socket {
+            writeln!(
+                f,
+                "tailscale_socket = {}",
+                quote(&socket.display().to_string())
+            )?;
+        }
         writeln!(f, "\n[retention]")?;
         writeln!(f, "results_days = {}", days(c.retention.results))?;
         writeln!(f, "rollups_days = {}", days(c.retention.rollups))?;

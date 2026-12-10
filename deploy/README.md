@@ -204,6 +204,7 @@ uptimefish check-config
 | `database.url` | see below | `UPTIMEFISH_DATABASE_URL` |
 | `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
 | `checks.allow_cidrs` | none | `UPTIMEFISH_CHECKS_ALLOW_CIDRS` (comma-separated) |
+| `checks.tailscale_socket` | unset | `UPTIMEFISH_CHECKS_TAILSCALE_SOCKET` |
 | `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
@@ -378,6 +379,93 @@ resolver and Alibaba Cloud's metadata service) and the matching IPv6
 addresses. A range opens one of those only when it lies wholly inside it,
 such as `127.0.0.1/32`. The same rules apply to webhook and chat alert
 addresses, which still need https.
+
+### Tailscale
+
+Uptime Fish can check devices on your tailnet. It reads the status of a
+`tailscaled` running next to it and, while that node is connected as a
+**tagged device**, lets checks reach the Tailscale addresses of the
+devices the node can see, and nothing else of the tailnet. Uptime Fish
+only ever reads the status: it holds no Tailscale key and never changes
+Tailscale's settings.
+
+1. Once, in your tailnet's access controls, let the tag exist and reach
+   only what you monitor. For example, tag those devices `tag:monitored`:
+
+   ```jsonc
+   "tagOwners": {
+     "tag:uptimefish": ["autogroup:admin"],
+   },
+   "grants": [
+     {"src": ["tag:uptimefish"], "dst": ["tag:monitored"], "ip": ["*"]},
+   ],
+   ```
+
+2. Start Uptime Fish with Tailscale beside it:
+
+   ```sh
+   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d
+   ```
+
+   This runs the official `tailscale/tailscale` image, which alone gets
+   `NET_ADMIN` and `/dev/net/tun`. Uptime Fish shares its network, reads its
+   socket through a read-only mount, and switches to `network = "public"`.
+   The node runs with `--shields-up`, so no device on the tailnet can
+   connect to it, the dashboard included, whatever the access rules say;
+   checks' own connections still work. If the shields are turned off, the
+   container turns them back on within about ten seconds.
+
+3. As an owner, open **Settings → Private networks** and click **Connect
+   Tailscale**. Sign in and approve the device; it joins as
+   `tag:uptimefish`, not as you. The page shows the devices checks may
+   reach once it is connected.
+
+Use a device's Tailscale address, such as `100.101.1.2`, in monitors.
+MagicDNS names resolve only if the container's resolver uses Tailscale's.
+
+Some things to know:
+
+- **Tagged only.** A node connected as a person could reach everything
+  that person can, so Uptime Fish uses none of it and says so on the page.
+  That includes a host that is already on your tailnet as you; run the
+  Docker setup above instead.
+- **Fails closed.** If Uptime Fish cannot read the status, or Tailscale is
+  stopped or logged out, checks lose access to the tailnet until it is back.
+- **Only what the rules allow.** Devices the access rules hide are not in
+  the status and stay out of reach. Uptime Fish also ignores any address
+  outside Tailscale's ranges and the guarded addresses listed above.
+- **The login link is a secret.** Whoever opens it first joins this node to
+  their own tailnet. Uptime Fish shows it to owners only and never logs it,
+  and the Compose file hides it from the tailscale container's log.
+  Tailscale's own diagnostic log keeps a copy while the login is pending,
+  in the `tailscale-state` volume next to the node's key; keep that volume
+  private. After connecting, check that the page names your tailnet.
+- **Disconnecting.** Remove the device in the Tailscale admin console, or
+  run `docker compose exec tailscale tailscale logout`. The container then
+  starts a new login, and the page offers a new link. To stay disconnected,
+  run `docker compose` with both files and `down`, then start Uptime Fish
+  with `deploy/docker-compose.yml` alone; stopping only the `tailscale`
+  service also takes Uptime Fish off the network.
+- **Updating Tailscale.** The local status Uptime Fish reads is not a
+  stable API, so the Compose file pins the image. After changing it, check
+  that the page still shows the right state.
+
+On a host install, set both of these, or checks keep the default
+`network = "any"` and reach everything whatever Tailscale's state:
+
+```toml
+[checks]
+network = "public"
+tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+```
+
+Then run `sudo tailscale up --advertise-tags=tag:uptimefish --shields-up`
+and sign in with the link it prints. tailscaled also writes that link to
+its journal while the login is pending, so keep the journal private. The
+systemd unit needs no change.
+
+Tailscale is a trademark of Tailscale Inc. Uptime Fish is not affiliated
+with or endorsed by Tailscale.
 
 ### TLS certificates
 
