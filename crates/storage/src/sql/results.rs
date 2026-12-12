@@ -133,22 +133,12 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
 const AGENT_RESULTS_LOCK_CLASS: i32 = 0x5546_0001;
 
 /// Takes the lock that serializes writes of agent results, on Postgres,
-/// for the monitor of each agent result in `results`, in id order. Call it
+/// for the monitor of each agent result in `results`, in key order. Call it
 /// first in the transaction, before any other lock: see
 /// `LOCK_AGENT_RESULTS`. A no-op on SQLite, whose write transactions run
 /// one at a time.
 pub(super) async fn lock_agent_results(conn: &mut Conn, results: &[CheckResult]) -> Result<()> {
-    let mut monitors: Vec<MonitorId> = results
-        .iter()
-        .filter(|result| result.location.is_agent())
-        .map(|result| result.monitor)
-        .collect();
-    monitors.sort_unstable();
-    monitors.dedup();
-    for monitor in monitors {
-        // Ids past 2^31 share a key with a smaller one, which only makes
-        // their writes wait for each other.
-        let key = (monitor.get() % (1 << 31)) as i32;
+    for key in agent_lock_keys(results) {
         sqlx::query(LOCK_AGENT_RESULTS)
             .bind(AGENT_RESULTS_LOCK_CLASS)
             .bind(key)
@@ -156,6 +146,21 @@ pub(super) async fn lock_agent_results(conn: &mut Conn, results: &[CheckResult])
             .await?;
     }
     Ok(())
+}
+
+/// The advisory lock keys for the monitors of the agent results in
+/// `results`, sorted and without repeats, so every transaction takes them
+/// in the same order. Ids past 2^31 share a key with a smaller one, which
+/// only makes their writes wait for each other.
+fn agent_lock_keys(results: &[CheckResult]) -> Vec<i32> {
+    let mut keys: Vec<i32> = results
+        .iter()
+        .filter(|result| result.location.is_agent())
+        .map(|result| (result.monitor.get() % (1 << 31)) as i32)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// Whether the agent at `result.location` already has a result stored in
@@ -516,4 +521,43 @@ pub(super) async fn prune_rollups(pool: &Pool, before: Timestamp) -> Result<u64>
         .execute(pool)
         .await?;
     Ok(done.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use uptimefish_core::{
+        AGENT_LOCATION_MIN, CheckResult, LocationId, MonitorId, Outcome, Timestamp,
+    };
+
+    use super::agent_lock_keys;
+
+    fn result(monitor: u64, location: u64) -> CheckResult {
+        CheckResult {
+            monitor: MonitorId(monitor),
+            location: LocationId(location),
+            started_at: Timestamp::from_unix_millis(0),
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Up { status: None },
+            tls_days_remaining: None,
+        }
+    }
+
+    #[test]
+    fn lock_keys_are_sorted_after_mapping() {
+        let agent = AGENT_LOCATION_MIN;
+        // 2^31 + 1 maps to 1, so it comes before 2 whatever the id order.
+        let keys = agent_lock_keys(&[
+            result(2, agent),
+            result((1 << 31) + 1, agent),
+            result(2, agent),
+            result(5, 1),
+        ]);
+        assert_eq!(keys, [1, 2], "node results take no lock; keys repeat once");
+        assert_eq!(
+            agent_lock_keys(&[result(1, agent), result((1 << 31) + 2, agent)]),
+            [1, 2]
+        );
+    }
 }
