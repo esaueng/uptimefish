@@ -165,6 +165,11 @@ impl Storage for Store {
         Ok(account)
     }
 
+    async fn default_account(&self) -> Result<Option<Account>> {
+        let mut conn = self.pool.acquire().await?;
+        accounts::oldest_account(&mut conn).await
+    }
+
     async fn count_users(&self) -> Result<u64> {
         accounts::count_users(&self.pool).await
     }

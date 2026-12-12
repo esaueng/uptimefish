@@ -11,6 +11,21 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- `[checks] location_id` (`UPTIMEFISH_CHECKS_LOCATION_ID`) sets the
+  location id stored with the node's results, so nodes that share a
+  database keep their results apart. Default 1, as before; 1 to
+  4294967295, as higher ids belong to push agents.
+- `[database] migrate = false` (`UPTIMEFISH_DATABASE_MIGRATE`), for a node
+  that shares another node's Postgres or reads a read-only standby. The
+  server then neither migrates nor creates `_sqlx_migrations`: it reads it
+  and refuses to start, naming the migration, if one this version needs is
+  missing, one is unknown to this version, recorded twice, failed, or
+  applied from different SQL. Nor does it create the default account: it
+  refuses to start until a server that migrates has made it. Default true. SQLite refuses `false`.
+  `uptimefish migrate` migrates either way.
+
 ### Fixed
 
 - Push agents: one agent token can no longer flood the server with results.
@@ -18,8 +33,9 @@ cut.
   slot, so extra results with made-up start times no longer pad uptime
   history or open and close incidents faster than the monitor's interval.
   Each agent may also hand on at most four times the results its monitors
-  produce, and at least 1,000 a minute (429 `rate_limited` past it). Each alert destination queues at most 256
-  notifications; past that, new ones are dropped and logged.
+  produce, and at least 1,000 a minute (429 `rate_limited` past it). Each
+  alert destination queues at most 256 notifications; past that, new ones
+  are dropped and logged.
 
 ## 0.4.0 - 2026-12-11
 

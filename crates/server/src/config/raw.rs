@@ -38,6 +38,7 @@ pub(super) struct RawServer {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RawDatabase {
     pub url: Option<Secret>,
+    pub migrate: Option<Flag>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +52,7 @@ pub(super) struct RawChecks {
     pub max_concurrent: Option<Num<usize>>,
     pub dns_upstream: Option<String>,
     pub location_name: Option<String>,
+    pub location_id: Option<Num<u64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]

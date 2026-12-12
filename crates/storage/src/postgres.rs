@@ -2,11 +2,17 @@
 //!
 //! TLS uses rustls. Migrations take a Postgres advisory lock, so several
 //! servers starting at once migrate one at a time.
+//!
+//! A server that must not migrate, because another server owns the schema
+//! or the database is a read-only standby, opens it with
+//! [`PostgresStore::connect_verified`] instead, which only reads (see
+//! [`crate::schema`]).
 
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
+use crate::schema::{self, Applied, MIGRATIONS_TABLE};
 
 type Db = sqlx::Postgres;
 const BEGIN_WRITE: &str = "BEGIN";
@@ -85,4 +91,59 @@ impl PostgresStore {
         MIGRATOR.run(&pool).await?;
         Ok(Self::new(pool))
     }
+
+    /// Connects like [`connect`](Self::connect), but never migrates: it
+    /// checks that the database's applied migrations are exactly this
+    /// build's, and fails with a [`SchemaMismatch`](crate::SchemaMismatch)
+    /// in [`StorageError::Backend`] if not. Reads only, so it works on a
+    /// read-only standby.
+    pub async fn connect_verified(url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(MAX_CONNECTIONS)
+            .connect(url)
+            .await?;
+        Self::from_pool_verified(pool).await
+    }
+
+    /// Like [`connect_verified`](Self::connect_verified), for a pool built
+    /// elsewhere.
+    pub async fn from_pool_verified(pool: PgPool) -> Result<Self> {
+        verify_migrations(&pool).await?;
+        Ok(Self::new(pool))
+    }
+}
+
+/// Checks that the migrations applied to `pool`'s database are exactly the
+/// ones embedded in this build, as [`schema::compare`] defines. Runs in a
+/// read-only transaction, so it never writes, creates the migrations table
+/// or takes the migration lock.
+async fn verify_migrations(pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    // Resolved through `search_path`, as sqlx's own unqualified queries are.
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(MIGRATIONS_TABLE)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rows: Vec<(i64, String, bool, Vec<u8>)> = if exists {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT version, description, success, checksum \
+             FROM {MIGRATIONS_TABLE} ORDER BY version"
+        )))
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    tx.rollback().await?;
+    let applied: Vec<Applied> = rows
+        .into_iter()
+        .map(|(version, description, success, checksum)| Applied {
+            version,
+            description,
+            success,
+            checksum,
+        })
+        .collect();
+    schema::compare(&MIGRATOR, &applied)
+        .map_err(|mismatch| StorageError::Backend(Box::new(mismatch)))
 }

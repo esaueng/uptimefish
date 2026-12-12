@@ -22,7 +22,7 @@ use reqwest::header::{COOKIE, SET_COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use uptimefish_core::schedule::first_due;
-use uptimefish_core::{Interval, MonitorId, Timestamp};
+use uptimefish_core::{Interval, LocationId, MonitorId, Timestamp};
 use uptimefish_server::server::{self, Hooks, Running};
 use uptimefish_server::{Config, config::DatabaseUrl};
 
@@ -487,6 +487,49 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
         "{ready}"
     );
     assert_eq!(ready["email"]["sent"], 0, "the alerts went to a webhook");
+    app.running.shutdown().await.unwrap();
+}
+
+/// The node's `[checks] location_id` is stored with each of its results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_are_stored_under_the_configured_location() {
+    let (_mock, mock_addr) = Mock::start().await;
+    let mut app = Harness::start_with(|config| config.checks.location_id = LocationId(7)).await;
+    app.set_up_owner().await;
+    let mut monitor = json!({
+        "name": "Target",
+        "check": {
+            "type": "http",
+            "url": format!("http://{mock_addr}/health"),
+            "method": "GET",
+            "headers": [],
+            "accepted_status": [{"min": 200, "max": 299}],
+            "follow_redirects": false
+        },
+        "interval": 20,
+        "timeout": 5000,
+        "failure_threshold": 1,
+        "paused": true
+    });
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            monitor.clone(),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+
+    app.check_soon(id, &mut monitor, 21).await;
+    eventually("the first result", || async {
+        !app.results(id).await.is_empty()
+    })
+    .await;
+    let results = app.results(id).await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["location"], 7, "{results:?}");
+    assert_eq!(results[0]["outcome"]["state"], "up", "{results:?}");
     app.running.shutdown().await.unwrap();
 }
 

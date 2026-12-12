@@ -70,6 +70,11 @@ pub trait Storage: Send + Sync + 'static {
     /// Postgres; call it once, before serving requests.
     async fn ensure_default_account(&self, now: Timestamp) -> Result<Account>;
 
+    /// The oldest account, as [`ensure_default_account`](Self::ensure_default_account)
+    /// returns it, or `None` if there is none. Reads only, for a server that
+    /// must not write the database as it starts.
+    async fn default_account(&self) -> Result<Option<Account>>;
+
     // Users.
 
     /// Users across all accounts. Zero means first-run setup is due.

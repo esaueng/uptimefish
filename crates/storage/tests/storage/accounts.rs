@@ -20,10 +20,12 @@ suite!(
 );
 
 async fn default_account_is_created_once(store: Arc<dyn Storage>) {
+    assert_eq!(store.default_account().await.unwrap(), None);
     let first = store.ensure_default_account(now()).await.unwrap();
     assert_eq!(first.name, DEFAULT_ACCOUNT_NAME);
     let again = store.ensure_default_account(ts(1)).await.unwrap();
     assert_eq!(again, first);
+    assert_eq!(store.default_account().await.unwrap(), Some(first.clone()));
     assert_eq!(store.account(first.id).await.unwrap(), first);
     assert!(matches!(
         store.create_account(" ", now()).await,
