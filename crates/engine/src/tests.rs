@@ -27,12 +27,15 @@ use uptimefish_storage::{
 use url::Url;
 
 use crate::HAND_OVER_DRAIN;
+use crate::engine::Tasks;
 use crate::handle::Counters;
-use crate::monitor_task::PING_READ_TIMEOUT;
+use crate::monitor_task::{Loaded, PING_READ_TIMEOUT};
 use crate::ports::{Notifier, Probe};
+use crate::resync::Plan;
 use crate::store::Store;
 use crate::{
-    CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MonotonicClock,
+    CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MONITOR_RESYNC,
+    MonotonicClock,
 };
 
 const T0: i64 = 1_800_000_000_000;
@@ -131,6 +134,15 @@ struct StoreInner {
     agent_marks: Vec<(LocationId, Option<Timestamp>)>,
     /// Upcoming `newest_result_at` calls to fail with a backend error.
     fail_newest: u32,
+    /// Reads of every active monitor so far, at startup and reconciling.
+    monitors_reads: u32,
+    /// Upcoming reads of every active monitor to fail.
+    fail_monitors_read: u32,
+    /// Reads of one monitor so far.
+    monitor_reads: u32,
+    /// How long a read of every active monitor takes to return after it
+    /// takes its snapshot.
+    read_lag: Duration,
 }
 
 /// Whether `results` already holds this agent result, which storage keeps
@@ -250,6 +262,21 @@ impl FakeStore {
     fn edit(&self, id: u64, f: impl FnOnce(&mut Monitor)) {
         self.with(|s| f(&mut s.monitors.get_mut(&MonitorId(id)).unwrap().monitor));
     }
+
+    /// Edits a monitor as the API on another node does: the change is
+    /// stored, with a new `updated_at`, and never reported to this engine.
+    fn edit_elsewhere(&self, id: u64, f: impl FnOnce(&mut Monitor)) {
+        self.with(|s| {
+            let record = s.monitors.get_mut(&MonitorId(id)).unwrap();
+            f(&mut record.monitor);
+            record.updated_at = ts(record.updated_at.as_unix_millis() + 1);
+        });
+    }
+
+    /// (reads of every active monitor, reads of one monitor) so far.
+    fn reads(&self) -> (u32, u32) {
+        self.with(|s| (s.monitors_reads, s.monitor_reads))
+    }
 }
 
 fn backend() -> StorageError {
@@ -261,15 +288,26 @@ impl Store for FakeStore {
     async fn active_monitors_with_states(
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
-        let delay = self.with(|s| s.startup_delay);
+        let delay = self.with(|s| {
+            s.monitors_reads += 1;
+            s.startup_delay
+        });
         tokio::time::sleep(delay).await;
-        Ok(self.with(|s| {
-            s.monitors
+        let (read, lag) = self.with(|s| {
+            if s.fail_monitors_read > 0 {
+                s.fail_monitors_read -= 1;
+                return (Err(backend()), Duration::ZERO);
+            }
+            let read = s
+                .monitors
                 .values()
                 .filter(|r| !r.monitor.paused)
                 .map(|r| (r.clone(), s.states.get(&r.monitor.id).copied()))
-                .collect()
-        }))
+                .collect();
+            (Ok(read), s.read_lag)
+        });
+        tokio::time::sleep(lag).await;
+        read
     }
 
     async fn monitor(
@@ -278,6 +316,7 @@ impl Store for FakeStore {
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>> {
         let hang = self.with(|s| {
+            s.monitor_reads += 1;
             let hang = s.hang_monitor > 0;
             s.hang_monitor = s.hang_monitor.saturating_sub(1);
             hang
@@ -4846,4 +4885,391 @@ async fn the_watch_skips_marks_already_recorded() {
     store.with(|s| s.agents = vec![offline]);
     assert!(crate::agents::watch(&store, ts(T0)).await.is_empty());
     assert!(store.with(|s| s.agent_marks.is_empty()));
+}
+
+// ---------------------------------------------------------------------------
+// Reconciling with storage
+
+/// A monitor created through another node, which never reports it here, is
+/// found by the next reconcile and checked from its first slot after it.
+#[tokio::test(start_paused = true)]
+async fn a_monitor_added_elsewhere_is_scheduled_by_the_next_reconcile() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    settle().await;
+    let added = h.clock.now();
+    h.add(http_monitor(5, 20, 1));
+    tokio::time::sleep(MONITOR_RESYNC - 2 * SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    assert!(h.probe.calls(5).is_empty());
+
+    tokio::time::sleep(2 * SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 2);
+    tokio::time::sleep(20 * SEC).await;
+    let calls = h.probe.calls(5);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let within = MONITOR_RESYNC + 20 * SEC;
+    assert!(calls[0].duration_since(added).unwrap() <= within);
+    // Started from what the reconcile read: no read of its own.
+    assert_eq!(h.store.reads(), (2, 0));
+    engine.stop().await;
+}
+
+/// An edit made through another node is applied at the next reconcile.
+#[tokio::test(start_paused = true)]
+async fn a_settings_change_made_elsewhere_is_applied() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    let engine = h.start();
+    settle().await;
+    h.store.edit_elsewhere(1, |m| m.interval = interval(20));
+    tokio::time::sleep(MONITOR_RESYNC + 130 * SEC).await;
+    let reconciled = ts(T0 + 30_000);
+    let calls: Vec<_> = h
+        .probe
+        .calls(1)
+        .into_iter()
+        .filter(|&at| at > reconciled)
+        .collect();
+    assert!(calls.len() >= 6, "{calls:?}");
+    for pair in calls.windows(2) {
+        assert_eq!(pair[1].duration_since(pair[0]), Some(20 * SEC));
+    }
+    // The changed monitor alone was read again.
+    assert_eq!(h.store.reads(), (6, 1));
+    engine.stop().await;
+}
+
+/// A change this engine was told of and has applied is not read again when
+/// the reconcile sees it.
+#[tokio::test(start_paused = true)]
+async fn a_change_already_reported_is_not_read_again() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    settle().await;
+    h.store.edit_elsewhere(1, |m| m.name = "renamed".into());
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_eq!(h.store.reads(), (1, 1));
+    tokio::time::sleep(MONITOR_RESYNC).await;
+    assert_eq!(h.store.reads(), (2, 1));
+    engine.stop().await;
+}
+
+/// Pausing a monitor through another node stops its checks at the next
+/// reconcile and saves the pause; resuming it there starts them again.
+#[tokio::test(start_paused = true)]
+async fn a_pause_made_elsewhere_stops_checks() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(45 * SEC).await;
+    assert!(h.probe.calls(1).len() >= 2);
+
+    h.store.edit_elsewhere(1, |m| m.paused = true);
+    tokio::time::sleep(15 * SEC).await;
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Paused);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    let before = h.probe.calls(1).len();
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), before);
+
+    h.store.edit_elsewhere(1, |m| m.paused = false);
+    tokio::time::sleep(MONITOR_RESYNC + 45 * SEC).await;
+    assert!(h.probe.calls(1).len() >= before + 2);
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    engine.stop().await;
+}
+
+/// Deleting a monitor through another node ends its task at the next
+/// reconcile; the other monitors carry on.
+#[tokio::test(start_paused = true)]
+async fn a_deletion_made_elsewhere_stops_the_task() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(2, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(35 * SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 2);
+
+    h.store.with(|s| s.monitors.remove(&MonitorId(1)));
+    tokio::time::sleep(25 * SEC + SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    assert_eq!(h.store.reads(), (3, 1));
+    let before = h.probe.calls(1).len();
+    tokio::time::sleep(100 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), before);
+    assert!(h.probe.calls(2).len() >= 7);
+
+    // Its task has ended: a monitor with the same id is started afresh
+    // from the read, rather than offered to a task that reads it again.
+    h.add(http_monitor(1, 20, 1));
+    tokio::time::sleep(MONITOR_RESYNC + 20 * SEC).await;
+    assert!(h.probe.calls(1).len() > before);
+    assert_eq!(h.store.reads().1, 1);
+    engine.stop().await;
+}
+
+/// A read that fails changes nothing: the monitors keep their checks, and
+/// the next tick tries again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_keeps_the_existing_monitors() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    settle().await;
+    h.store.with(|s| s.fail_monitors_read = 2);
+    h.add(http_monitor(5, 20, 1));
+    tokio::time::sleep(2 * MONITOR_RESYNC + SEC).await;
+    assert_eq!(h.store.reads(), (3, 0));
+    assert!(engine.handle.scheduling());
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    let checked = h.probe.calls(1).len();
+    assert!(checked >= 2, "{checked}");
+    assert!(h.probe.calls(5).is_empty());
+
+    tokio::time::sleep(MONITOR_RESYNC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 2);
+    tokio::time::sleep(40 * SEC).await;
+    assert!(h.probe.calls(1).len() >= checked + 3);
+    assert!(!h.probe.calls(5).is_empty());
+    // Monitor 1 was never taken for gone.
+    assert_eq!(h.store.reads(), (5, 0));
+    engine.stop().await;
+}
+
+/// A reconcile whose read is under way when the engine hands over starts
+/// nothing from it, not even the write a new task makes as it loads.
+#[tokio::test(start_paused = true)]
+async fn no_reconcile_starts_a_task_after_a_hand_over() {
+    let h = Harness::new();
+    h.add(http_monitor(2, 20, 1));
+    let engine = h.start();
+    settle().await;
+    // Down with its incident open, and a ping stored through the other
+    // node: a task that loads it recovers it at once.
+    h.add(heartbeat_monitor(1, 3600, Duration::ZERO, 1));
+    h.store.with(|s| {
+        let state = open_heartbeat_outage(s, ts(T0 - 120_000));
+        s.states.insert(MonitorId(1), state);
+        s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
+        s.startup_delay = 10 * SEC;
+    });
+    tokio::time::sleep(MONITOR_RESYNC).await;
+    assert_eq!(h.store.reads(), (2, 0));
+    engine.hand_over.cancel();
+    engine.checks_stopped.await.unwrap();
+    engine.task.await.unwrap().unwrap();
+    tokio::time::sleep(5 * MONITOR_RESYNC).await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.store.incidents()[0].resolved_at, None);
+    assert_eq!(h.store.reads(), (2, 0));
+
+    // Any task that loads it does recover it.
+    h.store.with(|s| s.startup_delay = Duration::ZERO);
+    let next = h.start();
+    settle().await;
+    assert_eq!(h.store.incidents()[0].resolved_at, Some(ts(T0)));
+    assert_eq!(h.store.state(1).status, Status::Up);
+    next.stop().await;
+}
+
+/// In the steady state a reconcile is one read per tick, however many
+/// monitors there are: none is read on its own.
+#[tokio::test(start_paused = true)]
+async fn the_steady_state_reads_once_per_tick() {
+    let h = Harness::new();
+    for id in 1..=50 {
+        h.add(http_monitor(id, 20, 1));
+    }
+    let engine = h.start();
+    tokio::time::sleep(5 * MONITOR_RESYNC + SEC).await;
+    assert_eq!(h.store.reads(), (6, 0));
+    assert!(h.probe.calls(50).len() >= 7);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 50);
+    engine.stop().await;
+}
+
+/// Regression: a monitor created through this node just after a read, and
+/// paused or deleted through the other before the next, was never read as
+/// active. Its task, not the last read, tells the reconcile it runs, so it
+/// still stops. A paused task is told once, not at every tick.
+#[tokio::test(start_paused = true)]
+async fn a_monitor_never_read_as_active_still_stops_when_paused_or_deleted_elsewhere() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(MONITOR_RESYNC + SEC).await;
+    for id in [5, 6] {
+        h.add(http_monitor(id, 20, 1));
+        engine.handle.monitor_changed(MonitorId(id));
+    }
+    settle().await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 3);
+    h.store.edit_elsewhere(5, |m| m.paused = true);
+    h.store.with(|s| s.monitors.remove(&MonitorId(6)));
+
+    tokio::time::sleep(MONITOR_RESYNC).await;
+    assert_eq!(h.store.state(5).status, Status::Paused);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    let reads = h.store.reads().1;
+    let before = (h.probe.calls(5).len(), h.probe.calls(6).len());
+    tokio::time::sleep(3 * MONITOR_RESYNC).await;
+    assert_eq!((h.probe.calls(5).len(), h.probe.calls(6).len()), before);
+    assert_eq!(h.store.reads().1, reads);
+    engine.stop().await;
+}
+
+/// A monitor created through this node while a read is under way, after
+/// its snapshot, is missing from it. Its task reads it once to confirm,
+/// finds it active and carries on.
+#[tokio::test(start_paused = true)]
+async fn a_monitor_created_here_during_a_read_is_not_ended() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    settle().await;
+    h.store.with(|s| s.read_lag = 5 * SEC);
+    tokio::time::sleep(MONITOR_RESYNC).await;
+    h.add(http_monitor(5, 20, 1));
+    engine.handle.monitor_changed(MonitorId(5));
+    settle().await;
+    assert_eq!(h.store.reads(), (2, 1));
+
+    tokio::time::sleep(5 * SEC).await;
+    assert_eq!(h.store.reads(), (2, 2), "read once more to confirm");
+    assert_eq!(engine.handle.stats().monitors_scheduled, 2);
+    h.store.with(|s| s.read_lag = Duration::ZERO);
+    tokio::time::sleep(2 * MONITOR_RESYNC).await;
+    assert!(h.probe.calls(5).len() >= 2);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 2);
+    assert_eq!(h.store.reads().1, 2);
+    engine.stop().await;
+}
+
+/// Regression: a monitor changed through the other node to a heartbeat and
+/// back between two reads has the settings its task holds, but storage
+/// started its state over twice. The reconcile sees a new `updated_at`, so
+/// the task reloads the state too, rather than writing its old failures
+/// back.
+#[tokio::test(start_paused = true)]
+async fn a_round_trip_of_check_kind_elsewhere_starts_the_state_over() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 3));
+    h.probe.set(1, down());
+    let engine = h.start();
+    let first = h.first_slot(1, 60);
+    h.sleep_past(first.saturating_add(60 * SEC)).await;
+    assert_eq!(h.store.state(1).consecutive_failures, 2);
+
+    let now = h.clock.now();
+    h.store.with(|s| {
+        let record = s.monitors.get_mut(&MonitorId(1)).unwrap();
+        record.updated_at = ts(record.updated_at.as_unix_millis() + 2);
+        record.last_ping_at = None;
+        let state = s.states.get_mut(&MonitorId(1)).unwrap();
+        state.start_over(now, false);
+        state.start_over(now, false);
+    });
+    // At least one reconcile runs before the next check.
+    h.sleep_past(first.saturating_add(120 * SEC)).await;
+    settle().await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(1).status, Status::Pending);
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+/// Regression: a task that panicked and is reaped only after a reconcile
+/// started its replacement is not restarted a second time. A monitor never
+/// has two tasks.
+#[tokio::test(start_paused = true)]
+async fn a_panicked_task_reaped_after_its_replacement_is_not_restarted() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.probe.panics.lock().unwrap().push(MonitorId(1));
+    let engine = Engine::from_parts(
+        h.config.clone(),
+        h.store.clone(),
+        h.probe.clone(),
+        h.notifier.clone(),
+        h.clock.clone(),
+    )
+    .unwrap();
+    let mut tasks = Tasks::new(
+        engine.shared(),
+        CancellationToken::new(),
+        CancellationToken::new(),
+    );
+    tasks.spawn(MonitorId(1), None);
+    h.sleep_past(h.first_slot(1, 20)).await;
+    assert!(!tasks.has_task(MonitorId(1)), "it panicked");
+    h.probe.panics.lock().unwrap().clear();
+
+    let changed = h.store.active_monitors_with_states().await.unwrap();
+    tasks.resync(Plan {
+        changed,
+        gone: Vec::new(),
+    });
+    assert!(tasks.has_task(MonitorId(1)));
+    let joined = tasks.set.join_next_with_id().await.unwrap();
+    assert!(joined.as_ref().is_err_and(|error| error.is_panic()));
+    tasks.reap(joined);
+    assert_eq!(tasks.set.len(), 1);
+    let before = h.probe.calls(1).len();
+    tokio::time::sleep(40 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), before + 2);
+}
+
+/// Regression: a task started just before the engine stops or hands over,
+/// and first run after, loads and applies nothing: here, a stored ping
+/// that would resolve the incident and send the recovery. And a reconcile
+/// once stopped or handed over starts no task.
+#[tokio::test(start_paused = true)]
+async fn a_task_first_run_after_a_stop_or_hand_over_applies_nothing() {
+    for stopping in ["stop", "hand_over"] {
+        let h = Harness::new();
+        h.add(heartbeat_monitor(1, 3600, Duration::ZERO, 1));
+        h.link(1, 10, "webhook", "hook");
+        h.store.with(|s| {
+            let state = open_heartbeat_outage(s, ts(T0 - 120_000));
+            s.states.insert(MonitorId(1), state);
+            s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
+        });
+        let engine = Engine::from_parts(
+            h.config.clone(),
+            h.store.clone(),
+            h.probe.clone(),
+            h.notifier.clone(),
+            h.clock.clone(),
+        )
+        .unwrap();
+        let (stop, hand_over) = (CancellationToken::new(), CancellationToken::new());
+        let mut tasks = Tasks::new(engine.shared(), stop.clone(), hand_over.clone());
+        let read = h.store.active_monitors_with_states().await.unwrap();
+        let (record, state) = read.into_iter().next().unwrap();
+        let state = state.unwrap();
+        tasks.spawn(MonitorId(1), Some(Loaded { record, state }));
+        match stopping {
+            "stop" => stop.cancel(),
+            _ => hand_over.cancel(),
+        }
+        tasks.set.join_next().await.unwrap().unwrap();
+        settle().await;
+        assert_eq!(h.store.state(1).status, Status::Down, "{stopping}");
+        assert_eq!(h.store.incidents()[0].resolved_at, None, "{stopping}");
+        assert!(h.notifier.events("hook").is_empty(), "{stopping}");
+
+        let changed = h.store.active_monitors_with_states().await.unwrap();
+        tasks.resync(Plan {
+            changed,
+            gone: Vec::new(),
+        });
+        assert!(tasks.set.is_empty(), "{stopping}");
+    }
 }

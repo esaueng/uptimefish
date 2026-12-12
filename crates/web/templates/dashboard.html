@@ -48,7 +48,7 @@
     <noscript><button type="submit" class="button small">Filter</button></noscript>
   </form>
   {% if filters.is_filtered() %}<a class="chip" href="/">{% call i::icon("x") %}{% endcall %}Clear</a>{% endif %}
-  <a class="toggle-button" href="{{ filters.flat_href() }}" aria-pressed="{{ !filters.flat }}" title="Group monitors" aria-label="Group monitors">{% call i::icon("folder") %}{% endcall %}</a>
+  <a class="toggle-button" href="{{ filters.flat_href() }}" aria-pressed="{{ !filters.flat }}" title="Group monitors" aria-label="Group monitors">{% call i::icon("folder") %}{% endcall %}<span aria-hidden="true">Group</span></a>
   <details class="dropdown sort">
     <summary><span class="micro">Sort</span> {{ filters.sort_label() }} {% call i::icon("chevron-down") %}{% endcall %}</summary>
     <nav class="menu-panel" aria-label="Sort by">

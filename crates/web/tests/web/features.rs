@@ -2,7 +2,7 @@
 //! subscriptions, through the pages.
 
 use axum::http::StatusCode;
-use uptimefish_core::Timestamp;
+use uptimefish_core::{MonitorState, Status, Timestamp};
 use uptimefish_storage::{
     BarWindow, MaintenanceFilter, MaintenanceInput, Page, SectionInput, StatusPageMonitor,
 };
@@ -433,7 +433,7 @@ async fn the_status_page_editor_arranges_sections() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text.contains("Choose Plain or Uptime Fish."));
+    assert!(refused.text.contains("Choose Basic or Uptime Fish."));
     assert!(
         refused
             .text
@@ -449,7 +449,7 @@ async fn the_status_page_editor_arranges_sections() {
         .send()
         .await;
     shown.ok();
-    assert!(shown.text.contains("Choose Plain or Uptime Fish."));
+    assert!(shown.text.contains("Choose Basic or Uptime Fish."));
     let kept = app
         .store
         .status_page_by_slug("acme")
@@ -652,6 +652,23 @@ async fn status_pages_show_their_sections_and_maintenance_only() {
         .http_monitor(account, "Unlisted", "https://unlisted.internal/")
         .await;
     app.results(api, 10, true).await;
+    let checkout = app
+        .http_monitor(account, "Checkout", "https://checkout.internal/")
+        .await;
+    app.results(checkout, 5, false).await;
+    app.store
+        .save_state(
+            checkout,
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 5,
+                since: Some(app.now()),
+                outage_since: Some(app.now()),
+                last_failure_at: Some(app.now()),
+            },
+        )
+        .await
+        .unwrap();
     app.page(account, "acme", true, None, &[]).await;
     let page = app
         .store
@@ -665,10 +682,16 @@ async fn status_pages_show_their_sections_and_maintenance_only() {
             page.id,
             &[SectionInput {
                 name: "Platform".into(),
-                monitors: vec![StatusPageMonitor {
-                    monitor: api,
-                    display_name: Some("Public API".into()),
-                }],
+                monitors: vec![
+                    StatusPageMonitor {
+                        monitor: api,
+                        display_name: Some("Public API".into()),
+                    },
+                    StatusPageMonitor {
+                        monitor: checkout,
+                        display_name: None,
+                    },
+                ],
             }],
         )
         .await
@@ -711,6 +734,14 @@ async fn status_pages_show_their_sections_and_maintenance_only() {
     let public = app.get("/status/acme").send().await;
     public.ok();
     assert!(public.text.contains("<span>Platform</span>"));
+    // The section's summary names what is down before what is up.
+    assert!(
+        public
+            .text
+            .contains(r#"<span class="sp-count"><span class="t-down">1 down</span> · 0 up</span>"#),
+        "{}",
+        public.text
+    );
     assert!(public.text.contains("Public API"));
     assert!(public.text.contains("Scheduled maintenance"));
     assert!(public.text.contains("Listed work"));

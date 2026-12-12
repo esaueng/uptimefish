@@ -12,6 +12,13 @@ use url::Url;
 
 use crate::retry::RetryPolicy;
 
+/// How often, by default, the engine reconciles the monitors it runs with
+/// the active monitors in storage: see [`EngineConfig::monitor_resync`].
+/// One read of every active monitor and its state per period, so a change
+/// made through another node takes effect within 30 s plus the time that
+/// read takes.
+pub const MONITOR_RESYNC: Duration = Duration::from_secs(30);
+
 /// How the engine runs. [`EngineConfig::new`] gives self-hosting defaults.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -40,6 +47,12 @@ pub struct EngineConfig {
     /// is called. Another process's changes, and the emails for a window
     /// that starts, wait at most this long.
     pub maintenance_refresh: Duration,
+    /// How often the engine reads the active monitors from storage and
+    /// reconciles them with what it runs, so edits, new monitors, pauses
+    /// and deletions made through another node, which the API there never
+    /// reports to this engine, take effect within this long plus the time
+    /// the read takes. [`MONITOR_RESYNC`] by default.
+    pub monitor_resync: Duration,
     /// Whether push agents are in use, so the engine watches whether they
     /// are online. Monitors assigned to an agent are never checked here,
     /// whatever this says.
@@ -60,6 +73,7 @@ impl EngineConfig {
             limits: Arc::new(Limits::UNLIMITED),
             shutdown_grace: Duration::from_secs(15),
             maintenance_refresh: Duration::from_secs(60),
+            monitor_resync: MONITOR_RESYNC,
             agents_enabled: false,
         }
     }
@@ -82,6 +96,9 @@ impl EngineConfig {
         }
         if self.maintenance_refresh.is_zero() {
             return Err(ConfigError::MaintenanceRefresh);
+        }
+        if self.monitor_resync.is_zero() {
+            return Err(ConfigError::MonitorResync);
         }
         if let Some(url) = &self.public_base_url
             && (!matches!(url.scheme(), "http" | "https")
@@ -116,6 +133,7 @@ impl fmt::Debug for EngineConfig {
             .field("has_public_base_url", &self.public_base_url.is_some())
             .field("shutdown_grace", &self.shutdown_grace)
             .field("maintenance_refresh", &self.maintenance_refresh)
+            .field("monitor_resync", &self.monitor_resync)
             .field("agents_enabled", &self.agents_enabled)
             .finish_non_exhaustive()
     }
@@ -175,6 +193,8 @@ pub enum ConfigError {
     NotificationTimeout,
     #[error("maintenance_refresh must be positive")]
     MaintenanceRefresh,
+    #[error("monitor_resync must be positive")]
+    MonitorResync,
     #[error("public_base_url must be an http or https URL without credentials")]
     BaseUrl,
     /// Node location ids must be below
@@ -216,6 +236,9 @@ mod tests {
         let mut c = config();
         c.notification_timeout = Duration::ZERO;
         assert_eq!(c.validate(), Err(ConfigError::NotificationTimeout));
+        let mut c = config();
+        c.monitor_resync = Duration::ZERO;
+        assert_eq!(c.validate(), Err(ConfigError::MonitorResync));
         for url in ["ftp://example.com/", "https://user:pw@example.com/"] {
             let mut c = config();
             c.public_base_url = Some(Url::parse(url).unwrap());

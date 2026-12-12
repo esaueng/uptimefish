@@ -184,9 +184,19 @@ impl Setup {
     }
 
     fn start_at(&self, clock: MonotonicClock) -> Running {
+        self.start_with(clock, |_| {})
+    }
+
+    /// [`Setup::start_at`], with the settings changed by `configure`.
+    fn start_with(
+        &self,
+        clock: MonotonicClock,
+        configure: impl FnOnce(&mut EngineConfig),
+    ) -> Running {
         let mut config = EngineConfig::new(LocationId(1));
         config.retry.initial_backoff = Duration::from_millis(100);
         config.shutdown_grace = Duration::from_secs(5);
+        configure(&mut config);
         let checker = Checker::new(Config::new(LocationId(1), Network::Any)).unwrap();
         let dispatcher =
             Arc::new(Dispatcher::new(Network::Any, Duration::from_secs(5), None).unwrap());
@@ -667,5 +677,59 @@ async fn a_ping_from_before_a_change_of_kind_recovers_nothing() {
     eventually("the recovery alert", || async { hook.bodies().len() == 1 }).await;
     assert_eq!(hook.bodies()[0]["event"], "monitor_recovered");
     assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}
+
+/// Through real storage: a monitor created, paused, resumed and deleted
+/// directly in the database, as through the other node's API, with no
+/// report to the engine, is started, paused, resumed and stopped by the
+/// engine's reconcile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_stored_through_another_node_reach_a_running_engine() {
+    let setup = Setup::new().await;
+    let engine = setup.start_with(MonotonicClock::new(), |config| {
+        config.monitor_resync = Duration::from_millis(200);
+    });
+    loaded(&engine).await;
+    let scheduled = || engine.handle.stats().monitors_scheduled;
+    assert_eq!(scheduled(), 0);
+
+    let id = setup.monitor(heartbeat(), 1, SystemClock.now()).await;
+    eventually("the new monitor to be scheduled", || async {
+        scheduled() == 1
+    })
+    .await;
+
+    let mut monitor = setup
+        .store
+        .monitor(setup.account, id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.paused = true;
+    setup
+        .store
+        .update_monitor(setup.account, &monitor, SystemClock.now())
+        .await
+        .unwrap();
+    eventually("the pause to be saved", || async {
+        let states = setup.store.account_states(setup.account).await.unwrap();
+        scheduled() == 0
+            && states
+                .iter()
+                .any(|(m, s)| *m == id && s.status == Status::Paused)
+    })
+    .await;
+
+    monitor.paused = false;
+    setup
+        .store
+        .update_monitor(setup.account, &monitor, SystemClock.now())
+        .await
+        .unwrap();
+    eventually("the monitor to resume", || async { scheduled() == 1 }).await;
+
+    setup.store.delete_monitor(setup.account, id).await.unwrap();
+    eventually("the monitor to stop", || async { scheduled() == 0 }).await;
     engine.stop().await;
 }

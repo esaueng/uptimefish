@@ -23,6 +23,60 @@ cut.
   node A once node A has been ready for three answers in a row.
   `/readyz` gains a `peer` section. Without the new keys, nothing changes.
 
+### Changed
+
+- Edits made through another node reach a running engine within one
+  resync period (30 s) plus the time its read takes: the engine reads the
+  active monitors every 30 s and starts, reloads, pauses or stops its
+  monitors to match, without waiting for a restart.
+- The Fish/Plain look choice moved from the top bar into the account menu,
+  next to Theme, so the five main links fit beside the masthead again;
+  "Settings" was cut off on wide screens with Georgia. The top bar's
+  controls now share one height.
+- The dashboard toolbar uses one font, size and border for every control,
+  and the group toggle is labelled "Group" on wider screens.
+- Figures in the Fish look line up: dates, times and uptimes use lining,
+  equal-width digits instead of Georgia's old-style ones.
+- Cards side by side on a monitor's page keep their own height, and its
+  latest results show compact times on phones.
+- Pages use the full width of the window, inside a margin that grows with
+  it, instead of stopping at 1200px. The sea along the bottom spans the
+  window too.
+- The fish at the foot of signed-in pages no longer swims: it rests under
+  the boat, still showing its mood, while the boat rocks on the swell and
+  the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The fish look's older decorations are gone: the fish peeking over the
+  login and setup cards, the 404 page's lost fish, the empty fishbowls,
+  rising bubbles (while loading and in maintenance), the water filling
+  uptime cards and the bubbles on a recovered row. Empty states and the
+  404 page show the same plain icon in both looks, and loading shows three
+  still dots.
+- The Plain look is now called Basic, and it is a hand-written page from
+  the early web: Times and Courier, blue underlined links that turn purple
+  once visited, grey bevelled buttons, sunken fields, ruled tables and
+  square corners, in basic colours on a white page or, in dark, a black
+  one. Its logo and tab icon are a new pixel-art fish. Saved choices carry
+  over: the cookie and the status page setting still say `plain`.
+
+### Fixed
+
+- In the Plain look the dashboard's down count was coloured like a link;
+  it now shows in the down colour on a tinted badge.
+- A public status page section listed only how many monitors were up, so
+  a section with one down read "5 up"; it now reads "1 down · 5 up".
+- Public uptime squares no longer rely on colour alone: a day or hour with
+  some downtime fills half its square, a down one is split across the
+  middle, and maintenance shows as a frame.
+- The dashboard's group toggle used the link colour in every state, so on
+  and off looked alike.
+- Postgres: deleting several monitors at once no longer deadlocks with
+  incoming check results or with tagging those monitors, and rollup pruning
+  no longer deadlocks with incoming check results. Postgres used to abort
+  one side, so the bulk action failed or a batch of results was retried.
+  Bulk monitor changes now lock their monitors in id order, the order
+  result batches use, and pruning skips rollups being written, leaving them
+  to its next run.
+
 ## 0.6.1 - 2026-12-11
 
 ### Fixed

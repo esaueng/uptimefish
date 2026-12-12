@@ -52,7 +52,7 @@ pub(crate) struct SectionChoice {
 }
 
 /// The error for a posted look that is neither plain nor fish.
-const BAD_LOOK: &str = "Choose Plain or Uptime Fish.";
+const BAD_LOOK: &str = "Choose Basic or Uptime Fish.";
 
 /// The error for posted uptime bars that are neither `24h` nor `90d`.
 const BAD_BAR_WINDOW: &str = "Choose the last 24 hours or the last 90 days.";

@@ -41,8 +41,8 @@
 {%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {%- endif %}</svg>{% endmacro %}
 
-{#- The doodle fish: the logo in the fish look, the aquarium's swimmer and
-    the fish in quiet places. app.css colours it from the look's tokens.
+{#- The doodle fish: the logo in the fish look and the fish resting under
+    the aquarium's boat. app.css colours it from the look's tokens.
     Its mood parts (worried brows and a sweat drop, sleeping eyes) stay
     hidden until the aquarium shows them. Each page also carries the plain
     look's monochrome mark (favicon-plain.svg) and CSS shows one, so the
@@ -50,7 +50,7 @@
 {% macro doodle(class) %}<svg class="doodle {{ class }}" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="df-body" d="M22 44c6-20 26-33 47-33 23 0 41 14 41 32 0 19-18 32-42 32-21 0-40-12-46-31z"/><path class="df-tail" d="M23 44 6 27c-2 9-2 25 0 33z"/><path d="M58 13c3-6 12-9 20-6M62 74c4 5 10 6 16 4"/><path class="df-thin" d="M54 30c6 8 6 22 0 30"/><path class="df-fin" d="M72 50c6 3 12 3 17-1"/><g class="df-eye"><circle class="df-white" cx="90" cy="35" r="7.5"/><circle class="df-pupil" cx="92" cy="35" r="3.6"/><circle class="df-shine" cx="93.4" cy="33.4" r="1.2"/></g><path class="df-thin df-asleep" d="M83 36c3 3 10 3 14 0"/><path class="df-thin df-brow" d="M82 25c4-3 10-4 15-2"/><path class="df-sweat" d="M106 14c-3 5-4 8-1.5 10s5.5-1 3.5-5z"/><path class="df-thin" d="M104 47c-2 2-5 2-7 1"/><ellipse class="df-blush" cx="82" cy="47" rx="4" ry="2.2"/></svg>{% endmacro %}
 
 {#- The sea along the bottom of the page: decorative, so hidden from
-    assistive technology. Signed-in pages get the swimming doodle fish
+    assistive technology. Signed-in pages get the doodle fish under the boat
     (`fish` true); signed-out pages only the sea. The fish's mood (worried
     while a monitor is down, asleep in maintenance) is set by CSS from the
     page's data, see app.css. -#}
@@ -80,14 +80,14 @@
     </g>
   </defs>
   <use href="#breakers" opacity=".5"/>
-  <g transform="translate(735 64) rotate(-5)" stroke="var(--text)" stroke-width="1.6" stroke-linejoin="round">
+  <g class="boat" transform="translate(735 64) rotate(-5)" stroke="var(--text)" stroke-width="1.6" stroke-linejoin="round">
     <path d="M-49 -9L-25 -6H21L56 -13 39 3H-41Z" fill="var(--bg)"/>
     <path d="M-44 -4H40L35 0H-41Z" stroke="none" fill="var(--signal)"/>
     <path d="M-28 -7V-23H1L5 -7M-32 -24H3L-1 -28H-25ZM-20 -28V-36H-13V-28M12 -8V-52M9 -52H15M-35 -10L12 -45 45 -12M-37 -10L-37 -32 12 -19M-37 -31L-10 -8M12 -24H36" fill="var(--bg)"/>
     <path d="M12 -49L-4 -47 -1 -43 12 -43Z" fill="var(--signal)" stroke="none"/>
     <path d="M-22 -19H-19M-13 -19H-10M-4 -19H-1" stroke-width="4"/>
     <path d="M27 -23V-12M34 -23V-13M-25 -11H-8M-42 -15H-29" stroke-width=".9"/></g>
-  <path d="M612 26q6 -1 9 4q3 -7 9 -7M644 16q5 0 8 3q3 -6 8 -6M661 30q4 0 6 2q2 -4 7 -5" stroke="var(--text)" stroke-width="1.6"/>
+  <path class="gulls" d="M612 26q6 -1 9 4q3 -7 9 -7M644 16q5 0 8 3q3 -6 8 -6M661 30q4 0 6 2q2 -4 7 -5" stroke="var(--text)" stroke-width="1.6"/>
   <use href="#breakers" x="13" y="14" opacity=".8"/>
   <use href="#breakers" x="2" y="29" opacity=".7"/>
   <use href="#breakers" x="-10" y="44" opacity=".6"/>
@@ -96,20 +96,13 @@
 
 {% macro aquarium(fish, sea) %}<div class="aquarium fish-aquarium" id="aquarium" aria-hidden="true">
 {% call shoreline() %}{% endcall %}
-{%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>
-<div class="fish-track"><div class="fish-drift"><div class="fish-heading"><div class="fish-cover">{% call doodle("swimmer") %}{% endcall %}</div></div></div></div>{% endif -%}
+{%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}
+<div class="fish-track"><div class="fish-cover">{% call doodle("swimmer") %}{% endcall %}</div></div>{% endif -%}
 </div>{% endmacro %}
 
-{#- An empty state's picture: an empty fishbowl in the fish look, or the
-    plain look's round icon. -#}
-{% macro empty_art(name) %}<svg class="fish-art fish-only" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="fa-bowl" d="M44 8h32M47 9C28 17 20 31 20 46c0 19 17 32 40 32s40-13 40-32c0-15-8-29-27-37"/><path class="fa-water" d="M24 40c6 3 12 3 18 0s12-3 18 0 12 3 18 0 12-3 18 0"/><circle class="fa-bubble" cx="54" cy="60" r="3"/><circle class="fa-bubble" cx="62" cy="52" r="2"/><path class="fa-weed" d="M30 74c4-6 8-6 10 0M78 74c3-8 6-8 9 0"/></svg><span class="empty-icon plain-only">{% call icon(name) %}{% endcall %}</span>{% endmacro %}
+{#- An empty state's picture: a round icon, in either look. -#}
+{% macro empty_art(name) %}<span class="empty-icon">{% call icon(name) %}{% endcall %}</span>{% endmacro %}
 
-{#- The fish peeking over the login and setup cards. -#}
-{% macro peek_fish() %}<span class="peek-fish" aria-hidden="true">{% call doodle("") %}{% endcall %}</span>{% endmacro %}
-
-{#- The 404 page's puzzled fish: the doodle with a question mark. -#}
-{% macro lost_fish() %}<span class="lost-fish" aria-hidden="true">{% call doodle("") %}{% endcall %}</span>{% endmacro %}
-
-{#- Three bubbles rising while something loads; still dots in plain. The
-    text next to it says what is loading. -#}
+{#- Three still dots while something loads. The text next to it says
+    what is loading. -#}
 {% macro loader() %}<span class="loader" aria-hidden="true"><span></span><span></span><span></span></span>{% endmacro %}
