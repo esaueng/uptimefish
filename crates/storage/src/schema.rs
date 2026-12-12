@@ -5,7 +5,8 @@
 //! server. It still must not run against a schema it was not built for. So
 //! instead of migrating it reads sqlx's `_sqlx_migrations` table and
 //! compares it with the migrations embedded in this build: the same
-//! versions, each applied successfully from SQL with the same checksum.
+//! versions, each recorded once and applied successfully from SQL with the
+//! same checksum.
 //! See [`PostgresStore::connect_verified`](crate::PostgresStore::connect_verified).
 
 use std::fmt;
@@ -37,6 +38,13 @@ pub enum SchemaMismatch {
     /// No `_sqlx_migrations` table, or an empty one.
     #[error("the database was never migrated; run `uptimefish migrate` against the primary first")]
     NeverMigrated,
+    /// Versions recorded more than once, which the table's primary key
+    /// forbids, so it was lost, as by a partial restore.
+    #[error(
+        "the database records migration{} more than once; repair _sqlx_migrations on the primary",
+        List(.0)
+    )]
+    Duplicate(Vec<MigrationName>),
     /// Migrations recorded as failed, which left the schema half changed.
     #[error(
         "the database is dirty, with failed migration{}; repair it on the primary",
@@ -84,6 +92,17 @@ pub(crate) fn compare(migrator: &Migrator, applied: &[Applied]) -> Result<(), Sc
         .iter()
         .filter(|m| m.migration_type.is_up_migration())
         .collect();
+
+    let mut duplicate: Vec<MigrationName> = Vec::new();
+    for (i, a) in applied.iter().enumerate() {
+        let again = applied[..i].iter().any(|b| b.version == a.version);
+        if again && !duplicate.iter().any(|d| d.version == a.version) {
+            duplicate.push(name(a.version, &a.description));
+        }
+    }
+    if !duplicate.is_empty() {
+        return Err(SchemaMismatch::Duplicate(duplicate));
+    }
 
     let failed: Vec<_> = applied
         .iter()
@@ -224,6 +243,42 @@ mod tests {
         rows[1].checksum = vec![0; 48];
         let error = compare(&migrator, &rows).unwrap_err();
         assert!(matches!(&error, SchemaMismatch::Changed(names) if names[0].version == 2));
+
+        // A version recorded twice, identically, is refused too, and named
+        // once.
+        let mut rows = applied(&migrator);
+        for _ in 0..2 {
+            rows.push(Applied {
+                checksum: rows[1].checksum.clone(),
+                description: rows[1].description.clone(),
+                ..rows[1]
+            });
+        }
+        let error = compare(&migrator, &rows).unwrap_err();
+        assert_eq!(
+            error,
+            SchemaMismatch::Duplicate(vec![MigrationName {
+                version: 2,
+                description: "groups".into()
+            }])
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("records migration 0002 groups more than once"),
+            "{error}"
+        );
+        // Even when the duplicate stands in for a missing migration.
+        let mut rows = applied(&migrator);
+        rows[2] = Applied {
+            checksum: rows[1].checksum.clone(),
+            description: rows[1].description.clone(),
+            ..rows[1]
+        };
+        assert!(matches!(
+            compare(&migrator, &rows),
+            Err(SchemaMismatch::Duplicate(_))
+        ));
 
         let mut rows = applied(&migrator);
         rows[2].success = false;

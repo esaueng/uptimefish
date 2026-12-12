@@ -48,6 +48,13 @@ pub enum StartError {
     Database(#[source] StorageError),
     #[error("could not prepare the database")]
     Setup(#[source] StorageError),
+    /// With `[database] migrate = false` the server never writes as it
+    /// starts, so it cannot make the default account.
+    #[error(
+        "the database has no account yet, and with [database] migrate = false this node never creates one; \
+         start a server with migrate = true against the primary first, or run `uptimefish create-user` there"
+    )]
+    NoAccount,
     #[error("could not build the checker")]
     Checker(#[from] uptimefish_checker::BuildError),
     #[error("could not build the notification dispatcher")]
@@ -144,10 +151,20 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         );
     }
     let storage = database.storage();
-    let account = storage
-        .ensure_default_account(api_clock.now())
-        .await
-        .map_err(StartError::Setup)?;
+    let account = if config.migrate {
+        storage
+            .ensure_default_account(api_clock.now())
+            .await
+            .map_err(StartError::Setup)?
+    } else {
+        // Reads only: the schema and its first rows belong to the server
+        // that migrates.
+        storage
+            .default_account()
+            .await
+            .map_err(StartError::Setup)?
+            .ok_or(StartError::NoAccount)?
+    };
     tracing::debug!(account = account.id.get(), "default account ready");
     if storage.count_users().await.map_err(StartError::Setup)? == 0 {
         tracing::info!(

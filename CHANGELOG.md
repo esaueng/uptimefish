@@ -21,8 +21,9 @@ cut.
   that shares another node's Postgres or reads a read-only standby. The
   server then neither migrates nor creates `_sqlx_migrations`: it reads it
   and refuses to start, naming the migration, if one this version needs is
-  missing, one is unknown to this version, one failed, or one was applied
-  from different SQL. Default true. SQLite refuses `false`.
+  missing, one is unknown to this version, recorded twice, failed, or
+  applied from different SQL. Nor does it create the default account: it
+  refuses to start until a server that migrates has made it. Default true. SQLite refuses `false`.
   `uptimefish migrate` migrates either way.
 
 ## 0.4.0 - 2026-12-11

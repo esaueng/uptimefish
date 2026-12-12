@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use sqlx::Connection;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use uptimefish_storage::{
     AccountId, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, Page, PageLook, PostgresStore,
@@ -501,5 +502,129 @@ async fn postgres_verified_open_refuses_a_changed_or_failed_migration() {
         "{error:?}"
     );
     assert!(error.to_string().contains("dirty"), "{error}");
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_refuses_a_duplicate_version() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    // As a restore that lost the primary key might leave it.
+    migrated_then(
+        &url,
+        &schema,
+        "ALTER TABLE _sqlx_migrations DROP CONSTRAINT _sqlx_migrations_pkey; \
+         INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version = 2",
+    )
+    .await;
+    let error = mismatch(read_only_pool(&url, &schema).await).await;
+    assert!(
+        matches!(&error, SchemaMismatch::Duplicate(names)
+            if names.iter().map(|n| n.version).eq([2])),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("more than once"), "{error}");
+    drop_schema(&url, &schema).await;
+}
+
+/// CRC-32 (IEEE), as the `crc` crate's `CRC_32_ISO_HDLC` computes it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The advisory lock key sqlx's Postgres migrator takes for `database`
+/// (`generate_lock_id` in sqlx-postgres 0.9's `migrate.rs`).
+fn migration_lock_id(database: &str) -> i64 {
+    0x3d32_ad9e * i64::from(crc32(database.as_bytes()))
+}
+
+#[test]
+fn the_migration_lock_id_follows_sqlx() {
+    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    assert_eq!(migration_lock_id(""), 0);
+}
+
+/// A verified open never takes the migration lock: it finishes while
+/// another session holds it, as during a migration on the primary.
+#[tokio::test]
+async fn postgres_verified_open_ignores_the_migration_lock() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(&url, &schema, "SELECT 1").await;
+
+    let mut holder = PgConnection::connect(&url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    let lock = migration_lock_id(&database);
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(lock)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    // Every test migrating this database waits meanwhile, so keep it short.
+    let opened = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        PostgresStore::from_pool_verified(read_only_pool(&url, &schema).await),
+    )
+    .await;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(lock)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    holder.close().await.unwrap();
+    let store = opened
+        .expect("the verified open waited for the migration lock")
+        .unwrap();
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// The default account, read without writing: `None` on a migrated
+/// database with no accounts, which stays empty, then the oldest one.
+#[tokio::test]
+async fn postgres_default_account_only_reads() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(&url, &schema, "SELECT 1").await;
+
+    let store = PostgresStore::from_pool_verified(read_only_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    assert_eq!(store.default_account().await.unwrap(), None);
+    store.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.default_account().await.unwrap(),
+        None,
+        "none was made"
+    );
+    let first = account(&store, "First").await;
+    account(&store, "Second").await;
+    assert_eq!(store.default_account().await.unwrap(), Some(first.clone()));
+    assert_eq!(store.ensure_default_account(now()).await.unwrap(), first);
+    store.close().await;
     drop_schema(&url, &schema).await;
 }

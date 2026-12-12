@@ -29,7 +29,8 @@ url = "sqlite:///var/lib/uptimefish/uptimefish.db"
 # shares another node's Postgres or reads a read-only standby: the server
 # then never changes the schema. It only reads the database's applied
 # migrations and refuses to start, naming the migration, if one is
-# missing, unknown to this version, failed or changed. Postgres only.
+# missing, unknown to this version, recorded twice, failed or changed. It
+# does not create the default account either. Postgres only.
 # `uptimefish migrate` migrates whatever this says.
 migrate = true
 

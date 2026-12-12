@@ -255,8 +255,11 @@ uses `sqlite:///var/lib/uptimefish/uptimefish.db` if
 Postgres, or reads a read-only standby of it. The server then never
 migrates and never writes to `_sqlx_migrations`; it reads that table and
 refuses to start, naming the migration, if one this version needs is
-missing, one is unknown to this version, one failed, or one was applied
-from different SQL. It works on a standby, as it only reads. `uptimefish
+missing, one is unknown to this version, recorded twice, failed, or
+applied from different SQL. It does not create the default account
+either, so start a server that migrates first, or run `uptimefish
+create-user` against the primary. Opening works on a standby, as it only
+reads. `uptimefish
 migrate` still migrates, so run it only against the primary. SQLite refuses
 `false`: its file belongs to one server, which migrates it. Give each node
 that shares a database its own `checks.location_id`, so their results stay

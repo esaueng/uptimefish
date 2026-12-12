@@ -50,13 +50,17 @@ pub(super) async fn account(pool: &Pool, id: AccountId) -> Result<Account> {
     Ok(row.into())
 }
 
-pub(super) async fn ensure_default_account(conn: &mut Conn, now: Timestamp) -> Result<Account> {
-    let existing: Option<AccountRow> =
+pub(super) async fn oldest_account(conn: &mut Conn) -> Result<Option<Account>> {
+    let row: Option<AccountRow> =
         sqlx::query_as("SELECT id, name, created_at FROM accounts ORDER BY id LIMIT 1")
-            .fetch_optional(&mut *conn)
+            .fetch_optional(conn)
             .await?;
-    if let Some(row) = existing {
-        return Ok(row.into());
+    Ok(row.map(Into::into))
+}
+
+pub(super) async fn ensure_default_account(conn: &mut Conn, now: Timestamp) -> Result<Account> {
+    if let Some(account) = oldest_account(&mut *conn).await? {
+        return Ok(account);
     }
     let row: AccountRow = sqlx::query_as(
         "INSERT INTO accounts (name, created_at) VALUES ($1, $2) RETURNING id, name, created_at",
