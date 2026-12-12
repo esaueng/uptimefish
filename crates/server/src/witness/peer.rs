@@ -16,9 +16,11 @@
 //!   [role](super::Role);
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
-//!   answer. The epoch is for people reading it: no node acts on it, as
-//!   epochs start over when the witness's storage is reset, and one node's
-//!   lease may then carry a lower epoch than the other's stale one;
+//!   answer. A node that holds a grant drops it as lost on an answer that
+//!   holds a live grant with a strictly higher epoch, to a question asked
+//!   at or after its own last grant: the witness granted that lease after
+//!   this node's, so this node's is gone, whatever its deadline says (see
+//!   [A newer lease wins](#a-newer-lease-wins));
 //! - `witness_reachable`: whether its last lease request got a definite
 //!   answer;
 //! - `ready`: whether it could take the alerts over at once: an active node
@@ -76,7 +78,10 @@
 //!    carried out a release whose answer was lost, and node A may already
 //!    hold the next lease. It neither renews nor acquires meanwhile. If no
 //!    release reached the witness, the lease lapses within its length,
-//!    and node A, or node B once done backing off, takes it;
+//!    and node A, or node B once done backing off, takes it. Once the
+//!    service or the node starts shutting down, none is sent, one still on
+//!    its way is dropped, and the 2 s between two end at once (see
+//!    Shutdown);
 //! 3. it then backs off: for up to twice the lease's length it does not
 //!    acquire, and calls `GET /v1/lease` instead, which takes nothing but
 //!    still shows the watchdog that it calls. It asks node A every 2 s, and
@@ -100,16 +105,86 @@
 //! takes at most 3 × 3 s plus 2 × 2 s, 13 s, the lease must lapse first:
 //! node B renewed it at most 20 s before the first release, so node A
 //! sends again at most `ttl_ms` plus a third of it, about 80 s, plus
-//! request time, after the first release. If node A fails right after the
-//! release, node B finds out at its next question, at most 2 s plus the
-//! 3 s timeout later, and acquires at once: it sends again within about
-//! 15 s, request time included. If node A took the lease first, node B
+//! request time, after the first release.
+//!
+//! If node A fails right after the release, node B finds out from its
+//! questions, each given up after 3 s, which it asks every 2 s once the
+//! releases are done, at most 6 s after the failure, or once the releases
+//! are done if that is later. The worst alignment: node A sends a ready
+//! answer just before it fails, which reaches node B just inside the
+//! question's 3 s timeout; as that question started over 2 s before,
+//! node B asks the next at once, and that one gets no answer within its
+//! own 3 s. Node B then stops backing off and acquires at once. Neither node checks in between, and the two never check at once.
+//! How soon node B checks again depends on whether a release reached the
+//! witness:
+//!
+//! - a release reached it, and its answer came back: the lease is free,
+//!   and node B's acquire gets it. Node B learns of the failure at most
+//!   6 s after it, and the acquire takes at most its 10 s timeout, so node
+//!   B checks again within about 16 s of node A's failure, plus the time
+//!   its engine takes to start. The release's answer, at most 3 s, comes
+//!   before node A's failure is noticed;
+//! - a release reached it, but no answer came back: node B sends all 3,
+//!   which takes up to 13 s, before it acts on node A's answers, and then
+//!   acquires: within about 23 s of the first release;
+//! - no release reached it: the witness still names node B until its lease
+//!   lapses, `ttl_ms` after node B's last renewal, at most a third of it
+//!   before the first release. Node B's acquires get `409` until then, and
+//!   it tries again every third of the lease, so it checks again within
+//!   `ttl_ms` plus a third of it, about 80 s, plus request time, after the
+//!   first release.
+//!
+//! If node A took the lease first, node B
 //! waits for it to lapse, as for any holder that stops: at most
 //! `4/3 × ttl_ms`, about 80 s, plus request time, after node A's grant,
 //! and so under 2 minutes after the release. A node A that stays ready
 //! without ever taking the lease, which only a lost grant (rule 6)
 //! explains, holds node B back for at most twice the lease's length,
 //! 2 minutes.
+//!
+//! **Shutdown.** Once the service starts shutting down, node B sends
+//! nothing more of a hand-back: no release and no retry. A release still
+//! on its way, even one still connecting, is dropped, and the 2 s between
+//! two end at once. If no release had gone out, or the first was the one
+//! dropped, node B keeps the lease, passive, renews it while the service
+//! drains, and releases it once, as at any shutdown, when the witness
+//! client stops. Otherwise it has taken the lease as given up, and sends
+//! nothing more.
+//!
+//! # A newer lease wins
+//!
+//! A node asks the other only as above: while the witness cannot be
+//! reached, during a hand-back, and while node B holds the lease. If, while
+//! it holds a grant, an answer to a question asked at or after its grant
+//! says that the other node holds a live grant with a strictly higher
+//! epoch, it drops its lease at once, as on a `409`, and calls off a
+//! hand-back it had started. Its grant here is the request that first
+//! granted the epoch it holds, not the renewals since, so an answer counts
+//! the same whether it arrives before or after a renewal's. An equal, lower
+//! or missing epoch, an answer to a question asked before its grant, and a
+//! higher epoch whose grant has lapsed change nothing. So a node cut off
+//! from the witness that has lost its lease to the other node stops as soon
+//! as it asks, rather than at its own deadline, up to a lease's length
+//! later.
+//!
+//! Once it has dropped a lease so, a node takes no grant below the other
+//! node's epoch, such as a renewal's whose answer was still on its way.
+//! The same holds for any live grant the other node reports in an answer
+//! to a question asked while a renewal or an acquire is out, whether this
+//! node holds a lease then or not: no grant that request brings below it
+//! is taken, as one would be dropped on that answer were the grant to
+//! arrive first.
+//!
+//! This relies on the witness never granting an epoch it granted before,
+//! even after its storage is wiped, so that a higher epoch always means a
+//! later grant. The witness change in uptimefish-cloud guarantees it with
+//! clock-derived epochs that never repeat: a new grant's epoch is above the
+//! last one's and derived from the witness's clock, so one granted after a
+//! wipe is still above any granted before it. They are large, around
+//! 1.8e15, and fit a `u64` with room to spare. With a witness that numbers
+//! leases from 1 again after a reset, a node still reporting a stale lease
+//! from before the reset could make the other give up a valid one. Node B
+//! must not run the service against a witness without that change.
 
 use std::fmt;
 use std::sync::Arc;
@@ -168,6 +243,8 @@ impl fmt::Display for Node {
 pub struct Answer {
     pub sending: bool,
     pub holds_lease: bool,
+    /// The lease it holds, or held at the witness's last definite answer.
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -178,6 +255,15 @@ impl Answer {
     /// backs off for.
     pub fn taking_over(self) -> bool {
         self.ready && self.witness_reachable && !self.sending
+    }
+
+    /// Whether the other node holds a live grant with an epoch strictly
+    /// higher than `epoch`. As the witness never grants an epoch it
+    /// granted before, and grants a higher one only once the last has
+    /// ended, the lease `epoch` names is then gone, whatever its deadline
+    /// says. See [A newer lease wins](self#a-newer-lease-wins).
+    pub fn supersedes(self, epoch: u64) -> bool {
+        self.holds_lease && self.epoch.is_some_and(|theirs| theirs > epoch)
     }
 }
 
@@ -211,6 +297,15 @@ pub struct PeerState {
     pub back_off_until: Option<Instant>,
     /// Node B starts no hand-back before then.
     pub hold_down_until: Option<Instant>,
+    /// When the request that first granted the epoch this node holds
+    /// started; its renewals leave it. Only an answer to a question asked
+    /// at or after it can [supersede](Answer::supersedes) the lease.
+    pub granted_at: Option<Instant>,
+    /// The highest epoch of the other node's live grants that replaced a
+    /// lease of this node's, or that it reported while a renewal or an
+    /// acquire was out. No grant below it is taken, such as a renewal's
+    /// whose answer was still on its way.
+    pub superseded_by: Option<u64>,
     /// How many witness calls have got no definite answer, so the poller
     /// can tell whether one failed while it asked, even if the next one
     /// was answered.
@@ -231,6 +326,8 @@ impl PeerState {
             handing_back: false,
             back_off_until: None,
             hold_down_until: None,
+            granted_at: None,
+            superseded_by: None,
             witness_failures: 0,
             reachable: None,
             last_seen_sending: None,
@@ -323,6 +420,9 @@ pub(crate) struct Reply {
     pub node: Node,
     pub sending: bool,
     pub holds_lease: bool,
+    /// `null`, or missing, when it holds no lease and held none.
+    #[serde(default)]
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -333,6 +433,7 @@ impl From<PeerStatus> for Reply {
             node: status.node,
             sending: status.sending,
             holds_lease: status.holds_lease,
+            epoch: status.epoch,
             ready: status.ready,
             witness_reachable: status.witness_reachable,
         }
@@ -426,6 +527,8 @@ enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Polled {
     pub seen: Seen,
+    /// When the question started.
+    pub asked_at: Instant,
     /// How many answers in a row, this one included, said the other node
     /// is [taking over](Answer::taking_over), counting only those that
     /// arrived at least [`Timing::hand_back_poll_every`] after the last one
@@ -513,6 +616,7 @@ pub(crate) async fn poll(
                 Seen::Answered(Answer {
                     sending: reply.sending,
                     holds_lease: reply.holds_lease,
+                    epoch: reply.epoch,
                     ready: reply.ready,
                     witness_reachable: reply.witness_reachable,
                 }),
@@ -568,7 +672,11 @@ pub(crate) async fn poll(
                 counted_at = None;
             }
         }
-        out.send_replace(Polled { seen, streak });
+        out.send_replace(Polled {
+            seen,
+            asked_at: now,
+            streak,
+        });
     }
 }
 
