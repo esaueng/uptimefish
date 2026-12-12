@@ -1077,6 +1077,57 @@ async fn each_agent_hands_on_a_limited_number_of_results() {
 }
 
 #[tokio::test]
+async fn an_agent_with_many_monitors_gets_a_larger_allowance() {
+    let app = enabled().await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    // 200 monitors every 20 s produce 600 results a minute, so the agent
+    // may send 2,400 a minute rather than the floor of 1,000.
+    let every = Interval::from_secs(20).unwrap();
+    let mut monitors = Vec::new();
+    for n in 0..200 {
+        let mut body = http_monitor(&format!("m{n}"), 20);
+        body["agent"] = json!(nas);
+        let response = app
+            .post("/api/v1/monitors")
+            .auth(&owner)
+            .json(body)
+            .send()
+            .await;
+        assert_eq!(response.status, StatusCode::CREATED, "{}", response.text);
+        monitors.push(response.body["id"].as_u64().unwrap());
+    }
+    // 1,000 results in distinct slots: 100 monitors, 10 slots each.
+    let full = |round: i64| -> Vec<Value> {
+        let back = Timestamp::from_unix_millis(app.clock_now().as_unix_millis() - 3_000_000);
+        monitors[..100]
+            .iter()
+            .flat_map(|&id| {
+                let first = first_due(MonitorId(id), every, back);
+                (0..10).map(move |k| result_at(id, first, (round * 10 + k) * 20_000, true))
+            })
+            .collect()
+    };
+    app.events.take();
+    for round in 0..2 {
+        let reply = app
+            .post(RESULTS)
+            .auth(&token)
+            .json(batch(&format!("b-{round}"), full(round)))
+            .send()
+            .await;
+        reply.expect(StatusCode::OK, "");
+    }
+    assert_eq!(handed_over(&app).len(), 2000);
+    app.post(RESULTS)
+        .auth(&token)
+        .json(batch("b-2", full(2)))
+        .send()
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+}
+
+#[tokio::test]
 async fn each_agent_is_rate_limited() {
     let app = enabled().await;
     let owner = app.setup_owner().await;

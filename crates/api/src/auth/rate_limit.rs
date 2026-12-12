@@ -109,6 +109,9 @@ pub(crate) struct RateLimiter<K> {
 struct Bucket {
     tokens: f64,
     updated: i64,
+    /// The scale of the bucket's last take: its capacity and refill rate
+    /// are the limiter's times this.
+    scale: f64,
 }
 
 impl<K: Hash + Eq + Clone> RateLimiter<K> {
@@ -135,10 +138,9 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     }
 
     /// [`take_n`](Self::take_n) with the capacity and refill rate both
-    /// multiplied by `scale` (at least 1) for this call, for a key whose
-    /// allowance depends on more than the limiter knows. Eviction still
-    /// judges buckets at the unscaled rate, which only makes a scaled
-    /// bucket look emptier, so it is kept longer.
+    /// multiplied by `scale` (at least 1), for a key whose allowance
+    /// depends on more than the limiter knows. The bucket keeps the scale,
+    /// so eviction judges it by its own capacity.
     pub(crate) fn take_n_scaled(
         &self,
         key: &K,
@@ -162,10 +164,12 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         let bucket = buckets.entry(key.clone()).or_insert(Bucket {
             tokens: capacity,
             updated: now,
+            scale,
         });
         let elapsed = now.saturating_sub(bucket.updated).max(0) as f64;
         bucket.tokens = (bucket.tokens + elapsed / refill_ms).min(capacity);
         bucket.updated = bucket.updated.max(now);
+        bucket.scale = scale;
         if bucket.tokens >= n {
             bucket.tokens -= n;
             Ok(())
@@ -179,24 +183,27 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     /// requests have taken meanwhile.
     pub(crate) fn refund(&self, key: &K) {
         if let Some(bucket) = self.lock().get_mut(key) {
-            bucket.tokens = (bucket.tokens + 1.0).min(self.capacity);
+            bucket.tokens = (bucket.tokens + 1.0).min(self.capacity * bucket.scale);
         }
     }
 
-    fn refilled(&self, bucket: Bucket, now: i64) -> f64 {
+    /// How full `bucket` is at `now`, from 0 to 1 of its own capacity.
+    fn fullness(&self, bucket: Bucket, now: i64) -> f64 {
+        let capacity = self.capacity * bucket.scale;
         let elapsed = now.saturating_sub(bucket.updated).max(0) as f64;
-        (bucket.tokens + elapsed / self.refill_ms).min(self.capacity)
+        let tokens = (bucket.tokens + elapsed * bucket.scale / self.refill_ms).min(capacity);
+        tokens / capacity
     }
 
     /// Frees room for one more key.
     fn evict(&self, buckets: &mut HashMap<K, Bucket>, now: i64) {
-        buckets.retain(|_, bucket| self.refilled(*bucket, now) < self.capacity);
+        buckets.retain(|_, bucket| self.fullness(*bucket, now) < 1.0);
         while buckets.len() >= self.max_keys {
             let fullest = buckets
                 .iter()
                 .max_by(|a, b| {
-                    self.refilled(*a.1, now)
-                        .total_cmp(&self.refilled(*b.1, now))
+                    self.fullness(*a.1, now)
+                        .total_cmp(&self.fullness(*b.1, now))
                 })
                 .map(|(key, _)| key.clone());
             match fullest {
@@ -278,6 +285,22 @@ mod tests {
             assert_eq!(limiter.take_n_scaled(&key, 10, scale, ts(0)), Ok(()));
             assert!(limiter.take_n_scaled(&key, 1, scale, ts(0)).is_err());
         }
+    }
+
+    #[test]
+    fn eviction_judges_a_scaled_bucket_by_its_own_capacity() {
+        let limiter = RateLimiter::new((1_000, Duration::from_secs(60)), 2);
+        // A scaled bucket nearly spent, though more than the base remains...
+        limiter.take_n_scaled(&"big", 23_000, 24.0, ts(0)).unwrap();
+        // ...and a plain one barely used.
+        limiter.take(&"small", ts(0)).unwrap();
+        // A new key evicts the fuller one, not the nearly spent one.
+        limiter.take(&"new", ts(0)).unwrap();
+        assert_eq!(
+            limiter.take_n_scaled(&"big", 1_001, 24.0, ts(0)),
+            Err(Duration::from_millis(3)),
+            "still nearly spent"
+        );
     }
 
     #[test]

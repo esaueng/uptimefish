@@ -86,6 +86,15 @@ impl fmt::Debug for Store {
 
 /// An id as stored. Ids above `i64::MAX` are never assigned, and wrap to a
 /// negative number that matches no row.
+/// A batch's results by monitor id, each monitor's in batch order. An
+/// agent's result locks its monitor's row until the transaction ends, so
+/// batches that lock several in the same order cannot deadlock.
+fn in_lock_order(batch: &[CheckResult]) -> Vec<&CheckResult> {
+    let mut ordered: Vec<&CheckResult> = batch.iter().collect();
+    ordered.sort_by_key(|result| result.monitor);
+    ordered
+}
+
 fn sql_id(id: u64) -> i64 {
     id as i64
 }
@@ -484,7 +493,7 @@ impl Storage for Store {
             return Ok(());
         }
         let mut tx = self.begin_write().await?;
-        for result in batch {
+        for result in in_lock_order(batch) {
             results::append(&mut tx, result, false).await?;
         }
         tx.commit().await?;
@@ -496,7 +505,7 @@ impl Storage for Store {
             return Ok(());
         }
         let mut tx = self.begin_write().await?;
-        for result in batch {
+        for result in in_lock_order(batch) {
             results::append(&mut tx, result, true).await?;
         }
         tx.commit().await?;

@@ -21,6 +21,7 @@ suite!(
     concurrent_link_replacements_do_not_merge,
     results_survive_a_concurrent_monitor_delete,
     concurrent_agent_results_keep_one_per_slot,
+    batches_over_several_agent_monitors_do_not_deadlock,
 );
 
 const ROUNDS: i64 = 20;
@@ -291,4 +292,52 @@ async fn concurrent_agent_results_keep_one_per_slot(store: Arc<dyn Storage>) {
         .await
         .unwrap();
     assert_eq!(stored.len(), ROUNDS as usize, "one per slot");
+}
+
+/// Each agent result locks its monitor until its batch commits. Batches that
+/// list the same monitors in opposite orders, in different hours so they
+/// share no other rows, must still both commit.
+async fn batches_over_several_agent_monitors_do_not_deadlock(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let created = store
+            .create_monitor_at(acme.id, &monitor(name), None, Some(agent.id), now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    let result = |id: MonitorId, at: i64| CheckResult {
+        monitor: id,
+        location: agent.id,
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        let writers: Vec<_> = (0..4_i64)
+            .map(|i| {
+                let store = store.clone();
+                let at = BASE + (round * 4 + i) * 3_600_000;
+                let mut batch: Vec<CheckResult> = ids.iter().map(|&id| result(id, at)).collect();
+                if i % 2 == 1 {
+                    batch.reverse();
+                }
+                tokio::spawn(async move { store.append_results(&batch).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+    }
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + 400 * DAY));
+    for &id in &ids {
+        let stored = store
+            .results(acme.id, id, all, Page::first(1000))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), (ROUNDS * 4) as usize);
+    }
 }
