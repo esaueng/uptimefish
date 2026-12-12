@@ -1192,10 +1192,11 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .name-cell .cell { gap: var(--s2); }
 :root:not([data-look="plain"]) .mtable .row-link { font-size: var(--fs-base); font-weight: 600; }
 .row-pill, :root:not([data-look="plain"]) .badge.row-pill { display: none; }
-/* Forced colours drop the glyph's fills, so the status comes back in words. */
+/* Forced colours would drop the glyph's fills: draw it in the system's
+   text and canvas colours instead, so its shape still tells the status. */
 @media (forced-colors: active) {
-  :root:not([data-look="plain"]) .badge.row-pill { display: inline-flex; flex: none; height: auto; border: 0; padding: 0; background: none; font: 400 var(--fs-sm) var(--ui); }
-  :root:not([data-look="plain"]) .row-pill .dot { display: none; }
+  :root:not([data-look="plain"]) .dot { forced-color-adjust: none; background: CanvasText; box-shadow: none; }
+  :root:not([data-look="plain"]) .dot::after { background: Canvas; }
 }
 /* Where the row runs short of room, it packs tighter. */
 @media (max-width: 1200px) {

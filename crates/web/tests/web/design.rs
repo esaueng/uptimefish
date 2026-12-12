@@ -1032,7 +1032,8 @@ fn the_clean_fish_look_keeps_its_cues() {
         "{chosen}"
     );
     // The glyph carries a row's status, and the words stay out of the
-    // name's way, except in forced colours, which drop the glyph's fills.
+    // name's way. Forced colours would drop the glyph's fills, so it is drawn
+    // in system colours there.
     assert!(css.contains(
         ".row-pill, :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }"
     ));
@@ -1040,10 +1041,13 @@ fn the_clean_fish_look_keeps_its_cues() {
         .find("@media (forced-colors: active) {")
         .expect("forced colours");
     let forced = &css[at..at + css[at..].find("\n}").unwrap()];
-    assert!(
-        forced.contains(":root:not([data-look=\"plain\"]) .badge.row-pill { display: inline-flex;"),
-        "{forced}"
-    );
+    for line in [
+        ":root:not([data-look=\"plain\"]) .dot { forced-color-adjust: none; background: CanvasText; box-shadow: none; }",
+        ":root:not([data-look=\"plain\"]) .dot::after { background: Canvas; }",
+    ] {
+        assert!(forced.contains(line), "{forced}");
+    }
+    assert!(!forced.contains("row-pill"), "{forced}");
     let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .name-cell .cell { gap: 5px; }").expect("the narrow row");
     let narrow = &css[at..at + css[at..].find("\n}").unwrap()];
     for line in [

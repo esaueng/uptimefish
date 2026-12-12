@@ -36,7 +36,7 @@ cut.
   (primary, secondary, danger and subtle), the toolbar's controls share one
   height and show when they are on, and cards, menus and fields share one
   corner radius. A dashboard row shows its status as an icon whose shape
-  differs per status, with the word back in forced-colours mode, and on
+  differs per status, drawn in system colours in forced-colours mode, and on
   phones a long monitor name wraps instead of being cut short. The Basic
   look is unchanged.
 - The Fish/Plain look choice moved from the top bar into the account menu,
