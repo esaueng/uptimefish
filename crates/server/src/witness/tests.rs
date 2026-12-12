@@ -34,6 +34,7 @@ const FAST: Timing = Timing {
     stats_window: Duration::from_secs(5),
     // Figures off unless a test turns them on.
     stats_min_span: Duration::from_secs(3600),
+    ..Timing::DEFAULT
 };
 
 /// One scripted answer.
@@ -102,6 +103,8 @@ impl Mock {
         WitnessConfig {
             url: Url::parse(&format!("http://{}{path}", self.addr)).unwrap(),
             token: Secret::new(TOKEN),
+            node: None,
+            peer: None,
         }
     }
 
@@ -453,6 +456,8 @@ async fn any_other_status_below_500_drops_the_lease_at_once() {
                 lease: Lease::NotHeld,
                 reachable: Some(true),
                 takeover_at: None,
+                rejected: true,
+                peer: None,
             },
             "{status}: {states:?}"
         );
@@ -560,6 +565,8 @@ async fn a_witness_that_cannot_be_reached_at_all_leaves_the_lease_unknown() {
     let config = WitnessConfig {
         url: Url::parse(&format!("http://{addr}/")).unwrap(),
         token: Secret::new(TOKEN),
+        node: None,
+        peer: None,
     };
     let witness = Witness::spawn_with(&config, Arc::new(Fixed::default()), FAST).unwrap();
     let mut rx = witness.state();
@@ -793,6 +800,8 @@ impl RawMock {
         let config = WitnessConfig {
             url: Url::parse(&format!("http://{}/", self.addr)).unwrap(),
             token: Secret::new(TOKEN),
+            node: None,
+            peer: None,
         };
         Witness::spawn_with(&config, Arc::new(Fixed::default()), timing).unwrap()
     }
@@ -923,6 +932,7 @@ async fn the_role_follows_the_lease_the_deadline_and_the_takeover_time() {
         lease,
         reachable,
         takeover_at,
+        ..WitnessState::START
     };
     let held = |until| Lease::Held { epoch: 2, until };
     let earlier = now - Duration::from_secs(1);

@@ -807,10 +807,10 @@ fn the_witness_url_must_be_https() {
         .to_string();
     assert!(error.contains("witness.token"), "{error}");
     assert!(!error.contains("two words"), "{error}");
-    let error = load("[witness]\nurl = \"https://w.example\"\nnode = \"a\"")
+    let error = load("[witness]\nurl = \"https://w.example\"\nholder = \"a\"")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("node"), "{error}");
+    assert!(error.contains("holder"), "{error}");
 }
 
 #[test]
@@ -884,4 +884,219 @@ fn admin_commands_skip_the_witness() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("checks.network"), "{error}");
+}
+
+const PEER_TOKEN: &str = "peer-s3cret-0123456789abcdef0123456789ab";
+
+/// The witness keys every peer test starts from.
+const WITNESS: &str = "[witness]\nurl = \"https://witness.example.workers.dev\"";
+
+#[test]
+fn without_peer_keys_there_is_no_peer() {
+    let config = load_with(
+        Some(WITNESS),
+        &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token")],
+        &[("/token", WITNESS_TOKEN)],
+    )
+    .unwrap();
+    let witness = config.witness.unwrap();
+    assert!(witness.peer.is_none());
+    assert_eq!(witness.node, None);
+
+    // A node on its own changes nothing.
+    let config = load_with(
+        Some(&format!("{WITNESS}\nnode = \"B\"")),
+        &[("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token")],
+        &[("/token", WITNESS_TOKEN)],
+    )
+    .unwrap();
+    let witness = config.witness.unwrap();
+    assert!(witness.peer.is_none());
+    assert_eq!(witness.node, Some(Node::B));
+}
+
+#[test]
+fn the_peer_comes_from_the_file_and_the_environment() {
+    let config = load_with(
+        Some(&format!(
+            "{WITNESS}\nnode = \"a\"\npeer_listen = \"10.77.0.1:8081\"\npeer_url = \"http://10.77.0.2:8081\""
+        )),
+        &[
+            ("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token"),
+            (
+                "UPTIMEFISH_WITNESS_PEER_TOKEN_FILE",
+                "/run/credentials/uptimefish.service/peer-token",
+            ),
+        ],
+        &[
+            ("/token", WITNESS_TOKEN),
+            (
+                "/run/credentials/uptimefish.service/peer-token",
+                &format!("{PEER_TOKEN}\n"),
+            ),
+        ],
+    )
+    .unwrap();
+    let peer = config.witness.as_ref().unwrap().peer.clone().unwrap();
+    assert_eq!(peer.node, Node::A);
+    assert_eq!(peer.listen, "10.77.0.1:8081".parse().unwrap());
+    assert_eq!(peer.url.as_str(), "http://10.77.0.2:8081/");
+    assert_eq!(peer.token.expose(), PEER_TOKEN);
+    // Never shown.
+    let toml = config.to_redacted_toml();
+    assert!(!toml.contains("s3cret"), "{toml}");
+    assert!(!format!("{config:?}").contains("s3cret"));
+    assert!(toml.contains("node = \"a\""), "{toml}");
+    assert!(toml.contains("peer_listen = \"10.77.0.1:8081\""), "{toml}");
+    assert!(toml.contains("peer_token = \"[redacted]\""), "{toml}");
+
+    // Every key from the environment alone.
+    let config = load_with(
+        None,
+        &[
+            ("UPTIMEFISH_WITNESS_URL", "https://w.example"),
+            ("UPTIMEFISH_WITNESS_TOKEN_FILE", "/token"),
+            ("UPTIMEFISH_WITNESS_NODE", "b"),
+            ("UPTIMEFISH_WITNESS_PEER_LISTEN", "10.77.0.2:8081"),
+            ("UPTIMEFISH_WITNESS_PEER_URL", "http://10.77.0.1:8081"),
+            ("UPTIMEFISH_WITNESS_PEER_TOKEN_FILE", "/peer"),
+        ],
+        &[("/token", WITNESS_TOKEN), ("/peer", PEER_TOKEN)],
+    )
+    .unwrap();
+    let peer = config.witness.unwrap().peer.unwrap();
+    assert_eq!(peer.node, Node::B);
+    assert_eq!(peer.url.as_str(), "http://10.77.0.1:8081/");
+}
+
+#[test]
+fn the_peer_keys_come_all_together_or_not_at_all() {
+    let keys = [
+        ("peer_listen", "\"10.77.0.1:8081\""),
+        ("peer_url", "\"http://10.77.0.2:8081\""),
+        ("peer_token", &format!("{PEER_TOKEN:?}")),
+    ];
+    // Any one left out is named.
+    for (missing, _) in keys {
+        let toml = keys
+            .iter()
+            .filter(|(key, _)| *key != missing)
+            .map(|(key, value)| format!("{key} = {value}\n"))
+            .collect::<String>();
+        let error = load(&format!(
+            "{WITNESS}\ntoken = {WITNESS_TOKEN:?}\nnode = \"a\"\n{toml}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&format!("witness.{missing}")), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+    }
+    // A node is required with them.
+    let all = keys
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}\n"))
+        .collect::<String>();
+    let error = load(&format!("{WITNESS}\ntoken = {WITNESS_TOKEN:?}\n{all}"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("witness.node: required"), "{error}");
+    let error = load(&format!(
+        "{WITNESS}\ntoken = {WITNESS_TOKEN:?}\nnode = \"c\"\n{all}"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("witness.node"), "{error}");
+}
+
+#[test]
+fn peer_values_are_checked() {
+    let with = |listen: &str, url: &str, token: &str| {
+        load(&format!(
+            "{WITNESS}\ntoken = {WITNESS_TOKEN:?}\nnode = \"a\"\npeer_listen = {listen:?}\n\
+             peer_url = {url:?}\npeer_token = {token:?}"
+        ))
+        .map(|config| config.witness.unwrap().peer.unwrap())
+    };
+    let ok = with("10.77.0.1:8081", "https://10.77.0.2:8443/base/", PEER_TOKEN).unwrap();
+    assert_eq!(ok.url.as_str(), "https://10.77.0.2:8443/base/");
+    for (listen, url, token, key) in [
+        (
+            "10.77.0.1",
+            "http://10.77.0.2:8081",
+            PEER_TOKEN,
+            "peer_listen",
+        ),
+        (
+            "nowhere",
+            "http://10.77.0.2:8081",
+            PEER_TOKEN,
+            "peer_listen",
+        ),
+        ("10.77.0.1:8081", "10.77.0.2:8081", PEER_TOKEN, "peer_url"),
+        ("10.77.0.1:8081", "ftp://10.77.0.2", PEER_TOKEN, "peer_url"),
+        (
+            "10.77.0.1:8081",
+            "http://u:p@10.77.0.2",
+            PEER_TOKEN,
+            "peer_url",
+        ),
+        (
+            "10.77.0.1:8081",
+            "http://10.77.0.2/?a=1",
+            PEER_TOKEN,
+            "peer_url",
+        ),
+        // Too short, by one.
+        (
+            "10.77.0.1:8081",
+            "http://10.77.0.2:8081",
+            "s3cret-0123456789abcdef01234567",
+            "peer_token",
+        ),
+        (
+            "10.77.0.1:8081",
+            "http://10.77.0.2:8081",
+            "s3cret 0123456789abcdef0123456789ab",
+            "peer_token",
+        ),
+        // The witness's own token.
+        (
+            "10.77.0.1:8081",
+            "http://10.77.0.2:8081",
+            WITNESS_TOKEN,
+            "peer_token",
+        ),
+    ] {
+        let error = with(listen, url, token).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("witness.{key}")),
+            "{listen} {url}: {error}"
+        );
+        assert!(!error.contains("s3cret"), "{error}");
+    }
+    // Exactly 32 characters will do.
+    assert_eq!(MIN_PEER_TOKEN, 32);
+    with(
+        "10.77.0.1:8081",
+        "http://10.77.0.2:8081",
+        "s3cret-0123456789abcdef012345678",
+    )
+    .unwrap();
+}
+
+/// Admin commands skip the peer keys with the rest of `[witness]`.
+#[test]
+fn admin_commands_skip_the_peer_too() {
+    let config = Config::from_sources_for(
+        Purpose::Admin,
+        Some((Path::new(FILE), WITNESS)),
+        [(
+            OsString::from("UPTIMEFISH_WITNESS_PEER_TOKEN_FILE"),
+            OsString::from("/run/credentials/unreadable"),
+        )],
+        |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+        || DatabaseUrl::default_given(false),
+    )
+    .unwrap();
+    assert!(config.witness.is_none());
 }

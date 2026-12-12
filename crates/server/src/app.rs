@@ -84,9 +84,9 @@ pub fn router(api: ApiState, health: Health) -> Router {
 /// one while its witness client runs; a starting one not yet. Also reports
 /// the node's role and how the parts are doing: the database's response
 /// time, the engine's counters and when checks and notifications last ran,
-/// whether email is set up, and the alert lease as the witness client last
-/// saw it. Reports no secrets, settings or error text, so it is safe to
-/// leave public.
+/// whether email is set up, the alert lease as the witness client last
+/// saw it, and, with a peer, what the other node last said. Reports no
+/// secrets, settings or error text, so it is safe to leave public.
 async fn readyz(State(health): State<Health>) -> Response {
     let probe = Instant::now();
     let storage = tokio::time::timeout(STORAGE_PROBE_TIMEOUT, health.storage.count_users()).await;
@@ -112,7 +112,7 @@ async fn readyz(State(health): State<Health>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     let stats = health.engine.stats();
-    let body = json!({
+    let mut body = json!({
         "status": if ready { "ready" } else if stopping { "stopping" } else { "unavailable" },
         "role": role.as_str(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -129,6 +129,9 @@ async fn readyz(State(health): State<Health>) -> Response {
         },
         "witness": witness_view(health.witness.as_ref()),
     });
+    if let Some(peer) = peer_view(health.witness.as_ref()) {
+        body["peer"] = peer;
+    }
     (
         status,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -158,6 +161,18 @@ fn witness_view(witness: Option<&watch::Receiver<WitnessState>>) -> serde_json::
         Lease::Held { .. } => "lapsed",
     };
     json!({ "configured": true, "reachable": state.reachable, "lease": lease })
+}
+
+/// The peer section of `/readyz`, with a peer: whether the other node
+/// answered the last question, and whether it said it was sending in the
+/// last answer it gave; each `null` before the first.
+fn peer_view(witness: Option<&watch::Receiver<WitnessState>>) -> Option<serde_json::Value> {
+    let peer = witness?.borrow().peer?;
+    Some(json!({
+        "configured": true,
+        "reachable": peer.reachable,
+        "last_seen_sending": peer.last_seen_sending,
+    }))
 }
 
 /// A request's log span: method, matched route and request id.
@@ -242,6 +257,7 @@ mod tests {
                 lease,
                 reachable,
                 takeover_at: None,
+                ..WitnessState::START
             });
             witness_view(Some(&rx))
         };
@@ -282,6 +298,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_peer_section_is_there_only_with_a_peer() {
+        use crate::witness::{Node, PeerState};
+
+        assert_eq!(peer_view(None), None);
+        let (_tx, rx) = watch::channel(WitnessState::START);
+        assert_eq!(peer_view(Some(&rx)), None);
+        let (tx, rx) = watch::channel(WitnessState {
+            peer: Some(PeerState::new(Node::B)),
+            ..WitnessState::START
+        });
+        assert_eq!(
+            peer_view(Some(&rx)),
+            Some(json!({"configured": true, "reachable": null, "last_seen_sending": null}))
+        );
+        tx.send_modify(|state| {
+            let peer = state.peer.as_mut().unwrap();
+            peer.reachable = Some(false);
+            peer.last_seen_sending = Some(true);
+        });
+        assert_eq!(
+            peer_view(Some(&rx)),
+            Some(json!({"configured": true, "reachable": false, "last_seen_sending": true}))
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_held_lease_lapses_at_its_deadline() {
         let until = Instant::now() + Duration::from_secs(10);
@@ -289,6 +331,7 @@ mod tests {
             lease: Lease::Held { epoch: 3, until },
             reachable: Some(true),
             takeover_at: None,
+            ..WitnessState::START
         });
         assert_eq!(witness_view(Some(&rx))["lease"], "held");
         tokio::time::advance(Duration::from_millis(9_999)).await;
@@ -352,11 +395,13 @@ mod tests {
             },
             reachable: Some(true),
             takeover_at: None,
+            ..WitnessState::START
         };
         let refused = WitnessState {
             lease: Lease::NotHeld,
             reachable: Some(true),
             takeover_at: None,
+            ..WitnessState::START
         };
 
         // Without a witness, as before, with the role added.
@@ -369,6 +414,7 @@ mod tests {
         assert_eq!(body["engine"]["stats"]["checks_completed"], 0);
         assert_eq!(body["email"]["configured"], false);
         assert_eq!(body["witness"]["configured"], false);
+        assert!(body.get("peer").is_none(), "{body}");
         let (status, body) = probe(None, false).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], "unavailable");
@@ -401,6 +447,7 @@ mod tests {
             lease: Lease::Unknown,
             reachable: Some(false),
             takeover_at: Some(Instant::now()),
+            ..WitnessState::START
         };
         let (status, body) = probe(Some(cut_off), true).await;
         assert_eq!(status, StatusCode::OK);
@@ -416,6 +463,7 @@ mod tests {
             lease: Lease::NotHeld,
             reachable: Some(true),
             takeover_at: None,
+            ..WitnessState::START
         });
         drop(tx);
         let health = Health {

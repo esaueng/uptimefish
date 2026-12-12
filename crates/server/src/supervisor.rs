@@ -40,6 +40,12 @@
 //!   state keeps only the latest answer. A new engine reloads the saved
 //!   state; one that ran on would act on what it held in memory.
 //!
+//! While an engine checks, from just before it starts until it has stopped
+//! checking, the supervisor says so on a `watch` channel. With a peer,
+//! node B's witness client reads it to release a lease it hands back only
+//! once its engine has stopped checking, so the other node never starts
+//! while it still checks (see [`crate::witness::peer`]).
+//!
 //! On shutdown every engine, running or still delivering, gets the
 //! server's shutdown grace, as without a witness.
 //!
@@ -141,12 +147,13 @@ impl Engines for Builder {
 }
 
 /// Runs an engine from `engines` whenever `witness` allows this node to
-/// send, until `shutdown`, then waits for every engine to stop. See the
-/// [module docs](self).
+/// send, until `shutdown`, then waits for every engine to stop. Sets
+/// `checking` while an engine checks. See the [module docs](self).
 pub(crate) async fn supervise(
     mut witness: watch::Receiver<WitnessState>,
     mut engines: impl Engines,
     shutdown: CancellationToken,
+    checking: watch::Sender<bool>,
 ) -> Result<(), EngineError> {
     // Engines handed over, still delivering their last notifications.
     let mut delivering = JoinSet::new();
@@ -159,7 +166,17 @@ pub(crate) async fn supervise(
             let state = *witness.borrow_and_update();
             let role = state.role(now);
             if role.may_send() {
-                break (role, state.held_epoch());
+                // Set before a last look at the role, so that a witness
+                // client that hands the lease back, and then finds no
+                // engine checking, never has one start behind it.
+                checking.send_replace(true);
+                let state = *witness.borrow_and_update();
+                let role = state.role(Instant::now());
+                if role.may_send() {
+                    break (role, state.held_epoch());
+                }
+                checking.send_replace(false);
+                continue;
             }
             if !waited {
                 tracing::info!(
@@ -233,6 +250,7 @@ pub(crate) async fn supervise(
                 () = sleep_until(wake) => {}
             }
         };
+        checking.send_replace(false);
         match ended {
             // Stopped checking; it may still be delivering.
             None => {

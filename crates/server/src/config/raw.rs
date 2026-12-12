@@ -95,6 +95,10 @@ pub(super) struct RawAgents {
 pub(super) struct RawWitness {
     pub url: Option<String>,
     pub token: Option<Secret>,
+    pub node: Option<String>,
+    pub peer_listen: Option<String>,
+    pub peer_url: Option<String>,
+    pub peer_token: Option<Secret>,
 }
 
 #[derive(Debug, Default, Deserialize)]

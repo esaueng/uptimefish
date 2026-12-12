@@ -11,6 +11,18 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- Two nodes sharing an alert-lease witness can ask each other whether they
+  are sending. With `witness.node`, `peer_listen`, `peer_url` and a shared
+  peer token (`UPTIMEFISH_WITNESS_PEER_TOKEN_FILE`), each node serves
+  `GET /v1/peer/status` on a second listener, meant for a private link such
+  as WireGuard only. While the witness cannot be reached, a node takes over
+  after 2 minutes only if the other node does not answer, or answers that
+  it is not sending and this is node A; node B hands the lease back to
+  node A once node A has been ready for three answers in a row.
+  `/readyz` gains a `peer` section. Without the new keys, nothing changes.
+
 ### Changed
 
 - Edits made through another node reach a running engine within one
