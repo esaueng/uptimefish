@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-12
+
 ### Added
 
 - Two nodes sharing an alert-lease witness can ask each other whether they
