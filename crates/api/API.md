@@ -176,7 +176,8 @@ A monitor is the request's fields plus `id`, `created_at`, `updated_at`,
 `null`; `last_failure_at` is when the latest failed check was observed, and
 `null` in states saved before it existed; a monitor that changes between a
 heartbeat and an active check starts over, `pending` unless paused, with
-no failures counted and any open outage kept), `group` (id or `null`),
+no failures counted and any open outage kept, and its `last_ping_at` is
+cleared), `group` (id or `null`),
 `tags` (ids, sorted) and `agent`: the agent's id, present only for a
 monitor that runs from one. A monitor run by the server has no `agent`
 field, so its JSON is unchanged.

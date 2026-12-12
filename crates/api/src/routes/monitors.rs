@@ -453,7 +453,9 @@ pub(super) async fn update(
 /// Replaces the settings of the monitor `monitor.id` for an owner or admin,
 /// keeping its paused flag unless `paused` is given. A monitor that becomes
 /// a heartbeat monitor gets a ping token, returned once; one that stops
-/// being one loses it. Either way its saved state starts over.
+/// being one loses it. Either way its saved state starts over and its last
+/// ping is forgotten, with the change (see
+/// [`Storage::update_monitor`](uptimefish_storage::Storage::update_monitor)).
 pub async fn update_monitor(
     state: &ApiState,
     current: &CurrentUser,
@@ -490,7 +492,6 @@ pub async fn update_monitor_at(
     }
     let now = state.now();
     let heartbeat = is_heartbeat(&monitor.check);
-    let switched = heartbeat != is_heartbeat(&existing.monitor.check);
     let ping = if heartbeat && !existing.has_ping_token {
         Some(new_ping_token(state)?)
     } else {
@@ -519,31 +520,8 @@ pub async fn update_monitor_at(
             .set_monitor_location(account, monitor.id, agent, now)
             .await?;
     }
-    if switched {
-        start_state_over(state, current, monitor.id, now).await?;
-    }
     state.events().monitor_changed(monitor.id);
     Ok((record, ping.map(|(_, secret)| secret)))
-}
-
-/// Starts the saved state of a monitor that changed between a heartbeat
-/// and an active check over (see [`MonitorState::start_over`]), so an
-/// engine that loads it later, having not heard of the change, does not
-/// count the old check's failures toward the new one. In particular, a
-/// heartbeat monitor's next deadline counts from its last miss, which
-/// another check's failure must not stand in for. An engine running now
-/// does the same to the state it holds when it hears of the change.
-async fn start_state_over(
-    state: &ApiState,
-    current: &CurrentUser,
-    id: MonitorId,
-    now: Timestamp,
-) -> Result<(), ApiError> {
-    if let Some(mut saved) = state_of(state, current, id).await? {
-        saved.start_over(now);
-        state.storage().save_state(id, &saved).await?;
-    }
-    Ok(())
 }
 
 /// `DELETE /monitors/{id}`: also deletes its results and incidents.

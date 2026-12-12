@@ -476,4 +476,20 @@ async fn changing_to_or_from_a_heartbeat_starts_the_state_over() {
         .send()
         .await;
     assert_eq!(incidents.body["items"][0]["open"], true);
+
+    // Regression for #87's review: becoming a heartbeat monitor and paused
+    // in one request saves the state paused, not pending, and the change
+    // forgets the last ping, which was the old heartbeat's.
+    app.store
+        .record_ping(MonitorId(id), at(7300))
+        .await
+        .unwrap();
+    let mut paused = heartbeat_monitor("Backup");
+    paused["paused"] = json!(true);
+    let paused = app.put(&path).auth(&owner).json(paused).send().await;
+    paused.expect(StatusCode::OK, "");
+    assert_eq!(paused.body["paused"], true);
+    assert_eq!(paused.body["state"]["status"], "paused");
+    assert_eq!(paused.body["state"]["outage_since"], down.as_unix_millis());
+    assert_eq!(paused.body["last_ping_at"], json!(null));
 }

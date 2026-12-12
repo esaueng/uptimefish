@@ -258,14 +258,16 @@ fn backend() -> StorageError {
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
         let delay = self.with(|s| s.startup_delay);
         tokio::time::sleep(delay).await;
         Ok(self.with(|s| {
             s.monitors
                 .values()
                 .filter(|r| !r.monitor.paused)
-                .cloned()
+                .map(|r| (r.clone(), s.states.get(&r.monitor.id).copied()))
                 .collect()
         }))
     }
@@ -295,10 +297,6 @@ impl Store for FakeStore {
                 None => !r.monitor.paused,
             }))
         })
-    }
-
-    async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
-        Ok(self.with(|s| s.states.iter().map(|(k, v)| (*k, *v)).collect()))
     }
 
     async fn state(&self, _account: AccountId, id: MonitorId) -> Result<Option<MonitorState>> {
@@ -2375,7 +2373,7 @@ async fn a_switch_to_heartbeat_before_a_start_does_not_postpone_its_deadline() {
         state.observe(&up(), ts(T0 - 3_000_000), threshold);
         state.observe(&down(), ts(T0 - 2_000), threshold);
         // As the API leaves it when the check changes, at 3,600.5 s.
-        state.start_over(ts(T0 - 500));
+        state.start_over(ts(T0 - 500), false);
         s.states.insert(MonitorId(1), state);
     });
     let engine = h.start();
@@ -2466,6 +2464,90 @@ async fn a_switch_keeps_an_open_incident_for_the_new_check_to_close() {
     assert_eq!(h.store.incidents().len(), 1);
     assert!(!h.store.incidents()[0].is_open());
     assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    engine.stop().await;
+}
+
+/// Regression for #87's review: an HTTP check still running when the
+/// monitor becomes a heartbeat monitor finishes after the change is
+/// reported. Its result is kept in the history, but it was a check the
+/// monitor no longer has: it opens no incident and sends no alert.
+#[tokio::test(start_paused = true)]
+async fn a_check_of_the_old_kind_that_ends_after_a_switch_is_not_applied() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    let engine = h.start();
+    let slot = h.first_slot(1, 60);
+    h.sleep_past(slot).await;
+    assert_eq!(h.probe.calls(1), [slot]);
+
+    h.store.edit(1, |m| {
+        m.check = Check::Heartbeat(HeartbeatCheck {
+            grace: Duration::ZERO,
+        });
+        m.interval = interval(3600);
+    });
+    engine.handle.monitor_changed(MonitorId(1));
+    tokio::time::sleep(6 * SEC).await;
+    let results = h.store.results(1);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].started_at, slot);
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.events("hook").is_empty());
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Pending);
+    assert_eq!(state.consecutive_failures, 0);
+    assert_eq!(engine.handle.stats().check_results_stored, 1);
+    // It is a heartbeat monitor now: no more checks.
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), 1);
+    engine.stop().await;
+}
+
+/// A pause reported while a check runs takes effect once it ends: the
+/// check's result is stored, but no further slot is booked.
+#[tokio::test(start_paused = true)]
+async fn a_pause_reported_during_a_check_holds_after_it() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    h.store.edit(1, |m| m.paused = true);
+    engine.handle.monitor_changed(MonitorId(1));
+    tokio::time::sleep(6 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.state(1).status, Status::Paused);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.probe.calls(1).len(), 1);
+    engine.stop().await;
+}
+
+/// Regression for #87's review: a heartbeat deadline that comes after the
+/// monitor became an active check, before the change was reported, counts
+/// no miss. The read of the last ping finds the change and applies it.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_after_an_unreported_switch_counts_no_miss() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let engine = h.start();
+    settle().await;
+    h.store.edit(1, |m| {
+        m.check = Check::Http(HttpCheck::get(Url::parse("https://example.com/").unwrap()));
+    });
+    tokio::time::sleep(61 * SEC).await;
+    assert!(h.store.results(1).iter().all(|r| r.outcome.is_up()));
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.events("hook").is_empty());
+    // It runs as an HTTP monitor from then on.
+    tokio::time::sleep(60 * SEC).await;
+    assert!(!h.probe.calls(1).is_empty());
+    assert_eq!(h.store.state(1).status, Status::Up);
     engine.stop().await;
 }
 

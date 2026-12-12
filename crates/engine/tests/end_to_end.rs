@@ -539,3 +539,133 @@ async fn a_ping_stored_without_a_report_is_read_at_the_deadline() {
     assert!(hook.bodies().is_empty());
     engine.stop().await;
 }
+
+fn heartbeat() -> Check {
+    Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    })
+}
+
+/// Waits until the engine schedules checks, then a little longer, for
+/// whatever it does as it loads its monitors.
+async fn loaded(engine: &Running) {
+    eventually("the engine to start", || async {
+        engine.handle.scheduling()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Regression for #87, through real storage: a monitor created an hour
+/// and a second ago failed an HTTP check at 3,599 s, then became a
+/// one-hour heartbeat monitor while no engine ran. Storage started its
+/// state over with the change, and the engine reads the two together, so
+/// the deadline due at 3,600 s is counted at once instead of at 7,199 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_to_heartbeat_while_stopped_does_not_postpone_the_deadline() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let at = |secs: i64| {
+        Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() + (secs - 3_601) * 1_000)
+    };
+    let id = setup
+        .monitor(Check::Http(HttpCheck::get(hook.url("/health"))), 1, at(0))
+        .await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    let mut state = MonitorState::new();
+    let threshold = NonZeroU32::new(2).unwrap();
+    state.observe(&Outcome::Up { status: Some(200) }, at(1), threshold);
+    state.observe(
+        &Outcome::Down {
+            failure: Failure::Timeout,
+        },
+        at(3_599),
+        threshold,
+    );
+    setup.store.save_state(id, &state).await.unwrap();
+    let mut monitor = setup
+        .store
+        .monitor(setup.account, id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.check = heartbeat();
+    monitor.interval = Interval::from_secs(3_600).unwrap();
+    setup
+        .store
+        .update_monitor(setup.account, &monitor, at(3_600))
+        .await
+        .unwrap();
+
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
+    assert_eq!(hook.bodies()[0]["failure"]["kind"], "heartbeat_overdue");
+    engine.stop().await;
+}
+
+/// Regression for #87's review: a heartbeat monitor down, pinged while no
+/// engine ran, then changed to an HTTP check and back. The ping was for
+/// the heartbeat before the changes and is forgotten with them, so the
+/// engine does not replay it and close the incident: only a new ping does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_from_before_a_change_of_kind_recovers_nothing() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let created = Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() - 5_000);
+    let id = setup.monitor(heartbeat(), 1, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    let down = Timestamp::from_unix_millis(created.as_unix_millis() + 1_000);
+    let mut state = MonitorState::new();
+    state.observe(
+        &Outcome::Down {
+            failure: Failure::HeartbeatOverdue,
+        },
+        down,
+        NonZeroU32::MIN,
+    );
+    setup
+        .store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: down,
+                resolved_at: None,
+                cause: Failure::HeartbeatOverdue,
+            },
+            &state,
+        )
+        .await
+        .unwrap();
+    let pinged = Timestamp::from_unix_millis(created.as_unix_millis() + 2_000);
+    setup.store.record_ping(id, pinged).await.unwrap();
+    let mut monitor = setup
+        .store
+        .monitor(setup.account, id)
+        .await
+        .unwrap()
+        .monitor;
+    for check in [
+        Check::Http(HttpCheck::get(hook.url("/health"))),
+        heartbeat(),
+    ] {
+        monitor.check = check;
+        setup
+            .store
+            .update_monitor(setup.account, &monitor, SystemClock.now())
+            .await
+            .unwrap();
+    }
+
+    let engine = setup.start_at(MonotonicClock::new());
+    loaded(&engine).await;
+    assert!(setup.incidents(id).await[0].incident.is_open());
+    assert!(hook.bodies().is_empty());
+
+    let at = SystemClock.now();
+    setup.store.record_ping(id, at).await.unwrap();
+    engine.handle.heartbeat(id, at);
+    eventually("the recovery alert", || async { hook.bodies().len() == 1 }).await;
+    assert_eq!(hook.bodies()[0]["event"], "monitor_recovered");
+    assert!(!setup.incidents(id).await[0].incident.is_open());
+    engine.stop().await;
+}

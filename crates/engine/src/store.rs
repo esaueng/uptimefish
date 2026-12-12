@@ -20,8 +20,11 @@ use uptimefish_storage::{
 /// before.
 #[async_trait]
 pub(crate) trait Store: Send + Sync + 'static {
-    /// Monitors that are not paused, for startup.
-    async fn active_monitors(&self) -> Result<Vec<MonitorRecord>>;
+    /// Monitors that are not paused, each with its saved state if it has
+    /// one, read together, for startup.
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>>;
     /// One monitor, paused or not, or `None` if it does not exist. Without
     /// an account, only active monitors are found.
     async fn monitor(
@@ -29,8 +32,6 @@ pub(crate) trait Store: Send + Sync + 'static {
         account: Option<AccountId>,
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>>;
-    /// Every saved state, for startup.
-    async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>>;
     /// One monitor's saved state.
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>>;
     async fn append_result(&self, result: &CheckResult) -> Result<()>;
@@ -101,8 +102,10 @@ pub(crate) struct StorageStore(pub Arc<dyn Storage>);
 
 #[async_trait]
 impl Store for StorageStore {
-    async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
-        self.0.active_monitors().await
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
+        self.0.active_monitors_with_states().await
     }
 
     async fn monitor(
@@ -123,10 +126,6 @@ impl Store for StorageStore {
                 .into_iter()
                 .find(|record| record.monitor.id == id)),
         }
-    }
-
-    async fn states(&self) -> Result<Vec<(MonitorId, MonitorState)>> {
-        self.0.states().await
     }
 
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>> {

@@ -157,13 +157,19 @@ impl MonitorState {
     /// counted so far, and the time of the latest, were the old check's
     /// and say nothing about the new one. An open outage stays open, as
     /// across a pause, so the new check's first pass still closes its
-    /// incident, and failing alerts no second time. A paused monitor stays
-    /// paused; any other is Pending again.
-    pub fn start_over(&mut self, at: Timestamp) {
+    /// incident, and failing alerts no second time.
+    ///
+    /// `paused` is whether the new settings are paused. A monitor paused
+    /// by the same change is paused here too. One resumed by it stays
+    /// paused, for the engine to resume as it does any monitor, so a
+    /// heartbeat's deadline counts from then. Any other is Pending.
+    pub fn start_over(&mut self, at: Timestamp, paused: bool) {
         self.backfill_outage(at);
         self.consecutive_failures = 0;
         self.last_failure_at = None;
-        if self.status != Status::Paused {
+        if paused {
+            self.pause(at);
+        } else if self.status != Status::Paused {
             self.set(Status::Pending, at);
         }
     }
@@ -369,7 +375,7 @@ mod tests {
         s.observe(&UP, ts(1), n(3));
         s.observe(&DOWN, ts(2), n(3));
         s.observe(&DOWN, ts(3), n(3));
-        s.start_over(ts(4));
+        s.start_over(ts(4), false);
         assert_eq!(
             s,
             MonitorState {
@@ -391,7 +397,7 @@ mod tests {
     fn starting_over_keeps_an_open_outage() {
         let mut s = MonitorState::new();
         s.observe(&DOWN, ts(1), n(1));
-        s.start_over(ts(2));
+        s.start_over(ts(2), false);
         assert_eq!(s.status, Status::Pending);
         assert_eq!(s.outage_since, Some(ts(1)));
         assert_eq!(s.last_failure_at, None);
@@ -410,7 +416,7 @@ mod tests {
         // too, dated from `since`.
         let legacy = r#"{"status":"down","consecutive_failures":4,"since":5}"#;
         let mut s: MonitorState = serde_json::from_str(legacy).unwrap();
-        s.start_over(ts(6));
+        s.start_over(ts(6), false);
         assert_eq!(s.outage_since, Some(ts(5)));
         assert_eq!(
             s.observe(&UP, ts(7), n(1)),
@@ -422,15 +428,30 @@ mod tests {
     }
 
     #[test]
-    fn starting_over_while_paused_stays_paused() {
+    fn starting_over_follows_the_new_paused_setting() {
+        // Paused by the same change: paused, its outage kept.
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(1));
+        s.start_over(ts(2), true);
+        assert_eq!(s.status, Status::Paused);
+        assert_eq!(s.since, Some(ts(2)));
+        assert_eq!(s.outage_since, Some(ts(1)));
+        s.resume(ts(3));
+        assert_eq!(s.observe(&DOWN, ts(4), n(1)), None);
+
+        // Already paused and staying so.
         let mut s = MonitorState::new();
         s.observe(&DOWN, ts(1), n(3));
         s.pause(ts(2));
-        s.start_over(ts(3));
+        s.start_over(ts(3), true);
         assert_eq!(s.status, Status::Paused);
         assert_eq!(s.since, Some(ts(2)));
         assert_eq!(s.last_failure_at, None);
-        s.resume(ts(4));
+
+        // Resumed by the change: still paused, for the engine to resume.
+        s.start_over(ts(4), false);
+        assert_eq!(s.status, Status::Paused);
+        s.resume(ts(5));
         assert_eq!(s.status, Status::Pending);
     }
 
