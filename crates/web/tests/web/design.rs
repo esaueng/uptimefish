@@ -940,8 +940,11 @@ fn basic_states_keep_their_own_colours() {
         "the choice rule comes after the highlight"
     );
 
+    // At rest as well as hovered or focused: the rule's selector list
+    // starts with the resting field.
     let error = rule(
-        ":root[data-look=\"plain\"] .has-error :is(input, select, textarea):is(:hover, :focus-visible)",
+        ":root[data-look=\"plain\"] .has-error :is(input, select, textarea), \
+         :root[data-look=\"plain\"] .has-error :is(input, select, textarea):is(:hover, :focus-visible)",
     );
     assert!(error.contains("border-color: var(--down)"), "{error}");
     let fields = css
