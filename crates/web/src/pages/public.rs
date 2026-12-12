@@ -53,6 +53,8 @@ pub(crate) struct Section {
     pub monitors: Vec<PublicMonitor>,
     /// How many are up.
     pub up: usize,
+    /// How many are down, shown before the up count.
+    pub down: usize,
 }
 
 pub(crate) struct PublicIncident {
@@ -233,6 +235,7 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
             Section {
                 name: section.name.clone(),
                 up: monitors.iter().filter(|m| m.status.class == "up").count(),
+                down: monitors.iter().filter(|m| m.status.class == "down").count(),
                 monitors,
             }
         })

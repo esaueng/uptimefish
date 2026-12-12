@@ -73,7 +73,7 @@
   </div>
   {% else %}
   <details class="sp-section" open>
-    <summary>{% call i::icon("chevron-down") %}{% endcall %}<span>{{ section.name }}</span><span class="sp-count">{{ section.up }} up</span></summary>
+    <summary>{% call i::icon("chevron-down") %}{% endcall %}<span>{{ section.name }}</span><span class="sp-count">{% if section.down > 0 %}<span class="t-down">{{ section.down }} down</span> · {% endif %}{{ section.up }} up</span></summary>
     {% call rows(section) %}{% endcall %}
   </details>
   {% endif %}

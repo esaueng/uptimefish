@@ -36,7 +36,6 @@
   --primary-text: #03283c;
   --primary-hover: #ffffff;
   --hi: #185065;
-  --sea: #073449;
   --fish: #9fd3d6;
   --fish-2: #7fbcc2;
   --fish-belly: #c6ecec;
@@ -102,7 +101,9 @@
   --r-chip: 2px;
   --r-button: 4px;
   --topbar: 86px;
-  --page: 1200px;
+  /* Pages use the full window, inside a gutter that grows with it. */
+  --page: 100%;
+  --gutter: clamp(16px, 2.5vw, 40px);
 }
 
 /* Fish, light. The same values twice: for the system preference, and for
@@ -127,7 +128,6 @@
     --primary-hover: #184c58;
     --hi: #f6da97;
     --signal: #ae370b;
-    --sea: #e0eedc;
     --fish: #9fd3d6;
     --fish-2: #7fbcc2;
     --fish-belly: #c6ecec;
@@ -180,7 +180,6 @@
   --primary-hover: #184c58;
   --hi: #f6da97;
   --signal: #ae370b;
-  --sea: #e0eedc;
   --fish: #9fd3d6;
   --fish-2: #7fbcc2;
   --fish-belly: #c6ecec;
@@ -360,14 +359,15 @@ body {
   background: var(--bg);
   color: var(--text);
   font: var(--fs-base)/1.45 var(--font);
+  font-variant-numeric: lining-nums;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
 a { color: inherit; text-decoration: none; }
 a:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: var(--border-strong); }
-main a:not(.button):not(.chip):not(.row-link) { color: var(--accent); }
-main a:not(.button):not(.chip):not(.row-link):hover { text-decoration-color: currentColor; }
+main a:not(.button):not(.chip):not(.row-link):not(.toggle-button) { color: var(--accent); }
+main a:not(.button):not(.chip):not(.row-link):not(.toggle-button):hover { text-decoration-color: currentColor; }
 
 h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
 h1 { font-size: var(--fs-xl); letter-spacing: -.04em; overflow-wrap: anywhere; }
@@ -377,6 +377,9 @@ p { margin: 0 0 var(--s2); }
 p:last-child { margin-bottom: 0; }
 
 code, kbd, .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+/* Georgia draws old-style figures by default; data reads better in
+   lining, equal-width ones. */
+td, time { font-variant-numeric: lining-nums tabular-nums; }
 code { font-size: 0.92em; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r1); padding: 1px 5px; word-break: break-all; }
 pre.snippet { font-family: var(--mono); font-size: var(--fs-sm); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r2); padding: var(--s2) var(--s3); margin: 0 0 var(--s3); overflow-x: auto; white-space: pre; }
 .steps { margin: 0 0 var(--s3); padding-left: 1.4em; }
@@ -439,7 +442,7 @@ svg.i-lg { width: 18px; height: 18px; }
   backdrop-filter: saturate(1.4) blur(8px);
   border-bottom: 1px solid var(--border);
 }
-.topbar-inner { max-width: var(--page); margin: 0 auto; min-height: var(--topbar); display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s4); }
+.topbar-inner { max-width: var(--page); margin: 0 auto; min-height: var(--topbar); display: flex; align-items: center; gap: var(--s4); padding: 0 var(--gutter); }
 .brand { display: inline-flex; align-items: center; gap: var(--s2); font-weight: 650; font-size: var(--fs-base); white-space: nowrap; color: var(--text); }
 .masthead { display: block; width: clamp(178px, 18vw, 235px); height: auto; }
 .brand-name { font-size: 18px; letter-spacing: -.035em; }
@@ -453,22 +456,22 @@ svg.i-lg { width: 18px; height: 18px; }
 .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
 .nav a[aria-current="page"] { color: var(--text); background: var(--surface-3); }
 .look-switch { display: inline-flex; align-items: center; gap: 2px; padding: 3px; background: none; border: 1px solid var(--border-strong); border-radius: 5px; }
-.look-switch > * { background: none; color: var(--muted); padding: 7px 10px; border: 0; border-radius: 2px; font: 600 12px/1.3 var(--ui); }
+.look-switch > * { background: none; color: var(--muted); padding: 4px 9px; border: 0; border-radius: 2px; font: 600 12px/1.3 var(--ui); }
 .look-switch, .look-switch button { cursor: pointer; }
 .look-switch :is(button:hover, button:focus-visible) { color: var(--text); }
-.look-switch [aria-checked="true"], .look-switch[aria-pressed="false"] span:first-child, .look-switch[aria-pressed="true"] span:last-child { background: var(--primary-bg); color: var(--primary-text); }
+.look-switch [aria-checked="true"], .look-switch[aria-pressed="false"] span:first-child, .look-switch[aria-pressed="true"] span:last-child { background: var(--surface-3); color: var(--text); }
 .theme-toggle:not([aria-pressed="true"]) svg:last-child, .theme-toggle[aria-pressed="true"] svg:first-child { display: none; }
 .topbar-tools { margin-left: auto; display: flex; align-items: center; gap: var(--s1); }
 .search-trigger {
   display: inline-flex; align-items: center; gap: var(--s2);
-  width: 188px; height: 34px; padding: 0 6px 0 9px;
+  width: 188px; height: 32px; padding: 0 6px 0 9px;
   border: 1px solid var(--border-strong); border-radius: var(--r-pill);
   background: var(--surface); color: var(--muted); font: inherit; font-size: var(--fs-sm); cursor: pointer; text-align: left;
 }
 .search-trigger:hover { border-color: var(--muted); color: var(--text-2); }
 .search-trigger span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .icon-button {
-  display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: var(--r-pill);
+  display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-pill);
   border: 0; background: transparent; color: var(--muted); cursor: pointer; position: relative; padding: 0;
 }
 .icon-button:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
@@ -484,7 +487,7 @@ svg.i-lg { width: 18px; height: 18px; }
 .menu { position: relative; }
 .menu > summary { list-style: none; cursor: pointer; }
 .menu > summary::-webkit-details-marker { display: none; }
-.menu > summary.avatar-button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 4px 3px 3px; border-radius: var(--r2); color: var(--muted); }
+.menu > summary.avatar-button { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 4px; border-radius: var(--r2); color: var(--muted); }
 .menu > summary.avatar-button:hover { background: var(--surface-2); }
 .menu-panel {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 40;
@@ -518,7 +521,7 @@ svg.i-lg { width: 18px; height: 18px; }
 
 /* ---------- Page frame ---------- */
 
-.wrap { max-width: var(--page); margin: 0 auto; padding: var(--s6) var(--s4) var(--s7); }
+.wrap { max-width: var(--page); margin: 0 auto; padding: var(--s6) var(--gutter) var(--s7); }
 main:focus { outline: none; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s4); flex-wrap: wrap; }
 .page-head h1 { display: flex; align-items: baseline; gap: var(--s2); }
@@ -571,7 +574,7 @@ main:focus { outline: none; }
 .card-head h2 { margin: 0; }
 .card.flush { padding: 0; overflow: hidden; }
 .card.flush > .card-head { padding: var(--s3) var(--s4); margin: 0; border-bottom: 1px solid var(--border); }
-.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s4); margin-top: var(--s4); }
+.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--s4); margin-top: var(--s4); }
 .columns > .card { margin: 0; }
 .narrow { max-width: 440px; margin-left: auto; margin-right: auto; }
 .narrow-card { max-width: 520px; }
@@ -619,10 +622,11 @@ td.actions { justify-content: flex-end; }
 #incident-banner:empty { display: none; }
 #incident-banner { flex: 1 1 300px; }
 .notice.incident-note { margin: 0; border: 0; border-left: 1px solid var(--border-strong); font-size: var(--fs-base); padding: 4px 0 4px var(--s4); background: transparent; border-radius: 0; }
-.incident-note time { color: var(--muted); font: 12px var(--mono); }
+.incident-note time { color: var(--muted); }
 main .incident-note a.signal { display: inline-block; color: var(--down-text); font: bold 14px var(--mono); margin-right: var(--s1); }
 .incident-note a:not(.signal) { font-weight: 700; }
-noscript .notice { margin: var(--s3) auto 0; max-width: var(--page); }
+:root[data-look="plain"] #incident-banner a.signal { color: var(--down-text); background: var(--down-soft); border: 1px solid var(--down-line); border-radius: var(--r-pill); padding: 0 6px; }
+noscript .notice { margin: var(--s3) var(--gutter) 0; }
 
 .empty-state { text-align: center; padding: var(--s7) var(--s4); }
 .empty-state h1, .empty-state h2 { margin-bottom: var(--s2); }
@@ -725,7 +729,9 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .chip .n { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .toolbar-search { position: relative; width: min(32%, 320px); }
 .toolbar-search svg.i { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
-.toolbar-search input { height: 36px; padding-left: 32px; font-size: var(--fs-base); }
+.toolbar-search input { height: 36px; padding-left: 32px; border-color: var(--border); }
+.toolbar-search input:hover { border-color: var(--border-strong); }
+.toolbar :is(.toolbar-search input, .dropdown > summary, .check-all, .toggle-button) { font-size: 13px; }
 .check-all { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; font-size: var(--fs-sm); height: 36px; border: 1px solid var(--border); border-radius: var(--r-pill); background: var(--surface); }
 .dropdown { position: relative; }
 .dropdown > summary {
@@ -739,7 +745,7 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .dropdown .menu-panel { min-width: 200px; max-height: 340px; overflow-y: auto; }
 .dropdown label.menu-item { cursor: pointer; }
 .dropdown .menu-panel .menu-foot { display: flex; justify-content: flex-end; gap: var(--s2); padding: var(--s1) var(--s1) 2px; border-top: 1px solid var(--border); margin-top: var(--s1); }
-.toggle-button { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-pill); border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; }
+.toggle-button { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 10px; border-radius: var(--r-pill); border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-weight: 550; cursor: pointer; }
 .toggle-button:hover { color: var(--text); border-color: var(--border-strong); text-decoration: none; }
 .toggle-button[aria-pressed="true"] { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
 .toggle-button svg.i { vertical-align: 0; }
@@ -800,7 +806,7 @@ tbody.collapsed tr.mon-row, tbody.collapsed tr.row-details, .mtable .row-details
 .mtable .row-details td { height: auto; white-space: normal; background: var(--surface-2); }
 .check-summary { padding: var(--s3); display: flex; align-items: center; flex-wrap: wrap; gap: var(--s2) var(--s4); font: 13px var(--ui); color: var(--text-2); overflow-wrap: anywhere; }
 .check-summary a { margin-left: auto; }
-.check-summary .tag { font: 12px var(--mono); color: var(--muted); }
+.check-summary .tag { font-size: 11px; color: var(--muted); background: var(--surface-3); border-radius: 3px; padding: 0 5px; }
 
 .mon-row td.name-cell { padding-left: var(--s3); }
 .name-cell .cell { position: relative; display: flex; align-items: center; gap: 7px; min-width: 0; }
@@ -827,8 +833,8 @@ tbody.collapsed tr.mon-row, tbody.collapsed tr.row-details, .mtable .row-details
 
 /* ---------- Monitor detail ---------- */
 
-.detail-title { display: flex; align-items: center; gap: var(--s2); }
-.detail-title .dot { width: 14px; height: 14px; }
+.page-head h1.detail-title { display: flex; align-items: center; gap: var(--s2); }
+.detail-title .dot { width: 16px; height: 16px; }
 .subtitle .kind { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border-strong); border-radius: 3px; padding: 0 4px; color: var(--text-2); }
 .subtitle .target { font-family: var(--mono); font-size: var(--fs-sm); color: var(--text-2); overflow-wrap: anywhere; }
 .subtitle .meta-group { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); }
@@ -949,11 +955,16 @@ ul.sp-card { list-style: none; margin: 0; }
 .squares-24 { --n: 24; }
 .squares-90 { --n: 90; gap: 1px; }
 .squares-90 li { min-height: 5px; }
-.squares li { width: 100%; aspect-ratio: 4 / 5; min-height: 6px; border-radius: 14%; background: var(--none); }
+.squares li { position: relative; width: 100%; aspect-ratio: 4 / 5; min-height: 6px; border-radius: 14%; background: var(--none); overflow: hidden; }
 .squares .q-up { background: var(--up); }
 .squares .q-partial { background: var(--warn); }
 .squares .q-down { background: var(--down); }
 .squares .q-maint { background: var(--maint); }
+/* A shape as well as a colour: a partial day fills half its square, a down
+   one is split across the middle and maintenance is a frame. */
+.squares .q-partial::after { content: ""; position: absolute; inset: 0 0 50%; background: var(--none); }
+.squares .q-maint::after { content: ""; position: absolute; inset: 28%; background: var(--none); }
+.squares .q-down::after { content: ""; position: absolute; inset: 40% 0; background: var(--none); }
 .squares li:hover { outline: 1px solid var(--text); outline-offset: 1px; }
 .sp-axis { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.35fr); gap: var(--s4); padding: var(--s2) var(--s4) 0; font-size: var(--fs-xs); color: var(--muted); }
 .axis-origin { display: none; font-style: normal; }
@@ -1011,7 +1022,7 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .nav a[aria-current="page"] { background: transparent; border-color: var(--signal); }
 :root:not([data-look="plain"]) .subnav a[aria-current="page"] { border-color: var(--signal); }
 :root:not([data-look="plain"]) :is(.micro, th, .group-toggle) { font-family: var(--mono); letter-spacing: .1em; }
-:root:not([data-look="plain"]) :is(.hint, .field > label, .form-grid > header p, .form .label, .dropdown summary, .check-all, .menu-panel, .search-trigger) { font-family: var(--ui); font-size: 13px; }
+:root:not([data-look="plain"]) :is(.hint, .field > label, .form-grid > header p, .form .label, .dropdown summary, .check-all, .toggle-button, .toolbar-search input, .menu-panel, .search-trigger) { font-family: var(--ui); font-size: 13px; }
 :root:not([data-look="plain"]) :is(.form-grid > header h2, .sp-h2, .subscribe h2, .section-title, .sp-section > summary, fieldset.group > legend) { font-size: 20px; }
 :root:not([data-look="plain"]) .card { border-top-color: var(--line); }
 :root:not([data-look="plain"]) :is(.card.flush, .monitors-card, .sp-card) { background: transparent; border: 0; border-block: 1px solid var(--line); border-radius: 0; }
@@ -1027,8 +1038,6 @@ ul.sp-card { list-style: none; margin: 0; }
   content: ""; position: absolute; inset: 0; z-index: -1; background: var(--signal);
   clip-path: polygon(0 0, 100% 0, 86% 50%, 100% 100%, 0 100%);
 }
-:root:not([data-look="plain"]) .toolbar-search input { background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
-:root:not([data-look="plain"]) .toolbar-search input::placeholder { font-style: italic; }
 :root:not([data-look="plain"]) .mtable th { background: transparent; border-bottom-color: var(--line); }
 :root:not([data-look="plain"]) .mtable td.num { font-size: 13px; }
 :root:not([data-look="plain"]) .mtable .row-link { font-size: 17px; font-weight: 700; }
@@ -1036,105 +1045,65 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .row-pill { display: inline-flex; border: 0; padding: 0; background: none; font: italic 14px var(--font); }
 :root:not([data-look="plain"]) .row-pill .dot { display: none; }
 
-/* The boat and waves are static. The existing swimmer keeps its mood,
-   reduced-motion behaviour and feeding controls below the waterline. */
+/* The boat rocks on the swell and the gulls drift above it; the fish rests
+   under the boat, showing its mood. The boat's keyframes repeat its
+   transform attribute in user units, which reduced motion falls back to. */
 :root { --sea-band: 190px; }
-.shoreline { display: block; width: 100%; max-width: var(--page); margin: 0 auto; }
+.shoreline { display: block; width: 100%; margin: 0 auto; }
 .aquarium {
   position: relative; flex: none; pointer-events: none; overflow: hidden;
-  height: var(--sea-band); container-type: inline-size;
-  --fish-width: clamp(72px, 18cqw, 108px); --fish-cycle: 18s; --fish-phase: 0s; --fish-bottom: 10px; --tail-beat: 0.8s;
+  /* Tall enough for the full-width shoreline, which keeps its shape. */
+  height: max(var(--sea-band), calc(11.4vw + 8px)); container-type: inline-size;
+  --fish-width: clamp(72px, 18cqw, 108px); --fish-bottom: 10px;
+  /* The shoreline's drawn width, see .aquarium .shoreline. */
+  --shore: max(600px, 100cqw);
 }
 .aquarium .shoreline { position: absolute; min-width: 600px; left: 50%; transform: translateX(-50%); }
 @media (max-width: 600px) {
   .aquarium .shoreline { left: 70%; transform: translateX(-70%); }
+  .aquarium .fish-track { left: calc(70% + 9px - var(--fish-width) / 2); }
 }
-:root[data-look="plain"] .aquarium, :root[data-look="plain"] .peek-fish { display: none; }
+/* Only the signed-in sea moves, which fish.js pauses in a hidden tab; a
+   status page's shoreline stays still. */
+.aquarium .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock 6s ease-in-out infinite; }
+.aquarium .gulls { animation: gulls-drift 11s ease-in-out infinite; }
+@keyframes boat-rock {
+  0%, 100% { transform: translate(735px, 64px) rotate(-5deg); }
+  30% { transform: translate(735px, 66px) rotate(-1.5deg); }
+  65% { transform: translate(735px, 63px) rotate(-7deg); }
+}
+@keyframes gulls-drift { 50% { transform: translate(14px, -5px); } }
+:root[data-look="plain"] .aquarium { display: none; }
 /* Words and pictures for one look only. Both are in the page, so switching
    the look needs no reload. */
-:root[data-look="plain"] :is(.fish-only, .lost-fish), :root:not([data-look="plain"]) .plain-only { display: none !important; }
+:root[data-look="plain"] .fish-only, :root:not([data-look="plain"]) .plain-only { display: none !important; }
 /* The content fills short pages, so the sea sits at the bottom of the
    window or, on longer pages, after the content. */
 body:has(> .aquarium) { display: flex; flex-direction: column; }
 body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 
-.fish-track { position: absolute; left: 8px; bottom: var(--fish-bottom); width: var(--fish-width); animation: fish-travel var(--fish-cycle) var(--fish-phase) linear infinite; }
-.fish-track.is-feeding { transition: transform 1.2s cubic-bezier(0.3, 0.7, 0.4, 1); }
-.fish-drift { animation: fish-drift 5.9s ease-in-out infinite; }
+.fish-track { position: absolute; left: calc(50% + 0.215 * var(--shore) - var(--fish-width) / 2); bottom: var(--fish-bottom); width: var(--fish-width); }
 .fish-cover .doodle { display: block; width: 100%; height: auto; }
-.swimmer .df-tail { animation: tail-wiggle var(--tail-beat) ease-in-out infinite alternate; }
 .fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
 .fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
 .fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
-/* The cycle resets only while the fish is outside the clipped aquarium. */
-@keyframes fish-travel {
-  0% { transform: translateX(calc(-100% - 24px)); opacity: 0; }
-  4% { opacity: 1; }
-  83% { opacity: 1; }
-  84%, 100% { transform: translateX(calc(100cqw + 20px)); opacity: 0; }
-}
-@keyframes fish-drift {
-  0%, 100% { transform: translateY(0); }
-  31% { transform: translateY(-10px); }
-  57% { transform: translateY(-6px); }
-  79% { transform: translateY(-2px); }
-}
-@keyframes tail-wiggle { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
 
-/* Bubbles while in maintenance, and the pellet for "Feed the fish". */
-.bubbles { position: absolute; inset: 0; display: none; }
-.fish-mood[data-sea="maint"] ~ .bubbles { display: block; }
-.bubbles span { position: absolute; bottom: 20px; width: 9px; height: 9px; border: 1.5px solid var(--line); border-radius: 50%; opacity: 0; animation: rise-up 4s ease-in infinite; }
-.bubbles .b1 { left: 12%; }
-.bubbles .b2 { left: 30%; width: 7px; height: 7px; animation-delay: 1.3s; }
-.bubbles .b3 { left: 55%; animation-delay: 0.6s; }
-.bubbles .b4 { left: 74%; width: 6px; height: 6px; animation-delay: 2.2s; }
-.bubbles .b5 { left: 90%; animation-delay: 3s; }
+/* The pellet for "Feed the fish". */
 .pellet { position: absolute; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--line); animation: sink 1.4s ease-in forwards; }
+/* fish.js sets --sink to the fish's mouth. */
 /* Paused while the tab is hidden (fish.js). */
 .aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
-@keyframes rise-up { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: 0.8; } 100% { opacity: 0; transform: translate(6px, -80px); } }
-@keyframes sink { from { transform: translateY(0); } to { transform: translateY(64px); } }
+@keyframes sink { from { transform: translateY(0); } to { transform: translateY(var(--sink, 64px)); } }
 
-/* Fish-look touches in quiet places: empty states, the 404 page, login,
-   loading, uptime cards and recovered rows. */
-.fish-art { display: block; width: 120px; height: 84px; margin: 0 auto var(--s3); }
-.fa-bowl { fill: var(--sea); stroke: var(--line); stroke-width: 3; stroke-linecap: round; }
-.fa-water { fill: none; stroke: var(--line); stroke-width: 2.5; stroke-linecap: round; }
-.fa-bubble { fill: none; stroke: var(--muted); stroke-width: 2; }
-.fa-weed { fill: none; stroke: var(--up); stroke-width: 3; stroke-linecap: round; }
-.auth-stack { position: relative; width: 100%; max-width: 360px; }
-.auth-stack .auth-card { position: relative; z-index: 1; }
-.peek-fish { position: absolute; right: 28px; top: -40px; width: 64px; animation: bob 2.6s ease-in-out infinite alternate; }
-.peek-fish .doodle { display: block; width: 100%; height: auto; }
-@keyframes bob { to { transform: translateY(-5px); } }
-.lost-fish { position: relative; display: block; width: 100px; margin: 0 auto var(--s3); }
-.lost-fish .doodle { display: block; width: 100%; height: auto; }
-.lost-fish::after { content: "?"; position: absolute; right: -14px; top: -14px; font: 700 24px var(--font); color: var(--muted); }
-.loader { display: inline-flex; gap: 5px; height: 20px; align-items: flex-end; vertical-align: middle; margin-right: var(--s2); }
-.loader span { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--line); animation: loader-rise 1.2s ease-in-out infinite; }
-.loader span:nth-child(2) { animation-delay: 0.15s; }
-.loader span:nth-child(3) { animation-delay: 0.3s; }
-:root[data-look="plain"] .loader span { width: 5px; height: 5px; border: 0; border-radius: 1px; background: var(--muted); animation: none; }
-@keyframes loader-rise { 50% { transform: translateY(-10px) scale(0.8); opacity: 0.6; } }
-.stat { position: relative; overflow: hidden; }
-.stat > :not(.water) { position: relative; }
-.water { display: none; }
-:root:not([data-look="plain"]) .water { display: block; position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--level) * 10%); background: var(--sea); }
-.lvl-2 { --level: 2; } .lvl-3 { --level: 3; } .lvl-4 { --level: 4; } .lvl-5 { --level: 5; }
-.lvl-6 { --level: 6; } .lvl-7 { --level: 7; } .lvl-8 { --level: 8; } .lvl-9 { --level: 9; }
-:root:not([data-look="plain"]) .recovered::before, :root:not([data-look="plain"]) .recovered::after {
-  content: ""; position: absolute; left: 25px; top: 0; width: 6px; height: 6px; border: 1.5px solid var(--up); border-radius: 50%;
-  opacity: 0; pointer-events: none; animation: burst 1.1s ease-out;
-}
-:root:not([data-look="plain"]) .recovered::after { left: 30px; width: 4px; height: 4px; animation-delay: 0.15s; }
-@keyframes burst { 0% { opacity: 1; transform: translateY(4px); } 100% { opacity: 0; transform: translateY(-16px); } }
+/* Loading: three still dots, with the words beside them. */
+.loader { display: inline-flex; gap: 4px; align-items: center; vertical-align: middle; margin-right: var(--s2); }
+.loader span { width: 5px; height: 5px; border-radius: 1px; background: var(--muted); }
 
-/* Reduced motion: the fish stay, still, showing their mood; nothing else
-   moves. */
+/* Reduced motion: the boat and gulls stand still and the fish keeps its
+   mood; nothing moves. */
 @media (prefers-reduced-motion: reduce) {
-  .aquarium *, .peek-fish, .loader span, .recovered::before, .recovered::after { animation: none !important; }
-  .bubbles, .pellet { display: none !important; }
+  .aquarium * { animation: none !important; }
+  .pellet { display: none !important; }
 }
 
 /* ---------- Responsive ---------- */
@@ -1143,7 +1112,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   .nav a svg.i { display: none; }
 }
 @media (max-width: 1190px) {
-  .search-trigger { width: 34px; padding: 0; justify-content: center; }
+  .search-trigger { width: 32px; padding: 0; justify-content: center; }
   .search-trigger span, .search-trigger kbd { display: none; }
 }
 
@@ -1182,7 +1151,11 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   .wrap { padding: var(--s4) var(--s4) var(--s6); }
   .columns { grid-template-columns: 1fr; }
   .toolbar-search { flex: 1 0 calc(100% - 108px); min-width: 0; }
-  .toolbar-search input { font-size: 16px; }
+  .toolbar .toolbar-search input, :root:not([data-look="plain"]) .toolbar .toolbar-search input { font-size: 16px; }
+  .check-time { font: 12px var(--mono); }
+  table.compact:has(.check-time) td { padding-inline: 6px; }
+  .result { font-size: 14px; }
+  .toggle-button span { display: none; }
   .check-all { justify-content: center; width: 102px; }
   .stat { border-bottom: 1px solid var(--border); }
 
