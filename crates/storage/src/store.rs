@@ -205,7 +205,12 @@ pub trait Storage: Send + Sync + 'static {
     /// For [`Limits::allow_new`](uptimefish_core::Limits::allow_new).
     async fn count_monitors(&self, account: AccountId) -> Result<u32>;
 
-    /// Replaces the monitor with id `monitor.id`. Keeps its ping token.
+    /// Replaces the monitor with id `monitor.id`. Keeps its ping token. A
+    /// change between a heartbeat and an active check also starts its saved
+    /// state over ([`MonitorState::start_over`], with the new paused
+    /// setting) and clears its last ping, in the same transaction; the
+    /// state is worked out from the one saved when the change commits, so
+    /// an outage the engine opened meanwhile stays open.
     async fn update_monitor(
         &self,
         account: AccountId,
@@ -234,6 +239,13 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Every monitor that is not paused, across all accounts, for the engine.
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>>;
+
+    /// [`Storage::active_monitors`], each with its saved state if it has
+    /// one, read together so the settings and the state are from the same
+    /// moment, for the engine at startup.
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>>;
 
     /// [`create_monitor`](Self::create_monitor), running from `location`:
     /// one of the account's agents, or `None` for the server's own nodes.

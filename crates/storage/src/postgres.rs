@@ -52,6 +52,10 @@ const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE";
 // join a deadlock with the row locks other writes take. The two-key form
 // keeps clear of the migrations' one-key lock; $1 is a fixed class.
 const LOCK_AGENT_RESULTS: &str = "SELECT pg_advisory_xact_lock($1, $2)";
+// Reads a monitor's saved state and keeps it from changing until the
+// transaction ends, so a change worked out from it cannot overwrite a
+// state the engine saved meanwhile, such as one that opened an incident.
+const LOCK_STATE: &str = "SELECT state FROM monitor_states WHERE monitor_id = $1 FOR NO KEY UPDATE";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)): the time now, unlike `now()`, the

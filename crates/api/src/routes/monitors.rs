@@ -426,7 +426,7 @@ pub async fn create_monitor_at(
 
 /// `PUT /monitors/{id}`: replaces the settings. A monitor that becomes a
 /// heartbeat monitor gets a ping token, returned once; one that stops being
-/// one loses it.
+/// one loses it, and either way its state starts over.
 pub(super) async fn update(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
@@ -453,7 +453,9 @@ pub(super) async fn update(
 /// Replaces the settings of the monitor `monitor.id` for an owner or admin,
 /// keeping its paused flag unless `paused` is given. A monitor that becomes
 /// a heartbeat monitor gets a ping token, returned once; one that stops
-/// being one loses it.
+/// being one loses it. Either way its saved state starts over and its last
+/// ping is forgotten, with the change (see
+/// [`Storage::update_monitor`](uptimefish_storage::Storage::update_monitor)).
 pub async fn update_monitor(
     state: &ApiState,
     current: &CurrentUser,

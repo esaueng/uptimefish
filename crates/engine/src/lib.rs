@@ -61,6 +61,30 @@
 //! monitor and applies the stored ping again. While a failed reload waits to be retried, the task runs nothing
 //! else, so a pause it has not read yet cannot be ignored.
 //!
+//! A monitor that changes between a heartbeat and an active check starts
+//! its state over (see [`MonitorState::start_over`](uptimefish_core::MonitorState::start_over)),
+//! as the old check's failures and pings say nothing about the new one.
+//! Storage does so, and forgets the last ping, in the transaction that
+//! saves the change, and the engine reads each monitor's settings and state
+//! at startup in one statement, so it never pairs the new kind with the old
+//! state. A running task does the same to the state it holds when it
+//! reloads the changed monitor, so its next write does not save the old
+//! failures again. A check of the old kind that ends after the change is
+//! reported is stored in the history without moving the state, and a
+//! deadline whose read of the last ping finds the monitor no longer a
+//! heartbeat counts no miss.
+//!
+//! Gaps remain where a check of the old kind is applied after the change
+//! committed. An engine that never hears of the change, such as one
+//! handing over with that check still running, saves the state it leads
+//! to, and the next engine loads that state with the new settings: the
+//! failures it counts were the old check's, so a heartbeat's next deadline
+//! may come up to an interval late, once. A running engine applies a check
+//! that ends in the moment between the change's commit and its report,
+//! then starts the state over when the report arrives, keeping an outage
+//! that check opened. Either way an incident it opened stays open, and
+//! alerts, as the check did fail, until the new check passes.
+//!
 //! # Agents
 //!
 //! A monitor assigned to a push agent ([`MonitorRecord::location`]) is

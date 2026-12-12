@@ -27,6 +27,7 @@ const LOCK_SUBSCRIBER: &str = "SELECT 1 FROM status_page_subscribers WHERE id = 
 const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1";
 const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1";
 const LOCK_AGENT_RESULTS: &str = "SELECT $1, $2";
+const LOCK_STATE: &str = "SELECT state FROM monitor_states WHERE monitor_id = $1";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)). Claims run in a `BEGIN IMMEDIATE`

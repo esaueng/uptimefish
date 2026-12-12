@@ -232,13 +232,29 @@ impl MonitorTask {
             // read the newest again when an agent's result next needs it.
             self.newest_result = None;
         }
+        // A change between a heartbeat and an active check starts the state
+        // over, as storage did with the change: the failures counted, and
+        // any miss this task counted, were the old check's. Doing it here
+        // too keeps this task's next write from saving them again.
+        let switched = self
+            .record
+            .as_ref()
+            .is_some_and(|old| switched_kind(old, &record));
+        if switched {
+            tracing::debug!("check kind changed; starting the state over");
+            self.state.start_over(now, record.monitor.paused);
+            self.missed_at = None;
+        }
         // The schedule changes before any write, so a write that hangs
         // cannot leave the expected results out of step with it.
         if record.monitor.paused {
             self.record = Some(record);
             self.set_next(None);
-            if self.state.status != Status::Paused {
+            let pausing = self.state.status != Status::Paused;
+            if pausing {
                 self.state.pause(now);
+            }
+            if pausing || switched {
                 self.save_state().await;
             }
             tracing::debug!("monitor paused");
@@ -252,8 +268,10 @@ impl MonitorTask {
         let previous = self.record.replace(record);
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
-        if resuming {
+        if resuming || switched {
             self.save_state().await;
+        }
+        if resuming {
             tracing::debug!("monitor resumed");
         }
         self.apply_stored_ping().await;
@@ -366,6 +384,13 @@ impl MonitorTask {
     ///
     /// A message that arrives while waiting for a permit, such as a pause,
     /// abandons the wait: it is handled first, and the slot is retried after.
+    ///
+    /// Messages that arrive while the check runs are handled once it ends,
+    /// before its result, after the next slot is booked, so the slot that
+    /// ran stays owed. If one of them changed the monitor to a heartbeat,
+    /// the result, of a check the monitor no longer has, is stored in the
+    /// history but does not move the state: it opens or closes no
+    /// incident.
     async fn check(
         &mut self,
         due: Timestamp,
@@ -401,12 +426,6 @@ impl MonitorTask {
             elapsed_ms = result.elapsed.as_millis(),
             "check finished"
         );
-        let processed = self
-            .process(&record, Some(&result), &result.outcome, started_at)
-            .await;
-        if processed.stored {
-            shared.ledger.credit(self.id, due);
-        }
 
         let interval = record.monitor.interval;
         let next = next_due(self.id, interval, due, shared.clock.now());
@@ -416,14 +435,60 @@ impl MonitorTask {
             tracing::warn!(skipped, "monitor fell behind; skipped slots");
         }
         self.set_next(Some(Next::Check(next)));
+
+        while let Ok(msg) = messages.try_recv() {
+            if msg == Msg::Remove {
+                // Ends the task, which is all the result is still for.
+                self.deferred = Some(Some(msg));
+                return;
+            }
+            self.handle(Some(msg)).await;
+        }
+        let Some(current) = self.record.as_ref() else {
+            return;
+        };
+        let stored = if switched_kind(&record, current) {
+            tracing::debug!("check finished after a change of check kind; not applied");
+            self.store_unapplied(&result).await
+        } else {
+            self.process(&record, Some(&result), &result.outcome, started_at)
+                .await
+                .stored
+        };
+        if stored {
+            shared.ledger.credit(self.id, due);
+        }
+    }
+
+    /// Stores a result without applying it to the state. Returns whether it
+    /// was stored.
+    async fn store_unapplied(&self, result: &CheckResult) -> bool {
+        let store = &*self.shared.store;
+        let stored = if self.shared.windows.covers(self.id, result.started_at) {
+            store.append_maintenance_result(result).await
+        } else {
+            store.append_result(result).await
+        };
+        match stored {
+            Ok(()) => {
+                Counters::add(&self.shared.counters.check_results_stored, 1);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not store the check result");
+                false
+            }
+        }
     }
 
     /// When the last miss of a heartbeat monitor was counted, if one counts
     /// still. The task's own record of it, or, when it has none, as after a
     /// restart, the saved state's last failure, if failures are still
     /// counted or an outage is open: a heartbeat monitor fails only by
-    /// missing a deadline, and a ping that came after the miss would have
-    /// cleared them (see [`MonitorTask::apply_stored_ping`]). So a deadline
+    /// missing a deadline, as a change to or from a heartbeat starts the
+    /// state over (see [`MonitorState::start_over`]), and a ping that came
+    /// after the miss would have cleared them (see
+    /// [`MonitorTask::apply_stored_ping`]). So a deadline
     /// counted before a restart is not counted again after it; the next is
     /// due an interval after it. A time ahead of `now`, from a clock that
     /// has since stepped back, counts as `now`. A state saved without a
@@ -479,7 +544,8 @@ impl MonitorTask {
     ///
     /// If the read fails, or takes longer than [`PING_READ_TIMEOUT`], the
     /// deadline counts as passed: a database that cannot be read must not
-    /// hold back an alert.
+    /// hold back an alert. If it finds the monitor changed to an active
+    /// check, it applies that change, and nothing is overdue.
     async fn pinged_since(&mut self) -> bool {
         let Some(record) = self.record.as_ref() else {
             return false;
@@ -487,6 +553,13 @@ impl MonitorTask {
         let held = record.last_ping_at;
         let read = self.shared.store.monitor(Some(record.account), self.id);
         let stored = match tokio::time::timeout(PING_READ_TIMEOUT, read).await {
+            Ok(Ok(Some(stored))) if switched_kind(record, &stored) => {
+                // No longer a heartbeat monitor: the change has not been
+                // reported yet, or is on its way. Nothing is overdue.
+                tracing::debug!("no longer a heartbeat monitor; applying the change");
+                self.apply(stored).await;
+                return true;
+            }
             Ok(Ok(Some(stored))) => stored.last_ping_at,
             Ok(Ok(None)) => return false,
             Ok(Err(error)) => {
@@ -785,6 +858,12 @@ async fn sleep_until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// Whether `new` changes the monitor between a heartbeat and an active
+/// check.
+fn switched_kind(old: &MonitorRecord, new: &MonitorRecord) -> bool {
+    old.monitor.check.is_active() != new.monitor.check.is_active()
 }
 
 /// Slots strictly between `due` and `next` on a grid of `step`: the ones

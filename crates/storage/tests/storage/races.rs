@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use uptimefish_core::{
-    CheckResult, Failure, Incident, LocationId, MonitorId, MonitorState, Outcome, Status,
+    Check, CheckResult, Failure, HeartbeatCheck, Incident, LocationId, MonitorId, MonitorState,
+    Outcome, Status,
 };
 use uptimefish_storage::{
     ChannelConfig, ChannelInput, Page, StatusPageInput, StatusPageMonitor, Storage, TimeRange,
@@ -27,6 +28,7 @@ suite!(
     an_unguarded_observation_keeps_one_agent_result_per_slot,
     node_batches_in_opposite_orders_do_not_deadlock,
     node_batches_over_several_hours_do_not_deadlock,
+    a_change_of_check_kind_keeps_an_outage_opened_meanwhile,
 );
 
 const ROUNDS: i64 = 20;
@@ -570,5 +572,73 @@ async fn node_batches_over_several_hours_do_not_deadlock(store: Arc<dyn Storage>
         for writer in writers {
             writer.await.unwrap().unwrap();
         }
+    }
+}
+
+/// Regression for #87's review: a change of check kind starts the saved
+/// state over from the state as it stands when the change commits, so an
+/// outage the engine opens at the same moment, as its last check of the
+/// old kind fails, is never lost, and its incident can still be closed.
+async fn a_change_of_check_kind_keeps_an_outage_opened_meanwhile(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    for round in 0..ROUNDS {
+        let created = store
+            .create_monitor(acme.id, &monitor(&format!("m{round}")), None, now())
+            .await
+            .unwrap();
+        let id = created.monitor.id;
+        let at = BASE + round * 1_000;
+        store.save_state(id, &state(Status::Up, at)).await.unwrap();
+        let opener = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let incident = Incident {
+                    monitor: id,
+                    started_at: ts(at + 1),
+                    resolved_at: None,
+                    cause: Failure::Timeout,
+                };
+                store
+                    .open_incident(&incident, &state(Status::Down, at + 1))
+                    .await
+                    .unwrap();
+            })
+        };
+        let switcher = {
+            let store = store.clone();
+            let mut heartbeat = created.monitor.clone();
+            heartbeat.check = Check::Heartbeat(HeartbeatCheck {
+                grace: Duration::ZERO,
+            });
+            tokio::spawn(async move {
+                store
+                    .update_monitor(acme.id, &heartbeat, ts(at + 2))
+                    .await
+                    .unwrap();
+            })
+        };
+        opener.await.unwrap();
+        switcher.await.unwrap();
+
+        let saved = store
+            .account_states(acme.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(monitor, state)| (monitor == id).then_some(state))
+            .unwrap();
+        assert!(
+            store
+                .open_incident_for(acme.id, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "round {round}"
+        );
+        assert_eq!(
+            saved.outage_since,
+            Some(ts(at + 1)),
+            "round {round}: {saved:?}"
+        );
     }
 }

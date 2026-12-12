@@ -218,16 +218,21 @@ impl Engine {
         let grace = Grace::new(shutdown, shared.config.shutdown_grace);
 
         let starting = async {
-            let (monitors, states) =
-                tokio::try_join!(shared.store.active_monitors(), shared.store.states())
-                    .map_err(EngineError::Startup)?;
+            // Settings and states are read together: a monitor's settings
+            // read with a state from before or after them could pair a
+            // heartbeat with the failures of the check it replaced.
+            let monitors = shared
+                .store
+                .active_monitors_with_states()
+                .await
+                .map_err(EngineError::Startup)?;
             tracing::info!(monitors = monitors.len(), "engine starting");
             // Read before any check, so none runs outside a window it is
             // in; whether a monitor is in maintenance comes from this read
             // alone. Starts are claimed by the windows task, after the
             // monitors are scheduled, and it retries a read that failed.
             let loaded = windows::read(&shared, &stop).await;
-            Ok::<_, EngineError>((monitors, states, loaded))
+            Ok::<_, EngineError>((monitors, loaded))
         };
         let started = tokio::select! {
             biased;
@@ -236,12 +241,11 @@ impl Engine {
             started = starting => Some(started?),
         };
         match started {
-            Some((monitors, states, loaded)) => {
+            Some((monitors, loaded)) => {
                 let mut tasks = Tasks::new(shared.clone(), stop.clone());
-                let mut states: HashMap<_, _> = states.into_iter().collect();
-                for record in monitors {
+                for (record, state) in monitors {
                     let id = record.monitor.id;
-                    let state = states.remove(&id).unwrap_or_default();
+                    let state = state.unwrap_or_default();
                     tasks.spawn(id, Some(Loaded { record, state }));
                 }
                 shared.ledger.start();

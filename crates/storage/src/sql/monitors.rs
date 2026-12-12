@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, Timestamp};
+use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, MonitorState, Timestamp};
 
-use super::{Conn, Pool, id_from, ms, one, sql_id, time};
+use super::{Conn, LOCK_MONITOR, Pool, id_from, incidents, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, MonitorGroupId};
 use crate::{MonitorRecord, TokenHash};
@@ -185,15 +185,33 @@ pub(super) async fn count(pool: &Pool, account: AccountId) -> Result<u32> {
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// Replaces the settings. A change between a heartbeat and an active check
+/// also starts the saved state over ([`MonitorState::start_over`]) and
+/// forgets the last ping, in the same transaction, so nothing ever reads
+/// the new kind of check with the old one's failures or pings. The monitor
+/// row is locked first, then the state row, as the engine's incident
+/// writes do, and the state is worked out from what is saved when the
+/// lock is held: what the engine saved before, such as an open outage, is
+/// kept.
 pub(super) async fn update(
-    pool: &Pool,
+    conn: &mut Conn,
     account: AccountId,
     monitor: &Monitor,
     now: Timestamp,
 ) -> Result<MonitorRecord> {
+    let id = sql_id(monitor.id.get());
+    lock_row(conn, LOCK_MONITOR, id).await?;
+    let (old,): (Json<Check>,) =
+        sqlx::query_as("SELECT check_config FROM monitors WHERE id = $1 AND account_id = $2")
+            .bind(id)
+            .bind(sql_id(account.get()))
+            .fetch_one(&mut *conn)
+            .await?;
+    let switched = old.0.is_active() != monitor.check.is_active();
     let row: MonitorRow = sqlx::query_as(concat!(
         "UPDATE monitors SET name = $1, check_config = $2, interval_secs = $3, timeout_ms = $4, \
-         failure_threshold = $5, paused = $6, updated_at = $7 \
+         failure_threshold = $5, paused = $6, updated_at = $7, \
+         last_ping_at = CASE WHEN $10 THEN NULL ELSE last_ping_at END \
          WHERE id = $8 AND account_id = $9 RETURNING ",
         columns!()
     ))
@@ -204,10 +222,21 @@ pub(super) async fn update(
     .bind(i64::from(monitor.failure_threshold.get()))
     .bind(monitor.paused)
     .bind(ms(now))
-    .bind(sql_id(monitor.id.get()))
+    .bind(id)
     .bind(sql_id(account.get()))
-    .fetch_one(pool)
+    .bind(switched)
+    .fetch_one(&mut *conn)
     .await?;
+    if switched {
+        let saved: Option<(Json<MonitorState>,)> = sqlx::query_as(super::LOCK_STATE)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some((Json(mut state),)) = saved {
+            state.start_over(now, monitor.paused);
+            incidents::save_state(conn, monitor.id, &state).await?;
+        }
+    }
     row.into_record()
 }
 
@@ -264,6 +293,31 @@ pub(super) async fn record_ping(pool: &Pool, id: MonitorId, at: Timestamp) -> Re
     .execute(pool)
     .await?;
     one(done.rows_affected())
+}
+
+/// [`active`], each with its saved state, read in one statement, so the
+/// pair is consistent: a change of check kind and the state it started
+/// over commit together (see [`update`]).
+pub(super) async fn active_with_states(
+    pool: &Pool,
+) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
+    #[derive(FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        monitor: MonitorRow,
+        state: Option<Json<MonitorState>>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        ", s.state FROM monitors LEFT JOIN monitor_states s ON s.monitor_id = monitors.id \
+         WHERE paused = FALSE ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.monitor.into_record()?, row.state.map(|state| state.0))))
+        .collect()
 }
 
 pub(super) async fn active(pool: &Pool) -> Result<Vec<MonitorRecord>> {

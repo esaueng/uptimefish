@@ -4,7 +4,7 @@
 //! inside [`crate::postgres`], each of which defines `Db` (the sqlx database
 //! type), `BEGIN_WRITE` (the statement that starts a write transaction) and
 //! the row-locking statements `LOCK_MONITOR`, `SHARE_MONITOR`,
-//! `LOCK_MONITOR_LOCATION` and `LOCK_PAGE`
+//! `LOCK_MONITOR_LOCATION`, `LOCK_STATE` and `LOCK_PAGE`
 //! before including it with `#[path]`. Every query is plain SQL both
 //! databases accept, with `$1`-style parameters, so one copy of the code
 //! serves both without generic sqlx bounds or macros, and the shared test
@@ -34,7 +34,7 @@ use uptimefish_core::{
 
 use super::{
     BEGIN_WRITE, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE, LOCK_MONITOR,
-    LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS, SHARE_MONITOR,
+    LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_STATE, LOCK_SUBSCRIBER, LOCK_USERS, SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
@@ -343,7 +343,10 @@ impl Storage for Store {
         monitor: &Monitor,
         now: Timestamp,
     ) -> Result<MonitorRecord> {
-        monitors::update(&self.pool, account, monitor, now).await
+        let mut tx = self.begin_write().await?;
+        let record = monitors::update(&mut tx, account, monitor, now).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     async fn delete_monitor(&self, account: AccountId, id: MonitorId) -> Result<()> {
@@ -370,6 +373,12 @@ impl Storage for Store {
 
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
         monitors::active(&self.pool).await
+    }
+
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
+        monitors::active_with_states(&self.pool).await
     }
 
     async fn create_monitor_at(

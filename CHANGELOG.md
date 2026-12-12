@@ -65,6 +65,16 @@ cut.
 
 - Incident start and resolution times stay readable on narrow screens.
 - Selecting all monitors no longer refreshes the list and clears the selection.
+- A monitor that changes between a heartbeat and an active check now starts
+  its state over, together with the change: failures the old check counted
+  no longer count toward the new one, so an HTTP failure just before a
+  switch to a heartbeat no longer postpones its first missed-ping deadline
+  by up to an interval. Its last ping is forgotten, so a ping from before
+  the change recovers nothing after it. It shows as pending, or paused if
+  the same change pauses it, until the new check's first result; an open
+  incident stays open until the new check passes. A check of the old kind
+  still running at the change is kept in the history but opens or closes
+  no incident.
 
 ## 0.5.0 - 2026-12-11
 
