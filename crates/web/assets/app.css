@@ -626,7 +626,7 @@ td.actions { justify-content: flex-end; }
 main .incident-note a.signal { display: inline-block; color: var(--down-text); font: bold 14px var(--mono); margin-right: var(--s1); }
 .incident-note a:not(.signal) { font-weight: 700; }
 :root[data-look="plain"] #incident-banner a.signal { color: var(--down-text); background: var(--down-soft); border: 1px solid var(--down-line); border-radius: var(--r-pill); padding: 0 6px; }
-noscript .notice { margin: var(--s3) auto 0; max-width: var(--page); }
+noscript .notice { margin: var(--s3) var(--gutter) 0; }
 
 .empty-state { text-align: center; padding: var(--s7) var(--s4); }
 .empty-state h1, .empty-state h2 { margin-bottom: var(--s2); }
