@@ -810,10 +810,15 @@ fn text_colours_meet_wcag_aa() {
     ];
     let backgrounds = ["--bg", "--surface", "--surface-2", "--surface-3"];
     // The uptime squares are painted in those status colours, unmixed, so
-    // the 3:1 check below covers them.
+    // the 3:1 check below covers them. Their shape overlays only cut back
+    // to the empty square's colour.
     for (at, _) in css.match_indices(".squares .q-") {
         let rule = &css[at..at + css[at..].find('}').unwrap()];
         let paint = rule.split("background:").nth(1).unwrap().trim();
+        if rule.contains("::after") {
+            assert!(paint.starts_with("var(--none);"), "{rule}");
+            continue;
+        }
         assert!(
             [
                 "var(--up);",

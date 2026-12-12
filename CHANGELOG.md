@@ -11,6 +11,28 @@ cut.
 
 ## Unreleased
 
+### Changed
+
+- The Fish/Plain look choice moved from the top bar into the account menu,
+  next to Theme, so the five main links fit beside the masthead again;
+  "Settings" was cut off on wide screens with Georgia. The top bar's
+  controls now share one height.
+- The dashboard toolbar uses one font, size and border for every control,
+  and the group toggle is labelled "Group" on wider screens.
+- Figures in the Fish look line up: dates, times and uptimes use lining,
+  equal-width digits instead of Georgia's old-style ones.
+- Cards side by side on a monitor's page keep their own height, and its
+  latest results show compact times on phones.
+
+### Fixed
+
+- In the Plain look the dashboard's down count was coloured like a link;
+  it now shows in the down colour on a tinted badge.
+- A public status page section listed only how many monitors were up, so
+  a section with one down read "5 up"; it now reads "1 down · 5 up".
+- Public uptime squares no longer rely on colour alone: a day or hour with
+  some downtime fills half its square, and maintenance shows as a frame.
+
 ## 0.6.1 - 2026-12-11
 
 ### Fixed

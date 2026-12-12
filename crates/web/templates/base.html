@@ -41,10 +41,6 @@
       <a href="/settings" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
     </nav>
     <div class="topbar-tools">
-      <div class="look-switch" role="radiogroup" aria-label="Look">
-        <button type="button" role="radio" data-look-set="fish" aria-checked="{{ layout.look_is("fish") }}">Fish</button>
-        <button type="button" role="radio" data-look-set="plain" aria-checked="{{ layout.look_is("plain") }}">Plain</button>
-      </div>
       {% call i::theme_toggle() %}{% endcall %}
       <button type="button" class="search-trigger" aria-label="Quick search" data-palette-open aria-haspopup="dialog" aria-controls="palette" aria-keyshortcuts="Control+K Meta+K">
         {% call i::icon("search") %}{% endcall %}<span>Quick search</span><kbd data-shortcut>Ctrl K</kbd>
@@ -71,6 +67,11 @@
             <button type="button" class="menu-item" role="radio" data-theme-set="system" aria-checked="{{ layout.theme_is("system") }}" title="System">{% call i::icon("system") %}{% endcall %}<span class="visually-hidden">System</span></button>
             <button type="button" class="menu-item" role="radio" data-theme-set="dark" aria-checked="{{ layout.theme_is("dark") }}" title="Dark">{% call i::icon("moon") %}{% endcall %}<span class="visually-hidden">Dark</span></button>
             <button type="button" class="menu-item" role="radio" data-theme-set="light" aria-checked="{{ layout.theme_is("light") }}" title="Light">{% call i::icon("sun") %}{% endcall %}<span class="visually-hidden">Light</span></button>
+          </div>
+          <div class="menu-label micro" id="look-label">Look</div>
+          <div class="theme-switch look-choice" role="radiogroup" aria-labelledby="look-label">
+            <button type="button" class="menu-item" role="radio" data-look-set="fish" aria-checked="{{ layout.look_is("fish") }}">Fish</button>
+            <button type="button" class="menu-item" role="radio" data-look-set="plain" aria-checked="{{ layout.look_is("plain") }}">Plain</button>
           </div>
           <hr>
           <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
