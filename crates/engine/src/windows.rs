@@ -26,6 +26,14 @@
 //! start's emails then follow the usual monthly email limit and delivery
 //! retries, so a claim is not a promise that every subscriber is emailed.
 //!
+//! Once the engine stops or hands over, a reload under way makes no new
+//! claim, and a claim or read it is waiting on is dropped, so the engine
+//! is never held up by one. A claim dropped this way, like one cut off when
+//! a hand-over interrupts the engine's startup, may still commit in the
+//! database after it is dropped. That window is then marked announced, but
+//! its notice is never sent: an accepted edge case, as it needs the stop
+//! to land inside the claim's own round trip.
+//!
 //! [`EngineConfig::maintenance_refresh`]: crate::EngineConfig::maintenance_refresh
 
 use std::sync::{Arc, RwLock};
@@ -180,7 +188,7 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, loaded: bo
             () = shared.windows.changed.notified() => {}
             () = sleep_until(wake) => {}
         }
-        read_failures = if reload(&shared).await {
+        read_failures = if reload(&shared, &stop).await {
             0
         } else {
             read_failures.saturating_add(1)
@@ -204,14 +212,21 @@ fn retry_delay(attempts: u32, cap: Duration) -> Duration {
 /// window's claim gets its claim in this reload, not a retry that may come
 /// after it ends. Each window is tried at most once per reload: a refused
 /// or failed claim waits for the retry.
-pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
+///
+/// Once `stop` is cancelled, no further claim starts, and a read or claim
+/// under way is dropped; what this returns then does not matter.
+pub(crate) async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bool {
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
     let since = shared.clock.now().as_unix_millis().saturating_sub(keep);
-    let windows = match shared
+    let read = shared
         .store
-        .current_maintenance(Timestamp::from_unix_millis(since))
-        .await
-    {
+        .current_maintenance(Timestamp::from_unix_millis(since));
+    let read = tokio::select! {
+        biased;
+        () = stop.cancelled() => return false,
+        read = read => read,
+    };
+    let windows = match read {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
@@ -233,7 +248,14 @@ pub(crate) async fn reload(shared: &Arc<Shared>) -> bool {
         }
         judged = Some(now);
         for window in started {
-            claim_start(shared, window).await;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    tracing::info!("engine stopping; leaving maintenance starts unclaimed");
+                    return true;
+                }
+                () = claim_start(shared, window) => {}
+            }
         }
     }
 }

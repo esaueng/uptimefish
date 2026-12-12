@@ -27,6 +27,9 @@ use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
+/// The longest a heartbeat deadline waits to read the stored last ping.
+/// A read that takes longer counts as failed, so the miss is counted.
+const PING_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, PartialEq, Eq)]
@@ -445,23 +448,26 @@ impl MonitorTask {
     /// Returns `true` if the new deadline has not passed, so nothing is
     /// overdue yet.
     ///
-    /// If the read fails, the deadline counts as passed: a database that
-    /// cannot be read must not hold back an alert.
+    /// If the read fails, or takes longer than [`PING_READ_TIMEOUT`], the
+    /// deadline counts as passed: a database that cannot be read must not
+    /// hold back an alert.
     async fn pinged_since(&mut self) -> bool {
         let Some(record) = self.record.as_ref() else {
             return false;
         };
         let held = record.last_ping_at;
-        let stored = match self
-            .shared
-            .store
-            .monitor(Some(record.account), self.id)
-            .await
-        {
-            Ok(Some(stored)) => stored.last_ping_at,
-            Ok(None) => return false,
-            Err(error) => {
+        let read = self.shared.store.monitor(Some(record.account), self.id);
+        let stored = match tokio::time::timeout(PING_READ_TIMEOUT, read).await {
+            Ok(Ok(Some(stored))) => stored.last_ping_at,
+            Ok(Ok(None)) => return false,
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "could not read the last ping; counting the heartbeat overdue");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "reading the last ping took too long; counting the heartbeat overdue"
+                );
                 return false;
             }
         };

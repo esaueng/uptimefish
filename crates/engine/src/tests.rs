@@ -26,6 +26,7 @@ use uptimefish_storage::{
 };
 use url::Url;
 
+use crate::HAND_OVER_DRAIN;
 use crate::handle::Counters;
 use crate::ports::{Notifier, Probe};
 use crate::store::Store;
@@ -64,10 +65,15 @@ struct StoreInner {
     deliveries: Vec<NewDelivery>,
     /// Upcoming `open_incident` calls to fail with a backend error.
     fail_open_incident: u32,
+    /// `open_incident` calls never return while this is set, as when the
+    /// write waits on a lock an idle transaction holds.
+    hang_open_incident: bool,
     /// Upcoming `monitor_channels` calls to fail with a backend error.
     fail_channels: u32,
     /// Upcoming `monitor` calls to fail with a backend error.
     fail_monitor: u32,
+    /// Upcoming `monitor` calls that never return.
+    hang_monitor: u32,
     /// Upcoming `resolve_incident` calls to fail with a backend error.
     fail_resolve: u32,
     /// Upcoming `append_result` calls to fail with a backend error.
@@ -266,6 +272,14 @@ impl Store for FakeStore {
         account: Option<AccountId>,
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>> {
+        let hang = self.with(|s| {
+            let hang = s.hang_monitor > 0;
+            s.hang_monitor = s.hang_monitor.saturating_sub(1);
+            hang
+        });
+        if hang {
+            std::future::pending::<()>().await;
+        }
         self.with(|s| {
             if s.fail_monitor > 0 {
                 s.fail_monitor -= 1;
@@ -329,6 +343,9 @@ impl Store for FakeStore {
         state: &MonitorState,
         on: Option<LocationId>,
     ) -> Result<IncidentRecord> {
+        if self.with(|s| s.hang_open_incident) {
+            std::future::pending::<()>().await;
+        }
         self.with(|s| {
             if s.fail_open_incident > 0 {
                 s.fail_open_incident -= 1;
@@ -1895,6 +1912,74 @@ async fn handing_over_while_loading_schedules_nothing() {
     assert!(!engine.handle.scheduling());
 }
 
+/// Regression: a check whose write never completes holds a hand-over up
+/// for [`HAND_OVER_DRAIN`] at most. It is then aborted, so the engine stops
+/// checking and the next one can start, and the next one's check, which
+/// finds the monitor still down, opens the incident and alerts.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_aborts_a_check_stuck_on_its_write_after_the_bound() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    h.store.with(|s| s.hang_open_incident = true);
+    let first = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    settle().await;
+    assert!(h.store.incidents().is_empty());
+
+    // The lease is lost: the stuck check holds the hand-over up to the
+    // bound, and no longer.
+    let handing_over = Instant::now();
+    first.hand_over.cancel();
+    tokio::time::sleep(HAND_OVER_DRAIN - SEC).await;
+    assert!(!first.checks_stopped.is_finished());
+    first.checks_stopped.await.unwrap();
+    assert_eq!(Instant::now() - handing_over, HAND_OVER_DRAIN);
+    first.task.await.unwrap().unwrap();
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.sent("hook").is_empty());
+
+    // A fresh grant: the next engine starts and checks.
+    h.store.with(|s| s.hang_open_incident = false);
+    let calls = h.probe.calls(1).len();
+    let second = h.start();
+    tokio::time::sleep(25 * SEC).await;
+    assert!(second.handle.scheduling());
+    assert!(h.probe.calls(1).len() > calls);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    second.stop().await;
+}
+
+/// Regression: a hand-over while a background reload claims one window's
+/// start drops that claim and makes no other, so the engine stops
+/// checking at once.
+#[tokio::test(start_paused = true)]
+async fn handing_over_during_a_background_claim_claims_nothing_more() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.window(1, ts(T0 + 30_000), ts(T0 + 3_600_000), &[1]);
+    h.window(2, ts(T0 + 30_000), ts(T0 + 3_600_000), &[1]);
+    h.subscriber(7, "sub@example.com", &[1]);
+    let engine = h.start();
+    settle().await;
+    // Window 1's claim, the first, hangs.
+    h.store.with(|s| s.slow_claim = 3600 * SEC);
+    tokio::time::sleep(31 * SEC).await;
+    let handing_over = Instant::now();
+    engine.hand_over.cancel();
+    engine.checks_stopped.await.unwrap();
+    engine.task.await.unwrap().unwrap();
+    assert!(Instant::now() - handing_over < SEC);
+    tokio::time::sleep(3600 * SEC).await;
+    let notified: Vec<bool> = h
+        .store
+        .with(|s| s.windows.iter().map(|w| w.start_notified).collect());
+    assert_eq!(notified, [false, false]);
+    assert!(h.notifier.emails().is_empty());
+}
+
 /// Regression: a hand-over during the maintenance claims at startup stops
 /// at once too, and a new engine can start after it.
 #[tokio::test(start_paused = true)]
@@ -2297,6 +2382,27 @@ async fn a_failed_read_of_the_last_ping_still_counts_the_deadline() {
     h.store.with(|s| s.fail_monitor = 1);
     tokio::time::sleep(6 * SEC).await;
     assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// Regression: a read of the last ping that never returns does not hold
+/// back the miss; after `PING_READ_TIMEOUT`, 5 s, it counts.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_read_of_the_last_ping_still_counts_the_deadline() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 30, 5 * SEC, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    tokio::time::sleep(30 * SEC).await;
+    h.store.with(|s| s.hang_monitor = 1);
+    // Due at 35 s; the read gives up 5 s later.
+    tokio::time::sleep(9 * SEC).await;
+    assert!(h.store.incidents().is_empty());
+    tokio::time::sleep(2 * SEC).await;
+    let incidents = h.store.incidents();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].started_at, ts(T0 + 40_000));
     assert_eq!(h.notifier.events("hook"), ["down"]);
     engine.stop().await;
 }

@@ -29,6 +29,20 @@ use crate::ports::{Notifier, Probe};
 use crate::store::{StorageStore, Store};
 use crate::windows::{self, Windows};
 
+/// The longest a hand-over waits for the checks in flight to go through the
+/// pipeline before it aborts them, so that the next engine can start. It
+/// covers the longest check, [`MAX_TIMEOUT`](uptimefish_core::monitor::MAX_TIMEOUT)
+/// (60 s), and as long again for the writes that follow it, which take
+/// milliseconds against a healthy database. A check still running then is
+/// stuck, as on a write that waits on a lock an idle transaction holds.
+///
+/// Aborting one has a residual risk: a write stalled past this bound that
+/// commits after its task was aborted, such as an incident whose
+/// transaction the database completes anyway, has lost the alert that
+/// would have followed it. The next engine loads that state and adopts the
+/// transition without alerting.
+pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
+
 /// The engine could not run.
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -134,7 +148,8 @@ impl Engine {
 
     /// Resolves once this engine has stopped checking for good: it was
     /// stopped, its checks in flight have gone through the whole pipeline,
-    /// storage writes included, or been dropped at the shutdown deadline,
+    /// storage writes included, or been aborted at the hand-over or
+    /// shutdown deadline,
     /// and its maintenance-window, pruning and agent tasks have ended. Or it
     /// stopped before it started scheduling. Notifications it raised may
     /// still be on their way; [`Engine::run`] returns once they are done.
@@ -158,12 +173,15 @@ impl Engine {
     /// engine stops scheduling at once: no check, heartbeat deadline,
     /// maintenance claim, prune or agent mark starts after it, and changes
     /// reported after it are dropped. An engine still loading stops loading,
-    /// and a maintenance start claim it had under way may be cut off before
-    /// it commits. What is already under way is not lost: checks in flight
+    /// and a maintenance start claim under way, at startup or later, is
+    /// dropped; one the database commits anyway loses its notice (see the
+    /// `windows` module). What is already under way is not lost: checks in flight
     /// finish and go through the whole pipeline, storage writes included,
     /// and every alert and notice raised by a committed transition or claim
-    /// is delivered, with its retries. None of that is cut short until
-    /// `shutdown` is cancelled too, which gives it
+    /// is delivered, with its retries. Checks still in flight
+    /// [`HAND_OVER_DRAIN`] after the hand-over are aborted, and their
+    /// monitors logged. Notifications are not cut short until `shutdown` is
+    /// cancelled too, which gives them, and the checks if sooner,
     /// [`EngineConfig::shutdown_grace`] from then.
     ///
     /// [`Engine::checks_stopped`] resolves once the checks are done; this
@@ -206,7 +224,7 @@ impl Engine {
             tracing::info!(monitors = monitors.len(), "engine starting");
             // Before any check, so none runs outside a window it is in.
             // The windows task retries what this could not do.
-            let loaded = windows::reload(&shared).await;
+            let loaded = windows::reload(&shared, &stop).await;
             Ok::<_, EngineError>((monitors, states, loaded))
         };
         let started = tokio::select! {
@@ -249,8 +267,9 @@ impl Engine {
                 stop.cancel();
                 shared.ledger.stop();
                 background.stop_pruning_and_agents().await;
-                tasks.drain(&grace).await;
-                background.finish_windows(&grace).await;
+                let limit = DrainLimit::new(&grace, &hand_over);
+                tasks.drain(&limit).await;
+                background.finish_windows(&limit).await;
             }
             None => {
                 tracing::info!("engine stopped before it started");
@@ -298,13 +317,13 @@ impl Background {
         }
     }
 
-    /// Lets the windows task, already told to stop, finish a reload under
-    /// way, so a start it claims is announced, until `grace` expires.
-    async fn finish_windows(mut self, grace: &Grace) {
+    /// Waits for the windows task, already told to stop, until `limit`
+    /// expires.
+    async fn finish_windows(mut self, limit: &DrainLimit<'_>) {
         let finished = tokio::select! {
             biased;
             _ = &mut self.windows => true,
-            () = grace.expired() => false,
+            () = limit.expired() => false,
         };
         if !finished {
             self.windows.abort();
@@ -336,6 +355,40 @@ impl Grace {
         self.shutdown.cancelled().await;
         let deadline = *self.deadline.get_or_init(|| Instant::now() + self.grace);
         tokio::time::sleep_until(deadline).await;
+    }
+}
+
+/// How long a stop waits for the checks in flight: until its [`Grace`]
+/// expires, or [`HAND_OVER_DRAIN`] after a hand-over, whichever comes
+/// first. Notifications are not bound by it: they have the grace alone.
+struct DrainLimit<'a> {
+    grace: &'a Grace,
+    hand_over: &'a CancellationToken,
+    deadline: OnceLock<Instant>,
+}
+
+impl<'a> DrainLimit<'a> {
+    fn new(grace: &'a Grace, hand_over: &'a CancellationToken) -> Self {
+        Self {
+            grace,
+            hand_over,
+            deadline: OnceLock::new(),
+        }
+    }
+
+    /// Resolves once the limit has been reached.
+    async fn expired(&self) {
+        let handed_over = async {
+            self.hand_over.cancelled().await;
+            let deadline = *self
+                .deadline
+                .get_or_init(|| Instant::now() + HAND_OVER_DRAIN);
+            tokio::time::sleep_until(deadline).await;
+        };
+        tokio::select! {
+            () = self.grace.expired() => {}
+            () = handed_over => {}
+        }
     }
 }
 
@@ -429,19 +482,38 @@ impl Tasks {
 
     /// Lets tasks finish their current check until `grace` expires, then
     /// aborts them.
-    async fn drain(&mut self, grace: &Grace) {
+    async fn drain(&mut self, limit: &DrainLimit<'_>) {
         self.senders.clear();
-        let set = &mut self.set;
+        let (set, ids) = (&mut self.set, &mut self.ids);
         let finished = tokio::select! {
             biased;
-            () = async { while set.join_next().await.is_some() {} } => true,
-            () = grace.expired() => false,
+            () = async {
+                while let Some(joined) = set.join_next_with_id().await {
+                    let id = match joined {
+                        Ok((id, ())) => id,
+                        Err(error) => error.id(),
+                    };
+                    ids.remove(&id);
+                }
+            } => true,
+            () = limit.expired() => false,
         };
         if !finished {
-            tracing::warn!(
-                running = self.set.len(),
-                "checks still running at the shutdown deadline; abandoning them"
-            );
+            let mut monitors: Vec<MonitorId> = self.ids.values().copied().collect();
+            monitors.sort_unstable();
+            let monitors: Vec<String> = monitors.iter().map(ToString::to_string).collect();
+            let monitors = monitors.join(", ");
+            if limit.hand_over.is_cancelled() && !limit.grace.shutdown.is_cancelled() {
+                tracing::warn!(
+                    %monitors,
+                    "checks still running at the hand-over deadline; abandoning them"
+                );
+            } else {
+                tracing::warn!(
+                    %monitors,
+                    "checks still running at the shutdown deadline; abandoning them"
+                );
+            }
             self.set.shutdown().await;
         }
     }

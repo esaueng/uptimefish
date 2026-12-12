@@ -138,11 +138,14 @@
 //! [`Engine::run_with`] adds a second token, for a node handing its work
 //! over to another. It stops the scheduling at once, but loses nothing
 //! already under way: checks in flight finish and go through the whole
-//! pipeline, and every alert and notice raised by a committed transition
-//! is delivered, with its retries, with no deadline until shutdown begins.
-//! A missed alert is worse than a duplicate. [`Engine::checks_stopped`]
-//! says when the checks are done, so the next engine can start once they
-//! are, while the last notifications may still be going out.
+//! pipeline, for up to [`HAND_OVER_DRAIN`], and every alert and notice
+//! raised by a committed transition is delivered, with its retries, with no
+//! deadline until shutdown begins. A missed alert is worse than a
+//! duplicate. [`Engine::checks_stopped`] says when the checks are done, so
+//! the next engine can start once they are, while the last notifications
+//! may still be going out. A check still running at [`HAND_OVER_DRAIN`] is
+//! stuck, and is aborted so that it cannot keep the next engine from
+//! starting; see there for what that risks.
 //!
 //! An engine runs once. To start again, as when a node becomes active once
 //! more, build a new one over the same storage: it loads every monitor and
@@ -178,7 +181,7 @@ mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
 pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
-pub use engine::{Engine, EngineError};
+pub use engine::{Engine, EngineError, HAND_OVER_DRAIN};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};
 pub use retry::RetryPolicy;
