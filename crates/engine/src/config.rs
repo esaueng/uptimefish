@@ -15,7 +15,8 @@ use crate::retry::RetryPolicy;
 /// How often, by default, the engine reconciles the monitors it runs with
 /// the active monitors in storage: see [`EngineConfig::monitor_resync`].
 /// One read of every active monitor and its state per period, so a change
-/// made through another node takes effect within 30 s.
+/// made through another node takes effect within 30 s plus the time that
+/// read takes.
 pub const MONITOR_RESYNC: Duration = Duration::from_secs(30);
 
 /// How the engine runs. [`EngineConfig::new`] gives self-hosting defaults.
@@ -49,8 +50,8 @@ pub struct EngineConfig {
     /// How often the engine reads the active monitors from storage and
     /// reconciles them with what it runs, so edits, new monitors, pauses
     /// and deletions made through another node, which the API there never
-    /// reports to this engine, take effect within this long.
-    /// [`MONITOR_RESYNC`] by default.
+    /// reports to this engine, take effect within this long plus the time
+    /// the read takes. [`MONITOR_RESYNC`] by default.
     pub monitor_resync: Duration,
     /// Whether push agents are in use, so the engine watches whether they
     /// are online. Monitors assigned to an agent are never checked here,

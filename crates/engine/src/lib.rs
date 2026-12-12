@@ -25,10 +25,12 @@
 //! ([`MONITOR_RESYNC`], 30 s), the engine therefore reads every active
 //! monitor and its state in one statement and reconciles them with its
 //! tasks, the same way a reported change would: a monitor it has no task
-//! for is started, a monitor whose `updated_at` moved is reloaded by its
-//! task if the settings it holds differ, and a monitor no longer active is
-//! reloaded too, so a paused one pauses and a deleted one's task ends. In
-//! the steady state that read is all a reconcile costs. A read that fails
+//! for is started, a monitor whose `updated_at` moved is reloaded, with
+//! its state, by its task unless the task holds that update already, and
+//! a monitor a task holds as active that the read did not find is
+//! reloaded too, so a paused one pauses and a deleted one's task ends. So
+//! a change takes effect within one period plus the time the read takes.
+//! In the steady state that read is all a reconcile costs. A read that fails
 //! is logged and tried again at the next tick; the monitors running carry
 //! on as they are. The reconcile stops with the engine, and once a
 //! hand-over begins it starts nothing. Pings stored through the other node

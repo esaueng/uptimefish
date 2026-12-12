@@ -8,6 +8,7 @@
 //! slot or deadline: only its agent's results move it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -38,16 +39,17 @@ pub(crate) const PING_READ_TIMEOUT: Duration =
     ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// Messages from the engine to a monitor's task.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Msg {
     Reload,
     Heartbeat(Timestamp),
     AgentResult(Box<CheckResult>, AgentAck),
-    /// The engine's reconcile read these settings, changed since its last
-    /// read: the task reloads the monitor if they differ from its own.
-    Offer(Box<MonitorRecord>),
+    /// The engine's reconcile read the monitor last updated at this time:
+    /// unless that is the update the task holds, it reloads the monitor
+    /// and its state.
+    Updated(Timestamp),
     /// The engine's reconcile no longer reads the monitor as active: the
-    /// task reloads it, and ends if it is gone.
+    /// task reloads it and its state, and ends if it is gone.
     Gone,
     Remove,
 }
@@ -89,6 +91,10 @@ pub(crate) struct MonitorTask {
     counted: bool,
     /// The active check booked in the ledger, if any.
     booking: Option<Booking>,
+    /// Whether `record` is a monitor that is active, not paused; shared with
+    /// the engine, whose reconcile tells a task that holds one whether
+    /// storage still has it.
+    active: Arc<AtomicBool>,
     /// The start of the newest result stored for the monitor, once an
     /// agent's result has needed it: read from storage the first time, so
     /// it holds across restarts, then kept up to date here. `None` until
@@ -97,7 +103,12 @@ pub(crate) struct MonitorTask {
 }
 
 impl MonitorTask {
-    pub fn new(id: MonitorId, shared: Arc<Shared>, loaded: Option<Loaded>) -> Self {
+    pub fn new(
+        id: MonitorId,
+        shared: Arc<Shared>,
+        loaded: Option<Loaded>,
+        active: Arc<AtomicBool>,
+    ) -> Self {
         let (record, state, state_loaded) = match loaded {
             Some(Loaded { record, state }) => (Some(record), state, true),
             None => (None, MonitorState::new(), false),
@@ -115,15 +126,24 @@ impl MonitorTask {
             deferred: None,
             counted: false,
             booking: None,
+            active,
             newest_result: None,
         }
     }
 
+    /// Runs until the monitor is removed or `stop` is cancelled. A task
+    /// that first runs after `stop` or `hand_over` was cancelled does
+    /// nothing at all: it loads and applies nothing, so it writes nothing.
     pub async fn run(
         mut self,
         mut messages: mpsc::UnboundedReceiver<Msg>,
         stop: CancellationToken,
+        hand_over: CancellationToken,
     ) {
+        if stop.is_cancelled() || hand_over.is_cancelled() {
+            tracing::debug!("engine stopped before the task began; not loading the monitor");
+            return;
+        }
         match self.record.take() {
             Some(record) => self.apply(record).await,
             None => self.reload().await,
@@ -160,15 +180,15 @@ impl MonitorTask {
                 let handled = !ack.monitor_failed() && self.agent_result(*result).await;
                 ack.done(handled);
             }
-            Some(Msg::Offer(record)) => {
-                if self.holds_other_settings(&record) {
-                    tracing::debug!("monitor changed in storage; reloading it");
-                    self.reload().await;
+            Some(Msg::Updated(at)) => {
+                if self.record.as_ref().map(|r| r.updated_at) != Some(at) {
+                    tracing::debug!("monitor updated in storage; reloading it");
+                    self.reload_with_state().await;
                 }
             }
             Some(Msg::Gone) => {
                 tracing::debug!("monitor no longer active in storage; reloading it");
-                self.reload().await;
+                self.reload_with_state().await;
                 if self.record.is_none() && self.retry_reload.is_none() {
                     // Deleted: end as on a reported removal.
                     tracing::debug!("monitor removed");
@@ -184,18 +204,6 @@ impl MonitorTask {
             }
         }
         true
-    }
-
-    /// Whether `record`'s settings differ from those this task holds. The
-    /// last ping is left out: a deadline reads it again, and the API
-    /// reports pings it takes.
-    fn holds_other_settings(&self, record: &MonitorRecord) -> bool {
-        self.record.as_ref().is_none_or(|held| {
-            held.account != record.account
-                || held.monitor != record.monitor
-                || held.location != record.location
-                || held.created_at != record.created_at
-        })
     }
 
     /// When to wake next. While a failed reload waits to be retried, nothing
@@ -235,6 +243,7 @@ impl MonitorTask {
             Ok(None) => {
                 tracing::debug!("monitor not found or not active; not scheduling it");
                 self.record = None;
+                self.active.store(false, Ordering::Relaxed);
                 self.set_next(None);
                 return;
             }
@@ -243,7 +252,13 @@ impl MonitorTask {
         if !self.state_loaded {
             match self.shared.store.state(record.account, self.id).await {
                 Ok(state) => {
-                    self.state = state.unwrap_or_default();
+                    let state = state.unwrap_or_default();
+                    if state != self.state {
+                        // The saved state stands in for the miss this task
+                        // counted, as after a restart.
+                        self.missed_at = None;
+                    }
+                    self.state = state;
                     self.state_loaded = true;
                 }
                 Err(error) => return self.reload_failed(error),
@@ -253,6 +268,18 @@ impl MonitorTask {
         self.apply(record).await;
     }
 
+    /// Reads the monitor and its saved state from storage, and applies
+    /// them. For a change made through another node, which may also have
+    /// changed the state, as a change of check kind starts it over: even
+    /// when the settings end up as this task holds them, the state it holds
+    /// may be one storage has since replaced. Nothing writes the state but
+    /// this task and such changes, and this task's writes complete before
+    /// it handles a message, so the saved state is never behind it.
+    async fn reload_with_state(&mut self) {
+        self.state_loaded = false;
+        self.reload().await;
+    }
+
     fn reload_failed(&mut self, error: uptimefish_storage::StorageError) {
         tracing::warn!(%error, "could not load the monitor; will retry");
         self.retry_reload = Some(Instant::now() + RELOAD_RETRY);
@@ -260,6 +287,7 @@ impl MonitorTask {
 
     /// Takes on `record`'s settings: pauses, resumes and reschedules.
     async fn apply(&mut self, record: MonitorRecord) {
+        self.active.store(!record.monitor.paused, Ordering::Relaxed);
         let now = self.shared.clock.now();
         if self.record.as_ref().map(|old| old.location) != Some(record.location) {
             // Results stored while it ran elsewhere are not tracked here, so
@@ -471,7 +499,7 @@ impl MonitorTask {
         self.set_next(Some(Next::Check(next)));
 
         while let Ok(msg) = messages.try_recv() {
-            if matches!(msg, Msg::Remove) {
+            if msg == Msg::Remove {
                 // Ends the task, which is all the result is still for.
                 self.deferred = Some(Some(msg));
                 return;

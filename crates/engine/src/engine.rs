@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -141,6 +142,13 @@ impl Engine {
         })
     }
 
+    /// What its monitor tasks share, for tests that drive [`Tasks`]
+    /// directly.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// A handle for reporting changes and reading stats. Changes reported
     /// before [`Engine::run`] starts are queued.
     pub fn handle(&self) -> EngineHandle {
@@ -249,7 +257,7 @@ impl Engine {
                     shared.config.monitor_resync,
                     &monitors,
                 );
-                let mut tasks = Tasks::new(shared.clone(), stop.clone());
+                let mut tasks = Tasks::new(shared.clone(), stop.clone(), hand_over.clone());
                 for (record, state) in monitors {
                     let id = record.monitor.id;
                     let state = state.unwrap_or_default();
@@ -279,7 +287,8 @@ impl Engine {
                             if stop.is_cancelled() || hand_over.is_cancelled() {
                                 break;
                             }
-                            let plan = resync.plan(monitors, |id| tasks.has_task(id));
+                            let plan =
+                                resync.plan(monitors, |id| tasks.has_task(id), tasks.active());
                             tasks.resync(plan);
                         }
                     }
@@ -424,51 +433,92 @@ impl<'a> DrainLimit<'a> {
 }
 
 /// The monitor tasks and how to reach them.
-struct Tasks {
+pub(crate) struct Tasks {
     shared: Arc<Shared>,
     stop: CancellationToken,
-    set: JoinSet<()>,
-    senders: HashMap<MonitorId, mpsc::UnboundedSender<Msg>>,
+    hand_over: CancellationToken,
+    pub(crate) set: JoinSet<()>,
+    /// The current task of each monitor. A monitor has at most one: a new
+    /// one replaces it only once it has ended, or is ending.
+    senders: HashMap<MonitorId, Sender>,
     ids: HashMap<task::Id, MonitorId>,
 }
 
+/// How to reach a monitor's task.
+struct Sender {
+    tx: mpsc::UnboundedSender<Msg>,
+    /// The task, which tells one start from the next, so a task that ended
+    /// is never taken for the one that replaced it.
+    task: task::Id,
+    /// Whether the task holds the monitor as active: not paused, and found.
+    active: Arc<AtomicBool>,
+}
+
 impl Tasks {
-    fn new(shared: Arc<Shared>, stop: CancellationToken) -> Self {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        stop: CancellationToken,
+        hand_over: CancellationToken,
+    ) -> Self {
         Self {
             shared,
             stop,
+            hand_over,
             set: JoinSet::new(),
             senders: HashMap::new(),
             ids: HashMap::new(),
         }
     }
 
-    /// Starts a task for `id`. Without `loaded`, it loads the monitor itself.
-    fn spawn(&mut self, id: MonitorId, loaded: Option<Loaded>) -> &mpsc::UnboundedSender<Msg> {
+    /// Starts a task for `id`, replacing any it had. Without `loaded`, it
+    /// loads the monitor itself.
+    pub(crate) fn spawn(
+        &mut self,
+        id: MonitorId,
+        loaded: Option<Loaded>,
+    ) -> &mpsc::UnboundedSender<Msg> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = MonitorTask::new(id, self.shared.clone(), loaded);
+        let active = Arc::new(AtomicBool::new(false));
+        let task = MonitorTask::new(id, self.shared.clone(), loaded, active.clone());
         let span = tracing::info_span!("monitor", id = %id);
-        let handle = self
-            .set
-            .spawn(task.run(rx, self.stop.clone()).instrument(span));
+        let run = task.run(rx, self.stop.clone(), self.hand_over.clone());
+        let handle = self.set.spawn(run.instrument(span));
         self.ids.insert(handle.id(), id);
-        self.senders.entry(id).insert_entry(tx).into_mut()
+        let sender = Sender {
+            tx,
+            task: handle.id(),
+            active,
+        };
+        &self.senders.entry(id).insert_entry(sender).into_mut().tx
     }
 
     /// Whether the monitor has a task that has not ended.
-    fn has_task(&self, id: MonitorId) -> bool {
-        self.senders.get(&id).is_some_and(|tx| !tx.is_closed())
+    pub(crate) fn has_task(&self, id: MonitorId) -> bool {
+        self.senders.get(&id).is_some_and(|s| !s.tx.is_closed())
     }
 
-    /// Carries out a reconcile's [`Plan`]: offers the settings read to the
-    /// tasks that have them, which reload if theirs differ, starts the
-    /// monitors without a task from what was read, as at startup, and has
-    /// the tasks of monitors no longer active reload them.
-    fn resync(&mut self, plan: Plan) {
+    /// The monitors whose tasks, not ended, hold them as active.
+    pub(crate) fn active(&self) -> impl Iterator<Item = MonitorId> + '_ {
+        self.senders
+            .iter()
+            .filter(|(_, s)| !s.tx.is_closed() && s.active.load(Ordering::Relaxed))
+            .map(|(&id, _)| id)
+    }
+
+    /// Carries out a reconcile's [`Plan`]: tells the tasks of monitors
+    /// updated in storage, which reload them and their state unless they
+    /// hold that update already, starts the monitors without a task from
+    /// what was read, as at startup, and has the tasks of monitors no
+    /// longer active reload them. Does nothing once the engine stops or
+    /// hands over.
+    pub(crate) fn resync(&mut self, plan: Plan) {
+        if self.stop.is_cancelled() || self.hand_over.is_cancelled() {
+            return;
+        }
         for (record, state) in plan.changed {
             let id = record.monitor.id;
-            if let Some(tx) = self.senders.get(&id)
-                && tx.send(Msg::Offer(Box::new(record.clone()))).is_ok()
+            if let Some(sender) = self.senders.get(&id)
+                && sender.tx.send(Msg::Updated(record.updated_at)).is_ok()
             {
                 continue;
             }
@@ -477,17 +527,16 @@ impl Tasks {
             self.spawn(id, Some(Loaded { record, state }));
         }
         for id in plan.gone {
-            if let Some(tx) = self.senders.get(&id)
-                && tx.send(Msg::Gone).is_err()
-            {
-                self.senders.remove(&id);
+            if let Some(sender) = self.senders.get(&id) {
+                // If it has ended, the reap cleans up after it.
+                let _ = sender.tx.send(Msg::Gone);
             }
         }
     }
 
     /// Sends `msg` to the monitor's task, starting one if it has none.
     fn send(&mut self, id: MonitorId, msg: Msg) {
-        let msg = match self.senders.get(&id) {
+        let msg = match self.senders.get(&id).map(|s| &s.tx) {
             Some(tx) => match tx.send(msg) {
                 Ok(()) => return,
                 Err(mpsc::error::SendError(msg)) => msg,
@@ -511,15 +560,18 @@ impl Tasks {
                 self.send(result.monitor, Msg::AgentResult(result, ack));
             }
             Command::Removed(id) => {
-                if let Some(tx) = self.senders.remove(&id) {
-                    let _ = tx.send(Msg::Remove);
+                if let Some(sender) = self.senders.remove(&id) {
+                    let _ = sender.tx.send(Msg::Remove);
                 }
             }
         }
     }
 
     /// Cleans up after a task that ended, restarting it if it panicked.
-    fn reap(&mut self, joined: Result<(task::Id, ()), task::JoinError>) {
+    /// Only the monitor's current task is cleaned up or restarted: one
+    /// already replaced, as when a reconcile or a change started a new task
+    /// before this one was reaped, leaves the new one alone.
+    pub(crate) fn reap(&mut self, joined: Result<(task::Id, ()), task::JoinError>) {
         let task_id = match &joined {
             Ok((id, ())) => *id,
             Err(error) => error.id(),
@@ -527,16 +579,17 @@ impl Tasks {
         let Some(monitor) = self.ids.remove(&task_id) else {
             return;
         };
+        if self.senders.get(&monitor).is_none_or(|s| s.task != task_id) {
+            return;
+        }
         if let Err(error) = joined
             && error.is_panic()
         {
             tracing::error!(%monitor, "monitor task panicked; restarting it");
-            if self.senders.contains_key(&monitor) {
-                self.spawn(monitor, None);
-            }
+            self.spawn(monitor, None);
             return;
         }
-        if self.senders.get(&monitor).is_some_and(|tx| tx.is_closed()) {
+        if self.senders.get(&monitor).is_some_and(|s| s.tx.is_closed()) {
             self.senders.remove(&monitor);
         }
     }

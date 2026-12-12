@@ -5,21 +5,29 @@
 //! running the engine reaches this one only through storage. So every
 //! [`EngineConfig::monitor_resync`] the engine reads the active monitors,
 //! each with its saved state, in one statement, and compares them with
-//! what it read the time before:
+//! what it read the time before and with its tasks:
 //!
 //! - an active monitor without a task gets one, started from the settings
 //!   and state just read, as at startup;
-//! - a monitor whose `updated_at` moved is offered to its task, which
-//!   reloads it from storage, as on a reported change, if the settings it
-//!   holds differ;
-//! - a monitor no longer read, paused or deleted, has its task reload it:
-//!   a paused one pauses, as on a reported change, and a deleted one's task
-//!   ends.
+//! - a monitor whose `updated_at` moved is told to its task, which reloads
+//!   it and its saved state from storage unless it holds that update
+//!   already, as when this node's API reported it. The state is read too
+//!   because a change made through the other node can start it over, as a
+//!   change of check kind does, even when the settings end up as before;
+//! - a monitor whose task holds it as active but which the read did not
+//!   find, paused or deleted, has its task reload it: a paused one pauses,
+//!   as on a reported change, and a deleted one's task ends. This comes
+//!   from the tasks, not the last read, so a monitor created through this
+//!   node between two reads is covered too. One created after the read's
+//!   snapshot is missing from it as well; its task's reload finds it
+//!   active, and it carries on.
 //!
 //! Every write to a monitor's settings moves its `updated_at`; a heartbeat
 //! ping does not, as a task reads the last ping again at each deadline. In
 //! the steady state, then, a reconcile is that one read and a map lookup per
-//! monitor: no monitor is read on its own, and no task is sent anything.
+//! monitor and task: no monitor is read on its own, and no task is sent
+//! anything. A change takes effect within one period plus the time the read
+//! takes.
 //!
 //! A read that fails, or takes longer than the period, is logged and tried
 //! again at the next tick; nothing the engine runs changes. A change the API
@@ -118,9 +126,15 @@ impl Resync {
         }
     }
 
-    /// Compares `monitors`, just read, with the last read. `has_task` says
-    /// whether a monitor has a running task.
-    pub fn plan(&mut self, monitors: Monitors, has_task: impl Fn(MonitorId) -> bool) -> Plan {
+    /// Compares `monitors`, just read, with the last read and with the
+    /// tasks. `has_task` says whether a monitor has a task that has not
+    /// ended; `active` lists the monitors whose tasks hold them as active.
+    pub fn plan(
+        &mut self,
+        monitors: Monitors,
+        has_task: impl Fn(MonitorId) -> bool,
+        active: impl Iterator<Item = MonitorId>,
+    ) -> Plan {
         let removed = std::mem::take(&mut self.removed);
         let mut seen = HashMap::with_capacity(monitors.len());
         let mut plan = Plan::default();
@@ -137,11 +151,11 @@ impl Resync {
             }
             plan.changed.push((record, state));
         }
-        plan.gone = self
-            .seen
-            .keys()
+        // From the tasks, not the last read: a monitor created through this
+        // node after a read, and paused or deleted through the other before
+        // the next, was never read as active.
+        plan.gone = active
             .filter(|id| !seen.contains_key(id) && !removed.contains(id))
-            .copied()
             .collect();
         plan.gone.sort_unstable();
         self.seen = seen;

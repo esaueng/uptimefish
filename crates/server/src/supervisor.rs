@@ -71,8 +71,8 @@
 //! hears nothing of what this node commits. That engine reads the active
 //! monitors again every [`MONITOR_RESYNC`](uptimefish_engine::MONITOR_RESYNC),
 //! so edits, new monitors, pauses and deletions made here reach it within
-//! 30 s; it reloads maintenance windows on its own refresh, and reads a
-//! stored ping at the monitor's next deadline.
+//! 30 s plus the time that read takes; it reloads maintenance windows on
+//! its own refresh, and reads a stored ping at the monitor's next deadline.
 
 use std::future::Future;
 use std::pin::Pin;
