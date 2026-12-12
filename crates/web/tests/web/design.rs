@@ -812,11 +812,13 @@ fn text_colours_meet_wcag_aa() {
     // The uptime squares are painted in those status colours, unmixed, so
     // the 3:1 check below covers them. Their shape overlays only cut back
     // to the empty square's colour.
+    let mut shaped = Vec::new();
     for (at, _) in css.match_indices(".squares .q-") {
         let rule = &css[at..at + css[at..].find('}').unwrap()];
         let paint = rule.split("background:").nth(1).unwrap().trim();
         if rule.contains("::after") {
             assert!(paint.starts_with("var(--none);"), "{rule}");
+            shaped.push(&rule[".squares .q-".len()..rule.find("::after").unwrap()]);
             continue;
         }
         assert!(
@@ -830,6 +832,9 @@ fn text_colours_meet_wcag_aa() {
             "{rule}"
         );
     }
+    // Every square but an all-up one carries a shape as well as a colour.
+    shaped.sort_unstable();
+    assert_eq!(shaped, ["down", "maint", "partial"]);
     for (combo, t) in &combos {
         let get = |name: &str| {
             t.get(name)
@@ -948,12 +953,18 @@ async fn the_aquarium_follows_the_monitors() {
             ),
             "{path}"
         );
-        // The swim's hooks around the doodle fish, which carries every
-        // mood's parts for CSS to show.
+        // The doodle fish under the boat, which carries every mood's parts
+        // for CSS to show, and the boat and gulls that move.
         assert!(
             page.text.contains(
-                "<div class=\"fish-track\"><div class=\"fish-drift\"><div class=\"fish-heading\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
+                "<div class=\"fish-track\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
             ),
+            "{path}"
+        );
+        assert!(
+            page.text
+                .contains("<g class=\"boat\" transform=\"translate(735 64) rotate(-5)\"")
+                && page.text.contains("<path class=\"gulls\""),
             "{path}"
         );
         for part in ["df-tail", "df-brow", "df-sweat", "df-asleep", "df-eye"] {
@@ -1007,19 +1018,26 @@ async fn the_aquarium_follows_the_monitors() {
     for rule in [
         ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
         ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
-        ".swimmer .df-tail { animation: tail-wiggle",
+        ".shoreline .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
+        "  .aquarium *, .shoreline *, .peek-fish,",
     ] {
         assert!(css.contains(rule), "{rule}");
     }
-    // Moods show only on the fish's face: a rule that changed the swim's
-    // timing mid-cycle would make the fish jump.
+    // The fish rests: it neither swims nor wiggles, and moods show only on
+    // its face.
+    for still in ["fish-travel", "fish-drift", "tail-wiggle", "is-feeding"] {
+        assert!(!css.contains(still), "{still}");
+    }
     for (at, _) in css.match_indices(".fish-mood[") {
         let body = &css[at..at + css[at..].find('}').unwrap()];
         let body = &body[body.find('{').unwrap()..];
-        for timing in ["animation", "--fish-cycle", "--tail-beat", "transition"] {
+        for timing in ["animation", "transition"] {
             assert!(!body.contains(timing), "a mood changes {timing}: {body}");
         }
     }
+    // The boat's keyframes start where its transform attribute puts it, so
+    // reduced motion, which drops the animation, shows the same boat.
+    assert!(css.contains("0%, 100% { transform: translate(735px, 64px) rotate(-5deg); }"));
     // The mood no longer comes from the notification menu's recent eight.
     assert!(!css.contains("notif-indicator"));
     // The sea is the page's footer, never fixed over the content.
@@ -1031,7 +1049,7 @@ async fn the_aquarium_follows_the_monitors() {
     assert!(
         dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
     );
-    // The fish never turns: it swims one way and wraps.
+    // The fish never turns.
     for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
         assert!(!css.contains(turn), "{turn}");
     }
@@ -1043,7 +1061,7 @@ async fn the_aquarium_follows_the_monitors() {
         .send()
         .await;
     assert!(plain.text.contains("id=\"aquarium\""));
-    // Signed-out pages get the sea floor without the swimming fish, and a
+    // Signed-out pages get the sea without the fish under the boat, and a
     // fish peeking over the card instead.
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));

@@ -23,6 +23,11 @@ cut.
   equal-width digits instead of Georgia's old-style ones.
 - Cards side by side on a monitor's page keep their own height, and its
   latest results show compact times on phones.
+- Pages grow with wide windows, from 1200px up to 1600px, instead of
+  stopping at 1200px.
+- The fish at the foot of signed-in pages no longer swims: it rests under
+  the boat, still showing its mood, while the boat rocks on the swell and
+  the gulls drift. "Feed the fish" drops a pellet to it where it rests.
 
 ### Fixed
 
@@ -31,7 +36,10 @@ cut.
 - A public status page section listed only how many monitors were up, so
   a section with one down read "5 up"; it now reads "1 down · 5 up".
 - Public uptime squares no longer rely on colour alone: a day or hour with
-  some downtime fills half its square, and maintenance shows as a frame.
+  some downtime fills half its square, a down one is split across the
+  middle, and maintenance shows as a frame.
+- The dashboard's group toggle used the link colour in every state, so on
+  and off looked alike.
 
 ## 0.6.1 - 2026-12-11
 

@@ -102,7 +102,8 @@
   --r-chip: 2px;
   --r-button: 4px;
   --topbar: 86px;
-  --page: 1200px;
+  /* The page grows with wide windows, from 1200px up to 1600px. */
+  --page: clamp(1200px, 84vw, 1600px);
 }
 
 /* Fish, light. The same values twice: for the system preference, and for
@@ -367,8 +368,8 @@ body {
 
 a { color: inherit; text-decoration: none; }
 a:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: var(--border-strong); }
-main a:not(.button):not(.chip):not(.row-link) { color: var(--accent); }
-main a:not(.button):not(.chip):not(.row-link):hover { text-decoration-color: currentColor; }
+main a:not(.button):not(.chip):not(.row-link):not(.toggle-button) { color: var(--accent); }
+main a:not(.button):not(.chip):not(.row-link):not(.toggle-button):hover { text-decoration-color: currentColor; }
 
 h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
 h1 { font-size: var(--fs-xl); letter-spacing: -.04em; overflow-wrap: anywhere; }
@@ -961,10 +962,11 @@ ul.sp-card { list-style: none; margin: 0; }
 .squares .q-partial { background: var(--warn); }
 .squares .q-down { background: var(--down); }
 .squares .q-maint { background: var(--maint); }
-/* A shape as well as a colour: a partial day fills half its square and
-   maintenance is a frame. */
+/* A shape as well as a colour: a partial day fills half its square, a down
+   one is split across the middle and maintenance is a frame. */
 .squares .q-partial::after { content: ""; position: absolute; inset: 0 0 50%; background: var(--none); }
 .squares .q-maint::after { content: ""; position: absolute; inset: 28%; background: var(--none); }
+.squares .q-down::after { content: ""; position: absolute; inset: 40% 0; background: var(--none); }
 .squares li:hover { outline: 1px solid var(--text); outline-offset: 1px; }
 .sp-axis { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.35fr); gap: var(--s4); padding: var(--s2) var(--s4) 0; font-size: var(--fs-xs); color: var(--muted); }
 .axis-origin { display: none; font-style: normal; }
@@ -1045,19 +1047,31 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .row-pill { display: inline-flex; border: 0; padding: 0; background: none; font: italic 14px var(--font); }
 :root:not([data-look="plain"]) .row-pill .dot { display: none; }
 
-/* The boat and waves are static. The existing swimmer keeps its mood,
-   reduced-motion behaviour and feeding controls below the waterline. */
+/* The boat rocks on the swell and the gulls drift above it; the fish rests
+   under the boat, showing its mood. The boat's keyframes repeat its
+   transform attribute in user units, which reduced motion falls back to. */
 :root { --sea-band: 190px; }
 .shoreline { display: block; width: 100%; max-width: var(--page); margin: 0 auto; }
 .aquarium {
   position: relative; flex: none; pointer-events: none; overflow: hidden;
   height: var(--sea-band); container-type: inline-size;
-  --fish-width: clamp(72px, 18cqw, 108px); --fish-cycle: 18s; --fish-phase: 0s; --fish-bottom: 10px; --tail-beat: 0.8s;
+  --fish-width: clamp(72px, 18cqw, 108px); --fish-bottom: 10px;
+  /* The shoreline's drawn width, see .aquarium .shoreline. */
+  --shore: clamp(600px, 100cqw, var(--page));
 }
 .aquarium .shoreline { position: absolute; min-width: 600px; left: 50%; transform: translateX(-50%); }
 @media (max-width: 600px) {
   .aquarium .shoreline { left: 70%; transform: translateX(-70%); }
+  .aquarium .fish-track { left: calc(70% + 9px - var(--fish-width) / 2); }
 }
+.shoreline .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock 6s ease-in-out infinite; }
+.shoreline .gulls { animation: gulls-drift 11s ease-in-out infinite; }
+@keyframes boat-rock {
+  0%, 100% { transform: translate(735px, 64px) rotate(-5deg); }
+  30% { transform: translate(735px, 66px) rotate(-1.5deg); }
+  65% { transform: translate(735px, 63px) rotate(-7deg); }
+}
+@keyframes gulls-drift { 50% { transform: translate(14px, -5px); } }
 :root[data-look="plain"] .aquarium, :root[data-look="plain"] .peek-fish { display: none; }
 /* Words and pictures for one look only. Both are in the page, so switching
    the look needs no reload. */
@@ -1067,28 +1081,11 @@ ul.sp-card { list-style: none; margin: 0; }
 body:has(> .aquarium) { display: flex; flex-direction: column; }
 body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 
-.fish-track { position: absolute; left: 8px; bottom: var(--fish-bottom); width: var(--fish-width); animation: fish-travel var(--fish-cycle) var(--fish-phase) linear infinite; }
-.fish-track.is-feeding { transition: transform 1.2s cubic-bezier(0.3, 0.7, 0.4, 1); }
-.fish-drift { animation: fish-drift 5.9s ease-in-out infinite; }
+.fish-track { position: absolute; left: calc(50% + 0.215 * var(--shore) - var(--fish-width) / 2); bottom: var(--fish-bottom); width: var(--fish-width); }
 .fish-cover .doodle { display: block; width: 100%; height: auto; }
-.swimmer .df-tail { animation: tail-wiggle var(--tail-beat) ease-in-out infinite alternate; }
 .fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
 .fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
 .fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
-/* The cycle resets only while the fish is outside the clipped aquarium. */
-@keyframes fish-travel {
-  0% { transform: translateX(calc(-100% - 24px)); opacity: 0; }
-  4% { opacity: 1; }
-  83% { opacity: 1; }
-  84%, 100% { transform: translateX(calc(100cqw + 20px)); opacity: 0; }
-}
-@keyframes fish-drift {
-  0%, 100% { transform: translateY(0); }
-  31% { transform: translateY(-10px); }
-  57% { transform: translateY(-6px); }
-  79% { transform: translateY(-2px); }
-}
-@keyframes tail-wiggle { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
 
 /* Bubbles while in maintenance, and the pellet for "Feed the fish". */
 .bubbles { position: absolute; inset: 0; display: none; }
@@ -1100,10 +1097,11 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 .bubbles .b4 { left: 74%; width: 6px; height: 6px; animation-delay: 2.2s; }
 .bubbles .b5 { left: 90%; animation-delay: 3s; }
 .pellet { position: absolute; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--line); animation: sink 1.4s ease-in forwards; }
+/* fish.js sets --sink to the fish's mouth. */
 /* Paused while the tab is hidden (fish.js). */
 .aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
 @keyframes rise-up { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: 0.8; } 100% { opacity: 0; transform: translate(6px, -80px); } }
-@keyframes sink { from { transform: translateY(0); } to { transform: translateY(64px); } }
+@keyframes sink { from { transform: translateY(0); } to { transform: translateY(var(--sink, 64px)); } }
 
 /* Fish-look touches in quiet places: empty states, the 404 page, login,
    loading, uptime cards and recovered rows. */
@@ -1142,7 +1140,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 /* Reduced motion: the fish stay, still, showing their mood; nothing else
    moves. */
 @media (prefers-reduced-motion: reduce) {
-  .aquarium *, .peek-fish, .loader span, .recovered::before, .recovered::after { animation: none !important; }
+  .aquarium *, .shoreline *, .peek-fish, .loader span, .recovered::before, .recovered::after { animation: none !important; }
   .bubbles, .pellet { display: none !important; }
 }
 

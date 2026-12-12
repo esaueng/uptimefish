@@ -6,8 +6,8 @@
 // #fish-mood ("down", "maint" or "calm"), htmx polls it, and CSS reads it.
 //
 // Also: a bubble burst on a dashboard row that recovers, and the palette's
-// "Feed the fish" command. The fish always faces the way it swims; feeding
-// never turns it.
+// "Feed the fish" command. The fish rests under the boat; only the boat and
+// the gulls move.
 
 import { current as look } from "./look.js";
 
@@ -83,60 +83,24 @@ function pause() {
 document.addEventListener("visibilitychange", pause);
 pause(); // A page opened in a background tab starts paused.
 
-/** Seconds in a CSS time such as "18s" or "1800ms". */
-function seconds(value) {
-  const n = parseFloat(value);
-  return value.trim().endsWith("ms") ? n / 1000 : n;
-}
-
-// "Feed the fish": a pellet sinks ahead of the fish, which speeds up to it
-// and then carries on its way from there.
+// "Feed the fish": a pellet sinks to the resting fish's mouth and is gone.
 function feed() {
   const aquarium = tank();
-  const track = aquarium?.querySelector(".fish-track");
-  if (!track || look() === "plain" || reduced.matches || mood() === "down" || track.classList.contains("is-feeding")) {
+  const fish = aquarium?.querySelector(".fish-track");
+  if (!fish || look() === "plain" || reduced.matches || mood() === "down" || aquarium.querySelector(".pellet")) {
     return;
   }
-  const width = aquarium.clientWidth;
-  const fish = track.offsetWidth;
-  const from = new DOMMatrixReadOnly(getComputedStyle(track).transform).m41;
-  const room = width - 24 - (from + fish);
-  if (from < 0 || room < 40) {
-    return; // Just arriving or about to leave: no room ahead to feed it.
-  }
-  const to = from + Math.round(room * (0.4 + Math.random() * 0.5));
+  const box = aquarium.getBoundingClientRect();
+  const at = fish.getBoundingClientRect();
   const pellet = document.createElement("span");
   pellet.className = "pellet";
-  pellet.style.left = Math.round(to + fish * 0.9) + "px";
+  // The doodle faces right, its mouth near the right edge, halfway down.
+  pellet.style.left = Math.round(at.right - box.left - at.width * 0.1) + "px";
+  pellet.style.setProperty("--sink", Math.max(0, Math.round(at.top - box.top + at.height * 0.45 - 12)) + "px");
   aquarium.appendChild(pellet);
-
-  // The travel keyframes run linearly from just off the left edge (0%) to
-  // just off the right (84%); resume them at the spot the fish reaches.
-  const start = -fish - 24;
-  const end = width + 20;
-  const cycle = seconds(getComputedStyle(aquarium).getPropertyValue("--fish-cycle") || "18s");
-  const phase = (((to - start) / (end - start)) * 0.84 * cycle).toFixed(2);
-
-  track.style.animation = "none";
-  track.style.transform = `translateX(${from}px)`;
-  requestAnimationFrame(() => {
-    track.classList.add("is-feeding");
-    track.style.transform = `translateX(${to}px)`;
-  });
-  let done = false;
-  const finish = () => {
-    if (done) {
-      return;
-    }
-    done = true;
-    track.style.setProperty("--fish-phase", `-${phase}s`);
-    track.classList.remove("is-feeding");
-    track.style.removeProperty("animation");
-    track.style.removeProperty("transform");
-    setTimeout(() => pellet.remove(), 300);
-  };
-  track.addEventListener("transitionend", finish, { once: true });
-  setTimeout(finish, 2000); // In case the transition never runs.
+  const eaten = () => pellet.remove();
+  pellet.addEventListener("animationend", eaten, { once: true });
+  setTimeout(eaten, 2000); // In case the animation never runs.
 }
 
 document.addEventListener("click", (event) => {
