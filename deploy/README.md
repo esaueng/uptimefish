@@ -557,13 +557,16 @@ checks up to the lease length plus a third of it, about 80 seconds,
 after node B's first release, instead of 20.
 
 If node A fails just after the release, node B learns of it from its
-questions within 5 seconds, or once its releases are done if that is
-later, and acquires at once. No node checks in between, and the two never
+questions within 6 seconds, or once its releases are done if that is
+later, and acquires at once. The worst case is a ready answer node A sent
+just before failing that arrives just inside the 3-second timeout,
+followed at once by a question that gets no answer within its own 3
+seconds. No node checks in between, and the two never
 check at once. How soon node B checks again depends on the release:
 
-- it reached the witness and its answer came back: within 15 seconds of
-  node A's failure (5 to notice, then an acquire of at most 10), plus
-  engine start;
+- it reached the witness and its answer came back: within about
+  16 seconds of node A's failure (6 to notice, then an acquire of at most
+  10), plus engine start;
 - it reached the witness but no answer came back: after all 3 releases,
   up to 13 seconds, so within about 23 seconds of the first;
 - none reached the witness: node B's own lease has to lapse first, so

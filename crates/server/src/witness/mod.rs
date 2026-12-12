@@ -1088,25 +1088,32 @@ async fn run(
                 let mut next = answered(current, Lease::NotHeld);
                 keep_lease(&mut next, &timing);
                 state.send_replace(next);
-                if current.lease != Lease::NotHeld && !stop.is_cancelled() {
+                // Read who holds it after a renewal, even one whose lease
+                // was given up while it was out, as on a newer epoch the
+                // other node reported: a lease nobody holds is taken at
+                // once rather than at the next poll.
+                if (held.is_some() || current.lease != Lease::NotHeld) && !stop.is_cancelled() {
                     let holder = refused.holder().await;
                     // A renewal refused with nobody holding the lease: it
-                    // lapsed, as after a pause longer than its length.
-                    // Nothing stops this node taking it again now.
+                    // lapsed, as after a pause longer than its length, or
+                    // its holder released it. Nothing stops this node
+                    // taking it again now.
                     let lapsed = held.is_some() && holder == Some(None);
                     poll_now |= lapsed;
                     let holder = holder.flatten();
                     let holder = holder.as_deref().unwrap_or("unknown");
-                    match current.lease {
-                        Lease::Held { epoch, .. } if lapsed => {
+                    match (current.lease, held) {
+                        (_, Some(epoch)) if lapsed => {
                             tracing::warn!(
                                 epoch,
                                 "witness: alert lease lapsed with nobody holding it; acquiring it again"
                             );
                         }
-                        Lease::Held { epoch, .. } => {
+                        (Lease::Held { epoch, .. }, _) => {
                             tracing::warn!(epoch, holder, "witness: alert lease lost");
                         }
+                        // Given up while the renewal was out, and logged then.
+                        (_, Some(_)) => {}
                         _ => tracing::info!(
                             holder,
                             "witness: alert lease not granted; waiting for it"

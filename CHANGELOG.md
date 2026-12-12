@@ -31,7 +31,7 @@ cut.
 - Once the service starts shutting down, a hand-back sends no release or
   retry, and drops one still on its way; the lease is released once at
   the end. If node A fails right after a hand-back, node B checks again
-  within about 15 s if its release reached the witness and was answered,
+  within about 16 s if its release reached the witness and was answered,
   about 23 s if the answers were lost, and about 80 s if no release got
   through; no node checks in between, and never both.
 

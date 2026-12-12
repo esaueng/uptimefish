@@ -108,19 +108,21 @@
 //! request time, after the first release.
 //!
 //! If node A fails right after the release, node B finds out from its
-//! questions, which it asks every 2 s once the releases are done: the one
-//! out when node A fails, or the next, gets no answer within its 3 s
-//! timeout, so at most 5 s after the failure, or once the releases are
-//! done if that is later. Node B then stops backing off and acquires at
-//! once. Neither node checks in between, and the two never check at once.
+//! questions, each given up after 3 s, which it asks every 2 s once the
+//! releases are done, at most 6 s after the failure, or once the releases
+//! are done if that is later. The worst alignment: node A sends a ready
+//! answer just before it fails, which reaches node B just inside the
+//! question's 3 s timeout; as that question started over 2 s before,
+//! node B asks the next at once, and that one gets no answer within its
+//! own 3 s. Node B then stops backing off and acquires at once. Neither node checks in between, and the two never check at once.
 //! How soon node B checks again depends on whether a release reached the
 //! witness:
 //!
 //! - a release reached it, and its answer came back: the lease is free,
 //!   and node B's acquire gets it. Node B learns of the failure at most
-//!   5 s after it, and the acquire takes at most its 10 s timeout, so node
-//!   B checks again within 15 s of node A's failure, plus the time its
-//!   engine takes to start. The release's answer, at most 3 s, comes
+//!   6 s after it, and the acquire takes at most its 10 s timeout, so node
+//!   B checks again within about 16 s of node A's failure, plus the time
+//!   its engine takes to start. The release's answer, at most 3 s, comes
 //!   before node A's failure is noticed;
 //! - a release reached it, but no answer came back: node B sends all 3,
 //!   which takes up to 13 s, before it acts on node A's answers, and then
