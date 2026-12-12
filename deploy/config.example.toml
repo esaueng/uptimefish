@@ -25,6 +25,14 @@ base_url = "http://localhost:8080"
 # Prefer UPTIMEFISH_DATABASE_URL or UPTIMEFISH_DATABASE_URL_FILE for a
 # Postgres URL with a password in it.
 url = "sqlite:///var/lib/uptimefish/uptimefish.db"
+# Run pending migrations as the server starts. Set false on a node that
+# shares another node's Postgres or reads a read-only standby: the server
+# then never changes the schema. It only reads the database's applied
+# migrations and refuses to start, naming the migration, if one is
+# missing, unknown to this version, recorded twice, failed or changed. It
+# does not create the default account either. Postgres only.
+# `uptimefish migrate` migrates whatever this says.
+migrate = true
 
 [checks]
 # "any" lets checks reach any address, including private networks; this is
@@ -54,6 +62,10 @@ max_concurrent = 256
 # dns_upstream = "1.1.1.1:53"
 # Name for this node's location, shown in logs and check-config.
 location_name = "local"
+# The location id stored with this node's results, 1 to 4294967295; higher
+# ids belong to push agents. Nodes that share a database each need their
+# own.
+location_id = 1
 
 [retention]
 # Days to keep raw check results.

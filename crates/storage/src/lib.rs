@@ -10,7 +10,9 @@
 //! - [`PostgresStore`] for the hosted platform, over rustls.
 //!   [`PostgresStore::connect`] connects and migrates.
 //!
-//! Both run their embedded migrations when opened. They share one SQL
+//! Both run their embedded migrations when opened, except that
+//! [`PostgresStore::connect_verified`] only checks them (see [`schema`]),
+//! for a server that shares another's database. They share one SQL
 //! implementation: every query is written in the subset of SQL both
 //! databases accept, and the two schemas differ only in column types. Queries
 //! are plain `sqlx::query` calls, so building needs no database.
@@ -61,6 +63,7 @@ pub mod maintenance;
 mod monitor;
 pub mod postgres;
 pub mod results;
+pub mod schema;
 mod secret;
 mod setting;
 pub mod sqlite;
@@ -94,6 +97,7 @@ pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
 pub use postgres::PostgresStore;
 pub use results::{Bucket, DayUptime, Page, TimeRange, Uptime};
+pub use schema::{MigrationName, SchemaMismatch};
 pub use secret::{PasswordHash, TokenHash};
 pub use setting::{MAX_KEY_BYTES, MAX_VALUE_BYTES};
 pub use sqlite::SqliteStore;

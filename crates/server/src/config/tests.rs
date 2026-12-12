@@ -40,10 +40,12 @@ fn defaults_alone_give_a_local_instance() {
     assert_eq!(config.server.base_url.as_str(), "http://localhost:8080/");
     assert_eq!(config.server.trusted_proxy_header, None);
     assert_eq!(config.database.to_string(), LOCAL_DATABASE);
+    assert!(config.migrate);
     assert_eq!(config.checks.network, Network::Any);
     assert_eq!(config.checks.max_concurrent, 256);
     assert_eq!(config.checks.dns_upstream, None);
     assert_eq!(config.checks.location_name, "local");
+    assert_eq!(config.checks.location_id, LocationId(1));
     assert_eq!(config.retention.results, Duration::from_secs(90 * 86_400));
     assert_eq!(config.retention.rollups, Duration::from_secs(400 * 86_400));
     assert_eq!(
@@ -81,6 +83,7 @@ fn defaults_alone_give_a_local_instance() {
     let engine = config.engine_config();
     assert_eq!(engine.max_concurrent_checks, 256);
     assert_eq!(engine.shutdown_grace, SHUTDOWN_GRACE);
+    assert_eq!(engine.location, SELF_HOSTED_LOCATION);
     assert_eq!(config.checker_config().location, SELF_HOSTED_LOCATION);
 }
 
@@ -95,12 +98,14 @@ fn reads_every_key_from_a_file() {
 
         [database]
         url = "postgres://uw:pw@db.internal/uw"
+        migrate = false
 
         [checks]
         network = "public"
         max_concurrent = 64
         dns_upstream = "9.9.9.9"
         location_name = "office"
+        location_id = 2
 
         [retention]
         results_days = 30
@@ -136,6 +141,7 @@ fn reads_every_key_from_a_file() {
         Some(HeaderName::from_static("x-forwarded-for"))
     );
     assert_eq!(config.database.backend(), "postgres");
+    assert!(!config.migrate);
     assert_eq!(config.checks.network, Network::Public);
     assert_eq!(config.checks.max_concurrent, 64);
     assert_eq!(
@@ -143,6 +149,9 @@ fn reads_every_key_from_a_file() {
         Some("9.9.9.9:53".parse().unwrap())
     );
     assert_eq!(config.checks.location_name, "office");
+    assert_eq!(config.checks.location_id, LocationId(2));
+    assert_eq!(config.engine_config().location, LocationId(2));
+    assert_eq!(config.checker_config().location, LocationId(2));
     assert_eq!(
         config.retention.deliveries,
         Duration::from_secs(60 * 86_400)
@@ -351,6 +360,12 @@ fn bad_values_name_their_key() {
             "checks.allow_cidrs",
         ),
         ("[checks]\nmax_concurrent = 0", "checks.max_concurrent"),
+        ("[checks]\nlocation_id = 0", "checks.location_id"),
+        ("[checks]\nlocation_id = -1", "checks.location_id"),
+        ("[checks]\nlocation_id = 4294967296", "checks.location_id"),
+        ("[checks]\nlocation_id = \"node-b\"", "checks.location_id"),
+        ("[database]\nmigrate = \"no\"", "database.migrate"),
+        ("[database]\nmigrate = false", "database.migrate"),
         ("[checks]\nmax_concurrent = -1", "checks.max_concurrent"),
         (
             "[checks]\ndns_upstream = \"dns.google\"",
@@ -386,6 +401,92 @@ fn bad_values_name_their_key() {
 
     let error = load("[server\nlisten = 1").unwrap_err().to_string();
     assert!(error.contains("line 1"), "{error}");
+}
+
+#[test]
+fn the_location_id_stays_below_agent_ids() {
+    let id = |toml: &str| load(toml).map(|c| c.checks.location_id);
+    assert_eq!(id("[checks]\nlocation_id = 1").unwrap(), LocationId(1));
+    let highest = AGENT_LOCATION_MIN - 1;
+    assert_eq!(
+        id(&format!("[checks]\nlocation_id = {highest}")).unwrap(),
+        LocationId(highest)
+    );
+    assert_eq!(
+        id("[checks]\nlocation_id = \" 7 \"").unwrap(),
+        LocationId(7)
+    );
+    for bad in ["0", "4294967296", "9223372036854775807"] {
+        let error = id(&format!("[checks]\nlocation_id = {bad}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checks.location_id: must be from 1 to 4294967295"),
+            "{bad}: {error}"
+        );
+    }
+
+    let from_env = |value| {
+        load_with(
+            Some("[checks]\nlocation_id = 3"),
+            &[("UPTIMEFISH_CHECKS_LOCATION_ID", value)],
+            &[],
+        )
+    };
+    let config = from_env("2").unwrap();
+    assert_eq!(config.checks.location_id, LocationId(2));
+    assert_eq!(config.engine_config().location, LocationId(2));
+    assert_eq!(
+        from_env("").unwrap().checks.location_id,
+        LocationId(3),
+        "an empty variable counts as unset"
+    );
+    let error = from_env("0").unwrap_err().to_string();
+    assert!(error.contains("checks.location_id"), "{error}");
+    let error = from_env("two").unwrap_err().to_string();
+    assert!(error.contains("UPTIMEFISH_CHECKS_LOCATION_ID"), "{error}");
+}
+
+#[test]
+fn not_migrating_needs_postgres() {
+    let postgres = "postgres://uw@db.internal/uw";
+    let config = load(&format!("[database]\nurl = {postgres:?}\nmigrate = false")).unwrap();
+    assert!(!config.migrate);
+    let config = load(&format!("[database]\nurl = {postgres:?}\nmigrate = true")).unwrap();
+    assert!(config.migrate);
+
+    let config = load_with(
+        None,
+        &[
+            ("UPTIMEFISH_DATABASE_URL", postgres),
+            ("UPTIMEFISH_DATABASE_MIGRATE", "false"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(!config.migrate);
+    let config = load_with(
+        Some(&format!("[database]\nurl = {postgres:?}\nmigrate = false")),
+        &[("UPTIMEFISH_DATABASE_MIGRATE", "TRUE")],
+        &[],
+    )
+    .unwrap();
+    assert!(config.migrate, "the environment wins over the file");
+
+    // A SQLite file, given or the default, belongs to this server alone.
+    for database in [None, Some("sqlite:///data/uw.db"), Some("sqlite::memory:")] {
+        let mut vars = vec![("UPTIMEFISH_DATABASE_MIGRATE", "false")];
+        vars.extend(database.map(|url| ("UPTIMEFISH_DATABASE_URL", url)));
+        let error = load_with(None, &vars, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("database.migrate: false needs a postgres:// database.url"),
+            "{database:?}: {error}"
+        );
+    }
+    let error = load_with(None, &[("UPTIMEFISH_DATABASE_MIGRATE", "no")], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("UPTIMEFISH_DATABASE_MIGRATE"), "{error}");
 }
 
 #[test]
@@ -573,7 +674,11 @@ fn the_redacted_toml_loads_back() {
         r#"
         [server]
         trusted_proxy_header = "x-real-ip"
+        [database]
+        url = "postgres://uw:pw@db.internal/uw"
+        migrate = false
         [checks]
+        location_id = 2
         network = "public"
         allow_cidrs = ["10.0.0.0/8", "fd7a:115c:a1e0::/48"]
         tailscale_socket = "/var/run/tailscale/tailscaled.sock"

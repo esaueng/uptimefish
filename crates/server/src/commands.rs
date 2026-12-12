@@ -36,8 +36,11 @@ pub enum CommandError {
 }
 
 /// Opens the database, which runs any pending migrations, and closes it.
+/// Migrates even with `[database] migrate = false`: that setting keeps the
+/// server from migrating as it starts, and this command is how an operator
+/// migrates on purpose, against the primary.
 pub async fn migrate(config: &Config) -> Result<(), CommandError> {
-    let database = Database::open(&config.database)
+    let database = Database::open(&config.database, true)
         .await
         .map_err(CommandError::Database)?;
     database.close().await;
@@ -53,7 +56,7 @@ pub async fn create_user(config: &Config, email: &str, role: Role) -> Result<Use
     let password = read_password()?;
     validate_password(&password).map_err(|e| CommandError::Invalid(e.message().to_owned()))?;
 
-    let database = Database::open(&config.database)
+    let database = Database::open(&config.database, config.migrate)
         .await
         .map_err(CommandError::Database)?;
     let result = async {
