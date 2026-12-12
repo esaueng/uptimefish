@@ -1,0 +1,586 @@
+//! The other node: what this node asks it, and what it answers.
+//!
+//! With the `peer_*` keys of `[witness]`, each node answers
+//! `GET /v1/peer/status` on a second listener, `peer_listen`, which must
+//! only be reachable over a private link such as WireGuard, and asks the
+//! other node's at `peer_url`. Both sides send
+//! `Authorization: Bearer <peer token>`, one token the two nodes share,
+//! compared in constant time; anything else gets `401`. The answer is
+//!
+//! ```json
+//! {"node": "a", "sending": false, "role": "passive", "holds_lease": false,
+//!  "epoch": null, "witness_reachable": true, "ready": true}
+//! ```
+//!
+//! - `sending`: whether the node checks and sends alerts now, by its
+//!   [role](super::Role);
+//! - `holds_lease`: whether it holds a grant whose deadline has not passed,
+//!   and `epoch` the lease it holds, or held at the witness's last definite
+//!   answer;
+//! - `witness_reachable`: whether its last lease request got a definite
+//!   answer;
+//! - `ready`: whether it could take the alerts over at once: an active node
+//!   while its engine schedules checks, a passive one while its witness
+//!   client runs, the witness answers it, and has not rejected it (as with
+//!   a `401` for a wrong token). Never while it starts, shuts down, or its
+//!   database does not answer.
+//!
+//! Nothing in it is secret, and the listener serves nothing else.
+//!
+//! # What each node does
+//!
+//! The asking is done by a poller (see [`poll`]), which asks only while
+//! the answer matters, one request at a time, each given up after
+//! [`PEER_REQUEST_TIMEOUT`](super::PEER_REQUEST_TIMEOUT). A timeout, a
+//! connection error, any status but `200`, or an answer that makes no sense
+//! is no answer. A `401` is no answer too, and is logged as an error: the
+//! two nodes' tokens differ.
+//!
+//! **Both nodes, rule 5.** While the witness cannot be reached, a node asks
+//! every 2 s. One that did not hold the lease starts sending once the
+//! witness has been unreachable for 2 minutes if the other node does not
+//! answer, or answers that it is not sending and this node is node A, the
+//! tie-breaker. If the other node is sending, it stays passive. While
+//! sending without a grant, it keeps asking, and stops if the other node
+//! sends with a live grant; node B also stops if node A sends without one,
+//! so that when the two can reach each other again only one goes on. A node
+//! that held the lease keeps sending past its deadline under the same two
+//! conditions. Either way the witness is still polled every 2 s, and its
+//! first definite answer decides, as without a peer.
+//!
+//! **Node B, the hand-back.** The lease has no preferred node, and node A
+//! releases it on every graceful restart, so without this node B would keep
+//! the alerts after every deploy of node A, writing across the Atlantic.
+//! While node B holds the lease it asks every 5 s. Once node A has answered
+//! three times in a row that it is ready, reaches the witness, and is not
+//! sending, and the witness answers node B too, node B hands the lease
+//! back:
+//!
+//! 1. it hands its engine over, as on a lost lease: no new checks; those in
+//!    flight finish and their alerts go out. It keeps renewing the lease
+//!    meanwhile, so node A cannot start yet. Should node A stop answering
+//!    as ready, or the witness stop answering node B, it keeps the lease
+//!    and starts checking again;
+//! 2. once its engine has stopped checking, it releases the lease, with
+//!    `POST /v1/lease/release {"epoch": n}`;
+//! 3. it then backs off: for up to twice the lease's length it does not
+//!    acquire, and calls `GET /v1/lease` instead, which takes nothing but
+//!    still shows the watchdog that it calls. It asks node A every 2 s, and
+//!    acquires again at once if node A stops answering as ready, reaching
+//!    the witness and not sending, so a node A that fails just after the
+//!    release does not leave the alerts with nobody. The back-off also ends
+//!    once the witness names a holder or node A answers that it sends.
+//!
+//! After a hand-back, kept or not, node B starts no other for 5 minutes,
+//! so a node A whose readiness comes and goes cannot make the lease flap.
+//!
+//! **Node A** never hands back. It acquires the released lease at its next
+//! poll, at most a third of the lease's length later.
+//!
+//! **Timings.** With a 60 s lease, node A sends again at most 20 s, plus
+//! request time, after node B releases, and node B checks nothing new from
+//! the start of the hand-over until then: as long as its checks in flight
+//! take, at most [`HAND_OVER_DRAIN`](uptimefish_engine::HAND_OVER_DRAIN),
+//! plus those 20 s. If node A fails right after the release, node B finds
+//! out at its next question, at most 2 s plus the 3 s timeout later, and
+//! acquires at once: it sends again within about 15 s, request time
+//! included. If node A took the lease first, node B waits for it to lapse,
+//! as for any holder that stops: at most `4/3 × ttl_ms`, about 80 s, plus
+//! request time, after node A's grant, and so under 2 minutes after the
+//! release. A node A that stays ready without ever taking the lease, which
+//! only a lost grant (rule 6) explains, holds node B back for at most twice
+//! the lease's length, 2 minutes.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uptimefish_storage::Storage;
+use url::Url;
+
+use super::{BuildError, Role, Timing, WitnessState, describe, endpoint, read_body};
+use crate::config::PeerConfig;
+use crate::events::CurrentEngine;
+use crate::secret::Secret;
+
+/// The path of the one route the peer listener serves.
+pub const STATUS_PATH: &str = "/v1/peer/status";
+/// How long the status waits for the database.
+const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A node, as the witness names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Node {
+    /// Node A: breaks rule 5's ties and never hands the lease back.
+    A,
+    /// Node B: hands the lease back to node A once it is ready.
+    B,
+}
+
+impl Node {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+        }
+    }
+}
+
+impl fmt::Display for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What the other node said, as far as this node's decisions go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer {
+    pub sending: bool,
+    pub holds_lease: bool,
+    pub ready: bool,
+    pub witness_reachable: bool,
+}
+
+impl Answer {
+    /// Whether the other node is about to take the lease: ready, reaching
+    /// the witness, and not sending yet. What node B hands back to, and
+    /// backs off for.
+    pub fn taking_over(self) -> bool {
+        self.ready && self.witness_reachable && !self.sending
+    }
+}
+
+/// The other node's latest answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Not asked since the witness last became unreachable.
+    Unknown,
+    /// No answer, a `401` included.
+    NoAnswer,
+    Answered(Answer),
+}
+
+/// The peer's part of [`WitnessState`]: what the other node said, and the
+/// hand-back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerState {
+    pub node: Node,
+    /// The other node's latest answer. Cleared when the witness becomes
+    /// unreachable, so rule 5 only acts on answers given since.
+    pub seen: Seen,
+    /// Whether this node was sending without a live grant when `seen`
+    /// arrived: it then goes on unless the other node sends with a grant,
+    /// rather than starting only if the other node is silent.
+    pub was_sending: bool,
+    /// Node B is handing the lease back: still held and renewed, but its
+    /// engine is handed over; the lease is released once it has stopped
+    /// checking.
+    pub handing_back: bool,
+    /// After a hand-back, node B does not acquire until then.
+    pub back_off_until: Option<Instant>,
+    /// Node B starts no hand-back before then.
+    pub hold_down_until: Option<Instant>,
+    /// Whether the last question got an answer; `None` before the first.
+    pub reachable: Option<bool>,
+    /// `sending` in the last answer; `None` before the first.
+    pub last_seen_sending: Option<bool>,
+}
+
+impl PeerState {
+    /// Before the first question.
+    pub fn new(node: Node) -> Self {
+        Self {
+            node,
+            seen: Seen::Unknown,
+            was_sending: false,
+            handing_back: false,
+            back_off_until: None,
+            hold_down_until: None,
+            reachable: None,
+            last_seen_sending: None,
+        }
+    }
+
+    /// Whether a node already sending without a live grant goes on: unless
+    /// the other node sends with one, or, for node B, sends at all.
+    pub fn keeps_sending(&self) -> bool {
+        match self.seen {
+            Seen::Answered(Answer {
+                sending: true,
+                holds_lease,
+                ..
+            }) => !holds_lease && self.node == Node::A,
+            Seen::Answered(_) | Seen::Unknown | Seen::NoAnswer => true,
+        }
+    }
+
+    /// Whether a node that did not hold the lease sends once the witness
+    /// has been unreachable for the takeover time: if the other node does
+    /// not answer, or answers that it is not sending and this is node A.
+    /// One that already sends goes on by [`Self::keeps_sending`].
+    pub fn takes_over(&self) -> bool {
+        if self.was_sending {
+            return self.keeps_sending();
+        }
+        match self.seen {
+            Seen::Unknown | Seen::NoAnswer => true,
+            Seen::Answered(answer) => !answer.sending && self.node == Node::A,
+        }
+    }
+}
+
+/// The status a node answers, by its witness state and how it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PeerStatus {
+    pub node: Node,
+    pub sending: bool,
+    pub role: &'static str,
+    pub holds_lease: bool,
+    pub epoch: Option<u64>,
+    pub witness_reachable: bool,
+    pub ready: bool,
+}
+
+/// How the node is doing, beyond its witness state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Health {
+    /// Its engine schedules checks.
+    pub engine_scheduling: bool,
+    /// Its witness client still runs.
+    pub client_running: bool,
+    /// It is shutting down.
+    pub stopping: bool,
+    /// Its database answers.
+    pub storage_ok: bool,
+}
+
+impl PeerStatus {
+    /// What `node` answers at `now`.
+    pub(crate) fn of(node: Node, state: &WitnessState, now: Instant, health: Health) -> Self {
+        let role = state.role(now);
+        let reachable = state.reachable == Some(true);
+        let handing_back = state.peer.is_some_and(|p| p.handing_back);
+        let ready = !health.stopping
+            && health.storage_ok
+            && match role {
+                Role::Active | Role::ActiveWithoutLease => health.engine_scheduling,
+                Role::Passive => {
+                    health.client_running && reachable && !state.rejected && !handing_back
+                }
+                Role::Starting => false,
+            };
+        Self {
+            node,
+            sending: role.may_send(),
+            role: role.as_str(),
+            holds_lease: matches!(state.lease, super::Lease::Held { until, .. } if now < until),
+            epoch: state.held_epoch(),
+            witness_reachable: reachable,
+            ready,
+        }
+    }
+}
+
+/// The part of an answer that is read. Other fields are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Reply {
+    pub node: Node,
+    pub sending: bool,
+    pub holds_lease: bool,
+    pub ready: bool,
+    pub witness_reachable: bool,
+}
+
+impl From<PeerStatus> for Reply {
+    fn from(status: PeerStatus) -> Self {
+        Self {
+            node: status.node,
+            sending: status.sending,
+            holds_lease: status.holds_lease,
+            ready: status.ready,
+            witness_reachable: status.witness_reachable,
+        }
+    }
+}
+
+/// The other node did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerError {
+    /// `401`: the two nodes' peer tokens differ.
+    Unauthorized,
+    /// Anything else: why, in a few words.
+    NoAnswer(String),
+}
+
+/// Asks the other node: over HTTP, or a fake in tests.
+pub(crate) trait PeerApi: Send + Sync + 'static {
+    fn status(&self) -> impl Future<Output = Result<Reply, PeerError>> + Send;
+}
+
+/// Asks the other node's peer listener.
+pub(crate) struct PeerClient {
+    http: Client,
+    url: Url,
+    /// `Bearer <token>`, marked sensitive so it is never logged.
+    authorization: HeaderValue,
+    timeout: Duration,
+}
+
+impl PeerClient {
+    pub(crate) fn new(config: &PeerConfig, timing: &Timing) -> Result<Self, BuildError> {
+        let http = Client::builder()
+            .user_agent(concat!("UptimeFish/", env!("CARGO_PKG_VERSION")))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .referer(false)
+            .connection_verbose(false)
+            .build()
+            .map_err(BuildError::Http)?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", config.token.expose()))
+            .map_err(|_| BuildError::Token)?;
+        authorization.set_sensitive(true);
+        Ok(Self {
+            http,
+            url: endpoint(&config.url, STATUS_PATH.trim_start_matches('/')),
+            authorization,
+            timeout: timing.peer_request_timeout,
+        })
+    }
+}
+
+impl PeerApi for PeerClient {
+    async fn status(&self) -> Result<Reply, PeerError> {
+        let deadline = Instant::now() + self.timeout;
+        let request = self
+            .http
+            .get(self.url.clone())
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .send();
+        let response = match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Err(PeerError::NoAnswer(describe(error))),
+            Err(_) => return Err(PeerError::NoAnswer("no answer in time".into())),
+        };
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::UNAUTHORIZED => return Err(PeerError::Unauthorized),
+            status => return Err(PeerError::NoAnswer(format!("the peer answered {status}"))),
+        }
+        let bytes = read_body(response, deadline)
+            .await
+            .map_err(PeerError::NoAnswer)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| PeerError::NoAnswer("the peer's answer made no sense".into()))
+    }
+}
+
+/// How a question went, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Answered,
+    /// An answer naming this node: both are configured as the same node.
+    SameNode,
+    Unauthorized,
+    NoAnswer,
+}
+
+/// One question's outcome, as the poller publishes it to the witness
+/// client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Polled {
+    pub seen: Seen,
+    /// How many answers in a row, this one included, said the other node
+    /// is [taking over](Answer::taking_over). Counted here, as the witness
+    /// client may see only the latest of several.
+    pub streak: u32,
+}
+
+/// How often to ask the other node in `state`, or `None` while the answer
+/// does not matter: every [`Timing::peer_poll_every`] while the witness is
+/// unreachable, the lease is being handed back or node B backs off, and
+/// every [`Timing::hand_back_poll_every`] while node B holds the lease.
+pub(crate) fn poll_every(state: &WitnessState, now: Instant, timing: &Timing) -> Option<Duration> {
+    let peer = state.peer.as_ref()?;
+    if state.reachable == Some(false) || peer.handing_back || peer.back_off_until.is_some() {
+        Some(timing.peer_poll_every)
+    } else if peer.node == Node::B && state.role(now) == Role::Active {
+        Some(timing.hand_back_poll_every)
+    } else {
+        None
+    }
+}
+
+/// Asks the other node as often as [`poll_every`] says, by the state
+/// `witness` publishes, and publishes each outcome on `out`, until `stop`.
+pub(crate) async fn poll(
+    client: impl PeerApi,
+    node: Node,
+    mut witness: watch::Receiver<WitnessState>,
+    out: watch::Sender<Polled>,
+    stop: CancellationToken,
+    timing: Timing,
+) {
+    let mut streak = 0;
+    // When the last question started, while asking.
+    let mut last: Option<Instant> = None;
+    // How the last question went, so each change is logged once.
+    let mut was: Option<Outcome> = None;
+    loop {
+        let now = Instant::now();
+        let state = *witness.borrow_and_update();
+        let every = poll_every(&state, now, &timing);
+        let due = match (every, last) {
+            (Some(every), Some(last)) => Some(last + every),
+            (Some(_), None) => Some(now),
+            (None, _) => {
+                // A streak must be answers in a row, asked for in a row.
+                streak = 0;
+                last = None;
+                None
+            }
+        };
+        if due.is_none_or(|due| now < due) {
+            let wake = [due, state.next_change(now)].into_iter().flatten().min();
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                changed = witness.changed() => if changed.is_err() { return },
+                () = sleep_until(wake) => {}
+            }
+            continue;
+        }
+        last = Some(now);
+        let reply = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            reply = client.status() => reply,
+        };
+        let (outcome, seen) = match reply {
+            Ok(reply) if reply.node == node => (Outcome::SameNode, Seen::NoAnswer),
+            Ok(reply) => (
+                Outcome::Answered,
+                Seen::Answered(Answer {
+                    sending: reply.sending,
+                    holds_lease: reply.holds_lease,
+                    ready: reply.ready,
+                    witness_reachable: reply.witness_reachable,
+                }),
+            ),
+            Err(PeerError::Unauthorized) => (Outcome::Unauthorized, Seen::NoAnswer),
+            Err(PeerError::NoAnswer(reason)) => {
+                if was != Some(Outcome::NoAnswer) {
+                    tracing::warn!(%reason, "peer: no answer from the other node");
+                }
+                (Outcome::NoAnswer, Seen::NoAnswer)
+            }
+        };
+        if was != Some(outcome) {
+            match outcome {
+                Outcome::Answered if was.is_some() => {
+                    tracing::info!("peer: the other node answers again");
+                }
+                Outcome::SameNode => tracing::error!(
+                    %node,
+                    "peer: the other node says it is this node too, so this node takes it as \
+                     not answering; check witness.node on both"
+                ),
+                Outcome::Unauthorized => tracing::error!(
+                    "peer: the other node answered 401, so this node takes it as not answering; \
+                     the two nodes' peer tokens differ"
+                ),
+                Outcome::Answered | Outcome::NoAnswer => {}
+            }
+        }
+        was = Some(outcome);
+        streak = match seen {
+            Seen::Answered(answer) if answer.taking_over() => streak + 1,
+            _ => 0,
+        };
+        out.send_replace(Polled { seen, streak });
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What the peer listener answers from.
+#[derive(Clone)]
+pub struct PeerEndpoint {
+    pub node: Node,
+    pub token: Secret,
+    pub witness: watch::Receiver<WitnessState>,
+    pub engine: CurrentEngine,
+    pub shutdown: CancellationToken,
+    pub storage: Arc<dyn Storage>,
+}
+
+/// The peer listener's application: `GET /v1/peer/status` and nothing
+/// else.
+pub fn router(endpoint: PeerEndpoint) -> Router {
+    Router::new()
+        .route(STATUS_PATH, get(status))
+        .with_state(endpoint)
+}
+
+/// `GET /v1/peer/status`: this node's [`PeerStatus`], with the peer token.
+async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Response {
+    let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
+    if !authorized(&headers, &endpoint.token) {
+        return (StatusCode::UNAUTHORIZED, no_store).into_response();
+    }
+    let storage_ok = matches!(
+        tokio::time::timeout(STORAGE_PROBE_TIMEOUT, endpoint.storage.count_users()).await,
+        Ok(Ok(_))
+    );
+    let state = *endpoint.witness.borrow();
+    let health = Health {
+        engine_scheduling: endpoint.engine.scheduling(),
+        // The witness client stops only at shutdown, or if it fails.
+        client_running: endpoint.witness.has_changed().is_ok(),
+        stopping: endpoint.shutdown.is_cancelled(),
+        storage_ok,
+    };
+    let status = PeerStatus::of(endpoint.node, &state, Instant::now(), health);
+    (StatusCode::OK, no_store, Json(status)).into_response()
+}
+
+/// Whether `headers` carry `Authorization: Bearer <token>`.
+fn authorized(headers: &HeaderMap, token: &Secret) -> bool {
+    let Some(presented) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+    else {
+        return false;
+    };
+    same_secret(presented, token.expose().as_bytes())
+}
+
+/// Whether `presented` is `expected`, taking the same time wherever they
+/// first differ: every byte of `expected` is compared, whatever was
+/// presented.
+fn same_secret(presented: &[u8], expected: &[u8]) -> bool {
+    let mut differ = u8::from(presented.len() != expected.len());
+    for (i, &byte) in expected.iter().enumerate() {
+        differ |= std::hint::black_box(presented.get(i).copied().unwrap_or(0) ^ byte);
+    }
+    std::hint::black_box(differ) == 0
+}
+
+#[cfg(test)]
+mod tests;

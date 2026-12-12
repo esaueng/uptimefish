@@ -132,18 +132,22 @@ struct Harness {
     witness: watch::Sender<WitnessState>,
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), EngineError>>,
+    /// What the supervisor says about whether an engine checks.
+    says_checking: watch::Receiver<bool>,
 }
 
 impl Harness {
     fn start(fake: Fake) -> Self {
         let (witness, state) = watch::channel(WitnessState::START);
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(supervise(state, fake.clone(), shutdown.clone()));
+        let (checking, says_checking) = watch::channel(false);
+        let task = tokio::spawn(supervise(state, fake.clone(), shutdown.clone(), checking));
         Self {
             fake,
             witness,
             shutdown,
             task,
+            says_checking,
         }
     }
 
@@ -187,6 +191,7 @@ fn granted(epoch: u64, for_: Duration) -> WitnessState {
         },
         reachable: Some(true),
         takeover_at: None,
+        ..WitnessState::START
     }
 }
 
@@ -196,6 +201,7 @@ fn refused() -> WitnessState {
         lease: Lease::NotHeld,
         reachable: Some(true),
         takeover_at: None,
+        ..WitnessState::START
     }
 }
 
@@ -568,4 +574,39 @@ async fn an_engine_that_fails_ends_the_supervisor_with_its_error() {
     let result = h.task.await.unwrap();
     assert!(matches!(result, Err(EngineError::Startup(_))), "{result:?}");
     assert_eq!(h.fake.log().running, 0);
+}
+
+/// The supervisor says an engine checks from before it starts until it has
+/// stopped checking, after the drain of a hand-over, which is what node B
+/// waits for before it releases a lease it hands back.
+#[tokio::test(start_paused = true)]
+async fn it_says_while_an_engine_checks() {
+    let fake = Fake {
+        finishing: 7 * SEC,
+        ..Fake::new()
+    };
+    let h = Harness::start(fake);
+    settle().await;
+    assert!(!*h.says_checking.borrow());
+    h.set(granted(1, 55 * SEC));
+    settle().await;
+    assert!(h.checking());
+    assert!(*h.says_checking.borrow());
+
+    // Handed over: still checking until the drain is done.
+    h.set(refused());
+    tokio::time::sleep(6 * SEC).await;
+    assert!(h.checking());
+    assert!(*h.says_checking.borrow());
+    tokio::time::sleep(2 * SEC).await;
+    assert!(!h.checking());
+    assert!(!*h.says_checking.borrow());
+
+    // Never set while the role does not allow sending.
+    let mut says = h.says_checking.clone();
+    says.mark_unchanged();
+    h.set(refused());
+    tokio::time::sleep(60 * SEC).await;
+    assert!(!says.has_changed().unwrap());
+    h.shut_down().await;
 }
