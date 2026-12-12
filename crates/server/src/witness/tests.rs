@@ -434,7 +434,7 @@ async fn timeouts_and_errors_keep_the_lease_and_one_request_in_flight() {
 /// lease: it drops a held lease at once and goes passive.
 #[tokio::test]
 async fn any_other_status_below_500_drops_the_lease_at_once() {
-    for status in [401, 403, 400, 404, 429, 204, 302] {
+    for status in [401, 403, 400, 404, 204, 302] {
         let mock = Mock::start([grant(7), Answer::Status(status), grant(9), grant(9)]).await;
         let witness = mock.spawn(FAST);
         let states = record_states(&witness);
@@ -457,6 +457,38 @@ async fn any_other_status_below_500_drops_the_lease_at_once() {
             "{status}: {states:?}"
         );
         assert_eq!(states[1].role(Instant::now()), Role::Passive);
+    }
+}
+
+/// A `429` asks to try later: like a `502`, it is no answer, and a held
+/// lease is kept and renewed with its epoch.
+#[tokio::test]
+async fn too_many_requests_while_holding_keeps_the_lease_like_a_server_error() {
+    for status in [429, 502] {
+        let mock = Mock::start([grant(7), Answer::Status(status), grant(7), grant(7)]).await;
+        let witness = mock.spawn(FAST);
+        let states = record_states(&witness);
+        mock.wait_for(4).await;
+        assert_eq!(
+            mock.bodies()[..4],
+            [
+                json!({}),
+                json!({"epoch": 7}),
+                json!({"epoch": 7}),
+                json!({"epoch": 7})
+            ],
+            "{status}"
+        );
+        witness.shut_down().await;
+        let states = states.await.unwrap();
+        assert_eq!(states[1].reachable, Some(false), "{status}: {states:?}");
+        assert_eq!(states[1].held_epoch(), Some(7), "{status}: {states:?}");
+        assert!(
+            states
+                .iter()
+                .all(|s| s.lease != Lease::NotHeld || s == states.last().unwrap()),
+            "{status}: {states:?}"
+        );
     }
 }
 

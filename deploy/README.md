@@ -309,14 +309,14 @@ node is calling. With `witness.url` set, the server:
   whatever its body. A `409` to a renewal that names no holder means the
   lease lapsed with nobody holding it, and the node acquires it again at
   once;
-- treats any other status below `500` the same way: `401` or `403` (a
-  wrong or rotated token), `400`, `404`, `429`, or an unexpected `2xx` or
-  `3xx`. The witness answered and did not grant, so the node goes passive
+- treats any other status below `500` but `429` the same way: `401` or
+  `403` (a wrong or rotated token), `400`, `404`, or an unexpected `2xx`
+  or `3xx`. The witness answered and did not grant, so the node goes passive
   and does not take over by rule 5. The status is logged as an error, once
   each time it changes: a node whose token is refused stays passive until
   the token is fixed;
-- treats a timeout, a network error, a `5xx`, or a `200` that is not a
-  complete grant as no answer. It leaves the lease as it was, and is
+- treats a timeout, a network error, a `5xx`, a `429` (try later, as when
+  rate-limited), or a `200` that is not a complete grant as no answer. It leaves the lease as it was, and is
   logged once as the witness being unreachable, and once more when it
   answers again. Acquiring and losing the lease are logged once each,
   with the epoch;
@@ -1263,8 +1263,8 @@ witness refused, because another node holds the lease, because a grant
 whose reply was lost has yet to expire, or because it does not accept the
 node's token. It is `unknown` until the witness
 first answers. `reachable` says whether the last request got a definite
-answer: a valid grant, or a status below `500` other than a `200` that is
-not a grant. Without a `[witness]` section, `configured` is false and the
+answer: a valid grant, or a status below `500` other than `429` or a `200`
+that is not a grant. Without a `[witness]` section, `configured` is false and the
 other two are `null`.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the

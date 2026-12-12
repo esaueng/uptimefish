@@ -22,12 +22,13 @@
 //!   client waits like any other node. A `409` to a renewal that names no
 //!   holder means the lease lapsed with nobody holding it, so the client
 //!   acquires again at once rather than at its next poll;
-//! - on any other status below `500`, such as `401` or `403` for a wrong or
-//!   rotated token, `400`, `404`, or an unexpected `2xx` or `3xx`, also
-//!   does not hold it: the witness answered, and did not grant. The node
-//!   goes passive, and does not take over by rule 5, until the witness
+//! - on any other status below `500` but `429`, such as `401` or `403` for a
+//!   wrong or rotated token, `400`, `404`, or an unexpected `2xx` or `3xx`,
+//!   also does not hold it: the witness answered, and did not grant. The
+//!   node goes passive, and does not take over by rule 5, until the witness
 //!   grants it the lease. The status is logged as an error;
-//! - on a timeout, a network error, a `5xx`, or a `200` that is not a grant
+//! - on a timeout, a network error, a `5xx`, a `429` (try later, as when
+//!   rate-limited), or a `200` that is not a grant
 //!   or whose body does not arrive whole, keeps what it had (a held lease
 //!   is still renewed with its epoch) and marks the witness unreachable.
 //!
@@ -59,7 +60,7 @@
 //!   as soon as the witness grants it, and turns passive at its first
 //!   `409` or other refusal;
 //! - `passive` once the witness has refused it, with a `409` or another
-//!   status below `500`, or when its deadline passed
+//!   status below `500` but `429`, or when its deadline passed
 //!   while the witness still counted as reachable (only a stalled client
 //!   leaves that);
 //! - `starting` before the first definite answer, for up to 2 minutes.
@@ -179,7 +180,8 @@ pub struct WitnessState {
     /// lease stays held here, past `until`, until the witness answers.
     pub lease: Lease,
     /// Whether the last request got a definite answer: a grant, or a
-    /// status below `500` other than a `200` that is not a grant. `None`
+    /// status below `500` other than `429` or a `200` that is not a grant.
+    /// `None`
     /// before the first request finishes.
     pub reachable: Option<bool>,
     /// While the witness is unreachable, when a node that does not hold the
@@ -455,8 +457,8 @@ enum Reply {
     /// `409`: it does not. Decided by the status alone; the body, still
     /// unread, only names the holder.
     Refused(Refused),
-    /// Any other status below `500` but a `200`: the witness answered and
-    /// did not grant, as for a token it does not accept. This node does not
+    /// Any other status below `500` but `200` and `429`: the witness
+    /// answered and did not grant, as for a token it does not accept. This node does not
     /// hold the lease.
     Rejected(StatusCode),
 }
@@ -560,8 +562,11 @@ impl WitnessClient {
                 }
             }
             // The witness itself failing, or a proxy in front of it: no
-            // answer.
-            status if status.is_server_error() => Err(format!("the witness answered {status}")),
+            // answer. A 429 asks to try later, as when rate-limited, and
+            // says nothing about who holds the lease.
+            status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+                Err(format!("the witness answered {status}"))
+            }
             status => Ok(Reply::Rejected(status)),
         }
     }
