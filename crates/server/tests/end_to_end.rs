@@ -664,7 +664,10 @@ async fn an_agents_results_reach_the_engine_and_are_kept() {
             .json(&json!({ "batch_id": batch_id, "results": results }))
             .send()
     };
-    let at = app.clock.now().as_unix_millis() - 500;
+    // In the slot after the ones the "up" results took: one result per
+    // slot moves the state.
+    let minute = Interval::from_secs(60).unwrap();
+    let at = first_due(MonitorId(id), minute, app.clock.now()).as_unix_millis();
     let failing = json!([{
         "monitor": id,
         "started_at": at,

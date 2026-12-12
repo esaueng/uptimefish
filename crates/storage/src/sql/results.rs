@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
+use uptimefish_core::schedule::slot_start;
+use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
-use super::{Conn, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
+use super::{
+    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time,
+};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::results::{Totals, bucket_width, daily_window, uses_rollups};
@@ -40,9 +43,16 @@ pub(super) async fn lock_assigned(
 /// A `maintenance` result is flagged and counted only in the rollup's
 /// `maintenance_checks`, so uptime and latency leave it out.
 ///
-/// An agent's result that is already stored (same monitor, agent and start,
-/// as when the agent sends a batch again) is skipped, rollup included, so
-/// it counts once. Node results have no such key and are always added.
+/// An agent runs a monitor once per schedule slot, so storage keeps at most
+/// one of its results per slot of the monitor's current interval: one whose
+/// slot already holds a result of the same agent (the same result sent
+/// again, or another one no honest agent sends) is skipped, rollup
+/// included, so a leaked agent token cannot pad the history. Node results
+/// are always added.
+///
+/// The check reads before it inserts, so every transaction that writes an
+/// agent's result takes [`lock_agent_results`] for its monitor first, and
+/// such writes for one monitor, from any process, run one at a time.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -51,6 +61,9 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
         .await?
         .is_some();
     if !live {
+        return Ok(());
+    }
+    if result.location.is_agent() && slot_taken(conn, result).await? {
         return Ok(());
     }
     let started_at = ms(result.started_at);
@@ -114,6 +127,72 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Fixed first key of [`lock_agent_results`]' advisory locks.
+const AGENT_RESULTS_LOCK_CLASS: i32 = 0x5546_0001;
+
+/// Takes the lock that serializes writes of agent results, on Postgres,
+/// for the monitor of each agent result in `results`, in key order. Call it
+/// first in the transaction, before any other lock: see
+/// `LOCK_AGENT_RESULTS`. A no-op on SQLite, whose write transactions run
+/// one at a time.
+pub(super) async fn lock_agent_results(conn: &mut Conn, results: &[CheckResult]) -> Result<()> {
+    for key in agent_lock_keys(results) {
+        sqlx::query(LOCK_AGENT_RESULTS)
+            .bind(AGENT_RESULTS_LOCK_CLASS)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The advisory lock keys for the monitors of the agent results in
+/// `results`, sorted and without repeats, so every transaction takes them
+/// in the same order. Ids past 2^31 share a key with a smaller one, which
+/// only makes their writes wait for each other.
+fn agent_lock_keys(results: &[CheckResult]) -> Vec<i32> {
+    let mut keys: Vec<i32> = results
+        .iter()
+        .filter(|result| result.location.is_agent())
+        .map(|result| (result.monitor.get() % (1 << 31)) as i32)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Whether the agent at `result.location` already has a result stored in
+/// the monitor's schedule slot that `result` started in. The transaction
+/// holds [`lock_agent_results`] for the monitor, so no other write fills
+/// the slot meanwhile.
+async fn slot_taken(conn: &mut Conn, result: &CheckResult) -> Result<bool> {
+    let monitor = sql_id(result.monitor.get());
+    let secs: Option<i64> = sqlx::query_scalar("SELECT interval_secs FROM monitors WHERE id = $1")
+        .bind(monitor)
+        .fetch_optional(&mut *conn)
+        .await?;
+    // An interval out of range cannot be stored; treat it as the shortest,
+    // the narrowest slot, which never hides a result an agent would send.
+    let interval = secs
+        .and_then(|secs| u32::try_from(secs).ok())
+        .and_then(|secs| Interval::from_secs(secs).ok())
+        .unwrap_or(Interval::MIN);
+    let start = slot_start(result.monitor, interval, result.started_at);
+    let end = start.saturating_add(interval.duration());
+    let taken = sqlx::query(
+        "SELECT 1 FROM check_results WHERE monitor_id = $1 AND location_id = $2 \
+         AND started_at >= $3 AND started_at < $4 LIMIT 1",
+    )
+    .bind(monitor)
+    .bind(sql_id(result.location.get()))
+    .bind(ms(start))
+    .bind(ms(end))
+    .fetch_optional(conn)
+    .await?
+    .is_some();
+    Ok(taken)
 }
 
 #[derive(FromRow)]
@@ -442,4 +521,43 @@ pub(super) async fn prune_rollups(pool: &Pool, before: Timestamp) -> Result<u64>
         .execute(pool)
         .await?;
     Ok(done.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use uptimefish_core::{
+        AGENT_LOCATION_MIN, CheckResult, LocationId, MonitorId, Outcome, Timestamp,
+    };
+
+    use super::agent_lock_keys;
+
+    fn result(monitor: u64, location: u64) -> CheckResult {
+        CheckResult {
+            monitor: MonitorId(monitor),
+            location: LocationId(location),
+            started_at: Timestamp::from_unix_millis(0),
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Up { status: None },
+            tls_days_remaining: None,
+        }
+    }
+
+    #[test]
+    fn lock_keys_are_sorted_after_mapping() {
+        let agent = AGENT_LOCATION_MIN;
+        // 2^31 + 1 maps to 1, so it comes before 2 whatever the id order.
+        let keys = agent_lock_keys(&[
+            result(2, agent),
+            result((1 << 31) + 1, agent),
+            result(2, agent),
+            result(5, 1),
+        ]);
+        assert_eq!(keys, [1, 2], "node results take no lock; keys repeat once");
+        assert_eq!(
+            agent_lock_keys(&[result(1, agent), result((1 << 31) + 2, agent)]),
+            [1, 2]
+        );
+    }
 }

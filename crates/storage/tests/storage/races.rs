@@ -20,6 +20,13 @@ suite!(
     open_and_resolve_race_keeps_state_and_incident_in_step,
     concurrent_link_replacements_do_not_merge,
     results_survive_a_concurrent_monitor_delete,
+    concurrent_agent_results_keep_one_per_slot,
+    batches_over_several_agent_monitors_do_not_deadlock,
+    agent_writes_do_not_deadlock_with_bulk_pauses,
+    a_mixed_batch_does_not_deadlock_with_an_agent_write,
+    an_unguarded_observation_keeps_one_agent_result_per_slot,
+    node_batches_in_opposite_orders_do_not_deadlock,
+    node_batches_over_several_hours_do_not_deadlock,
 );
 
 const ROUNDS: i64 = 20;
@@ -238,5 +245,330 @@ async fn results_survive_a_concurrent_monitor_delete(store: Arc<dyn Storage>) {
             .await
             .unwrap();
         assert_eq!(kept_results.len(), 1, "round {round}");
+    }
+}
+
+/// An agent's results for one slot, written at once through both paths
+/// that store them (the guarded write and the append after a committed
+/// transition), from separate connections: storage keeps one.
+async fn concurrent_agent_results_keep_one_per_slot(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let minute = uptimefish_core::Interval::from_secs(60).unwrap();
+    for round in 0..ROUNDS {
+        let slot = uptimefish_core::schedule::slot_start(id, minute, ts(BASE + round * 60_000))
+            .as_unix_millis();
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                let result = CheckResult {
+                    monitor: id,
+                    location: agent.id,
+                    started_at: ts(slot + i),
+                    elapsed: Duration::from_millis(5),
+                    outcome: Outcome::Up { status: Some(200) },
+                    tls_days_remaining: None,
+                };
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        store.append_agent_result(&result, false).await.unwrap();
+                    } else {
+                        store
+                            .append_results(std::slice::from_ref(&result))
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+    }
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + DAY));
+    let stored = store
+        .results(acme.id, id, all, Page::first(1000))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), ROUNDS as usize, "one per slot");
+}
+
+/// Each agent result locks its monitor until its batch commits. Batches that
+/// list the same monitors in opposite orders, in different hours so they
+/// share no other rows, must still both commit.
+async fn batches_over_several_agent_monitors_do_not_deadlock(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let created = store
+            .create_monitor_at(acme.id, &monitor(name), None, Some(agent.id), now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    let result = |id: MonitorId, at: i64| CheckResult {
+        monitor: id,
+        location: agent.id,
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        let writers: Vec<_> = (0..4_i64)
+            .map(|i| {
+                let store = store.clone();
+                let at = BASE + (round * 4 + i) * 3_600_000;
+                let mut batch: Vec<CheckResult> = ids.iter().map(|&id| result(id, at)).collect();
+                if i % 2 == 1 {
+                    batch.reverse();
+                }
+                tokio::spawn(async move { store.append_results(&batch).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+    }
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + 400 * DAY));
+    for &id in &ids {
+        let stored = store
+            .results(acme.id, id, all, Page::first(1000))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), (ROUNDS * 4) as usize);
+    }
+}
+
+/// Agent result batches over several monitors, written while a bulk pause
+/// of the same monitors updates their rows: every write commits.
+async fn agent_writes_do_not_deadlock_with_bulk_pauses(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let created = store
+            .create_monitor_at(acme.id, &monitor(name), None, Some(agent.id), now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    for round in 0..ROUNDS {
+        let mut tasks = Vec::new();
+        for i in 0..4_i64 {
+            let store = store.clone();
+            let ids = ids.clone();
+            let at = BASE + (round * 4 + i) * 3_600_000;
+            let agent = agent.id;
+            tasks.push(tokio::spawn(async move {
+                let mut batch: Vec<CheckResult> = ids
+                    .iter()
+                    .map(|&id| CheckResult {
+                        monitor: id,
+                        location: agent,
+                        started_at: ts(at),
+                        elapsed: Duration::from_millis(5),
+                        outcome: Outcome::Up { status: Some(200) },
+                        tls_days_remaining: None,
+                    })
+                    .collect();
+                if i % 2 == 1 {
+                    batch.reverse();
+                }
+                store.append_results(&batch).await.unwrap();
+            }));
+        }
+        for paused in [true, false] {
+            let store = store.clone();
+            let mut ids = ids.clone();
+            if paused {
+                ids.reverse();
+            }
+            let account = acme.id;
+            tasks.push(tokio::spawn(async move {
+                store
+                    .set_monitors_paused(account, &ids, paused, now())
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+}
+
+/// A batch with a node result and then an agent result for one monitor, in
+/// the same hour as a concurrent guarded agent write for it: both commit.
+async fn a_mixed_batch_does_not_deadlock_with_an_agent_write(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let result = |location: LocationId, at: i64| CheckResult {
+        monitor: id,
+        location,
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        // Three slots in one hour: the node's, and two of the agent's.
+        let hour = BASE + round * 3_600_000;
+        let mixed = vec![result(LocationId(1), hour), result(agent.id, hour + 60_000)];
+        let single = result(agent.id, hour + 120_000);
+        let batch = {
+            let store = store.clone();
+            tokio::spawn(async move { store.append_results(&mixed).await.unwrap() })
+        };
+        let guarded = {
+            let store = store.clone();
+            tokio::spawn(async move { store.append_agent_result(&single, false).await.unwrap() })
+        };
+        batch.await.unwrap();
+        guarded.await.unwrap();
+    }
+}
+
+/// `record_observation` with an agent's result, racing a guarded write of
+/// another result in the same slot: one is stored.
+async fn an_unguarded_observation_keeps_one_agent_result_per_slot(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let minute = uptimefish_core::Interval::from_secs(60).unwrap();
+    let result = |at: i64| CheckResult {
+        monitor: id,
+        location: agent.id,
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        let slot = uptimefish_core::schedule::slot_start(id, minute, ts(BASE + round * 60_000))
+            .as_unix_millis();
+        let observed = {
+            let store = store.clone();
+            let result = result(slot);
+            tokio::spawn(async move {
+                store
+                    .record_observation(&result, &state(Status::Up, slot))
+                    .await
+                    .unwrap();
+            })
+        };
+        let guarded = {
+            let store = store.clone();
+            let result = result(slot + 1);
+            tokio::spawn(async move { store.append_agent_result(&result, false).await.unwrap() })
+        };
+        observed.await.unwrap();
+        guarded.await.unwrap();
+    }
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + DAY));
+    let stored = store
+        .results(acme.id, id, all, Page::first(1000))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), ROUNDS as usize, "one per slot");
+}
+
+/// Node result batches for the same monitors and hour, in opposite orders,
+/// each update the hourly rollups of both: both commit.
+async fn node_batches_in_opposite_orders_do_not_deadlock(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let created = store
+            .create_monitor(acme.id, &monitor(name), None, now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    for round in 0..ROUNDS {
+        let hour = BASE + round * 3_600_000;
+        let writers: Vec<_> = (0..4_i64)
+            .map(|i| {
+                let store = store.clone();
+                let mut batch: Vec<CheckResult> = ids
+                    .iter()
+                    .map(|&id| CheckResult {
+                        monitor: id,
+                        location: LocationId(1),
+                        started_at: ts(hour + i * 1_000),
+                        elapsed: Duration::from_millis(5),
+                        outcome: Outcome::Up { status: Some(200) },
+                        tls_days_remaining: None,
+                    })
+                    .collect();
+                if i % 2 == 1 {
+                    batch.reverse();
+                }
+                tokio::spawn(async move { store.append_results(&batch).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+    }
+}
+
+/// Node result batches that share a first row, then write one monitor's
+/// rollups for two hours in opposite orders: both commit.
+async fn node_batches_over_several_hours_do_not_deadlock(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let mut ids = Vec::new();
+    for name in ["a", "b"] {
+        let created = store
+            .create_monitor(acme.id, &monitor(name), None, now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    let (low, high) = (ids[0].min(ids[1]), ids[0].max(ids[1]));
+    let result = |id: MonitorId, at: i64| CheckResult {
+        monitor: id,
+        location: LocationId(1),
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        let nine = BASE + round * 2 * 3_600_000;
+        let ten = nine + 3_600_000;
+        let writers: Vec<_> = (0..4_i64)
+            .map(|i| {
+                let store = store.clone();
+                let mut later = vec![result(low, nine + i), result(low, ten + i)];
+                if i % 2 == 1 {
+                    later.reverse();
+                }
+                let mut batch = vec![result(high, nine + i)];
+                batch.extend(later);
+                tokio::spawn(async move { store.append_results(&batch).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
     }
 }

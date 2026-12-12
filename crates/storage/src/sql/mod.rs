@@ -33,8 +33,8 @@ use uptimefish_core::{
 };
 
 use super::{
-    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_MAINTENANCE, LOCK_MONITOR, LOCK_MONITOR_LOCATION, LOCK_PAGE,
-    LOCK_SUBSCRIBER, LOCK_USERS, SHARE_MONITOR,
+    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE, LOCK_MONITOR,
+    LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_SUBSCRIBER, LOCK_USERS, SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
@@ -86,6 +86,16 @@ impl fmt::Debug for Store {
 
 /// An id as stored. Ids above `i64::MAX` are never assigned, and wrap to a
 /// negative number that matches no row.
+/// A batch's results by monitor id and then start time, so every batch
+/// takes its row locks (monitor, then each hourly rollup, which follows
+/// the start time) in one global order and no two can deadlock. Results
+/// with the same monitor and start keep their batch order.
+fn in_lock_order(batch: &[CheckResult]) -> Vec<&CheckResult> {
+    let mut ordered: Vec<&CheckResult> = batch.iter().collect();
+    ordered.sort_by_key(|result| (result.monitor, result.started_at));
+    ordered
+}
+
 fn sql_id(id: u64) -> i64 {
     id as i64
 }
@@ -489,7 +499,8 @@ impl Storage for Store {
             return Ok(());
         }
         let mut tx = self.begin_write().await?;
-        for result in batch {
+        results::lock_agent_results(&mut tx, batch).await?;
+        for result in in_lock_order(batch) {
             results::append(&mut tx, result, false).await?;
         }
         tx.commit().await?;
@@ -501,7 +512,8 @@ impl Storage for Store {
             return Ok(());
         }
         let mut tx = self.begin_write().await?;
-        for result in batch {
+        results::lock_agent_results(&mut tx, batch).await?;
+        for result in in_lock_order(batch) {
             results::append(&mut tx, result, true).await?;
         }
         tx.commit().await?;
@@ -577,6 +589,7 @@ impl Storage for Store {
 
     async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()> {
         let mut tx = self.begin_write().await?;
+        results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
         // The append's shared lock keeps the monitor until the commit. If it
         // is already gone, the append skips the result and saving the state
         // fails with `NotFound`, which rolls the transaction back.
@@ -621,6 +634,7 @@ impl Storage for Store {
 
     async fn append_agent_result(&self, result: &CheckResult, maintenance: bool) -> Result<()> {
         let mut tx = self.begin_write().await?;
+        results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
         if results::lock_assigned(&mut tx, result.monitor, result.location).await? {
             results::append(&mut tx, result, maintenance).await?;
         }
@@ -634,6 +648,7 @@ impl Storage for Store {
         state: &MonitorState,
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
+        results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
         if !results::lock_assigned(&mut tx, result.monitor, result.location).await? {
             return Err(StorageError::NotFound);
         }

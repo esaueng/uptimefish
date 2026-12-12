@@ -209,16 +209,42 @@ impl Alerts {
         let monitor = alert.monitor.id;
         let notice = alert.clone();
         let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span.clone()));
-        self.monitor_lanes
-            .push(monitor, job, &self.tasks, &self.abandon);
+        if self
+            .monitor_lanes
+            .push(monitor, job, &self.tasks, &self.abandon)
+            .is_err()
+        {
+            self.lane_full(&span, "alert");
+        }
         let this = self.clone();
-        let job = Box::pin(async move { this.notify_subscribers(&notice).await }.instrument(span));
-        self.notice_lanes.push(
-            NoticeLane::Monitor(monitor),
-            job,
-            &self.tasks,
-            &self.abandon,
+        let job = Box::pin(
+            async move { this.notify_subscribers(&notice).await }.instrument(span.clone()),
         );
+        if self
+            .notice_lanes
+            .push(
+                NoticeLane::Monitor(monitor),
+                job,
+                &self.tasks,
+                &self.abandon,
+            )
+            .is_err()
+        {
+            self.lane_full(&span, "subscriber notices");
+        }
+    }
+
+    /// Logs and counts a job dropped because its lane was full: its
+    /// destination has fallen [`MAX_QUEUED`](crate::lanes::MAX_QUEUED) jobs
+    /// behind.
+    fn lane_full(&self, span: &tracing::Span, what: &'static str) {
+        span.in_scope(|| {
+            tracing::error!(
+                what,
+                "too many notifications already waiting for this destination; dropped"
+            );
+        });
+        self.counters.failed(false, self.clock.now());
     }
 
     /// Tells subscribers, in the background, that `window` started.
@@ -226,9 +252,16 @@ impl Alerts {
         let span = tracing::info_span!("maintenance", window = %window.id);
         let this = self.clone();
         let id = window.id;
-        let job = Box::pin(async move { this.notify_maintenance(&window).await }.instrument(span));
-        self.notice_lanes
-            .push(NoticeLane::Window(id), job, &self.tasks, &self.abandon);
+        let job = Box::pin(
+            async move { this.notify_maintenance(&window).await }.instrument(span.clone()),
+        );
+        if self
+            .notice_lanes
+            .push(NoticeLane::Window(id), job, &self.tasks, &self.abandon)
+            .is_err()
+        {
+            self.lane_full(&span, "maintenance notices");
+        }
     }
 
     /// Waits for pending deliveries until `deadline`, then drops the rest.
@@ -261,10 +294,16 @@ impl Alerts {
             let key = (alert.monitor.id, channel.id);
             let (this, alert, event) = (self.clone(), alert.clone(), event.clone());
             let job = Box::pin(
-                async move { this.deliver(&channel, &alert, &event).await }.instrument(span),
+                async move { this.deliver(&channel, &alert, &event).await }
+                    .instrument(span.clone()),
             );
-            self.channel_lanes
-                .push(key, job, &self.tasks, &self.abandon);
+            if self
+                .channel_lanes
+                .push(key, job, &self.tasks, &self.abandon)
+                .is_err()
+            {
+                self.lane_full(&span, "delivery");
+            }
         }
     }
 

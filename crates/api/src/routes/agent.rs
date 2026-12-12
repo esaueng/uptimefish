@@ -27,9 +27,11 @@ use uptimefish_core::agent::{
     AgentConfig, AgentInfo, AgentResult, BatchReply, MAX_BATCH_BODY_BYTES, MAX_BATCH_JSON_BYTES,
     MAX_BATCH_RESULTS, RejectReason, Rejected, ResultBatch, valid_batch_id,
 };
-use uptimefish_core::{CheckResult, LocationId, MonitorId};
+use uptimefish_core::schedule::slot_start;
+use uptimefish_core::{CheckResult, Interval, LocationId, MonitorId};
 
 use crate::auth::CurrentAgent;
+use crate::auth::rate_limit::agent_results_scale;
 use crate::auth::token::hex;
 use crate::error::ApiError;
 use crate::state::ApiState;
@@ -93,7 +95,14 @@ fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
 /// `POST /agent/results`: takes one [`ResultBatch`] and answers a
 /// [`BatchReply`]. A batch id seen before answers `duplicate: true` and
 /// takes nothing. Each result is checked on its own; refused ones are
-/// listed and the rest are taken. The reply waits until the engine has
+/// listed and the rest are taken. Of the results taken for one monitor's
+/// schedule slot, only the first is stored, since an agent runs each slot
+/// once. The results stored count against the agent's allowance,
+/// [`AGENT_CATCH_UP`](crate::auth::rate_limit::AGENT_CATCH_UP) times what
+/// its active monitors produce and at least
+/// [`AGENT_RESULTS_PER_AGENT`](crate::auth::rate_limit::AGENT_RESULTS_PER_AGENT);
+/// past it, the batch is refused with 429 and nothing in it is taken.
+/// The reply waits until the engine has
 /// stored them; if it cannot within the configured time, it is 503
 /// `retry_later` and the batch id is not remembered, so the agent sends the
 /// batch again.
@@ -133,18 +142,36 @@ pub(super) async fn results(
 
     let now = state.now();
     // Only this agent's own monitors, in its own account. Paused or not.
-    let assigned: HashMap<MonitorId, bool> = state
+    let assigned: HashMap<MonitorId, Assigned> = state
         .storage()
         .agent_monitors(agent.account, agent.id)
         .await?
         .into_iter()
-        .map(|record| (record.monitor.id, record.monitor.paused))
+        .map(|record| {
+            let monitor = record.monitor;
+            let assigned = Assigned {
+                paused: monitor.paused,
+                interval: monitor.interval,
+            };
+            (monitor.id, assigned)
+        })
         .collect();
     let mut accepted: Vec<CheckResult> = Vec::new();
+    let mut taken = 0_u32;
+    let mut slots = HashSet::new();
     let mut rejected = Vec::new();
     for (index, result) in batch.results.into_iter().enumerate() {
         match check(&assigned, &result, now) {
-            Ok(()) => accepted.push(result.into_result(agent.id)),
+            Ok(interval) => {
+                taken += 1;
+                // An agent runs a monitor once per schedule slot, and
+                // storage keeps one result per slot, so a second one in the
+                // batch is taken but not handed on: it would be skipped.
+                let slot = slot_start(result.monitor, interval, result.started_at);
+                if slots.insert((result.monitor, slot)) {
+                    accepted.push(result.into_result(agent.id));
+                }
+            }
             Err(reason) => rejected.push(Rejected {
                 index: u32::try_from(index).unwrap_or(u32::MAX),
                 monitor: result.monitor,
@@ -176,11 +203,29 @@ pub(super) async fn results(
     {
         return Ok(duplicate());
     }
+    // Each result handed on costs a database write; this agent may hand on
+    // only so many a minute. A 429 takes nothing, so the agent sends the
+    // batch again after the wait.
+    let cost = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
+    if cost > 0 {
+        // Scaled to what the agent's active monitors produce, so an agent
+        // with many can still catch up after an outage.
+        let per_minute: f64 = assigned
+            .values()
+            .filter(|monitor| !monitor.paused)
+            .map(|monitor| 60.0 / f64::from(monitor.interval.as_secs()))
+            .sum();
+        state
+            .limiters()
+            .agent_results
+            .take_n_scaled(&agent.id.get(), cost, agent_results_scale(per_minute), now)
+            .map_err(ApiError::rate_limited)?;
+    }
     // Each monitor's results in time order; the sort is stable, so equal
     // times keep the batch's order.
     accepted.sort_by_key(|result| result.started_at);
     let reply = BatchReply {
-        accepted: u32::try_from(accepted.len()).unwrap_or(u32::MAX),
+        accepted: taken,
         duplicate: false,
         rejected,
     };
@@ -268,18 +313,26 @@ impl Drop for BatchClaim {
     }
 }
 
-/// Why `result` is refused, if it is.
+/// What a batch needs to know of a monitor assigned to its agent.
+#[derive(Debug, Clone, Copy)]
+struct Assigned {
+    paused: bool,
+    interval: Interval,
+}
+
+/// Why `result` is refused, if it is; otherwise its monitor's interval.
 fn check(
-    assigned: &HashMap<MonitorId, bool>,
+    assigned: &HashMap<MonitorId, Assigned>,
     result: &AgentResult,
     now: uptimefish_core::Timestamp,
-) -> Result<(), RejectReason> {
-    match assigned.get(&result.monitor) {
+) -> Result<Interval, RejectReason> {
+    let monitor = match assigned.get(&result.monitor) {
         None => return Err(RejectReason::NotAssigned),
-        Some(true) => return Err(RejectReason::Paused),
-        Some(false) => {}
-    }
-    result.check_times(now)
+        Some(monitor) if monitor.paused => return Err(RejectReason::Paused),
+        Some(monitor) => monitor,
+    };
+    result.check_times(now)?;
+    Ok(monitor.interval)
 }
 
 /// Reads a batch body: `application/json`, at most
