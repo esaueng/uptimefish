@@ -16,9 +16,11 @@
 //!   [role](super::Role);
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
-//!   answer. The epoch is for people reading it: no node acts on it, as
-//!   epochs start over when the witness's storage is reset, and one node's
-//!   lease may then carry a lower epoch than the other's stale one;
+//!   answer. A node that holds a grant drops it as lost on an answer that
+//!   holds a live grant with a strictly higher epoch, to a question asked
+//!   at or after its own last grant: the witness granted that lease after
+//!   this node's, so this node's is gone, whatever its deadline says (see
+//!   [A newer lease wins](#a-newer-lease-wins));
 //! - `witness_reachable`: whether its last lease request got a definite
 //!   answer;
 //! - `ready`: whether it could take the alerts over at once: an active node
@@ -76,7 +78,11 @@
 //!    carried out a release whose answer was lost, and node A may already
 //!    hold the next lease. It neither renews nor acquires meanwhile. If no
 //!    release reached the witness, the lease lapses within its length,
-//!    and node A, or node B once done backing off, takes it;
+//!    and node A, or node B once done backing off, takes it. The retries
+//!    end early on an answer to a question asked since the first release
+//!    that ends the back-off below, and node B then acquires at once
+//!    rather than backing off. None is sent once the node shuts down, and
+//!    a shutdown does not wait out the 2 s between two;
 //! 3. it then backs off: for up to twice the lease's length it does not
 //!    acquire, and calls `GET /v1/lease` instead, which takes nothing but
 //!    still shows the watchdog that it calls. It asks node A every 2 s, and
@@ -92,6 +98,30 @@
 //! **Node A** never hands back. It acquires the released lease at its next
 //! poll, at most a third of the lease's length later.
 //!
+//! # A newer lease wins
+//!
+//! A node asks the other only as above: while the witness cannot be
+//! reached, during a hand-back, and while node B holds the lease. If, while
+//! it holds a grant, an answer to a question asked at or after its last
+//! grant says that the other node holds a live grant with a strictly higher
+//! epoch, it drops its lease at once, as on a `409`, and calls off a
+//! hand-back it had started. An equal, lower or missing epoch, an answer to
+//! a question asked before its last grant, and a higher epoch whose grant
+//! has lapsed change nothing. So a node cut off from the witness that has
+//! lost its lease to the other node stops as soon as it asks, rather than
+//! at its own deadline, up to a lease's length later.
+//!
+//! This relies on the witness never granting an epoch it granted before,
+//! even after its storage is wiped, so that a higher epoch always means a
+//! later grant. The witness change in uptimefish-cloud guarantees it with
+//! clock-derived epochs that never repeat: a new grant's epoch is above the
+//! last one's and derived from the witness's clock, so one granted after a
+//! wipe is still above any granted before it. They are large, around
+//! 1.8e15, and fit a `u64` with room to spare. With a witness that numbers
+//! leases from 1 again after a reset, a node still reporting a stale lease
+//! from before the reset could make the other give up a valid one. Node B
+//! must not run the service against a witness without that change.
+//!
 //! **Timings.** With a 60 s lease, node A sends again at most 20 s, plus
 //! request time, after node B releases, and node B checks nothing new from
 //! the start of the hand-over until then: as long as its checks in flight
@@ -103,7 +133,13 @@
 //! request time, after the first release. If node A fails right after the
 //! release, node B finds out at its next question, at most 2 s plus the
 //! 3 s timeout later, and acquires at once: it sends again within about
-//! 15 s, request time included. If node A took the lease first, node B
+//! 15 s, request time included. That holds while the releases still go
+//! unanswered, too: an answer to a question asked since the first release
+//! that shows node A not ready, not answering or sending ends the retries
+//! at once, the one in flight included, rather than after the 13 s they
+//! may take. The release either went through, and the lease is free to
+//! acquire, or it did not, and the witness still names node B until the
+//! lease lapses, as when no release gets through. If node A took the lease first, node B
 //! waits for it to lapse, as for any holder that stops: at most
 //! `4/3 × ttl_ms`, about 80 s, plus request time, after node A's grant,
 //! and so under 2 minutes after the release. A node A that stays ready
@@ -168,6 +204,8 @@ impl fmt::Display for Node {
 pub struct Answer {
     pub sending: bool,
     pub holds_lease: bool,
+    /// The lease it holds, or held at the witness's last definite answer.
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -178,6 +216,15 @@ impl Answer {
     /// backs off for.
     pub fn taking_over(self) -> bool {
         self.ready && self.witness_reachable && !self.sending
+    }
+
+    /// Whether the other node holds a live grant with an epoch strictly
+    /// higher than `epoch`. As the witness never grants an epoch it
+    /// granted before, and grants a higher one only once the last has
+    /// ended, the lease `epoch` names is then gone, whatever its deadline
+    /// says. See [A newer lease wins](self#a-newer-lease-wins).
+    pub fn supersedes(self, epoch: u64) -> bool {
+        self.holds_lease && self.epoch.is_some_and(|theirs| theirs > epoch)
     }
 }
 
@@ -211,6 +258,9 @@ pub struct PeerState {
     pub back_off_until: Option<Instant>,
     /// Node B starts no hand-back before then.
     pub hold_down_until: Option<Instant>,
+    /// When this node's last grant arrived. Only an answer to a question
+    /// asked at or after it can [supersede](Answer::supersedes) the lease.
+    pub granted_at: Option<Instant>,
     /// How many witness calls have got no definite answer, so the poller
     /// can tell whether one failed while it asked, even if the next one
     /// was answered.
@@ -231,6 +281,7 @@ impl PeerState {
             handing_back: false,
             back_off_until: None,
             hold_down_until: None,
+            granted_at: None,
             witness_failures: 0,
             reachable: None,
             last_seen_sending: None,
@@ -323,6 +374,9 @@ pub(crate) struct Reply {
     pub node: Node,
     pub sending: bool,
     pub holds_lease: bool,
+    /// `null`, or missing, when it holds no lease and held none.
+    #[serde(default)]
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -333,6 +387,7 @@ impl From<PeerStatus> for Reply {
             node: status.node,
             sending: status.sending,
             holds_lease: status.holds_lease,
+            epoch: status.epoch,
             ready: status.ready,
             witness_reachable: status.witness_reachable,
         }
@@ -426,6 +481,8 @@ enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Polled {
     pub seen: Seen,
+    /// When the question started.
+    pub asked_at: Instant,
     /// How many answers in a row, this one included, said the other node
     /// is [taking over](Answer::taking_over), counting only those that
     /// arrived at least [`Timing::hand_back_poll_every`] after the last one
@@ -513,6 +570,7 @@ pub(crate) async fn poll(
                 Seen::Answered(Answer {
                     sending: reply.sending,
                     holds_lease: reply.holds_lease,
+                    epoch: reply.epoch,
                     ready: reply.ready,
                     witness_reachable: reply.witness_reachable,
                 }),
@@ -568,7 +626,11 @@ pub(crate) async fn poll(
                 counted_at = None;
             }
         }
-        out.send_replace(Polled { seen, streak });
+        out.send_replace(Polled {
+            seen,
+            asked_at: now,
+            streak,
+        });
     }
 }
 

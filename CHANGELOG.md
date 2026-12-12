@@ -22,6 +22,14 @@ cut.
   it is not sending and this is node A; node B hands the lease back to
   node A once node A has been ready for three answers in a row.
   `/readyz` gains a `peer` section. Without the new keys, nothing changes.
+- A node holding the alert lease drops it when the other node answers,
+  since its last grant, that it holds a live lease with a higher epoch,
+  so a node cut off from the witness stops as soon as it asks rather than
+  at its own deadline. This needs the witness change in uptimefish-cloud,
+  whose epochs never repeat, even after a storage wipe. If node A fails
+  right after a hand-back while node B's releases get no answer, node B
+  now stops retrying and takes the alerts back within about 15 s, instead
+  of about 23 s; no release retry is sent once the node is shutting down.
 
 ### Changed
 
