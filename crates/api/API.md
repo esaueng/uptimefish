@@ -570,6 +570,12 @@ and answers 200:
   per schedule slot. A result in a slot no later than one already applied
   to the monitor is kept in its history, if its slot has none, but does
   not change its state, so a late batch cannot undo a newer one.
+- Slots follow the monitor's interval when the server receives the
+  result. A known limitation: after the interval changes, results the
+  agent ran on the old interval and had not yet sent can share a slot on
+  the new one, and only one of them is kept. Going from 20 to 60 seconds
+  can drop up to two checks around the change, or more if the agent was
+  offline then.
 - An agent's batches may hand the server four times as many results as
   its active monitors produce (60 / `interval` a minute each), and at
   least 1,000 a minute, so an agent back from an outage catches up three
