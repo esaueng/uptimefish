@@ -19,6 +19,24 @@
 //! each monitor, its results, reloads and heartbeats are handled one at a
 //! time and never race.
 //!
+//! The API reports a change only to the engine in its own process, so with
+//! two nodes over one database, an edit made through the other node never
+//! reaches this engine that way. Every [`EngineConfig::monitor_resync`]
+//! ([`MONITOR_RESYNC`], 30 s), the engine therefore reads every active
+//! monitor and its state in one statement and reconciles them with its
+//! tasks, the same way a reported change would: a monitor it has no task
+//! for is started, a monitor whose `updated_at` moved is reloaded, with
+//! its state, by its task unless the task holds that update already, and
+//! a monitor a task holds as active that the read did not find is
+//! reloaded too, so a paused one pauses and a deleted one's task ends. So
+//! a change takes effect within one period plus the time the read takes.
+//! In the steady state that read is all a reconcile costs. A read that fails
+//! is logged and tried again at the next tick; the monitors running carry
+//! on as they are. The reconcile stops with the engine, and once a
+//! hand-over begins it starts nothing. Pings stored through the other node
+//! are not part of it: a heartbeat deadline reads the last ping again (see
+//! below), and maintenance windows have their own refresh.
+//!
 //! # The per-result pipeline
 //!
 //! 1. Apply the [`CheckResult`](uptimefish_core::CheckResult) to a copy of
@@ -204,12 +222,13 @@ mod maintenance;
 mod monitor_task;
 mod pipeline;
 mod ports;
+mod resync;
 mod retry;
 mod store;
 mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
-pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
+pub use config::{ConfigError, EngineConfig, LimitsSource, MONITOR_RESYNC, Retention};
 pub use engine::{Engine, EngineError, HAND_OVER_DRAIN};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};

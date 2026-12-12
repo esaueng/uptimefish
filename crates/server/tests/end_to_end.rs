@@ -886,6 +886,8 @@ async fn the_witness_lease_is_taken_at_start_and_released_at_shutdown() {
     config.witness = Some(uptimefish_server::config::WitnessConfig {
         url: url::Url::parse(&format!("http://{addr}/")).unwrap(),
         token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+        node: None,
+        peer: None,
     });
     let running = server::start(&config, Hooks::default()).await.unwrap();
     let mut state = running.witness().expect("a witness client");
@@ -1003,6 +1005,8 @@ async fn a_node_checks_and_alerts_only_while_it_holds_the_alert_lease() {
             config.witness = Some(uptimefish_server::config::WitnessConfig {
                 url: url::Url::parse(&format!("http://{witness_addr}/")).unwrap(),
                 token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+                node: None,
+                peer: None,
             });
         },
         Some(Timing {
@@ -1162,6 +1166,8 @@ async fn a_lapsed_lease_taken_again_alerts_once() {
             config.witness = Some(uptimefish_server::config::WitnessConfig {
                 url: url::Url::parse(&format!("http://{witness_addr}/")).unwrap(),
                 token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+                node: None,
+                peer: None,
             });
         },
         Some(Timing {
@@ -1284,4 +1290,285 @@ async fn a_lapsed_lease_taken_again_alerts_once() {
     );
     assert_eq!(mock.refused_hooks.load(Ordering::SeqCst), 1);
     app.running.shutdown().await.unwrap();
+}
+
+const NODE_A_TOKEN: &str = "node-a-token-0123456789abcdef01234567";
+const NODE_B_TOKEN: &str = "node-b-token-0123456789abcdef01234567";
+const PEER_TOKEN: &str = "peer-token-0123456789abcdef0123456789ab";
+
+/// A witness with the real lease rules for two nodes, told apart by their
+/// tokens, with a 1.5-second lease.
+#[derive(Clone, Default)]
+struct TwoNodeWitness(Arc<Mutex<TwoNodeLease>>);
+
+#[derive(Default)]
+struct TwoNodeLease {
+    holder: Option<&'static str>,
+    epoch: u64,
+    expires: Option<Instant>,
+    /// What happened, in order: `("a", "acquired")` and so on.
+    events: Vec<(&'static str, &'static str)>,
+}
+
+impl TwoNodeLease {
+    fn live(&self) -> Option<&'static str> {
+        self.holder
+            .filter(|_| self.expires.is_some_and(|at| at > Instant::now()))
+    }
+}
+
+const TWO_NODE_TTL: Duration = Duration::from_millis(1500);
+
+impl TwoNodeWitness {
+    async fn start() -> (Self, SocketAddr) {
+        let witness = Self::default();
+        let app = Router::new()
+            .route("/v1/lease", post(Self::lease).get(Self::status))
+            .route("/v1/lease/release", post(Self::release))
+            .with_state(witness.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (witness, addr)
+    }
+
+    fn node(headers: &axum::http::HeaderMap) -> Option<&'static str> {
+        match headers.get("authorization")?.to_str().ok()? {
+            value if value == format!("Bearer {NODE_A_TOKEN}") => Some("a"),
+            value if value == format!("Bearer {NODE_B_TOKEN}") => Some("b"),
+            _ => None,
+        }
+    }
+
+    fn events(&self) -> Vec<(&'static str, &'static str)> {
+        self.0.lock().unwrap().events.clone()
+    }
+
+    async fn lease(
+        State(witness): State<Self>,
+        headers: axum::http::HeaderMap,
+        body: axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let Some(node) = Self::node(&headers) else {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+        };
+        let mut lease = witness.0.lock().unwrap();
+        let live = lease.live();
+        let granted = match body.0["epoch"].as_u64() {
+            None if live.is_none() => {
+                lease.epoch += 1;
+                lease.events.push((node, "acquired"));
+                true
+            }
+            Some(epoch) => live == Some(node) && epoch == lease.epoch,
+            None => false,
+        };
+        if !granted {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"held": false, "holder": live, "epoch": lease.epoch,
+                                  "retry_after_ms": 500})),
+            );
+        }
+        lease.holder = Some(node);
+        lease.expires = Some(Instant::now() + TWO_NODE_TTL);
+        (
+            StatusCode::OK,
+            axum::Json(json!({"held": true, "holder": node, "epoch": lease.epoch,
+                              "ttl_ms": TWO_NODE_TTL.as_millis() as u64})),
+        )
+    }
+
+    async fn release(
+        State(witness): State<Self>,
+        headers: axum::http::HeaderMap,
+        body: axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let Some(node) = Self::node(&headers) else {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+        };
+        let mut lease = witness.0.lock().unwrap();
+        if lease.live() == Some(node) && body.0["epoch"].as_u64() == Some(lease.epoch) {
+            lease.holder = None;
+            lease.events.push((node, "released"));
+            (StatusCode::OK, axum::Json(json!({"released": true})))
+        } else {
+            (StatusCode::CONFLICT, axum::Json(json!({"released": false})))
+        }
+    }
+
+    async fn status(
+        State(witness): State<Self>,
+        headers: axum::http::HeaderMap,
+    ) -> (StatusCode, axum::Json<Value>) {
+        if Self::node(&headers).is_none() {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+        }
+        let lease = witness.0.lock().unwrap();
+        (
+            StatusCode::OK,
+            axum::Json(json!({"holder": lease.live(), "epoch": lease.epoch})),
+        )
+    }
+}
+
+/// A local port nothing listens on, for a listener started later.
+async fn free_port() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// `/readyz` of a running server.
+async fn readyz(running: &Running) -> Value {
+    reqwest::get(format!("http://{}/readyz", running.local_addr()))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Two nodes over one database, with peers: node B, which holds the lease
+/// when node A comes up, hands it back once node A is ready, and only one
+/// engine schedules checks at a time throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_b_hands_the_lease_back_to_node_a_and_one_engine_runs_at_a_time() {
+    let (witness, witness_addr) = TwoNodeWitness::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (peer_a, peer_b) = (free_port().await, free_port().await);
+    let config = |node: &str, token: &str, listen: SocketAddr, other: SocketAddr| {
+        let mut config = test_config(dir.path());
+        let toml = format!(
+            "[witness]\nurl = \"https://witness.example\"\ntoken = {token:?}\nnode = {node:?}\n\
+             peer_listen = \"{listen}\"\npeer_url = \"http://{other}\"\npeer_token = {PEER_TOKEN:?}"
+        );
+        let mut witness = Config::from_sources(
+            Some((std::path::Path::new("test.toml"), &toml)),
+            Vec::new(),
+            |_| unreachable!(),
+            || DatabaseUrl::SqliteMemory,
+        )
+        .unwrap()
+        .witness
+        .unwrap();
+        // The config allows only https; the stub speaks plain HTTP.
+        witness.url = url::Url::parse(&format!("http://{witness_addr}/")).unwrap();
+        config.witness = Some(witness);
+        config
+    };
+    let timing = Timing {
+        first_poll_every: Duration::from_millis(200),
+        min_poll_every: Duration::from_millis(10),
+        request_timeout: Duration::from_secs(1),
+        release_timeout: Duration::from_secs(1),
+        deadline_margin: Duration::from_millis(200),
+        // Never by rule 5 here.
+        takeover_after: Duration::from_secs(3600),
+        peer_poll_every: Duration::from_millis(100),
+        peer_request_timeout: Duration::from_secs(1),
+        hand_back_poll_every: Duration::from_millis(100),
+        hand_back_hold_down: Duration::from_secs(3600),
+        ..Timing::DEFAULT
+    };
+    let hooks = || Hooks {
+        witness_timing: Some(timing),
+        ..Hooks::default()
+    };
+
+    let b = Arc::new(
+        server::start(&config("b", NODE_B_TOKEN, peer_b, peer_a), hooks())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(b.peer_addr(), Some(peer_b));
+    eventually("node B to be active", || async {
+        let ready = readyz(&b).await;
+        ready["role"] == "active" && ready["engine"]["running"] == true
+    })
+    .await;
+
+    // Watch both engines from now on.
+    let a_slot: Arc<Mutex<Option<Arc<Running>>>> = Arc::default();
+    let overlap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (b, a_slot, overlap, stop) = (b.clone(), a_slot.clone(), overlap.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let a = a_slot.lock().unwrap().clone();
+                let scheduling =
+                    |running: &Running| running.engine().is_some_and(|e| e.scheduling());
+                if a.as_deref().is_some_and(scheduling) && scheduling(&b) {
+                    overlap.store(true, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+
+    let a = Arc::new(
+        server::start(&config("a", NODE_A_TOKEN, peer_a, peer_b), hooks())
+            .await
+            .unwrap(),
+    );
+    *a_slot.lock().unwrap() = Some(a.clone());
+    eventually("node A to take the alerts over", || async {
+        let (ready_a, ready_b) = (readyz(&a).await, readyz(&b).await);
+        ready_a["role"] == "active"
+            && ready_a["engine"]["running"] == true
+            && ready_b["role"] == "passive"
+    })
+    .await;
+    // A while longer: it stays that way.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stop.store(true, Ordering::SeqCst);
+    sampler.await.unwrap();
+    assert!(
+        !overlap.load(Ordering::SeqCst),
+        "both engines scheduled at once"
+    );
+
+    let events = witness.events();
+    assert_eq!(
+        events,
+        [("b", "acquired"), ("b", "released"), ("a", "acquired")],
+        "{events:?}"
+    );
+    let ready_b = readyz(&b).await;
+    assert_eq!(ready_b["role"], "passive", "{ready_b}");
+    assert_eq!(ready_b["peer"]["configured"], true, "{ready_b}");
+    assert_eq!(ready_b["peer"]["reachable"], true, "{ready_b}");
+    assert_eq!(ready_b["peer"]["last_seen_sending"], true, "{ready_b}");
+
+    // Node A's peer listener, as node B asks it.
+    let url = format!("http://{peer_a}/v1/peer/status");
+    let status: Value = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(PEER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["node"], "a", "{status}");
+    assert_eq!(status["sending"], true, "{status}");
+    assert_eq!(status["holds_lease"], true, "{status}");
+    assert_eq!(status["ready"], true, "{status}");
+    let unauthorized = reqwest::get(&url).await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    // Not on the main listener.
+    let main = reqwest::Client::new()
+        .get(format!("http://{}/v1/peer/status", a.local_addr()))
+        .bearer_auth(PEER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(main.status(), StatusCode::OK);
+
+    *a_slot.lock().unwrap() = None;
+    let a = Arc::try_unwrap(a).expect("only the test holds node A");
+    let b = Arc::try_unwrap(b).expect("only the test holds node B");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }

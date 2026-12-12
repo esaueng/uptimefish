@@ -23,6 +23,7 @@ use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
 use crate::database::Database;
 use crate::events::CurrentEngine;
 use crate::supervisor::{self, Builder};
+use crate::witness::peer::PeerEndpoint;
 use crate::witness::{self, Timing, Witness, WitnessState};
 
 /// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
@@ -89,6 +90,7 @@ pub enum ServeError {
 #[derive(Debug)]
 pub struct Running {
     addr: SocketAddr,
+    peer_addr: Option<SocketAddr>,
     shutdown: CancellationToken,
     engine: CurrentEngine,
     witness: Option<watch::Receiver<WitnessState>>,
@@ -99,6 +101,11 @@ impl Running {
     /// The address the server listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The address the peer listener listens on, with a peer.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer_addr
     }
 
     /// Cancelling this token starts a graceful shutdown.
@@ -236,7 +243,36 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         location = %config.checks.location_name,
         "listening"
     );
+    // The other node's questions, on their own listener.
+    let peer = match config.witness.as_ref().and_then(|w| w.peer.as_ref()) {
+        Some(peer) => {
+            let listener =
+                TcpListener::bind(peer.listen)
+                    .await
+                    .map_err(|source| StartError::Listen {
+                        addr: peer.listen,
+                        source,
+                    })?;
+            let addr = listener.local_addr().map_err(|source| StartError::Listen {
+                addr: peer.listen,
+                source,
+            })?;
+            if addr.ip().is_unspecified() {
+                tracing::warn!(
+                    %addr,
+                    "the peer listener is on every address; bind it to the private link's, \
+                     such as the WireGuard address, so only the other node can reach it"
+                );
+            }
+            tracing::info!(%addr, node = %peer.node, peer = %peer.url, "listening for the other node");
+            Some((listener, addr, peer))
+        }
+        None => None,
+    };
 
+    // Whether an engine checks, which the supervisor sets and node B's
+    // witness client reads to hand the lease back.
+    let (checking, checking_rx) = watch::channel(false);
     let (witness, lease) = match (&config.witness, lease) {
         (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
@@ -245,12 +281,27 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 Arc::new(current.clone()),
                 hooks.witness_timing.unwrap_or_default(),
                 publish,
+                checking_rx,
             )?;
             (Some(client), Some(state))
         }
         _ => (None, None),
     };
     let witness_state = witness.as_ref().map(Witness::state);
+    let peer = match (peer, &witness_state) {
+        (Some((listener, addr, peer)), Some(state)) => {
+            let app = witness::peer::router(PeerEndpoint {
+                node: peer.node,
+                token: peer.token.clone(),
+                witness: state.clone(),
+                engine: current.clone(),
+                shutdown: shutdown.clone(),
+                storage: storage.clone(),
+            });
+            Some((listener, addr, app))
+        }
+        _ => None,
+    };
 
     let app = app::router(
         api,
@@ -295,6 +346,19 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )
     .with_graceful_shutdown(shutdown.clone().cancelled_owned())
     .into_future();
+    let peer_addr = peer.as_ref().map(|(_, addr, _)| *addr);
+    let peer_http = peer.map(|(listener, _, app)| {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .into_future()
+    });
+    // Either listener failing stops the server.
+    let http = async move {
+        match peer_http {
+            Some(peer_http) => tokio::try_join!(http, peer_http).map(|_| ()),
+            None => http.await,
+        }
+    };
     let engine_task = match lease {
         None => {
             let shutdown = shutdown.clone();
@@ -310,7 +374,12 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 clock: engine_clock,
                 current: current.clone(),
             };
-            tokio::spawn(supervisor::supervise(lease, builder, shutdown.clone()))
+            tokio::spawn(supervisor::supervise(
+                lease,
+                builder,
+                shutdown.clone(),
+                checking,
+            ))
         }
     };
     let task = tokio::spawn(supervise(
@@ -323,6 +392,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     ));
     Ok(Running {
         addr,
+        peer_addr,
         shutdown,
         engine: current,
         witness: witness_state,

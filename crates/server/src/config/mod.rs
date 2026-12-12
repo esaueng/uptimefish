@@ -7,9 +7,10 @@
 //! rather than being ignored. With no file and no variables, the defaults
 //! run a working local instance.
 //!
-//! Secrets, the database URL, the SMTP password and the witness token, are
-//! held as [`Secret`]s and [`DatabaseUrl`]s, whose `Debug` and `Display`
-//! never show them, and errors never repeat a value that could be one.
+//! Secrets, the database URL, the SMTP password and the witness and peer
+//! tokens, are held as [`Secret`]s and [`DatabaseUrl`]s, whose `Debug` and
+//! `Display` never show them, and errors never repeat a value that could be
+//! one.
 
 mod database;
 pub mod env;
@@ -37,6 +38,7 @@ pub use database::{DATA_DIR, DatabaseUrl, LOCAL_DATABASE, SERVICE_DATABASE};
 use raw::{Num, Raw};
 
 use crate::secret::Secret;
+pub use crate::witness::Node;
 
 /// The default `[checks] location_id`, which every node used before it
 /// could be set.
@@ -50,6 +52,8 @@ pub const MAX_CONCURRENT_CHECKS: usize = 100_000;
 pub const MAX_ALLOW_CIDRS: usize = 256;
 /// Longest one notification delivery attempt may take.
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// The shortest `witness.peer_token`, as for the witness's own tokens.
+pub const MIN_PEER_TOKEN: usize = 32;
 
 /// The validated configuration.
 #[derive(Debug, Clone)]
@@ -94,6 +98,32 @@ pub struct WitnessConfig {
     pub url: Url,
     /// This node's bearer token. The witness tells the nodes apart by it.
     /// Usually read from a file named by `UPTIMEFISH_WITNESS_TOKEN_FILE`.
+    pub token: Secret,
+    /// `node`: which node this is, `a` or `b`, as the witness names them.
+    /// Required with a peer; on its own it changes nothing.
+    pub node: Option<Node>,
+    /// The other node, asked under rule 5 and for the hand-back. `None`
+    /// without the `peer_*` keys: rule 5 then takes the other node as not
+    /// answering, as with a single node.
+    pub peer: Option<PeerConfig>,
+}
+
+/// The `peer_*` keys of `[witness]`: how the two nodes ask each other
+/// whether they are sending. See [`crate::witness::peer`].
+#[derive(Debug, Clone)]
+pub struct PeerConfig {
+    /// This node, `a` or `b`. Node A breaks ties and never hands back.
+    pub node: Node,
+    /// `peer_listen`: where this node answers the other one, an address on
+    /// a private link such as WireGuard, never a public one.
+    pub listen: SocketAddr,
+    /// `peer_url`: the other node's peer listener, such as
+    /// `http://10.77.0.1:8081`. Plain HTTP is allowed, as the link is
+    /// private.
+    pub url: Url,
+    /// `peer_token`: the bearer token both nodes share for the peer
+    /// endpoint, at least 32 printable characters. Usually read from a
+    /// file named by `UPTIMEFISH_WITNESS_PEER_TOKEN_FILE`.
     pub token: Secret,
 }
 
@@ -765,7 +795,95 @@ fn validate_witness(raw: raw::RawWitness) -> Result<WitnessConfig, ConfigError> 
     if !token.expose().bytes().all(|b| b.is_ascii_graphic()) {
         return Err(invalid(TOKEN_KEY, "must be printable ASCII without spaces"));
     }
-    Ok(WitnessConfig { url, token })
+    let node = raw.node.as_deref().map(parse_node).transpose()?;
+    let peer = validate_peer(node, raw.peer_listen, raw.peer_url, raw.peer_token, &token)?;
+    Ok(WitnessConfig {
+        url,
+        token,
+        node,
+        peer,
+    })
+}
+
+fn parse_node(value: &str) -> Result<Node, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "a" => Ok(Node::A),
+        "b" => Ok(Node::B),
+        _ => Err(invalid("witness.node", "expected a or b")),
+    }
+}
+
+/// The `peer_*` keys: all of them, or none.
+fn validate_peer(
+    node: Option<Node>,
+    listen: Option<String>,
+    url: Option<String>,
+    token: Option<Secret>,
+    witness_token: &Secret,
+) -> Result<Option<PeerConfig>, ConfigError> {
+    const LISTEN_KEY: &str = "witness.peer_listen";
+    const URL_KEY: &str = "witness.peer_url";
+    const TOKEN_KEY: &str = "witness.peer_token";
+    let (listen, url, token) = match (listen, url, token) {
+        (None, None, None) => return Ok(None),
+        (Some(listen), Some(url), Some(token)) => (listen, url, token),
+        (listen, url, _) => {
+            let missing = if listen.is_none() {
+                LISTEN_KEY
+            } else if url.is_none() {
+                URL_KEY
+            } else {
+                TOKEN_KEY
+            };
+            return Err(invalid(
+                missing,
+                "set witness.peer_listen, witness.peer_url and witness.peer_token together, \
+                 or none of them; read the token from UPTIMEFISH_WITNESS_PEER_TOKEN_FILE",
+            ));
+        }
+    };
+    let node = node.ok_or_else(|| {
+        invalid(
+            "witness.node",
+            "required with a peer: a or b, as the witness names this node",
+        )
+    })?;
+    let listen = listen.trim().parse::<SocketAddr>().map_err(|_| {
+        invalid(
+            LISTEN_KEY,
+            "expected an address and port on the private link, such as 10.77.0.2:8081",
+        )
+    })?;
+    let url = Url::parse(url.trim())
+        .map_err(|_| invalid(URL_KEY, "not a valid URL, such as http://10.77.0.1:8081"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() || url.host().is_none() {
+        return Err(invalid(URL_KEY, "must be an http:// or https:// URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(URL_KEY, "must not contain a user name or password"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(URL_KEY, "must not have a query string or fragment"));
+    }
+    let value = token.expose();
+    if value.len() < MIN_PEER_TOKEN || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid(
+            TOKEN_KEY,
+            format!("must be at least {MIN_PEER_TOKEN} printable ASCII characters without spaces"),
+        ));
+    }
+    if value == witness_token.expose() {
+        return Err(invalid(
+            TOKEN_KEY,
+            "must differ from witness.token, which only the witness should see",
+        ));
+    }
+    Ok(Some(PeerConfig {
+        node,
+        listen,
+        url,
+        token,
+    }))
 }
 
 /// Formats a [`Config`] as TOML with secrets replaced.
@@ -875,6 +993,15 @@ impl fmt::Display for Redacted<'_> {
             writeln!(f, "\n\n[witness]")?;
             writeln!(f, "url = {}", quote(witness.url.as_str()))?;
             write!(f, "token = {}", quote("[redacted]"))?;
+            if let Some(node) = witness.node {
+                write!(f, "\nnode = {}", quote(node.as_str()))?;
+            }
+            if let Some(peer) = &witness.peer {
+                writeln!(f)?;
+                writeln!(f, "peer_listen = {}", quote(&peer.listen.to_string()))?;
+                writeln!(f, "peer_url = {}", quote(peer.url.as_str()))?;
+                write!(f, "peer_token = {}", quote("[redacted]"))?;
+            }
         }
         Ok(())
     }
