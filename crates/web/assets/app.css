@@ -101,8 +101,9 @@
   --r-chip: 2px;
   --r-button: 4px;
   --topbar: 86px;
-  /* The page grows with wide windows, from 1200px up to 1600px. */
-  --page: clamp(1200px, 84vw, 1600px);
+  /* Pages use the full window, inside a gutter that grows with it. */
+  --page: 100%;
+  --gutter: clamp(16px, 2.5vw, 40px);
 }
 
 /* Fish, light. The same values twice: for the system preference, and for
@@ -441,7 +442,7 @@ svg.i-lg { width: 18px; height: 18px; }
   backdrop-filter: saturate(1.4) blur(8px);
   border-bottom: 1px solid var(--border);
 }
-.topbar-inner { max-width: var(--page); margin: 0 auto; min-height: var(--topbar); display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s4); }
+.topbar-inner { max-width: var(--page); margin: 0 auto; min-height: var(--topbar); display: flex; align-items: center; gap: var(--s4); padding: 0 var(--gutter); }
 .brand { display: inline-flex; align-items: center; gap: var(--s2); font-weight: 650; font-size: var(--fs-base); white-space: nowrap; color: var(--text); }
 .masthead { display: block; width: clamp(178px, 18vw, 235px); height: auto; }
 .brand-name { font-size: 18px; letter-spacing: -.035em; }
@@ -520,7 +521,7 @@ svg.i-lg { width: 18px; height: 18px; }
 
 /* ---------- Page frame ---------- */
 
-.wrap { max-width: var(--page); margin: 0 auto; padding: var(--s6) var(--s4) var(--s7); }
+.wrap { max-width: var(--page); margin: 0 auto; padding: var(--s6) var(--gutter) var(--s7); }
 main:focus { outline: none; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s4); flex-wrap: wrap; }
 .page-head h1 { display: flex; align-items: baseline; gap: var(--s2); }
@@ -1048,13 +1049,14 @@ ul.sp-card { list-style: none; margin: 0; }
    under the boat, showing its mood. The boat's keyframes repeat its
    transform attribute in user units, which reduced motion falls back to. */
 :root { --sea-band: 190px; }
-.shoreline { display: block; width: 100%; max-width: var(--page); margin: 0 auto; }
+.shoreline { display: block; width: 100%; margin: 0 auto; }
 .aquarium {
   position: relative; flex: none; pointer-events: none; overflow: hidden;
-  height: var(--sea-band); container-type: inline-size;
+  /* Tall enough for the full-width shoreline, which keeps its shape. */
+  height: max(var(--sea-band), calc(11.4vw + 8px)); container-type: inline-size;
   --fish-width: clamp(72px, 18cqw, 108px); --fish-bottom: 10px;
   /* The shoreline's drawn width, see .aquarium .shoreline. */
-  --shore: clamp(600px, 100cqw, var(--page));
+  --shore: max(600px, 100cqw);
 }
 .aquarium .shoreline { position: absolute; min-width: 600px; left: 50%; transform: translateX(-50%); }
 @media (max-width: 600px) {
