@@ -512,14 +512,21 @@ With a peer:
   answered three times in a row that it is ready, reaches the witness and
   is not sending, node B hands its engine over as on a lost lease, keeps
   renewing until its engine has stopped checking, and then releases the
-  lease. Node A takes it at its next poll, within 20 seconds. Node B then
-  acquires nothing for up to twice the lease length, calling
+  lease. Answers count no faster than every 5 seconds, and not while the
+  witness cannot be reached. Once node B has sent the release, it takes
+  the lease as given up, even if no answer comes back. Node A takes it at
+  its next poll, within 20 seconds. Node B then acquires nothing for up
+  to twice the lease length, calling
   `GET /v1/lease` instead so the watchdog still hears from it; it ends
   that early once node A sends or the witness names a holder, and
   acquires at once if node A stops answering as ready. If node A stops
   being ready before the release, node B keeps the lease and checks
   again. After a hand-back, done or called off, node B starts no other
   for 5 minutes. Node A never hands back.
+- **A newer lease wins.** The status also carries the lease's `epoch`. A
+  node that asks while it holds a grant, which in practice is node B, drops
+  it as lost when the other node answers that it holds a live grant with a
+  higher epoch, to a question asked after its own last grant.
 
 From the start of the hand-over until node A checks, no new check runs:
 as long as node B's checks in flight take (at most 2 minutes, when a

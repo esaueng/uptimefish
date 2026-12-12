@@ -16,7 +16,11 @@
 //!   [role](super::Role);
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
-//!   answer;
+//!   answer. A node that holds a grant before its deadline drops it on an
+//!   answer that holds a live grant with a higher epoch, if the question
+//!   was asked after its own last grant arrived: the witness only grants
+//!   higher epochs, so its own lease is gone. A node asks only as below,
+//!   so in practice this is node B, which asks while it holds the lease;
 //! - `witness_reachable`: whether its last lease request got a definite
 //!   answer;
 //! - `ready`: whether it could take the alerts over at once: an active node
@@ -54,7 +58,9 @@
 //! While node B holds the lease it asks every 5 s. Once node A has answered
 //! three times in a row that it is ready, reaches the witness, and is not
 //! sending, and the witness answers node B too, node B hands the lease
-//! back:
+//! back. Answers that come faster, as those every 2 s during an outage,
+//! count only when at least 5 s after the last one counted, and none
+//! count while the witness cannot be reached:
 //!
 //! 1. it hands its engine over, as on a lost lease: no new checks; those in
 //!    flight finish and their alerts go out. It keeps renewing the lease
@@ -62,7 +68,11 @@
 //!    as ready, or the witness stop answering node B, it keeps the lease
 //!    and starts checking again;
 //! 2. once its engine has stopped checking, it releases the lease, with
-//!    `POST /v1/lease/release {"epoch": n}`;
+//!    `POST /v1/lease/release {"epoch": n}`. From then on it takes the
+//!    lease as given up, whatever the answer, even none: the witness may
+//!    have carried out a release whose answer was lost, and node A may
+//!    already hold the next lease. If it did not, the lease lapses within
+//!    its length, and node A, or node B once done backing off, takes it;
 //! 3. it then backs off: for up to twice the lease's length it does not
 //!    acquire, and calls `GET /v1/lease` instead, which takes nothing but
 //!    still shows the watchdog that it calls. It asks node A every 2 s, and
@@ -148,6 +158,8 @@ impl fmt::Display for Node {
 pub struct Answer {
     pub sending: bool,
     pub holds_lease: bool,
+    /// The lease it holds, or held last.
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -158,6 +170,13 @@ impl Answer {
     /// backs off for.
     pub fn taking_over(self) -> bool {
         self.ready && self.witness_reachable && !self.sending
+    }
+
+    /// Whether the other node holds a live grant newer than `epoch`. As
+    /// the witness only ever grants a higher epoch than the last, the lease
+    /// `epoch` names is then lost, whatever its deadline says.
+    pub fn supersedes(self, epoch: u64) -> bool {
+        self.holds_lease && self.epoch.is_some_and(|theirs| theirs > epoch)
     }
 }
 
@@ -191,6 +210,9 @@ pub struct PeerState {
     pub back_off_until: Option<Instant>,
     /// Node B starts no hand-back before then.
     pub hold_down_until: Option<Instant>,
+    /// When this node's last grant arrived. Only an answer to a question
+    /// asked since can [supersede](Answer::supersedes) it.
+    pub granted_at: Option<Instant>,
     /// Whether the last question got an answer; `None` before the first.
     pub reachable: Option<bool>,
     /// `sending` in the last answer; `None` before the first.
@@ -207,6 +229,7 @@ impl PeerState {
             handing_back: false,
             back_off_until: None,
             hold_down_until: None,
+            granted_at: None,
             reachable: None,
             last_seen_sending: None,
         }
@@ -298,6 +321,8 @@ pub(crate) struct Reply {
     pub node: Node,
     pub sending: bool,
     pub holds_lease: bool,
+    #[serde(default)]
+    pub epoch: Option<u64>,
     pub ready: bool,
     pub witness_reachable: bool,
 }
@@ -308,6 +333,7 @@ impl From<PeerStatus> for Reply {
             node: status.node,
             sending: status.sending,
             holds_lease: status.holds_lease,
+            epoch: status.epoch,
             ready: status.ready,
             witness_reachable: status.witness_reachable,
         }
@@ -401,9 +427,13 @@ enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Polled {
     pub seen: Seen,
+    /// When the question started.
+    pub asked_at: Instant,
     /// How many answers in a row, this one included, said the other node
-    /// is [taking over](Answer::taking_over). Counted here, as the witness
-    /// client may see only the latest of several.
+    /// is [taking over](Answer::taking_over), counting only those that
+    /// arrived at least [`Timing::hand_back_poll_every`] after the last one
+    /// counted, and none while the witness cannot be reached. Counted
+    /// here, as the witness client may see only the latest of several.
     pub streak: u32,
 }
 
@@ -433,6 +463,8 @@ pub(crate) async fn poll(
     timing: Timing,
 ) {
     let mut streak = 0;
+    // When the last answer counted in `streak` arrived.
+    let mut counted_at: Option<Instant> = None;
     // When the last question started, while asking.
     let mut last: Option<Instant> = None;
     // How the last question went, so each change is logged once.
@@ -440,6 +472,12 @@ pub(crate) async fn poll(
     loop {
         let now = Instant::now();
         let state = *witness.borrow_and_update();
+        // Answers while the witness cannot be reached count toward no
+        // hand-back.
+        if state.reachable == Some(false) {
+            streak = 0;
+            counted_at = None;
+        }
         let every = poll_every(&state, now, &timing);
         let due = match (every, last) {
             (Some(every), Some(last)) => Some(last + every),
@@ -447,6 +485,7 @@ pub(crate) async fn poll(
             (None, _) => {
                 // A streak must be answers in a row, asked for in a row.
                 streak = 0;
+                counted_at = None;
                 last = None;
                 None
             }
@@ -474,6 +513,7 @@ pub(crate) async fn poll(
                 Seen::Answered(Answer {
                     sending: reply.sending,
                     holds_lease: reply.holds_lease,
+                    epoch: reply.epoch,
                     ready: reply.ready,
                     witness_reachable: reply.witness_reachable,
                 }),
@@ -504,11 +544,31 @@ pub(crate) async fn poll(
             }
         }
         was = Some(outcome);
-        streak = match seen {
-            Seen::Answered(answer) if answer.taking_over() => streak + 1,
-            _ => 0,
-        };
-        out.send_replace(Polled { seen, streak });
+        let arrived = Instant::now();
+        let unreachable = witness.borrow().reachable == Some(false);
+        match seen {
+            _ if unreachable => {
+                streak = 0;
+                counted_at = None;
+            }
+            // The 2 s questions of an outage or a hand-back count no
+            // faster than those of a node B that holds the lease.
+            Seen::Answered(answer) if answer.taking_over() => {
+                if counted_at.is_none_or(|at| arrived >= at + timing.hand_back_poll_every) {
+                    streak += 1;
+                    counted_at = Some(arrived);
+                }
+            }
+            _ => {
+                streak = 0;
+                counted_at = None;
+            }
+        }
+        out.send_replace(Polled {
+            seen,
+            asked_at: now,
+            streak,
+        });
     }
 }
 

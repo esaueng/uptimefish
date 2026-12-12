@@ -16,7 +16,7 @@ use super::*;
 use crate::supervisor::{Engines, Started, supervise};
 use crate::witness::{
     Figures, HAND_BACK_POLL_EVERY, Lease, LeaseApi, PEER_POLL_EVERY, PEER_REQUEST_TIMEOUT,
-    REQUEST_TIMEOUT, Refused, Reply as LeaseReply, Stats, StatusReply, Witness,
+    REQUEST_TIMEOUT, Refused, Reply as LeaseReply, Stats, StatusReply, Witness, fold,
 };
 
 const SEC: Duration = Duration::from_secs(1);
@@ -27,6 +27,7 @@ fn answer(sending: bool, holds_lease: bool) -> Seen {
     Seen::Answered(Answer {
         sending,
         holds_lease,
+        epoch: None,
         ready: true,
         witness_reachable: true,
     })
@@ -403,6 +404,7 @@ async fn the_client_reads_the_status_and_takes_anything_else_as_no_answer() {
             node: Node::A,
             sending: false,
             holds_lease: false,
+            epoch: None,
             ready: true,
             witness_reachable: true,
         })
@@ -416,6 +418,7 @@ async fn the_client_reads_the_status_and_takes_anything_else_as_no_answer() {
     });
     let reply = client.status().await.unwrap();
     assert!(reply.sending && reply.holds_lease && !reply.ready);
+    assert_eq!(reply.epoch, Some(3));
 
     // A token the other node does not share: a 401, told apart.
     let other = "peer-other-0123456789abcdef0123456789ab";
@@ -487,6 +490,8 @@ struct SimLease {
     epoch: u64,
     expires: Option<Instant>,
     cut_off: HashSet<Node>,
+    /// Releases are carried out, but their replies lost.
+    lose_release_reply: bool,
     events: Vec<Event>,
 }
 
@@ -517,6 +522,15 @@ impl SimWitness {
             lease.cut_off.insert(node);
         } else {
             lease.cut_off.remove(&node);
+        }
+    }
+
+    /// Frees the lease without its holder knowing, as a release whose
+    /// reply was lost does.
+    fn free(&self) {
+        let mut lease = self.0.lock().unwrap();
+        if let Some(node) = lease.holder.take() {
+            lease.record(node, "freed");
         }
     }
 
@@ -588,17 +602,23 @@ impl LeaseApi for SimClient {
 
     async fn release(&self, epoch: u64) -> Result<bool, String> {
         self.witness.reach(self.node).await?;
-        let mut lease = self.witness.0.lock().unwrap();
-        if lease.live(Instant::now()) == Some(self.node) && lease.epoch == epoch {
-            lease.holder = None;
-            lease.record(self.node, "released");
-            if self.engine.lock().unwrap().checking > 0 {
-                lease.record(self.node, "released while checking");
+        let (released, lose_reply) = {
+            let mut lease = self.witness.0.lock().unwrap();
+            let released = lease.live(Instant::now()) == Some(self.node) && lease.epoch == epoch;
+            if released {
+                lease.holder = None;
+                lease.record(self.node, "released");
+                if self.engine.lock().unwrap().checking > 0 {
+                    lease.record(self.node, "released while checking");
+                }
             }
-            Ok(true)
-        } else {
-            Ok(false)
+            (released, lease.lose_release_reply)
+        };
+        if lose_reply {
+            tokio::time::sleep(REQUEST_TIMEOUT).await;
+            return Err("no answer in time".into());
         }
+        Ok(released)
     }
 
     async fn status(&self) -> Result<StatusReply, String> {
@@ -627,6 +647,9 @@ enum Link {
     /// Always ready, reaching the witness and not sending, whatever the
     /// node does: a node A that never takes the lease.
     AlwaysReady,
+    /// With the node's real status, but no epoch, as from a node that
+    /// does not send one.
+    WithoutEpoch,
 }
 
 /// What one node's simulated engines did.
@@ -755,14 +778,16 @@ impl PeerApi for SimPeer {
                     node: self.other,
                     sending: false,
                     holds_lease: false,
+                    epoch: None,
                     ready: true,
                     witness_reachable: true,
                 });
             }
-            Link::Up => tokio::time::sleep(LATENCY).await,
+            Link::Up | Link::WithoutEpoch => tokio::time::sleep(LATENCY).await,
         }
         // As the other node answers, after the latency.
-        if *self.link.lock().unwrap() != Link::Up {
+        let link = *self.link.lock().unwrap();
+        if !matches!(link, Link::Up | Link::WithoutEpoch) {
             return Err(PeerError::NoAnswer("connection reset".into()));
         }
         let state = *self.state.borrow();
@@ -772,7 +797,11 @@ impl PeerApi for SimPeer {
             stopping: false,
             storage_ok: true,
         };
-        Ok(PeerStatus::of(self.other, &state, Instant::now(), health).into())
+        let mut reply: Reply = PeerStatus::of(self.other, &state, Instant::now(), health).into();
+        if link == Link::WithoutEpoch {
+            reply.epoch = None;
+        }
+        Ok(reply)
     }
 }
 
@@ -1278,4 +1307,245 @@ async fn node_a_never_hands_back() {
     assert!(cluster.witness.events(Node::A, "released").is_empty());
     assert_eq!(cluster.witness.events(Node::A, "acquired").len(), 1);
     assert_eq!(a.engine.lock().unwrap().starts, 1);
+}
+
+/// Node B's release reaches the witness, but its reply is lost. Node B
+/// takes the lease as released all the same, and backs off; node A
+/// acquires it. Node B's engine never starts again, and only one engine
+/// checks at a time. Also with a node A whose answers carry no epoch, so
+/// that node B cannot tell from them that its lease is gone.
+#[tokio::test(start_paused = true)]
+async fn a_release_whose_reply_is_lost_still_hands_the_lease_back() {
+    for link in [Link::Up, Link::WithoutEpoch] {
+        let mut cluster = Cluster::new();
+        cluster.witness.0.lock().unwrap().lose_release_reply = true;
+        let b = cluster.start(Node::B, true);
+        until(MIN, "node B active", || b.role() == Role::Active).await;
+        until(5 * SEC, "node B's engine", || b.scheduling()).await;
+        let a = cluster.start(Node::A, true);
+        a.set_link(link);
+        until(2 * MIN, "the release", || {
+            !cluster.witness.events(Node::B, "released").is_empty()
+        })
+        .await;
+        until(TTL / 3 + SEC, "node A holds the lease", || {
+            cluster.witness.holder() == Some(Node::A)
+        })
+        .await;
+        until(5 * SEC, "node A's engine", || a.scheduling()).await;
+        during(5 * MIN, "only node A sends", || {
+            a.role() == Role::Active && !b.sending()
+        })
+        .await;
+        assert_eq!(b.state.borrow().held_epoch(), None, "{link:?}");
+        assert_eq!(b.engine.lock().unwrap().starts, 1, "{link:?}");
+        assert_eq!(cluster.witness.events(Node::B, "acquired").len(), 1);
+        assert_eq!(cluster.checking_at_most(), 1, "{link:?}");
+    }
+}
+
+/// The witness frees node B's lease without node B knowing, and node A
+/// acquires it. Node B, cut off from the witness and so still before its
+/// deadline, stops at node A's first answer naming the newer epoch, rather
+/// than at its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_holder_stops_when_the_other_node_holds_a_newer_lease() {
+    let mut cluster = Cluster::new();
+    let b = cluster.start(Node::B, true);
+    until(MIN, "node B active", || b.role() == Role::Active).await;
+    until(5 * SEC, "node B's engine", || b.scheduling()).await;
+    let renewals = cluster.witness.events(Node::B, "renewed").len();
+    until(MIN, "a renewal", || {
+        cluster.witness.events(Node::B, "renewed").len() > renewals
+    })
+    .await;
+    cluster.witness.cut_off(Node::B, true);
+    cluster.witness.free();
+    let a = cluster.start(Node::A, true);
+    until(5 * SEC, "node A holds the lease", || {
+        cluster.witness.holder() == Some(Node::A)
+    })
+    .await;
+    let acquired = Instant::now();
+    let took = until(HAND_BACK_POLL_EVERY + 2 * SEC, "node B stops", || {
+        !b.sending()
+    })
+    .await;
+    assert!(took <= HAND_BACK_POLL_EVERY + SEC, "{took:?}");
+    assert_eq!(b.state.borrow().held_epoch(), None);
+    // Well before node B's own deadline.
+    assert!(Instant::now() - acquired < 30 * SEC);
+    until(5 * SEC, "node A's engine", || a.scheduling()).await;
+    during(3 * MIN, "only node A sends", || {
+        a.role() == Role::Active && !b.sending()
+    })
+    .await;
+    assert_eq!(b.engine.lock().unwrap().starts, 1);
+}
+
+/// A holder before its deadline drops its lease on an answer naming a
+/// newer live lease, but only on one to a question asked since its last
+/// grant, and never for an older, the same or no epoch.
+#[tokio::test(start_paused = true)]
+async fn only_a_fresh_answer_naming_a_newer_lease_takes_the_lease() {
+    let timing = Timing::DEFAULT;
+    let granted_at = Instant::now();
+    let holder = WitnessState {
+        lease: Lease::Held {
+            epoch: 5,
+            until: granted_at + MIN,
+        },
+        reachable: Some(true),
+        takeover_at: None,
+        rejected: false,
+        peer: Some(PeerState {
+            granted_at: Some(granted_at),
+            ..PeerState::new(Node::B)
+        }),
+    };
+    let holding = |epoch, holds_lease| {
+        Seen::Answered(Answer {
+            sending: true,
+            holds_lease,
+            epoch,
+            ready: true,
+            witness_reachable: true,
+        })
+    };
+    let after = |asked_at, seen| {
+        let mut state = holder;
+        fold(
+            &mut state,
+            Polled {
+                seen,
+                asked_at,
+                streak: 0,
+            },
+            asked_at,
+            &timing,
+        );
+        state
+    };
+    let later = granted_at + SEC;
+    let earlier = granted_at - SEC;
+    let lost = after(later, holding(Some(6), true));
+    assert_eq!(lost.lease, Lease::NotHeld);
+    assert_eq!(lost.role(later), Role::Passive);
+    assert_eq!(
+        after(granted_at, holding(Some(6), true)).lease,
+        Lease::NotHeld
+    );
+    for (asked_at, seen) in [
+        // Asked before the grant: the answer may predate it.
+        (earlier, holding(Some(6), true)),
+        // Older, the same, or no epoch.
+        (later, holding(Some(4), true)),
+        (later, holding(Some(5), true)),
+        (later, holding(None, true)),
+        // A newer epoch whose grant has lapsed.
+        (later, holding(Some(6), false)),
+        (later, Seen::NoAnswer),
+    ] {
+        let kept = after(asked_at, seen);
+        assert_eq!(kept.lease, holder.lease, "{asked_at:?} {seen:?}");
+        assert_eq!(kept.role(later), Role::Active, "{seen:?}");
+    }
+    // No grant yet: nothing to measure freshness by, so nothing is taken.
+    let mut never = holder;
+    never.peer.as_mut().unwrap().granted_at = None;
+    fold(
+        &mut never,
+        Polled {
+            seen: holding(Some(6), true),
+            asked_at: later,
+            streak: 0,
+        },
+        later,
+        &timing,
+    );
+    assert_eq!(never.lease, holder.lease);
+}
+
+/// A node that is always ready, for [`the_ready_streak_counts_answers_five_seconds_apart`].
+struct AlwaysReady;
+
+impl PeerApi for AlwaysReady {
+    async fn status(&self) -> Result<Reply, PeerError> {
+        Ok(Reply {
+            node: Node::A,
+            sending: false,
+            holds_lease: false,
+            epoch: None,
+            ready: true,
+            witness_reachable: true,
+        })
+    }
+}
+
+/// Node B asks every 2 s while backing off, or during an outage, but ready
+/// answers count toward a hand-back no more often than every 5 s, and not
+/// at all while the witness cannot be reached.
+#[tokio::test(start_paused = true)]
+async fn the_ready_streak_counts_answers_five_seconds_apart() {
+    let timing = Timing::DEFAULT;
+    let start = Instant::now();
+    let mut peer = PeerState::new(Node::B);
+    peer.back_off_until = Some(start + 10 * MIN);
+    let (state, witness) = watch::channel(WitnessState {
+        lease: Lease::NotHeld,
+        reachable: Some(true),
+        takeover_at: None,
+        rejected: false,
+        peer: Some(peer),
+    });
+    let (out, mut answers) = watch::channel(Polled {
+        seen: Seen::Unknown,
+        asked_at: start,
+        streak: 0,
+    });
+    let stop = CancellationToken::new();
+    let poller = tokio::spawn(poll(
+        AlwaysReady,
+        Node::B,
+        witness,
+        out,
+        stop.clone(),
+        timing,
+    ));
+    let mut next = async || {
+        answers.changed().await.unwrap();
+        let polled = *answers.borrow_and_update();
+        (polled.asked_at - start, polled.streak)
+    };
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        seen.push(next().await);
+    }
+    // Asked every 2 s; counted at 0, 6 and 12 s.
+    assert_eq!(
+        seen,
+        [0, 2, 4, 6, 8, 10, 12]
+            .into_iter()
+            .map(Duration::from_secs)
+            .zip([1, 1, 1, 2, 2, 2, 3])
+            .collect::<Vec<_>>()
+    );
+
+    // The witness stops answering: the streak starts over, and stays at
+    // nothing while it is unreachable.
+    state.send_modify(|state| {
+        state.reachable = Some(false);
+        state.takeover_at = Some(Instant::now() + MIN);
+    });
+    for _ in 0..4 {
+        assert_eq!(next().await.1, 0);
+    }
+    state.send_modify(|state| {
+        state.reachable = Some(true);
+        state.takeover_at = None;
+    });
+    let (_, streak) = next().await;
+    assert_eq!(streak, 1);
+    stop.cancel();
+    poller.await.unwrap();
 }
