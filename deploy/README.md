@@ -332,7 +332,10 @@ prunes old data only while it is active:
 - **active**: it holds the lease, until 5 seconds before the lease runs
   out unless renewed. The check engine starts as soon as the first grant
   arrives, loading every monitor and its saved state, so a monitor already
-  down with an open incident is not alerted again.
+  down with an open incident is not alerted again. A grant under a new
+  epoch (the lease lapsed or changed hands since the engine started, or
+  the engine started without a grant, below) restarts the engine, so it
+  reloads the saved state, which the other node may have moved on.
 - **active without the lease**, while the witness cannot be reached (a
   timeout, a network error or a `5xx`): a node that held the lease at its
   last answer keeps checking past its deadline, and one that did not
@@ -354,11 +357,15 @@ prunes old data only while it is active:
   retries, until it succeeds, runs out of attempts, or the server shuts
   down. So a delivery can go out after the lease is lost, and the other
   node, which adopts the saved state, does not send it again. The node
-  becomes active again only once its checks in flight have finished. The
+  becomes active again only once its checks in flight have finished, or
+  after 2 minutes, when a check still stuck, as on a database lock, is
+  aborted and its monitor logged; a write stuck that long that commits
+  later may lose its alert. The
   dashboard, API and status pages keep working from the shared database.
   Edits take effect when the node is next active. Heartbeat pings are
   stored; the active node reads the last stored ping before it counts a
-  deadline missed, so a ping that reached the passive node counts too.
+  deadline missed, so a ping that reached the passive node counts too. A
+  read that takes over 5 seconds counts the miss.
   Push agents get `503` with `Retry-After` and keep their results to send
   again.
 - **starting**: no answer yet, for up to 2 minutes while the witness

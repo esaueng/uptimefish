@@ -24,10 +24,21 @@
 //!   finish and go through the whole pipeline, storage writes included,
 //!   and every alert and notice of a committed transition or claim is
 //!   delivered, with its retries. The supervisor goes back to idle once
-//!   the engine has stopped checking ([`Engine::checks_stopped`]), so a
+//!   the engine has stopped checking ([`Engine::checks_stopped`]), which
+//!   is at most [`HAND_OVER_DRAIN`](uptimefish_engine::HAND_OVER_DRAIN)
+//!   later, as a check stuck longer is aborted, so a
 //!   grant that arrives during a hand-over starts the next engine only
 //!   then, and two engines never check at once. The old engine's last
 //!   deliveries may still be going out as the next one starts.
+//!
+//!   It also hands the engine over when the lease is granted under an
+//!   epoch other than the one the engine started under, including a first
+//!   grant to an engine started by rule 5 without one, and then starts a
+//!   new engine. A new epoch means the lease changed hands, or lapsed, since
+//!   the engine started: the other node may have been active meanwhile,
+//!   and a refusal in between may never have been seen, as the witness
+//!   state keeps only the latest answer. A new engine reloads the saved
+//!   state; one that ran on would act on what it held in memory.
 //!
 //! On shutdown every engine, running or still delivering, gets the
 //! server's shutdown grace, as without a witness.
@@ -41,7 +52,7 @@
 //! # While no engine runs
 //!
 //! The API's change notifications go to
-//! [`CurrentEngine`](crate::events::CurrentEngine), the engine that runs
+//! [`CurrentEngine`], the engine that runs
 //! now or ran last. One that has stopped, or is handing over, drops what
 //! it is sent:
 //!
@@ -136,12 +147,12 @@ pub(crate) async fn supervise(
     let mut waited = false;
     loop {
         // Idle: wait until this node may send.
-        let role = loop {
+        let (role, epoch) = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();
             let role = state.role(now);
             if role.may_send() {
-                break role;
+                break (role, state.held_epoch());
             }
             if !waited {
                 tracing::info!(
@@ -167,6 +178,7 @@ pub(crate) async fn supervise(
         // Running: one engine, until this node may no longer send.
         tracing::info!(
             role = role.as_str(),
+            epoch,
             "this node may send alerts; starting the engine"
         );
         let hand_over = CancellationToken::new();
@@ -178,12 +190,25 @@ pub(crate) async fn supervise(
             let now = Instant::now();
             let state = *witness.borrow_and_update();
             let role = state.role(now);
-            if !role.may_send() && !hand_over.is_cancelled() {
-                tracing::warn!(
-                    role = role.as_str(),
-                    "this node may no longer send alerts; handing the engine over"
-                );
-                hand_over.cancel();
+            if !hand_over.is_cancelled() {
+                if !role.may_send() {
+                    tracing::warn!(
+                        role = role.as_str(),
+                        "this node may no longer send alerts; handing the engine over"
+                    );
+                    hand_over.cancel();
+                } else if let Some(granted) = state.held_epoch().filter(|&e| Some(e) != epoch) {
+                    // A grant this engine did not start under. Updates can
+                    // coalesce, so a refusal in between may never have
+                    // been seen; and before it, another node may have been
+                    // active. Either way the saved state may have moved on.
+                    tracing::warn!(
+                        epoch = granted,
+                        started_under = epoch,
+                        "the lease was granted anew; handing the engine over to reload the saved state"
+                    );
+                    hand_over.cancel();
+                }
             }
             let wake = if hand_over.is_cancelled() {
                 None

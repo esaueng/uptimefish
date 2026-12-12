@@ -1232,6 +1232,8 @@ async fn a_lapsed_lease_taken_again_alerts_once() {
     assert!(mock.events().is_empty());
 
     // The next renewal, at most 3 s away, finds the lease lapsed.
+    let first = app.running.engine().unwrap();
+    assert!(first.scheduling());
     let requests = witness.bodies.lock().unwrap().len();
     witness.lapse.store(true, Ordering::SeqCst);
     eventually("the lease taken again", || async {
@@ -1242,11 +1244,21 @@ async fn a_lapsed_lease_taken_again_alerts_once() {
         }
     })
     .await;
-    eventually("the node to be active again", || async {
-        let (status, role, ready) = role(&app).await;
-        status == StatusCode::OK && role == "active" && ready["engine"]["running"] == true
+    // A replacement engine runs: the first one handed over.
+    eventually("a replacement engine", || async {
+        !first.scheduling() && app.running.engine().unwrap().scheduling()
     })
     .await;
+    let (status, role, ready) = role(&app).await;
+    assert_eq!(
+        (status, role.as_str()),
+        (StatusCode::OK, "active"),
+        "{ready}"
+    );
+    assert_eq!(ready["engine"]["running"], true);
+    let second = app.running.engine().unwrap();
+    let first_checks = first.stats().checks_completed;
+    assert!(first_checks >= 1);
 
     // The retry goes out once, and nothing more.
     eventually("the down alert", || async {
@@ -1260,6 +1272,9 @@ async fn a_lapsed_lease_taken_again_alerts_once() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The replacement made that check, not the first engine.
+    assert_eq!(first.stats().checks_completed, first_checks);
+    assert!(second.stats().checks_completed >= 1);
     assert_eq!(mock.events(), ["monitor_down"]);
     let incidents = app.get("/api/v1/incidents").await;
     assert_eq!(

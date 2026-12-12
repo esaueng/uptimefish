@@ -24,7 +24,11 @@ cut.
   turns passive loses nothing under way: checks in flight finish and are
   stored, and alerts and notices already raised are still delivered, with
   their retries, so one may go out after the lease is lost; the other
-  node does not send it again. Operators see the engine start once the
+  node does not send it again. Checks still stuck 2 minutes after the
+  hand-over are aborted and logged, so the node can become active again;
+  a write stuck that long that commits later may lose its alert. A grant
+  under a new epoch restarts the engine, so it reloads the saved state.
+  Operators see the engine start once the
   witness first grants the lease, usually at the first request, instead
   of at startup; a node restarted after a crash waits up to the lease
   length (60 s) before checking. Installs without `[witness]` are
@@ -39,7 +43,7 @@ cut.
 - A heartbeat monitor's deadline now reads the last stored ping before it
   counts the ping missed, so a ping stored without reaching the engine,
   as on the other node, moves the deadline instead of taking the monitor
-  down.
+  down. A read that fails or takes over 5 seconds counts the miss.
 - `/readyz` reports the node's `role`: `active`, `active_without_lease`,
   `passive` or `starting`. A passive node that is otherwise healthy answers
   200, though its engine is not running; a starting node answers 503. An

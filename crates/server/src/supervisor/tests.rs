@@ -333,6 +333,47 @@ async fn a_grant_during_a_hand_over_never_runs_two_checking_engines() {
     h.shut_down().await;
 }
 
+/// Regression: the witness state keeps only the latest answer, so a
+/// refusal followed at once by a grant under a new epoch can reach the
+/// supervisor as the grant alone. A new epoch hands the engine over and
+/// starts a fresh one, which reloads the saved state.
+#[tokio::test(start_paused = true)]
+async fn a_grant_under_a_new_epoch_restarts_the_engine() {
+    let mut fake = Fake::new();
+    fake.finishing = 2 * SEC;
+    let h = Harness::start(fake);
+    h.set(granted(1, 55 * SEC));
+    settle().await;
+    tokio::time::sleep(20 * SEC).await;
+    // Renewed under the same epoch: nothing changes.
+    h.set(granted(1, 55 * SEC));
+    settle().await;
+    assert_eq!((h.log().starts, h.log().handed_over), (1, 0));
+    // The refusal is never seen; only the new grant is.
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    let log = h.log();
+    assert_eq!(
+        (log.starts, log.checking, log.handed_over),
+        (1, 1, 0),
+        "{log:?}"
+    );
+    // Once the old engine's checks have stopped, the next one starts.
+    tokio::time::sleep(2 * SEC).await;
+    let log = h.log();
+    assert_eq!(
+        (log.starts, log.checking, log.max_checking, log.handed_over),
+        (2, 1, 1, 1),
+        "{log:?}"
+    );
+    // It runs on under its own epoch.
+    tokio::time::sleep(20 * SEC).await;
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    assert_eq!(h.log().starts, 2);
+    h.shut_down().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lease_regained_and_lost_again_during_a_hand_over_starts_nothing() {
     let mut fake = Fake::new();
@@ -475,20 +516,30 @@ async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
         tokio::time::sleep(600 * SEC).await;
         assert_eq!(h.log().checking, 1);
 
-        // The witness answers with a grant: the same engine runs on.
+        // The witness answers with a grant: the other node may have been
+        // active meanwhile, so a new engine starts, reloading the state.
         h.set(granted(4, 55 * SEC));
         settle().await;
-        assert_eq!((h.log().starts, h.log().checking), (1, 1));
-        // Unreachable again while holding, then a refusal: it hands over.
+        let log = h.log();
+        assert_eq!(
+            (log.starts, log.checking, log.handed_over, log.max_checking),
+            (2, 1, 1, 1),
+            "{log:?}"
+        );
+        // Unreachable again while holding: the same engine runs on, under
+        // the same epoch, renewed.
         h.set(unreachable(granted(4, 55 * SEC), Duration::ZERO));
         tokio::time::sleep(300 * SEC).await;
-        assert_eq!(h.log().checking, 1);
+        h.set(granted(4, 55 * SEC));
+        settle().await;
+        assert_eq!((h.log().starts, h.log().checking), (2, 1));
+        // Then a refusal: it hands over.
         h.set(refused());
         settle().await;
         let log = h.log();
         assert_eq!(
             (log.starts, log.checking, log.handed_over),
-            (1, 0, 1),
+            (2, 0, 2),
             "{log:?}"
         );
         h.shut_down().await;
