@@ -1031,18 +1031,37 @@ fn the_clean_fish_look_keeps_its_cues() {
         chosen.contains("box-shadow: inset 0 0 0 1px var(--text);"),
         "{chosen}"
     );
-    // Glyph and words would crowd the name: the words go first.
-    let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }").expect("the narrow row");
+    // The glyph carries a row's status, and the words stay out of the
+    // name's way, except in forced colours, which drop the glyph's fills.
+    assert!(css.contains(
+        ".row-pill, :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }"
+    ));
+    let at = css
+        .find("@media (forced-colors: active) {")
+        .expect("forced colours");
+    let forced = &css[at..at + css[at..].find("\n}").unwrap()];
+    assert!(
+        forced.contains(":root:not([data-look=\"plain\"]) .badge.row-pill { display: inline-flex;"),
+        "{forced}"
+    );
+    let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .name-cell .cell { gap: 5px; }").expect("the narrow row");
     let narrow = &css[at..at + css[at..].find("\n}").unwrap()];
     for line in [
-        ".name-cell .cell { gap: 5px; }",
         ".mtable td.name-cell { padding-right: var(--s2); }",
         ".name-cell .tag { padding: 0 4px; }",
         ".name-cell .row-tags { max-width: 22%; }",
     ] {
         assert!(narrow.contains(line), "{line}");
     }
-    assert!(css.contains("@media (max-width: 720px) {\n  :root:not([data-look=\"plain\"]) .mtable .name-cell .cell { gap: 4px; }\n}"));
+    // On phones a long name wraps rather than being cut short.
+    let at = css.find("@media (max-width: 720px) {\n  :root:not([data-look=\"plain\"]) .mtable .name-cell .cell { gap: 4px; }").expect("the phone row");
+    let phone = &css[at..at + css[at..].find("\n}").unwrap()];
+    assert!(
+        phone.contains(
+            ".mtable .name-cell .row-link { white-space: normal; overflow-wrap: break-word; }"
+        ),
+        "{phone}"
+    );
     // The field hides its own outline, so its row shows the ring.
     assert!(css.contains(".palette-input:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }"));
 }

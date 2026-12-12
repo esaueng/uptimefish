@@ -35,7 +35,10 @@ cut.
   and cream, and orange now means only down or danger. Buttons are solid
   (primary, secondary, danger and subtle), the toolbar's controls share one
   height and show when they are on, and cards, menus and fields share one
-  corner radius. The Basic look is unchanged.
+  corner radius. A dashboard row shows its status as an icon whose shape
+  differs per status, with the word back in forced-colours mode, and on
+  phones a long monitor name wraps instead of being cut short. The Basic
+  look is unchanged.
 - The Fish/Plain look choice moved from the top bar into the account menu,
   next to Theme, so the five main links fit beside the masthead again;
   "Settings" was cut off on wide screens with Georgia. The top bar's

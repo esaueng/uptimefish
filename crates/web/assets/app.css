@@ -1187,25 +1187,28 @@ ul.sp-card { list-style: none; margin: 0; }
 :root:not([data-look="plain"]) .row-toggle { border-radius: var(--r1); }
 :root:not([data-look="plain"]) .check-summary { font-size: var(--fs-sm); }
 
-/* A monitor's row: its status glyph, its name and the status in words. */
+/* A monitor's row: its status glyph and its name. The glyph carries the
+   status: its shape differs per status, and it is labelled. */
 :root:not([data-look="plain"]) .name-cell .cell { gap: var(--s2); }
 :root:not([data-look="plain"]) .mtable .row-link { font-size: var(--fs-base); font-weight: 600; }
-.row-pill { display: none; }
-:root:not([data-look="plain"]) .badge.row-pill { display: inline-flex; flex: none; height: auto; border: 0; padding: 0; background: none; font: 400 var(--fs-sm) var(--ui); }
-:root:not([data-look="plain"]) .row-pill .dot { display: none; }
-:root:not([data-look="plain"]) .badge.row-pill.badge-paused { color: var(--paused-text); }
-/* Where the name runs short of room, the glyph alone carries the status
-   (its shape differs per status, and it is labelled), and the row packs
-   tighter, so names keep at least the room they had before. */
+.row-pill, :root:not([data-look="plain"]) .badge.row-pill { display: none; }
+/* Forced colours drop the glyph's fills, so the status comes back in words. */
+@media (forced-colors: active) {
+  :root:not([data-look="plain"]) .badge.row-pill { display: inline-flex; flex: none; height: auto; border: 0; padding: 0; background: none; font: 400 var(--fs-sm) var(--ui); }
+  :root:not([data-look="plain"]) .row-pill .dot { display: none; }
+}
+/* Where the row runs short of room, it packs tighter. */
 @media (max-width: 1200px) {
-  :root:not([data-look="plain"]) .badge.row-pill { display: none; }
   :root:not([data-look="plain"]) .name-cell .cell { gap: 5px; }
   :root:not([data-look="plain"]) .mtable td.name-cell { padding-right: var(--s2); }
   :root:not([data-look="plain"]) .name-cell .tag { padding: 0 4px; }
   :root:not([data-look="plain"]) .name-cell .row-tags { max-width: 22%; }
 }
+/* On phones a row is a card with room to grow: a long name wraps onto a
+   second line instead of being cut short. */
 @media (max-width: 720px) {
   :root:not([data-look="plain"]) .mtable .name-cell .cell { gap: 4px; }
+  :root:not([data-look="plain"]) .mtable .name-cell .row-link { white-space: normal; overflow-wrap: break-word; }
 }
 
 /* Badges and tags: one shape. Status badges keep their soft fill and edge. */
