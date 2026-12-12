@@ -13,6 +13,10 @@ cut.
 
 ### Changed
 
+- Edits made through another node reach a running engine within one
+  resync period (30 s) plus the time its read takes: the engine reads the
+  active monitors every 30 s and starts, reloads, pauses or stops its
+  monitors to match, without waiting for a restart.
 - The Fish/Plain look choice moved from the top bar into the account menu,
   next to Theme, so the five main links fit beside the masthead again;
   "Settings" was cut off on wide screens with Georgia. The top bar's
