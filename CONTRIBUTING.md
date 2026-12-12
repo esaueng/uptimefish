@@ -21,11 +21,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-A pull request that changes `Cargo.lock`, a `Cargo.toml`, `.cargo/` or
-`rust-toolchain.toml` must also pass `cargo audit` (the required
-`cargo-audit` check). It fails on any dependency with a known
-vulnerability; update the dependency, or, if the advisory cannot affect
-Uptime Fish, add it to `.cargo/audit.toml` with the reason.
+Every pull request must also pass the `cargo-audit` check, which runs
+`cargo audit` on `Cargo.lock`. It fails on any dependency with a known
+vulnerability, including one published after the dependency reached `main`.
+Update the dependency, or, if the advisory cannot affect Uptime Fish, add it
+to `.cargo/audit.toml` with the reason.
 
 ### Postgres tests
 

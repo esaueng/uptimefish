@@ -1,14 +1,14 @@
 name: Audit
 
 # Checks Cargo.lock against the RustSec advisory database and fails on any
-# known vulnerability. Advisories appear without any change here, so it also
-# runs daily on main. Unmaintained and yanked crates are reported as warnings
+# known vulnerability. Unmaintained and yanked crates are reported as warnings
 # and do not fail it.
 #
-# cargo-audit is a required check, so it runs on every pull request. A pull
-# request that leaves the dependencies and the audit setup alone passes
-# without auditing: its dependencies are main's, which the daily run covers,
-# and a newly published advisory does not block unrelated work.
+# cargo-audit is a required check, so it runs on every pull request. An
+# advisory published for a dependency already on main therefore fails every
+# pull request until the dependency is updated or the advisory is accepted in
+# .cargo/audit.toml. Advisories appear without any change here, so it also
+# runs daily on main.
 
 on:
   push:
@@ -33,33 +33,10 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      # Two commits deep: on a pull request HEAD is the merge commit, with the
-      # base branch as its first parent.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - name: Decide whether to audit
-        id: scope
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "audit=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          printf '%s\n' "$changed"
-          if printf '%s\n' "$changed" | grep -Eq '(^|/)Cargo\.(lock|toml)$|^\.cargo/|^rust-toolchain\.toml$|^\.github/workflows/audit\.yml$'; then
-            echo "audit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "audit=false" >> "$GITHUB_OUTPUT"
-            echo "No dependency or audit setup changes; main's daily audit covers these dependencies."
-          fi
       # Installs the toolchain pinned in rust-toolchain.toml.
-      - if: steps.scope.outputs.audit == 'true'
-        run: rustup toolchain install
-      - if: steps.scope.outputs.audit == 'true'
-        run: cargo install cargo-audit --version 0.23.0 --locked
-      - if: steps.scope.outputs.audit == 'true'
-        run: cargo audit
+      - run: rustup toolchain install
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit
