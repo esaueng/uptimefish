@@ -1,0 +1,42 @@
+name: Audit
+
+# Checks Cargo.lock against the RustSec advisory database and fails on any
+# known vulnerability. Advisories appear without any change here, so it also
+# runs daily on main; pull requests run it when they touch the dependencies,
+# so a new advisory does not block unrelated work. Unmaintained and yanked
+# crates are reported as warnings and do not fail it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit
