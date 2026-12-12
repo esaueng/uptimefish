@@ -11,6 +11,16 @@ cut.
 
 ## Unreleased
 
+### Fixed
+
+- Postgres: deleting several monitors at once no longer deadlocks with
+  incoming check results or with tagging those monitors, and rollup pruning
+  no longer deadlocks with incoming check results. Postgres used to abort
+  one side, so the bulk action failed or a batch of results was retried.
+  Bulk monitor changes now lock their monitors in id order, the order
+  result batches use, and pruning skips rollups being written, leaving them
+  to its next run.
+
 ## 0.6.1 - 2026-12-11
 
 ### Fixed
