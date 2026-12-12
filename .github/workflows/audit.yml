@@ -21,10 +21,14 @@ on:
     - cron: "17 6 * * *"
   workflow_dispatch:
 
-# One run per commit: a run for a pull request's older head, such as one an
-# edit queued just before a push, cannot cancel the audit of its newer head.
+# One run per pull request and head commit: a run for an older head, such as
+# one an edit queued just before a push, cannot cancel the audit of the newer
+# head, and pull requests that share a head do not cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number
+    && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)
+    || github.ref }}
   cancel-in-progress: true
 
 permissions:
