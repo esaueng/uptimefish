@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-11
+
 ### Added
 
 - `[checks] location_id` (`UPTIMEFISH_CHECKS_LOCATION_ID`) sets the
