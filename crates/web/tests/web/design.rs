@@ -1532,6 +1532,28 @@ async fn design_review_fixes_hold() {
     assert!(js.contains("verb !== \"post\""));
     // htmx scrolls a boosted swap to the top as it settles, so the field is
     // focused and scrolled to a frame later.
-    assert!(js.contains("requestAnimationFrame(() => {"));
-    assert!(js.contains("target.scrollIntoView({ block: \"center\" });"));
+    // Only afterSettle comes after that scroll is queued: afterSwap, or
+    // focusing outside the frame, lands the field off screen again.
+    assert_eq!(js.matches("addEventListener(").count(), 1);
+    assert!(js.contains("document.addEventListener(\"htmx:afterSettle\", (event) => {"));
+    for early in ["htmx:afterSwap", "htmx:beforeSwap", "htmx:load"] {
+        assert!(!js.contains(early), "{early}");
+    }
+    let frame = &js[js
+        .find("requestAnimationFrame(() => {")
+        .expect("a frame later")..];
+    let frame = &frame[..frame.find("\n  });").unwrap()];
+    assert!(
+        frame.contains("target.focus({ preventScroll: true });"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("target.scrollIntoView({ block: \"center\" });"),
+        "{frame}"
+    );
+    assert_eq!(
+        js.matches(".focus(").count(),
+        1,
+        "focus moves only in the frame"
+    );
 }
