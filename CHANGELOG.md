@@ -42,9 +42,17 @@ cut.
 - Pages use the full width of the window, inside a margin that grows with
   it, instead of stopping at 1200px. The sea along the bottom spans the
   window too.
-- The fish at the foot of signed-in pages no longer swims: it rests under
-  the boat, still showing its mood, while the boat rocks on the swell and
-  the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The fish at the foot of signed-in pages is gone, and "Feed the fish"
+  with it: the sea now shows only the boat rocking on the swell and the
+  gulls drifting, in a band no taller than the drawing.
+- A new Uptime Fish logo: a woodcut mackerel lettered UPTIME.FISH heads
+  the top bar, and the tab icon is the mackerel's head on a navy tile,
+  turning to its bones on red while a monitor is down. The logo is drawn
+  in the page, so it keeps its colours in light and dark, and the old
+  masthead image and the handwriting font are gone.
+- Public status pages in the Uptime Fish look no longer draw the doodle
+  fish: the header is the page's title alone, and the footer reads
+  "Powered by" beside the logo.
 - The fish look's older decorations are gone: the fish peeking over the
   login and setup cards, the 404 page's lost fish, the empty fishbowls,
   rising bubbles (while loading and in maintenance), the water filling
@@ -69,6 +77,23 @@ cut.
   middle, and maintenance shows as a frame.
 - The dashboard's group toggle used the link colour in every state, so on
   and off looked alike.
+- The keyboard focus ring on the top bar's links was cut off at the top
+  and bottom.
+- Fields side by side in a form, such as the monitor form's Method and
+  Accepted status codes, no longer stretch to different heights when one
+  has a longer hint, and Basic's selects match its text fields.
+- A form that comes back with errors moves keyboard focus to the first
+  field to fix, instead of leaving it at the top of the page.
+- The bulk action bar's select and buttons are one height.
+- The response time chart's legend uses the page's fonts instead of the
+  system font, and shows "–" for the time while the cursor is off the
+  chart.
+- In Basic, the unread marker no longer covers the notification bell.
+- On phones, stacked tables label every value in the page's font, and a
+  monitor's latest results put the date above the time, leaving the
+  result room.
+- The group toggle no longer claims to be a pressed button, which a link
+  cannot be; its name says whether grouping is on.
 - Postgres: deleting several monitors at once no longer deadlocks with
   incoming check results or with tagging those monitors, and rollup pruning
   no longer deadlocks with incoming check results. Postgres used to abort

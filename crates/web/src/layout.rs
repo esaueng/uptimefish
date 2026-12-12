@@ -46,8 +46,8 @@ pub(crate) struct Layout {
     /// `plain` when the person turned the fish look off; `None` is the
     /// default fish look.
     pub look: Option<&'static str>,
-    /// The state of the monitors, for the favicon and the aquarium fish's
-    /// mood: `down` while any is down, `maint` while one is in maintenance,
+    /// The state of the monitors, for the favicon: `down` while any is
+    /// down, `maint` while one is in maintenance,
     /// otherwise `calm`. The dashboard counts them as it renders; other
     /// signed-in pages start `unknown`, and the aquarium's mood element
     /// fetches the account's sea once loaded and every 30 seconds after.

@@ -37,13 +37,10 @@
   --primary-text: #03283c;
   --primary-hover: #ffffff;
   --hi: #185065;
-  --fish: #9fd3d6;
-  --fish-2: #7fbcc2;
-  --fish-belly: #c6ecec;
-  --fish-ink: #ffedc8;
-  --blush: #f4a59a;
-  --fish-eye: #fffefb;
-  --fish-pupil: #23272e;
+  --mark-body: #ffe6b6;
+  --mark-ink: #102e39;
+  --mark-eye: #ff692e;
+  --mark-edge: #ffe6b6;
 
   --up: #83dbc0;
   --up-text: #83dbc0;
@@ -74,9 +71,6 @@
   --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
   --font: Georgia, "Times New Roman", serif;
   --signal: #ff743d;
-  /* Handwriting only for the wordmark: a subset of Kalam Bold (OFL-1.1),
-     bundled in assets/fonts. */
-  --font-hand: "Uptime Fish Hand", var(--font);
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --fs-xs: 11px;
   --fs-sm: 12px;
@@ -128,14 +122,11 @@
     --primary-text: #fff2d6;
     --primary-hover: #184c58;
     --hi: #f6da97;
+    --mark-body: #ffe6b6;
+    --mark-ink: #102e39;
+    --mark-eye: #ff692e;
+    --mark-edge: #102e39;
     --signal: #ae370b;
-    --fish: #9fd3d6;
-    --fish-2: #7fbcc2;
-    --fish-belly: #c6ecec;
-    --fish-ink: #0b3245;
-    --blush: #f4a59a;
-    --fish-eye: #fffefb;
-    --fish-pupil: #23272e;
     --up: #08765e;
     --up-text: #066a52;
     --warn: #b8611a;
@@ -180,14 +171,11 @@
   --primary-text: #fff2d6;
   --primary-hover: #184c58;
   --hi: #f6da97;
+  --mark-body: #ffe6b6;
+  --mark-ink: #102e39;
+  --mark-eye: #ff692e;
+  --mark-edge: #102e39;
   --signal: #ae370b;
-  --fish: #9fd3d6;
-  --fish-2: #7fbcc2;
-  --fish-belly: #c6ecec;
-  --fish-ink: #0b3245;
-  --blush: #f4a59a;
-  --fish-eye: #fffefb;
-  --fish-pupil: #23272e;
   --up: #08765e;
   --up-text: #066a52;
   --warn: #b8611a;
@@ -241,7 +229,6 @@
   --chart-line-2: #999999;
   --ui: "Times New Roman", Times, serif;
   --font: var(--ui);
-  --font-hand: var(--font);
   --mono: "Courier New", Courier, monospace;
   --fs-base: 16px;
   --fs-md: 19px;
@@ -476,7 +463,9 @@ svg.i-lg { width: 18px; height: 18px; }
 :root[data-look="plain"] .sp-head .brand-mark { width: 48px; height: 48px; }
 /* The logo in each look: the fish artwork, or its monochrome silhouette. */
 :root[data-look="plain"] .bm-fish, :root:not([data-look="plain"]) .bm-plain { display: none; }
-.nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
+/* The padding, taken back by the margin, keeps focus rings inside the
+   scrolling box, which would otherwise clip them. */
+.nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; padding: 4px; margin: -4px; }
 .nav::-webkit-scrollbar { display: none; }
 .nav a { display: flex; align-items: center; gap: 6px; padding: 8px; border-radius: var(--r-pill); color: var(--muted); font-weight: 500; white-space: nowrap; }
 .nav a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
@@ -684,7 +673,9 @@ form.card.form { padding: clamp(16px, 3vw, 32px); }
 .form-grid > header h2 { font-size: var(--fs-base); }
 .form-grid > header p { color: var(--muted); font-size: var(--fs-sm); margin-top: 4px; }
 .form-grid > .fields { display: grid; gap: var(--s3); min-width: 0; }
-.field { display: grid; gap: 4px; min-width: 0; }
+/* Fields side by side keep their own height, so a long hint beside one
+   does not stretch its neighbour's control. */
+.field { display: grid; gap: 4px; min-width: 0; align-content: start; }
 .field > label, .label { font-weight: 550; color: var(--text-2); font-size: var(--fs-sm); }
 .hint { color: var(--muted); font-size: var(--fs-sm); margin: 0; }
 .error { color: var(--down-text); font-size: var(--fs-sm); margin: 0; }
@@ -773,7 +764,7 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .dropdown .menu-panel .menu-foot { display: flex; justify-content: flex-end; gap: var(--s2); padding: var(--s1) var(--s1) 2px; border-top: 1px solid var(--border); margin-top: var(--s1); }
 .toggle-button { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 10px; border-radius: var(--r-pill); border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-weight: 550; cursor: pointer; }
 .toggle-button:hover { color: var(--text); border-color: var(--border-strong); text-decoration: none; }
-.toggle-button[aria-pressed="true"] { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
+.toggle-button.is-on { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
 .toggle-button svg.i { vertical-align: 0; }
 .sort { margin-left: auto; }
 .sort > summary .micro { margin-right: 2px; }
@@ -787,7 +778,7 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 }
 .bulkbar[hidden] { display: none; }
 .bulkbar .count { font-weight: 600; margin-right: auto; }
-.bulkbar select { width: auto; height: 26px; min-height: 26px; padding-top: 2px; padding-bottom: 2px; font-size: var(--fs-sm); }
+.bulkbar select { width: auto; height: 30px; min-height: 30px; padding-top: 2px; padding-bottom: 2px; font-size: var(--fs-sm); }
 
 .monitors-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); overflow: hidden; }
 table.mtable { table-layout: fixed; }
@@ -886,7 +877,9 @@ tbody.collapsed tr.mon-row, tbody.collapsed tr.row-details, .mtable .row-details
 .secret { display: inline-block; user-select: all; }
 
 /* uPlot, in theme */
-.uplot { font-family: var(--font); color: var(--muted); }
+/* Doubled to outrank uPlot's own stylesheet, which loads after this one. */
+.uplot.uplot { font-family: var(--font); color: var(--muted); }
+.uplot .u-legend .u-value { font-family: var(--mono); }
 .uplot .u-legend { font-size: var(--fs-sm); color: var(--text-2); }
 .uplot .u-legend .u-marker { border-radius: 2px; }
 .u-select { background: var(--surface-3); }
@@ -940,9 +933,7 @@ body.public .wrap { max-width: 880px; padding-top: var(--s4); }
 .sp-updated { display: inline-flex; align-items: center; gap: 6px; }
 .sp-head { display: flex; align-items: center; gap: var(--s3); margin: var(--s3) 0 var(--s5); }
 .sp-head .brand-mark { width: 40px; height: 40px; }
-.sp-head .doodle.brand-mark { width: 54px; height: 38px; }
-.sp-foot .doodle { width: 24px; height: 17px; }
-.sp-foot .wordmark { font-size: var(--fs-md); }
+.sp-foot .sp-foot-mark { width: 132px; }
 .sp-head h1 { font-size: var(--fs-2xl); }
 .sp-head .description { color: var(--muted); margin: 2px 0 0; }
 .banner {
@@ -1012,34 +1003,20 @@ ul.sp-card { list-style: none; margin: 0; }
 .subscribe form { display: flex; gap: var(--s2); flex: 0 1 360px; }
 .subscribe input { flex: 1; min-width: 0; height: 32px; }
 .subscribe .button { height: 32px; }
-.sp-foot { display: flex; justify-content: center; gap: var(--s2); padding: var(--s4) 0 0; color: var(--muted); font-size: var(--fs-sm); }
+.sp-foot { display: flex; justify-content: center; align-items: center; gap: var(--s2); padding: var(--s4) 0 0; color: var(--muted); font-size: var(--fs-sm); }
 .message-page { max-width: 440px; margin: 12vh auto 0; text-align: center; }
 .message-page .empty-icon { margin-bottom: var(--s4); }
 .message-page h1 { margin-bottom: var(--s2); }
 .message-page p { color: var(--muted); }
 
-/* ---------- Fish look and the public footer wordmark ---------- */
+/* ---------- Fish look ---------- */
 
-@font-face {
-  font-family: "Uptime Fish Hand";
-  src: url("kalam-bold.woff2") format("woff2");
-  font-weight: 700;
-  font-display: swap;
-}
-:root:not([data-look="plain"]) .wordmark { font-family: var(--font-hand); font-weight: 700; }
-
-/* The doodle fish, coloured by the look. */
-.doodle { overflow: visible; fill: none; stroke: var(--fish-ink); stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
-.doodle .df-body { fill: var(--fish); }
-.doodle .df-tail { fill: var(--fish-2); transform-box: view-box; transform-origin: 23px 44px; }
-.doodle .df-fin { fill: var(--fish-belly); stroke-width: 2.4; }
-.doodle .df-thin { stroke-width: 2.4; }
-.doodle .df-white { fill: var(--fish-eye); }
-.doodle .df-pupil { fill: var(--fish-pupil); stroke: none; }
-.doodle .df-shine { fill: var(--fish-eye); stroke: none; }
-.doodle .df-blush { fill: var(--blush); stroke: none; opacity: 0.8; }
-.doodle .df-sweat { fill: var(--fish-belly); stroke-width: 2; }
-.doodle .df-asleep, .doodle .df-brow, .doodle .df-sweat { display: none; }
+/* The wordmark (icons.html): cream body and fins, navy lettering and
+   stripes, an orange eye. On a light page the body takes a navy edge. */
+.logo { display: block; height: auto; fill: var(--mark-ink); }
+.logo .wm-body { fill: var(--mark-body); stroke: var(--mark-edge); }
+.logo .wm-cream { fill: var(--mark-body); }
+.logo .wm-eye { fill: var(--mark-eye); }
 
 /* Watch log. Keep the engraving and serif headings out of Plain. */
 :root:not([data-look="plain"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }
@@ -1121,7 +1098,7 @@ ul.sp-card { list-style: none; margin: 0; }
 }
 :root[data-look="plain"] :is(.button, .search-trigger, .icon-button, .avatar-button, .dropdown > summary, .check-all, .toggle-button, .row-toggle, .segmented a):hover { background: var(--bevel); color: var(--bevel-text); text-decoration: none; border-color: var(--bevel); }
 :root[data-look="plain"] :is(.button, .search-trigger, .icon-button, .avatar-button, .dropdown > summary, .toggle-button, .row-toggle):active,
-:root[data-look="plain"] :is(.dropdown[open] > summary, .menu[open] > summary, .toggle-button[aria-pressed="true"], .row-toggle[aria-expanded="true"]) { border-style: inset; background: var(--bevel); color: var(--bevel-text); }
+:root[data-look="plain"] :is(.dropdown[open] > summary, .menu[open] > summary, .toggle-button.is-on, .row-toggle[aria-expanded="true"]) { border-style: inset; background: var(--bevel); color: var(--bevel-text); }
 :root[data-look="plain"] :is(.button, .search-trigger, .icon-button, .avatar-button, .dropdown > summary, .check-all, .toggle-button, .row-toggle) :is(.micro, .muted, .meta, .n, svg.i) { color: inherit; }
 :root[data-look="plain"] .button { font-weight: 400; min-height: 32px; padding: 0 var(--s3); }
 :root[data-look="plain"] .button.primary { background: var(--bevel); color: var(--bevel-text); font-weight: 700; border: 2px outset var(--bevel); box-shadow: 0 0 0 1px var(--bevel-text); }
@@ -1135,7 +1112,7 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] :is(.icon-button, .search-trigger, .avatar-button) { height: 30px; }
 :root[data-look="plain"] .icon-button { width: 30px; }
 :root[data-look="plain"] .avatar { background: none; border: 0; width: auto; color: var(--bevel-text); font: 700 14px var(--ui); }
-:root[data-look="plain"] .indicator { box-shadow: none; outline: 1px solid var(--bevel-text); border-radius: 0; }
+:root[data-look="plain"] .indicator { top: 2px; right: 2px; width: 6px; height: 6px; box-shadow: none; outline: 1px solid var(--bevel-text); border-radius: 0; }
 :root[data-look="plain"] .look-switch { padding: 0; }
 :root[data-look="plain"] .look-switch > * { color: var(--bevel-text); font: 400 13px var(--ui); }
 :root[data-look="plain"] .look-switch :is([aria-checked="true"]), :root[data-look="plain"] .look-switch[aria-pressed="true"] span:last-child { background: var(--bevel-text); color: var(--bevel); }
@@ -1146,7 +1123,7 @@ ul.sp-card { list-style: none; margin: 0; }
 
 /* Sunken fields in the browser's own controls. */
 :root[data-look="plain"] :is(input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="search"], input[type="datetime-local"], input:not([type]), select, textarea) {
-  background-color: var(--surface); border: 2px inset var(--border-strong); min-height: 30px; padding: 3px 6px;
+  background-color: var(--surface); border: 2px inset var(--border-strong); min-height: 32px; padding: 3px 6px;
 }
 :root[data-look="plain"] select { appearance: auto; background-image: none; padding-right: 4px; }
 :root[data-look="plain"] :is(input, select, textarea):hover { border-color: var(--text-2); }
@@ -1199,6 +1176,7 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] .mtable .row-details td { background: var(--surface); }
 :root[data-look="plain"] .check-summary { font: var(--fs-sm) var(--ui); }
 :root[data-look="plain"] .bulkbar { background: var(--surface-2); border: 2px groove var(--bevel); }
+:root[data-look="plain"] .bulkbar :is(select, .button.small) { height: 32px; min-height: 32px; }
 :root[data-look="plain"] .stat { border-right: 2px groove var(--bevel); }
 :root[data-look="plain"] .stat:last-child { border-right: 0; }
 :root[data-look="plain"] .stat .v { font-weight: 700; }
@@ -1225,23 +1203,20 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] .subscribe { border-top: 2px groove var(--bevel); }
 :root[data-look="plain"] .sp-foot { border-top: 2px groove var(--bevel); margin-top: var(--s4); }
 
-/* The boat rocks on the swell and the gulls drift above it; the fish rests
-   under the boat, showing its mood. The boat's keyframes repeat its
-   transform attribute in user units, which reduced motion falls back to. */
-:root { --sea-band: 190px; }
+/* The boat rocks on the swell and the gulls drift above it. The boat's
+   keyframes repeat its transform attribute in user units, which reduced
+   motion falls back to. The shoreline is never drawn narrower than 600px,
+   so the band is 76px tall at least. */
+:root { --sea-band: 76px; }
 .shoreline { display: block; width: 100%; margin: 0 auto; }
 .aquarium {
   position: relative; flex: none; pointer-events: none; overflow: hidden;
-  /* Tall enough for the full-width shoreline, which keeps its shape. */
+  /* As tall as the full-width shoreline, which keeps its shape. */
   height: max(var(--sea-band), calc(11.4vw + 8px)); container-type: inline-size;
-  --fish-width: clamp(72px, 18cqw, 108px); --fish-bottom: 10px;
-  /* The shoreline's drawn width, see .aquarium .shoreline. */
-  --shore: max(600px, 100cqw);
 }
 .aquarium .shoreline { position: absolute; min-width: 600px; left: 50%; transform: translateX(-50%); }
 @media (max-width: 600px) {
   .aquarium .shoreline { left: 70%; transform: translateX(-70%); }
-  .aquarium .fish-track { left: calc(70% + 9px - var(--fish-width) / 2); }
 }
 /* Only the signed-in sea moves, which fish.js pauses in a hidden tab; a
    status page's shoreline stays still. */
@@ -1262,28 +1237,16 @@ ul.sp-card { list-style: none; margin: 0; }
 body:has(> .aquarium) { display: flex; flex-direction: column; }
 body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 
-.fish-track { position: absolute; left: calc(50% + 0.215 * var(--shore) - var(--fish-width) / 2); bottom: var(--fish-bottom); width: var(--fish-width); }
-.fish-cover .doodle { display: block; width: 100%; height: auto; }
-.fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
-.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
-.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
-
-/* The pellet for "Feed the fish". */
-.pellet { position: absolute; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--line); animation: sink 1.4s ease-in forwards; }
-/* fish.js sets --sink to the fish's mouth. */
 /* Paused while the tab is hidden (fish.js). */
 .aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
-@keyframes sink { from { transform: translateY(0); } to { transform: translateY(var(--sink, 64px)); } }
 
 /* Loading: three still dots, with the words beside them. */
 .loader { display: inline-flex; gap: 4px; align-items: center; vertical-align: middle; margin-right: var(--s2); }
 .loader span { width: 5px; height: 5px; border-radius: 1px; background: var(--muted); }
 
-/* Reduced motion: the boat and gulls stand still and the fish keeps its
-   mood; nothing moves. */
+/* Reduced motion: the boat and gulls stand still. */
 @media (prefers-reduced-motion: reduce) {
   .aquarium * { animation: none !important; }
-  .pellet { display: none !important; }
 }
 
 /* ---------- Responsive ---------- */
@@ -1307,7 +1270,8 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   :root { --topbar: 64px; }
   .topbar-inner { flex-wrap: wrap; row-gap: 0; gap: 0 var(--s2); padding: 0 var(--s2) 0 var(--s4); }
   .topbar-inner > .brand, .topbar-inner > .topbar-tools { height: var(--topbar); }
-  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: 0 calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 0 var(--s2) var(--s2); }
+  /* 4px above, taken back, for the links' focus rings, as on wide screens. */
+  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: -4px calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 4px var(--s2) var(--s2); }
   .nav { justify-content: space-between; }
   .nav a { flex-direction: column; gap: 3px; padding: 4px 2px; font-size: clamp(10px, 3vw, 13px); }
   .nav a .i { width: 18px; height: 18px; }
@@ -1315,7 +1279,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 }
 
 @media (max-width: 720px) {
-  :root { --sea-band: 136px; --topbar: 54px; }
+  :root { --topbar: 54px; }
   .masthead { width: clamp(120px, 34vw, 154px); }
   .look-switch > * { padding: 6px; font-size: 11px; }
   .topbar-tools { gap: 0; }
@@ -1333,7 +1297,8 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   .columns { grid-template-columns: 1fr; }
   .toolbar-search { flex: 1 0 calc(100% - 108px); min-width: 0; }
   .toolbar .toolbar-search input, :root:not([data-look="plain"]) .toolbar .toolbar-search input { font-size: 16px; }
-  .check-time { font: 12px var(--mono); }
+  /* The date and time stack, leaving the result the room. */
+  .check-time { font: 12px var(--mono); white-space: normal; width: 1%; }
   table.compact:has(.check-time) td { padding-inline: 6px; }
   .result { font-size: 14px; }
   .toggle-button span { display: none; }
@@ -1384,7 +1349,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   .table-wrap table.stacked, table.stacked tbody, table.stacked tr, table.stacked td { display: block; width: 100%; }
   table.stacked tr { padding: var(--s2) 0; border-bottom: 1px solid var(--border); }
   table.stacked td { border: 0; padding: 3px var(--s4); display: flex; gap: var(--s3); justify-content: space-between; text-align: right; }
-  table.stacked td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: var(--fs-sm); text-align: left; }
+  table.stacked td[data-label]::before { content: attr(data-label); color: var(--muted); font-family: var(--font); font-size: var(--fs-sm); text-align: left; }
   table.stacked td.num { font-size: var(--fs-sm); }
   /* Plain: rows become ruled lines, not boxes in boxes. */
   :root[data-look="plain"] table.mtable, :root[data-look="plain"] table.stacked { border-spacing: 0; }
@@ -1397,7 +1362,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 @media (max-width: 450px) {
   .brand-name { font-size: 15px; }
   .topbar-inner { gap: 0 4px; padding-inline: 8px; }
-  .topbar-inner > .nav { margin: 0; padding-inline: 0; }
+  .topbar-inner > .nav { margin: -4px -4px 0; padding-inline: 4px; }
   .topbar-tools .search-trigger { width: 30px; }
   .avatar-button svg.i { display: none; }
   .nav a { padding-inline: 0; }

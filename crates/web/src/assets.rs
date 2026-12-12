@@ -35,19 +35,9 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/app.css"),
     },
     Asset {
-        name: "mackerel.webp",
-        content_type: "image/webp",
-        bytes: include_bytes!("../assets/mackerel.webp"),
-    },
-    Asset {
         name: "favicon.svg",
         content_type: "image/svg+xml",
         bytes: include_bytes!("../assets/favicon.svg"),
-    },
-    Asset {
-        name: "kalam-bold.woff2",
-        content_type: "font/woff2",
-        bytes: include_bytes!("../assets/fonts/kalam-bold.woff2"),
     },
     Asset {
         name: "favicon-down.svg",
@@ -113,6 +103,11 @@ pub const ASSETS: &[Asset] = &[
         name: "bulk.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/bulk.js"),
+    },
+    Asset {
+        name: "forms.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/forms.js"),
     },
     Asset {
         name: "chart.js",
@@ -273,8 +268,6 @@ mod tests {
         let uplot = include_str!("../assets/vendor/uplot-1.6.32/LICENSE");
         assert!(htmx.contains("Zero-Clause BSD"));
         assert!(uplot.contains("The MIT License"));
-        let kalam = include_str!("../assets/fonts/OFL.txt");
-        assert!(kalam.contains("SIL OPEN FONT LICENSE Version 1.1"));
     }
 
     #[test]

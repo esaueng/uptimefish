@@ -183,8 +183,9 @@ async fn every_page_renders_in_both_looks() {
         // Both looks' logos are on the page; CSS shows one.
         for page in [&fish, &plain] {
             assert!(
-                page.text.contains("class=\"masthead bm-fish\"")
-                    && page.text.contains(&assets::url("mackerel.webp")),
+                page.text.contains(
+                    "<svg class=\"logo masthead bm-fish\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
+                ),
                 "{path}"
             );
             assert!(
@@ -411,17 +412,13 @@ async fn status_pages_take_the_owners_look() {
     assert_eq!(fish.text, visitor.text, "shared caches keep one copy");
     assert!(fish.text.contains("<html lang=\"en\" data-look=\"fish\">"));
     assert!(fish.text.contains(&icon_link("favicon.svg")));
-    // The doodle fish is the page's mark, and the footer's next to the
-    // handwritten wordmark.
-    assert!(fish.text.contains("<svg class=\"doodle brand-mark\""));
-    assert!(
-        fish.text
-            .contains("<span>Powered by</span><svg class=\"doodle sp-foot-mark\"")
-    );
-    assert!(
-        fish.text
-            .contains("<span class=\"wordmark\">Uptime Fish</span></footer>")
-    );
+    // The header is the page's own title, with no mark; the footer is
+    // "Powered by" and the Uptime Fish wordmark.
+    assert!(!fish.text.contains("class=\"doodle"));
+    assert!(!fish.text.contains("class=\"brand-mark"));
+    assert!(fish.text.contains(
+        "<footer class=\"sp-foot\"><span>Powered by</span><svg class=\"logo sp-foot-mark\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
+    ));
     for dashboard_only in ["id=\"aquarium\"", "data-look-set", "hx-", "htmx", "fish.js"] {
         assert!(!fish.text.contains(dashboard_only), "{dashboard_only}");
     }
@@ -993,13 +990,16 @@ fn the_fish_look_is_flat_and_self_hosted() {
     // Plain's frosted top bar and the down symbol's halo are off in fish.
     assert!(css.contains(":root:not([data-look=\"plain\"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }"));
     assert!(css.contains(":root:not([data-look=\"plain\"]) .dot-down { box-shadow: none; }"));
-    assert!(css.contains("src: url(\"kalam-bold.woff2\") format(\"woff2\");"));
-    let licence = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/OFL.txt");
-    assert!(
-        std::fs::read_to_string(licence)
-            .unwrap()
-            .contains("SIL OPEN FONT LICENSE Version 1.1")
-    );
+    // Both looks use the system's fonts; the wordmark is drawn, not set.
+    assert!(!css.contains("@font-face"));
+    // The wordmark takes its colours from the look, never fixed ones, and
+    // its body is edged in navy on a light page.
+    let icons = include_str!("../../templates/icons.html");
+    let mark = &icons[icons.find("{% macro wordmark(class) %}").unwrap()..];
+    let mark = &mark[..mark.find("{% endmacro %}").unwrap()];
+    assert!(!mark.contains("fill=\"#"), "{mark}");
+    assert!(!mark.contains("stroke=\"#"), "{mark}");
+    assert!(css.contains(".logo .wm-body { fill: var(--mark-body); stroke: var(--mark-edge); }"));
 }
 
 /// Marks a monitor down, as the engine would after failed checks.
@@ -1025,8 +1025,6 @@ async fn mark_down(app: &App, id: uptimefish_core::MonitorId) {
 #[tokio::test]
 async fn the_aquarium_follows_the_monitors() {
     let (app, owner, paths) = seeded().await;
-    // Error pages draw the sea without the fish, which is off looking for
-    // the page.
     for path in paths.iter().filter(|path| *path != "/no-such-page") {
         let page = app.get(path).cookie(&owner).send().await;
         assert_eq!(page.text.matches("id=\"aquarium\"").count(), 1, "{path}");
@@ -1036,27 +1034,14 @@ async fn the_aquarium_follows_the_monitors() {
             ),
             "{path}"
         );
-        // The doodle fish under the boat, which carries every mood's parts
-        // for CSS to show, and the boat and gulls that move.
-        assert!(
-            page.text.contains(
-                "<div class=\"fish-track\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
-            ),
-            "{path}"
-        );
+        // The boat and gulls that move, and no fish under them.
         assert!(
             page.text
                 .contains("<g class=\"boat\" transform=\"translate(735 64) rotate(-5)\"")
                 && page.text.contains("<path class=\"gulls\""),
             "{path}"
         );
-        for part in ["df-tail", "df-brow", "df-sweat", "df-asleep", "df-eye"] {
-            assert!(
-                page.text.contains(&format!("class=\"{part}"))
-                    || page.text.contains(&format!(" {part}\"")),
-                "{path} {part}"
-            );
-        }
+        assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
     // `seeded` has one monitor down. The dashboard counts it as it renders,
     // so its mood is known, with no timer of its own: the table's poll
@@ -1073,7 +1058,7 @@ async fn the_aquarium_follows_the_monitors() {
     assert!(rows.text.contains(
         "<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\" hx-swap-oob=\"true\" hidden>"
     ));
-    // A filter that hides the down monitor does not calm the fish.
+    // A filter that hides the down monitor does not calm the sea.
     let filtered = app.get("/?status=up").cookie(&owner).send().await;
     assert_eq!(mood(&filtered.text), Some(("down", None)));
     // Other pages fetch the account's mood once loaded, then poll it; the
@@ -1099,24 +1084,23 @@ async fn the_aquarium_follows_the_monitors() {
     )
     .unwrap();
     for rule in [
-        ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
-        ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
         ".aquarium .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
         "  .aquarium * { animation: none !important; }",
     ] {
         assert!(css.contains(rule), "{rule}");
     }
-    // The fish rests: it neither swims nor wiggles, and moods show only on
-    // its face.
-    for still in ["fish-travel", "fish-drift", "tail-wiggle", "is-feeding"] {
-        assert!(!css.contains(still), "{still}");
-    }
-    for (at, _) in css.match_indices(".fish-mood[") {
-        let body = &css[at..at + css[at..].find('}').unwrap()];
-        let body = &body[body.find('{').unwrap()..];
-        for timing in ["animation", "transition"] {
-            assert!(!body.contains(timing), "a mood changes {timing}: {body}");
-        }
+    // No fish swims, wiggles or rests in the sea, and the sea's state
+    // draws nothing: it only badges the favicon.
+    for gone in [
+        "fish-travel",
+        "fish-drift",
+        "tail-wiggle",
+        "is-feeding",
+        "fish-track",
+        "swimmer",
+        ".fish-mood[",
+    ] {
+        assert!(!css.contains(gone), "{gone}");
     }
     // The boat's keyframes start where its transform attribute puts it, so
     // reduced motion, which drops the animation, shows the same boat.
@@ -1132,7 +1116,7 @@ async fn the_aquarium_follows_the_monitors() {
     assert!(
         dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
     );
-    // The fish never turns.
+    // Nothing turns.
     for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
         assert!(!css.contains(turn), "{turn}");
     }
@@ -1144,15 +1128,15 @@ async fn the_aquarium_follows_the_monitors() {
         .send()
         .await;
     assert!(plain.text.contains("id=\"aquarium\""));
-    // Signed-out pages get the sea without the fish under the boat, and no
-    // other fish.
+    // Signed-out pages get the sea without the account's state, and no
+    // fish.
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));
-    assert!(!login.text.contains("class=\"fish-track\""));
+    assert!(!login.text.contains("id=\"fish-mood\""));
     assert!(!login.text.contains("class=\"doodle"));
 }
 
-/// The aquarium fish's mood on a page: its sea and its poll trigger, if it
+/// The account's sea on a page: its state and its poll trigger, if it
 /// polls.
 fn mood(page: &str) -> Option<(&str, Option<&str>)> {
     let at = page.find("id=\"fish-mood\"")?;
@@ -1355,13 +1339,6 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
         let page = get(path, true).await;
         assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
     }
-    // The palette's easter egg is a fish-look command, hidden in plain (and
-    // skipped by the palette's arrow keys there).
-    for look in [false, true] {
-        assert!(get("/", look).await.text.contains(
-            "<li class=\"fish-only\"><a id=\"pc-feed\" role=\"option\" href=\"#\" data-feed-fish>"
-        ));
-    }
     let css = std::str::from_utf8(
         assets::ASSETS
             .iter()
@@ -1421,6 +1398,11 @@ async fn the_old_fish_decorations_are_gone() {
         "recovered",
         "class=\"water",
         "auth-stack",
+        "fish-track",
+        "swimmer",
+        "pellet",
+        "data-feed-fish",
+        "Feed the fish",
     ];
     for old in gone {
         assert!(!css.contains(old), "app.css {old}");
@@ -1454,4 +1436,124 @@ async fn the_old_fish_decorations_are_gone() {
         }
         assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
+}
+
+/// Fixes from a design review of the whole app, which nothing else pins.
+#[tokio::test]
+async fn design_review_fixes_hold() {
+    let (app, owner, _) = seeded().await;
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let rule = |selector: &str| -> &str {
+        let at = css
+            .find(&format!("\n{selector} {{"))
+            .unwrap_or_else(|| panic!("no rule for {selector}"));
+        let body = &css[at..];
+        &body[..body.find('}').unwrap()]
+    };
+    // The top bar's links scroll inside a box that would clip their focus
+    // rings, so it pads them room and takes it back.
+    let nav = rule(".nav");
+    assert!(nav.contains("padding: 4px; margin: -4px;"), "{nav}");
+    // So do the narrower layouts, which move the links to their own row.
+    assert!(css.contains(
+        "  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: -4px calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 4px var(--s2) var(--s2); }"
+    ));
+    assert!(css.contains("  .topbar-inner > .nav { margin: -4px -4px 0; padding-inline: 4px; }"));
+    assert!(!css.contains(".topbar-inner > .nav { margin: 0;"));
+    // Fields side by side keep their own height.
+    assert!(rule(".field").contains("align-content: start"));
+    // The bulk bar's select is as tall as its small buttons.
+    assert!(rule(".bulkbar select").contains("height: 30px; min-height: 30px;"));
+    assert!(rule(".button.small").contains("min-height: 30px;"));
+    // uPlot's stylesheet loads after ours, so the chart's font outranks it.
+    assert!(css.contains("\n.uplot.uplot { font-family: var(--font);"));
+    // Stacked tables' labels are in the page's font, not a figure's.
+    assert!(css.contains(
+        "table.stacked td[data-label]::before { content: attr(data-label); color: var(--muted); font-family: var(--font);"
+    ));
+
+    // The Group toggle is a link, which cannot be pressed: its state is in
+    // its name and a class, never aria-pressed.
+    let grouped = app.get("/").cookie(&owner).send().await;
+    grouped.ok();
+    assert!(
+        grouped
+            .text
+            .contains("<a class=\"toggle-button is-on\" href=\"")
+    );
+    assert!(grouped.text.contains("aria-label=\"Group monitors: on\""));
+    let flat = app.get("/?flat=1").cookie(&owner).send().await;
+    flat.ok();
+    assert!(flat.text.contains("<a class=\"toggle-button\" href=\""));
+    assert!(flat.text.contains("aria-label=\"Group monitors: off\""));
+    for page in [&grouped, &flat] {
+        let toggle = &page.text[page.text.find("class=\"toggle-button").unwrap()..];
+        let toggle = &toggle[..toggle.find('>').unwrap()];
+        assert!(!toggle.contains("aria-pressed"), "{toggle}");
+    }
+    assert!(!css.contains(".toggle-button[aria-pressed"));
+
+    // A form that comes back with errors can take focus at its notice, and
+    // forms.js moves focus there or to the first invalid field.
+    let invalid = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&[
+            ("name", ""),
+            ("type", "http"),
+            ("interval", "5"),
+            ("timeout", "10"),
+            ("failure_threshold", "1"),
+            ("url", "not a url"),
+        ])
+        .send()
+        .await;
+    assert_eq!(invalid.status.as_u16(), 422);
+    assert!(invalid.text.contains(
+        "<div class=\"notice error\" role=\"alert\" tabindex=\"-1\">Please correct the fields marked below.</div>"
+    ));
+    assert!(invalid.text.contains("aria-invalid=\"true\""));
+    let js = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "forms.js")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert!(js.contains("document.querySelector('main [aria-invalid=\"true\"]')"));
+    assert!(js.contains("verb !== \"post\""));
+    // htmx scrolls a boosted swap to the top as it settles, so the field is
+    // focused and scrolled to a frame later.
+    // Only afterSettle comes after that scroll is queued: afterSwap, or
+    // focusing outside the frame, lands the field off screen again.
+    assert_eq!(js.matches("addEventListener(").count(), 1);
+    assert!(js.contains("document.addEventListener(\"htmx:afterSettle\", (event) => {"));
+    for early in ["htmx:afterSwap", "htmx:beforeSwap", "htmx:load"] {
+        assert!(!js.contains(early), "{early}");
+    }
+    let frame = &js[js
+        .find("requestAnimationFrame(() => {")
+        .expect("a frame later")..];
+    let frame = &frame[..frame.find("\n  });").unwrap()];
+    assert!(
+        frame.contains("target.focus({ preventScroll: true });"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("target.scrollIntoView({ block: \"center\" });"),
+        "{frame}"
+    );
+    assert_eq!(
+        js.matches(".focus(").count(),
+        1,
+        "focus moves only in the frame"
+    );
 }

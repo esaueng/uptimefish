@@ -63,7 +63,7 @@ struct Mood {
     sea: &'static str,
 }
 
-/// `GET /fragments/mood`: the aquarium fish's mood from the account's
+/// `GET /fragments/mood`: the account's sea, for the favicon, from its
 /// monitors, polled by every signed-in page.
 pub(crate) async fn mood(
     State(state): State<WebState>,

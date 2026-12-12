@@ -113,7 +113,7 @@
     <tbody>
     {% for check in checks %}
     <tr>
-      <td class="nowrap check-time">{{ check.at }}</td>
+      <td class="nowrap check-time">{% if let Some((day, time)) = check.at.split_once(' ') %}<span class="nowrap">{{ day }}</span> <span class="nowrap">{{ time }}</span>{% else %}{{ check.at }}{% endif %}</td>
       <td><span class="result"><span class="dot dot-sm {% if check.up %}dot-up{% else %}dot-down{% endif %}" aria-hidden="true"></span>{{ check.outcome }}</span></td>
       <td class="num">{{ check.elapsed }}</td>
       {% if tls_days.is_some() %}<td class="num">{% if let Some(days) = check.tls_days %}{{ days }}{% else %}–{% endif %}</td>{% endif %}

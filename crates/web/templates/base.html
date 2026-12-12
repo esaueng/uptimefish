@@ -29,7 +29,7 @@
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
-      <img class="masthead bm-fish" src="{{ layout.asset("mackerel.webp") }}" width="240" height="80" alt="Uptime Fish">
+      {% call i::wordmark("masthead bm-fish") %}{% endcall %}
       <img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="32" height="32"><span class="brand-name bm-plain">Uptime Fish</span>
     </a>
     {% if let Some(user) = layout.user %}

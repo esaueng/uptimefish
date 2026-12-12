@@ -11,3 +11,4 @@ import "./palette.js";
 import "./groups.js";
 import "./bulk.js";
 import "./chart.js";
+import "./forms.js";

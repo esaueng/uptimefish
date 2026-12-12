@@ -11,9 +11,7 @@ async fn served_with_types_and_long_caching() {
     let expected = [
         ("app.css", "text/css; charset=utf-8"),
         ("uplot.min.css", "text/css; charset=utf-8"),
-        ("mackerel.webp", "image/webp"),
         ("favicon.svg", "image/svg+xml"),
-        ("kalam-bold.woff2", "font/woff2"),
         ("favicon-down.svg", "image/svg+xml"),
         ("favicon-plain.svg", "image/svg+xml"),
         ("favicon-plain-down.svg", "image/svg+xml"),
@@ -27,6 +25,7 @@ async fn served_with_types_and_long_caching() {
         ("palette.js", "text/javascript; charset=utf-8"),
         ("groups.js", "text/javascript; charset=utf-8"),
         ("bulk.js", "text/javascript; charset=utf-8"),
+        ("forms.js", "text/javascript; charset=utf-8"),
         ("chart.js", "text/javascript; charset=utf-8"),
         ("public.js", "text/javascript; charset=utf-8"),
         ("htmx.min.js", "text/javascript; charset=utf-8"),
