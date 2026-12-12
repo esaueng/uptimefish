@@ -576,11 +576,14 @@ mod tests {
         assert!(shutdown.is_cancelled());
     }
 
-    /// A witness that grants epoch 1 for a minute, and records releases;
-    /// with `lost`, each release's reply is lost after 3 s.
+    /// A witness that grants epoch 1 for a minute, and records releases
+    /// as they reach it; with `lost`, each release's reply is lost after
+    /// 3 s, and with `connecting`, each release takes that long to connect
+    /// before it reaches the witness.
     #[derive(Clone, Default)]
     struct Leases {
         lost: bool,
+        connecting: Duration,
         released: Arc<Mutex<Vec<Instant>>>,
     }
 
@@ -593,6 +596,7 @@ mod tests {
         }
 
         async fn release(&self, _: u64) -> Result<bool, String> {
+            tokio::time::sleep(self.connecting).await;
             self.released.lock().unwrap().push(Instant::now());
             if self.lost {
                 tokio::time::sleep(RELEASE_TIMEOUT).await;
@@ -762,6 +766,49 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         let released = leases.released.lock().unwrap().clone();
         assert_eq!(released.len(), 1);
+        assert!(released[0] >= drained, "{:?}", drained - released[0]);
+        assert_eq!(state.borrow().held_epoch(), None);
+    }
+
+    /// The service shuts down while node B's first release is still
+    /// connecting, and its HTTP connections take 10 s to drain. The
+    /// release is dropped rather than sent during the drain; node B keeps
+    /// the lease, and releases it once, when the witness client stops.
+    #[tokio::test]
+    async fn a_release_still_connecting_at_shutdown_is_not_sent_during_the_drain() {
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let leases = Leases {
+            connecting: Duration::from_secs(2),
+            ..Leases::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (_checking, checking) = watch::channel(false);
+        let (witness, state) = node_b(&leases, &shutdown, checking);
+        // The hand-back starts, and with no engine checking, the release.
+        while !state.borrow().peer.is_some_and(|p| p.handing_back) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(leases.released.lock().unwrap().is_empty());
+        let (http, engine) = draining(&shutdown, Duration::from_secs(10));
+        shutdown.cancel();
+        let drained = Instant::now() + Duration::from_secs(10);
+        let result = supervise(
+            http,
+            engine,
+            [None, None],
+            shutdown,
+            Some(witness),
+            Database::Sqlite(store),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let released = leases.released.lock().unwrap().clone();
+        assert_eq!(released.len(), 1, "{released:?}");
         assert!(released[0] >= drained, "{:?}", drained - released[0]);
         assert_eq!(state.borrow().held_epoch(), None);
     }

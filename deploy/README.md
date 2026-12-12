@@ -520,16 +520,13 @@ With a peer:
   without an answer is sent again 2 seconds later, up to 3 tries in all;
   a `200` or `409` ends it. Once node B has sent the first, it takes the
   lease as given up, even if no answer comes back, and neither renews nor
-  acquires it. If an answer from node A arriving after the first release
-  shows it not ready, not answering, or sending, node B sends no more
-  releases and acquires at once; if the witness then still names node B
-  with the epoch it gave up, no release got through, and node B renews
-  that epoch to take the lease back. Once the service starts shutting
-  down, node B sends no release or retry: it keeps the lease while the
-  service drains and releases it once, as at any shutdown. Node A
-  takes it at its next poll, within 20 seconds. Node B then acquires
-  nothing for up to twice the lease length, calling `GET /v1/lease`
-  instead so the watchdog still hears from it; it ends
+  acquires it. Once the service starts shutting down, node B sends no
+  release or retry, and drops one still on its way, even one still
+  connecting; if that was the first, it keeps the lease while the service
+  drains and releases it once, as at any shutdown. Node A takes it at its
+  next poll, within 20 seconds. Node B then acquires nothing for up to
+  twice the lease length, calling `GET /v1/lease` instead so the
+  watchdog still hears from it; it ends
   that early once node A sends or the witness names a holder, and
   acquires at once if node A stops answering as ready. If node A stops
   being ready before the release, node B keeps the lease and checks
@@ -540,11 +537,12 @@ With a peer:
   grant with a strictly higher `epoch`, to a question asked at or after
   the request that granted this node its epoch. An equal, lower or
   missing epoch changes nothing. Once it has dropped a lease so, it takes
-  no grant at or below the other node's epoch, such as a late answer to
-  a renewal, nor a new grant below a live one the other node reported
-  while the request was out. A node cut off from the witness whose lease has passed to the
-  other node so stops as soon as it asks, not at its own deadline, up to
-  a lease length later. This relies on the witness never repeating an
+  no grant below the other node's epoch, such as a late answer to a
+  renewal, nor any grant below a live one the other node reported while
+  the renewal or acquire was out, holding a lease then or not. A node
+  cut off from the witness whose lease has passed to the other node so
+  stops as soon as it asks, not at its own deadline, up to a lease length
+  later. This relies on the witness never repeating an
   epoch, even after a storage wipe, which the witness change in
   uptimefish-cloud guarantees. **Deploy that witness change before node B
   runs the service:** with a witness that numbers leases from 1 again
@@ -556,13 +554,24 @@ as long as node B's checks in flight take (at most 2 minutes, when a
 stuck one is aborted), plus up to 20 seconds. If none of node B's
 releases reaches the witness, the lease has to lapse first: node A then
 checks up to the lease length plus a third of it, about 80 seconds,
-after node B's first release, instead of 20. If node A fails just after
-the release, node B learns of it within 5 seconds and acquires at once,
-even if none of its releases gets an answer: it checks again within
-15 seconds of node A's failure, plus engine start, or one request later
-if it has to take back a lease no release reached; if it fails
-after taking the lease, node B takes it once it lapses, within about
-80 seconds of node A's grant, as for any holder that stops.
+after node B's first release, instead of 20.
+
+If node A fails just after the release, node B learns of it from its
+questions within 5 seconds, or once its releases are done if that is
+later, and acquires at once. No node checks in between, and the two never
+check at once. How soon node B checks again depends on the release:
+
+- it reached the witness and its answer came back: within 15 seconds of
+  node A's failure (5 to notice, then an acquire of at most 10), plus
+  engine start;
+- it reached the witness but no answer came back: after all 3 releases,
+  up to 13 seconds, so within about 23 seconds of the first;
+- none reached the witness: node B's own lease has to lapse first, so
+  within the lease length plus a third of it, about 80 seconds, of the
+  first release.
+
+If node A fails after taking the lease, node B takes it once it lapses,
+within about 80 seconds of node A's grant, as for any holder that stops.
 
 `/readyz` gains a `peer` section: `configured`, `reachable` (whether the
 last question got an answer) and `last_seen_sending` (whether the other
