@@ -29,7 +29,7 @@
   <fieldset class="group">
     <legend>Look</legend>
     <div class="segmented-choice" role="radiogroup" aria-label="Look">
-      <label class="check"><input type="radio" name="look" value="plain"{% if form.look == "plain" %} checked{% endif %}><span><strong>Plain</strong> <span class="hint">Compact layout with system fonts</span></span></label>
+      <label class="check"><input type="radio" name="look" value="plain"{% if form.look == "plain" %} checked{% endif %}><span><strong>Basic</strong> <span class="hint">A hand-written page from the early web: Times, blue links, grey buttons</span></span></label>
       <label class="check"><input type="radio" name="look" value="fish"{% if form.look == "fish" %} checked{% endif %}><span><strong>Uptime Fish</strong> <span class="hint">Illustrated watch log with a maritime theme</span></span></label>
     </div>
     {% if let Some(message) = errors.get("look") %}<p class="error" id="e-look">{{ message }}</p>{% endif %}

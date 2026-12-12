@@ -433,7 +433,7 @@ async fn the_status_page_editor_arranges_sections() {
         .send()
         .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text.contains("Choose Plain or Uptime Fish."));
+    assert!(refused.text.contains("Choose Basic or Uptime Fish."));
     assert!(
         refused
             .text
@@ -449,7 +449,7 @@ async fn the_status_page_editor_arranges_sections() {
         .send()
         .await;
     shown.ok();
-    assert!(shown.text.contains("Choose Plain or Uptime Fish."));
+    assert!(shown.text.contains("Choose Basic or Uptime Fish."));
     let kept = app
         .store
         .status_page_by_slug("acme")

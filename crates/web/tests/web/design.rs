@@ -884,8 +884,91 @@ fn text_colours_meet_wcag_aa() {
             }
             assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
         }
+        // Plain's early-web touches: visited links, the grey bevelled
+        // buttons' labels, and the sunken fields' edges (3:1, as graphics).
+        if combo.starts_with("plain") {
+            for background in backgrounds {
+                let ratio = contrast(get("--visited"), get(background));
+                assert!(ratio >= 4.5, "{combo}: --visited on {background}");
+                assert!(
+                    contrast(get("--border-strong"), get(background)) >= 3.0,
+                    "{combo}: --border-strong on {background}"
+                );
+            }
+            for label in ["--bevel-text", "--bevel-danger"] {
+                let ratio = contrast(get(label), get("--bevel"));
+                assert!(ratio >= 4.5, "{combo}: {label} on --bevel is {ratio:.2}:1");
+            }
+            assert!(
+                contrast(get("--bevel"), get("--bevel-text")) >= 4.5,
+                "{combo}: the look switch's chosen side"
+            );
+        }
     }
     assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
+}
+
+/// Basic's later, narrower rules must win over its shared ones: a focused
+/// Theme or Look choice stays black on grey (the menu's navy highlight is
+/// white text), a field with an error keeps its red edge, and danger
+/// buttons keep their dark red label at rest.
+#[test]
+fn basic_states_keep_their_own_colours() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap();
+    let rule = |selector: &str| -> String {
+        let at = css
+            .find(&format!("{selector} {{"))
+            .unwrap_or_else(|| panic!("no rule for {selector}"));
+        let body = &css[at + selector.len()..];
+        body[..body.find('}').unwrap()].to_string()
+    };
+    let highlight = ":root[data-look=\"plain\"] :is(.menu-item, .notif-list a, .palette-list a):is(:hover, :focus-visible, [aria-selected=\"true\"])";
+    assert!(rule(highlight).contains("color: var(--primary-text) !important"));
+    let choice =
+        rule(":root[data-look=\"plain\"] .theme-switch .menu-item:is(:hover, :focus-visible)");
+    assert!(choice.contains("background: var(--bevel)"), "{choice}");
+    assert!(
+        choice.contains("color: var(--bevel-text) !important"),
+        "{choice}"
+    );
+    assert!(
+        css.find(highlight).unwrap()
+            < css
+                .find(".theme-switch .menu-item:is(:hover, :focus-visible)")
+                .unwrap(),
+        "the choice rule comes after the highlight"
+    );
+
+    // At rest as well as hovered or focused: the rule's selector list
+    // starts with the resting field.
+    let error = rule(
+        ":root[data-look=\"plain\"] .has-error :is(input, select, textarea), \
+         :root[data-look=\"plain\"] .has-error :is(input, select, textarea):is(:hover, :focus-visible)",
+    );
+    assert!(error.contains("border-color: var(--down)"), "{error}");
+    let fields = css
+        .find(":root[data-look=\"plain\"] :is(input[type=\"text\"]")
+        .unwrap();
+    let focus = css
+        .find(":root[data-look=\"plain\"] :is(input, select, textarea):focus-visible")
+        .unwrap();
+    let errors = css.find(":root[data-look=\"plain\"] .has-error").unwrap();
+    assert!(
+        fields < errors && focus < errors,
+        "the error edge comes after the field rules"
+    );
+
+    // The shared bevel rule's :is() takes the specificity of its most
+    // specific entry, `.menu > summary.avatar-button` (0,2,1), so the
+    // danger rule names the element as well to outrank it.
+    let danger =
+        rule(":root[data-look=\"plain\"] :is(a, button).button:is(.danger, .danger-outline)");
+    assert!(danger.contains("color: var(--bevel-danger)"), "{danger}");
+    let bevel = css
+        .find(":root[data-look=\"plain\"] :is(.button, .button.subtle")
+        .unwrap();
+    assert!(bevel < css.find(":is(a, button).button:is(.danger").unwrap());
 }
 
 /// The fish look is flat and needs nothing from another site: no blurred,

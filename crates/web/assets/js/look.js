@@ -1,6 +1,7 @@
-// The look toggle: the fish look (the default) or plain, remembered for a
-// year in the uf_look cookie, which the server and theme-init.js read back.
-// Plain turns off every decoration and animation the fish look adds.
+// The look toggle: the fish look (the default) or Basic, whose value is
+// still "plain", remembered for a year in the uf_look cookie, which the
+// server and theme-init.js read back. Basic turns off every decoration and
+// animation the fish look adds.
 //
 // [data-look-set="fish|plain"] buttons choose one;
 // [data-look-toggle] switches between them.
