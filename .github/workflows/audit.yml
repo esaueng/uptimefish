@@ -14,6 +14,9 @@ on:
   push:
     branches: [main]
   pull_request:
+    # edited covers a retarget to main; a title or description edit also
+    # re-runs it, which costs only time.
+    types: [opened, synchronize, reopened, edited]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
