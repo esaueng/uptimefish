@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
+use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{
     AGENT_LOCATION_MIN, CheckResult, Failure, Incident, Interval, LocationId, MonitorId,
     MonitorState, Outcome, Timestamp,
@@ -25,6 +26,7 @@ suite!(
     agents_are_isolated_between_accounts,
     concurrent_tokens_respect_the_cap,
     agent_results_are_stored_once,
+    agent_results_are_stored_once_per_slot,
     a_stale_liveness_read_does_not_mark_a_live_agent_offline,
     an_agents_writes_are_refused_once_its_monitor_moves,
 );
@@ -581,6 +583,80 @@ async fn agent_results_are_stored_once(store: Arc<dyn Storage>) {
         store.newest_result_at(id).await.unwrap(),
         Some(ts(BASE + 3 * MINUTE))
     );
+}
+
+/// An agent runs a monitor once per schedule slot, so storage keeps one of
+/// its results per slot, by every path, whatever times a leaked token puts
+/// on more; rollups count only those kept. Node results are not limited.
+async fn agent_results_are_stored_once_per_slot(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let interval = Interval::from_secs(60).unwrap();
+    let slot = slot_start(id, interval, ts(BASE + HOUR)).as_unix_millis();
+
+    // One slot, many results a millisecond apart, by every path.
+    let at = |i: i64| result(id, agent.id, slot + i, i % 2 == 0);
+    store.append_results(&[at(0), at(1), at(2)]).await.unwrap();
+    store.append_agent_result(&at(3), false).await.unwrap();
+    store.append_agent_result(&at(4), true).await.unwrap();
+    store.append_maintenance_results(&[at(5)]).await.unwrap();
+    let mut state = MonitorState::new();
+    state.observe(&at(6).outcome, at(6).started_at, 1.try_into().unwrap());
+    store
+        .record_agent_observation(&at(6), &state)
+        .await
+        .unwrap();
+    // The slot's last millisecond too.
+    store
+        .append_agent_result(&at(interval_ms(interval) - 1), false)
+        .await
+        .unwrap();
+    // The next slot and the one before are other slots.
+    store
+        .append_agent_result(&at(interval_ms(interval)), false)
+        .await
+        .unwrap();
+    store.append_agent_result(&at(-1), false).await.unwrap();
+
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + DAY));
+    let stored = store
+        .results(acme.id, id, all, Page::first(100))
+        .await
+        .unwrap();
+    let mut times: Vec<i64> = stored
+        .iter()
+        .map(|r| r.started_at.as_unix_millis())
+        .collect();
+    times.sort_unstable();
+    assert_eq!(times, [slot - 1, slot, slot + interval_ms(interval)]);
+    let day = store
+        .daily_uptime(acme.id, id, 1, ts(BASE + 2 * HOUR))
+        .await
+        .unwrap();
+    assert_eq!(
+        day.iter().map(|d| d.uptime.checks).sum::<u64>(),
+        3,
+        "the rollups count the kept ones only"
+    );
+
+    // Node results in the same slot are all kept.
+    let node = |i: i64| result(id, LocationId(1), slot + i, true);
+    store.append_results(&[node(0), node(1)]).await.unwrap();
+    let stored = store
+        .results(acme.id, id, all, Page::first(100))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 5, "{stored:?}");
+}
+
+fn interval_ms(interval: Interval) -> i64 {
+    i64::from(interval.as_secs()) * 1000
 }
 
 fn offline(seen: Timestamp, since: Timestamp) -> AgentMark {

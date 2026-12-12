@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use uptimefish_core::schedule::first_due;
+use uptimefish_core::schedule::{first_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, Limits, LocationId,
     Monitor, MonitorId, MonitorState, Outcome, Status, Timestamp,
@@ -126,12 +126,25 @@ struct StoreInner {
 
 /// Whether `results` already holds this agent result, which storage keeps
 /// once. Node results are never duplicates.
-fn already_stored(results: &[CheckResult], result: &CheckResult) -> bool {
-    result.location.is_agent()
-        && results.iter().any(|r| {
+/// As storage does: an agent's result is skipped when the agent already has
+/// one, maintenance or not, in the same schedule slot of the monitor's
+/// interval.
+fn already_stored(inner: &StoreInner, result: &CheckResult) -> bool {
+    if !result.location.is_agent() {
+        return false;
+    }
+    let Some(record) = inner.monitors.get(&result.monitor) else {
+        return false;
+    };
+    let slot = |at| slot_start(result.monitor, record.monitor.interval, at);
+    inner
+        .results
+        .iter()
+        .chain(&inner.maintenance_results)
+        .any(|r| {
             r.monitor == result.monitor
                 && r.location == result.location
-                && r.started_at == result.started_at
+                && slot(r.started_at) == slot(result.started_at)
         })
 }
 
@@ -173,7 +186,7 @@ impl FakeStore {
             if guarded {
                 check_assigned(s, result.monitor, result.location)?;
             }
-            if s.monitors.contains_key(&result.monitor) && !already_stored(&s.results, result) {
+            if s.monitors.contains_key(&result.monitor) && !already_stored(s, result) {
                 s.results.push(result.clone());
             }
             Ok(())
@@ -302,7 +315,7 @@ impl Store for FakeStore {
             if !s.monitors.contains_key(&result.monitor) {
                 return Err(StorageError::NotFound);
             }
-            if !already_stored(&s.results, result) {
+            if !already_stored(s, result) {
                 s.results.push(result.clone());
             }
             Self::save(s, result.monitor, state);
@@ -447,7 +460,7 @@ impl Store for FakeStore {
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
         self.with(|s| {
             check_assigned(s, result.monitor, result.location)?;
-            if !already_stored(&s.maintenance_results, result) {
+            if !already_stored(s, result) {
                 s.maintenance_results.push(result.clone());
             }
             Ok(())
@@ -3847,10 +3860,11 @@ async fn monitors_on_an_agent_are_never_checked_here_and_move_only_with_its_resu
     let local = h.store.results(1).len() as u64;
     assert_eq!(engine.handle.stats().check_results_stored, local);
 
+    // The next slot's result recovers it.
     assert!(
         engine
             .handle
-            .agent_results([pushed(2, h.clock.now(), up())])
+            .agent_results([pushed(2, ts(now.as_unix_millis() + 20_000), up())])
             .await
     );
     settle().await;
@@ -3898,12 +3912,54 @@ async fn an_agent_result_older_than_one_applied_is_kept_but_not_applied() {
     assert!(
         engine
             .handle
-            .agent_results([pushed(1, ts(t + 10_000), up())])
+            .agent_results([pushed(1, ts(t - 40_000), up())])
             .await
     );
     settle().await;
     assert_eq!(h.store.state(1).status, Status::Down);
     assert_eq!(h.store.results(1).len(), 4);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_flooding_one_slot_moves_the_state_and_history_once() {
+    // A leaked agent token sends many results for one slot, alternating
+    // outcomes a millisecond apart. One check ran in that slot, so one
+    // result is stored and applied, and one alert goes out.
+    let h = Harness::new();
+    h.add_on_agent(http_monitor(1, 20, 1), AGENT);
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    settle().await;
+    let slot = first_due(MonitorId(1), interval(20), h.clock.now());
+    let flood = (0..500).map(|i| {
+        let outcome = if i % 2 == 0 { down() } else { up() };
+        pushed(1, ts(slot.as_unix_millis() + i), outcome)
+    });
+    assert!(engine.handle.agent_results(flood).await);
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert_eq!(h.store.results(1).len(), 1);
+
+    // The same for earlier slots, which are stored but not applied: one
+    // result each, however many are sent.
+    let earlier = (1..=3).flat_map(|k| {
+        let start = slot.as_unix_millis() - k * 20_000;
+        (0..100).map(move |i| pushed(1, ts(start + i), up()))
+    });
+    assert!(engine.handle.agent_results(earlier).await);
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.results(1).len(), 4);
+
+    // The next slot applies as usual.
+    let next = ts(slot.as_unix_millis() + 20_000 + 5);
+    assert!(engine.handle.agent_results([pushed(1, next, up())]).await);
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
     engine.stop().await;
 }
 
@@ -3984,8 +4040,13 @@ async fn an_agent_result_for_a_monitor_held_as_server_run_reloads_it_first() {
         .with(|s| s.monitors.get_mut(&MonitorId(1)).unwrap().location = Some(AGENT));
     let checked = h.probe.calls(1).len();
 
-    // After the last local check, which may have started just now.
-    let now = ts(h.clock.now().as_unix_millis() + 1);
+    // In the slot after the last local check, which may have started just
+    // now: a result in the same slot as it would be a second one for it.
+    let now = first_due(
+        MonitorId(1),
+        interval(20),
+        ts(h.clock.now().as_unix_millis() + 1),
+    );
     assert!(engine.handle.agent_results([pushed(1, now, down())]).await);
     assert_eq!(
         h.store.state(1).status,

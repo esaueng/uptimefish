@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uptimefish_core::schedule::{first_due, next_due};
+use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
@@ -516,16 +516,17 @@ impl MonitorTask {
     /// stored, or deliberately dropped. `false` means it could not be
     /// stored and should be sent again.
     ///
-    /// Results are applied in time order. One that started no later than
-    /// the newest observation the monitor has (the newest result stored for
-    /// it, read from storage the first time so it holds across restarts, or
-    /// the times the saved state records) arrived out of order, as when an
-    /// agent sends an older batch again after a newer one, or retries a
-    /// batch whose results were stored before the server could confirm it.
-    /// It is stored in the history, where storage keeps one copy of each
-    /// agent result, so uptime counts the check once, but it does not move
-    /// the state: an old outcome never overrides a newer one, and opens or
-    /// closes no incident.
+    /// Results are applied in time order, at most one per schedule slot.
+    /// One whose slot starts no later than the newest observation the
+    /// monitor has (the newest result stored for it, read from storage the
+    /// first time so it holds across restarts, or the times the saved state
+    /// records) arrived out of order, as when an agent sends an older batch
+    /// again after a newer one, or retries a batch whose results were
+    /// stored before the server could confirm it, or is a second result
+    /// for a slot already observed. It is stored in the history, where
+    /// storage keeps one agent result per slot, so uptime counts the check
+    /// once, but it does not move the state: an old outcome never overrides
+    /// a newer one, and opens or closes no incident.
     ///
     /// The API checked that the monitor runs from the result's agent and is
     /// not paused, from storage. When the settings this task holds say
@@ -566,8 +567,15 @@ impl MonitorTask {
         let newest = stored_newest
             .max(self.state.since)
             .max(self.state.last_failure_at);
-        if newest.is_some_and(|newest| at <= newest) {
-            tracing::debug!("agent result no newer than one applied; stored without applying it");
+        // One result per schedule slot moves the state, as one would on a
+        // node: a second one for a slot already observed, which no honest
+        // agent sends, cannot open or close incidents faster than the
+        // monitor's interval.
+        let slot = slot_start(record.monitor.id, record.monitor.interval, at);
+        if newest.is_some_and(|newest| slot <= newest) {
+            tracing::debug!(
+                "agent result not in a slot after the newest applied; stored without applying it"
+            );
             let store = &*self.shared.store;
             let stored = if self.shared.windows.covers(self.id, at) {
                 store.append_maintenance_result(&result).await

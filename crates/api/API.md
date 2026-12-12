@@ -541,9 +541,11 @@ and answers 200:
   again (any 5xx or a lost reply means the same). A batch id is remembered
   for 24 hours only after a 200, and sending it again within that time
   answers `{"accepted": 0, "duplicate": true, "rejected": []}` and takes
-  nothing. Sending again is always safe: storage keeps one copy of each
-  result (same monitor, agent and `started_at`), and a result already
-  stored changes no state.
+  nothing. Sending again is always safe: storage keeps one result per
+  monitor, agent and schedule slot (the monitor's `interval`, offset as
+  the agent's schedule places its checks), and a result already stored
+  changes no state. A second result for a slot that already has one, in
+  the same batch or a later one, counts as taken but is not stored.
 - A batch that timed out stays with the server until it is stored. While
   it does, the same batch id from the same agent is answered 503
   `retry_later` with `Retry-After` at once, and nothing more is queued;
@@ -564,9 +566,23 @@ and answers 200:
   account's), `paused`, `too_old` (started over an hour ago), `in_future`
   (over five minutes ahead of the server's clock) and `invalid_elapsed`
   (over 120 s). New reasons may be added.
-- Taken results are applied per monitor in `started_at` order. A result no
-  newer than one already applied to the monitor is kept in its history but
-  does not change its state, so a late batch cannot undo a newer one.
+- Taken results are applied per monitor in `started_at` order, at most one
+  per schedule slot. A result in a slot no later than one already applied
+  to the monitor is kept in its history, if its slot has none, but does
+  not change its state, so a late batch cannot undo a newer one.
+- Slots follow the monitor's interval when the server receives the
+  result. A known limitation: after the interval changes, results the
+  agent ran on the old interval and had not yet sent can share a slot on
+  the new one, and only one of them is kept. Going from 20 to 60 seconds
+  can drop up to two checks around the change, or more if the agent was
+  offline then.
+- An agent's batches may hand the server four times as many results as
+  its active monitors produce (60 / `interval` a minute each), and at
+  least 1,000 a minute, so an agent back from an outage catches up three
+  times as fast as new results arrive. Refused results, and a second
+  result for a slot in the same batch, do not count. A batch over that is
+  answered 429 `rate_limited` with `Retry-After` and nothing in it is
+  taken; send it again after the wait.
 - **Send batches one at a time, in order.** Put results in batches oldest
   first, and do not send a new batch until the previous one has been
   answered 200, or refused with a 4xx other than 429. After a 429, a 5xx

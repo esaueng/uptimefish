@@ -39,6 +39,27 @@ pub(crate) const AGENT_CALLS_PER_IP: (u32, Duration) = (600, Duration::from_secs
 /// Calls to the agent endpoints per agent. An agent fetching its
 /// configuration and sending results every few seconds stays far below it.
 pub(crate) const AGENT_CALLS_PER_AGENT: (u32, Duration) = (120, Duration::from_secs(60));
+/// Results an agent's batches may hand the engine, per agent, before
+/// scaling. Each costs a database write, so the call limit alone, with up
+/// to [`MAX_BATCH_RESULTS`](uptimefish_core::agent::MAX_BATCH_RESULTS) in
+/// each call, would let one agent token keep the database busy. The
+/// allowance grows with the agent's own monitors: see
+/// [`agent_results_scale`].
+pub(crate) const AGENT_RESULTS_PER_AGENT: (u32, Duration) = (1_000, Duration::from_secs(60));
+/// How many times its monitors' own rate an agent may send, so one coming
+/// back after an outage catches up on its backlog three times as fast as
+/// new results arrive.
+pub(crate) const AGENT_CATCH_UP: f64 = 4.0;
+
+/// How far to scale [`AGENT_RESULTS_PER_AGENT`] for an agent whose active
+/// monitors produce `per_minute` results a minute: to [`AGENT_CATCH_UP`]
+/// times that, and never below the base.
+pub(crate) fn agent_results_scale(per_minute: f64) -> f64 {
+    let base =
+        f64::from(AGENT_RESULTS_PER_AGENT.0) * 60.0 / AGENT_RESULTS_PER_AGENT.1.as_secs_f64();
+    (AGENT_CATCH_UP * per_minute / base).max(1.0)
+}
+
 /// Most buckets one limiter keeps.
 pub(crate) const MAX_KEYS: usize = 10_000;
 
@@ -54,6 +75,8 @@ pub(crate) struct Limiters {
     pub agent_ip: RateLimiter<IpAddr>,
     /// Keyed by the agent's location id.
     pub agent: RateLimiter<u64>,
+    /// Results, not calls, keyed by the agent's location id.
+    pub agent_results: RateLimiter<u64>,
 }
 
 impl Default for Limiters {
@@ -67,6 +90,7 @@ impl Default for Limiters {
             subscribe_page: RateLimiter::new(SUBSCRIBE_PER_PAGE, MAX_KEYS),
             agent_ip: RateLimiter::new(AGENT_CALLS_PER_IP, MAX_KEYS),
             agent: RateLimiter::new(AGENT_CALLS_PER_AGENT, MAX_KEYS),
+            agent_results: RateLimiter::new(AGENT_RESULTS_PER_AGENT, MAX_KEYS),
         }
     }
 }
@@ -85,6 +109,9 @@ pub(crate) struct RateLimiter<K> {
 struct Bucket {
     tokens: f64,
     updated: i64,
+    /// The scale of the bucket's last take: its capacity and refill rate
+    /// are the limiter's times this.
+    scale: f64,
 }
 
 impl<K: Hash + Eq + Clone> RateLimiter<K> {
@@ -100,22 +127,54 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
 
     /// Takes a token for `key`, or returns how long until one is available.
     pub(crate) fn take(&self, key: &K, now: Timestamp) -> Result<(), Duration> {
+        self.take_n(key, 1, now)
+    }
+
+    /// Takes `n` tokens for `key` at once, or none and returns how long
+    /// until `n` are available. `n` is capped at the capacity, so a request
+    /// for more is not refused for good.
+    pub(crate) fn take_n(&self, key: &K, n: u32, now: Timestamp) -> Result<(), Duration> {
+        self.take_n_scaled(key, n, 1.0, now)
+    }
+
+    /// [`take_n`](Self::take_n) with the capacity and refill rate both
+    /// multiplied by `scale` (at least 1), for a key whose allowance
+    /// depends on more than the limiter knows. The bucket keeps the scale,
+    /// so eviction judges it by its own capacity.
+    pub(crate) fn take_n_scaled(
+        &self,
+        key: &K,
+        n: u32,
+        scale: f64,
+        now: Timestamp,
+    ) -> Result<(), Duration> {
+        let scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        let capacity = self.capacity * scale;
+        let refill_ms = self.refill_ms / scale;
+        let n = f64::from(n).min(capacity);
         let now = now.as_unix_millis();
         let mut buckets = self.lock();
         if !buckets.contains_key(key) && buckets.len() >= self.max_keys {
             self.evict(&mut buckets, now);
         }
         let bucket = buckets.entry(key.clone()).or_insert(Bucket {
-            tokens: self.capacity,
+            tokens: capacity,
             updated: now,
+            scale,
         });
-        bucket.tokens = self.refilled(*bucket, now);
+        let elapsed = now.saturating_sub(bucket.updated).max(0) as f64;
+        bucket.tokens = (bucket.tokens + elapsed / refill_ms).min(capacity);
         bucket.updated = bucket.updated.max(now);
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        bucket.scale = scale;
+        if bucket.tokens >= n {
+            bucket.tokens -= n;
             Ok(())
         } else {
-            let wait = ((1.0 - bucket.tokens) * self.refill_ms).ceil();
+            let wait = ((n - bucket.tokens) * refill_ms).ceil();
             Err(Duration::from_millis(wait as u64))
         }
     }
@@ -124,24 +183,27 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     /// requests have taken meanwhile.
     pub(crate) fn refund(&self, key: &K) {
         if let Some(bucket) = self.lock().get_mut(key) {
-            bucket.tokens = (bucket.tokens + 1.0).min(self.capacity);
+            bucket.tokens = (bucket.tokens + 1.0).min(self.capacity * bucket.scale);
         }
     }
 
-    fn refilled(&self, bucket: Bucket, now: i64) -> f64 {
+    /// How full `bucket` is at `now`, from 0 to 1 of its own capacity.
+    fn fullness(&self, bucket: Bucket, now: i64) -> f64 {
+        let capacity = self.capacity * bucket.scale;
         let elapsed = now.saturating_sub(bucket.updated).max(0) as f64;
-        (bucket.tokens + elapsed / self.refill_ms).min(self.capacity)
+        let tokens = (bucket.tokens + elapsed * bucket.scale / self.refill_ms).min(capacity);
+        tokens / capacity
     }
 
     /// Frees room for one more key.
     fn evict(&self, buckets: &mut HashMap<K, Bucket>, now: i64) {
-        buckets.retain(|_, bucket| self.refilled(*bucket, now) < self.capacity);
+        buckets.retain(|_, bucket| self.fullness(*bucket, now) < 1.0);
         while buckets.len() >= self.max_keys {
             let fullest = buckets
                 .iter()
                 .max_by(|a, b| {
-                    self.refilled(*a.1, now)
-                        .total_cmp(&self.refilled(*b.1, now))
+                    self.fullness(*a.1, now)
+                        .total_cmp(&self.fullness(*b.1, now))
                 })
                 .map(|(key, _)| key.clone());
             match fullest {
@@ -182,6 +244,71 @@ mod tests {
         assert_eq!(limiter.take(&"b", ts(0)), Ok(()), "keys are independent");
         assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
         assert!(limiter.take(&"a", ts(1_000)).is_err());
+    }
+
+    #[test]
+    fn takes_several_at_once_or_none() {
+        let limiter = RateLimiter::new((10, Duration::from_secs(10)), 10);
+        assert_eq!(limiter.take_n(&"a", 6, ts(0)), Ok(()));
+        // Four left: six more are refused whole, and the four stay.
+        assert_eq!(
+            limiter.take_n(&"a", 6, ts(0)),
+            Err(Duration::from_millis(2_000))
+        );
+        assert_eq!(limiter.take_n(&"a", 4, ts(0)), Ok(()));
+        assert!(limiter.take(&"a", ts(0)).is_err());
+        // More than the capacity waits for a full bucket, not forever.
+        assert_eq!(
+            limiter.take_n(&"a", 50, ts(0)),
+            Err(Duration::from_millis(10_000))
+        );
+        assert_eq!(limiter.take_n(&"a", 50, ts(10_000)), Ok(()));
+    }
+
+    #[test]
+    fn scaled_takes_grow_capacity_and_refill() {
+        let limiter = RateLimiter::new((10, Duration::from_secs(10)), 10);
+        // Three times the capacity, refilled three times as fast.
+        assert_eq!(limiter.take_n_scaled(&"a", 30, 3.0, ts(0)), Ok(()));
+        assert_eq!(
+            limiter.take_n_scaled(&"a", 3, 3.0, ts(0)),
+            Err(Duration::from_millis(1_000))
+        );
+        assert_eq!(limiter.take_n_scaled(&"a", 3, 3.0, ts(1_000)), Ok(()));
+        // Never below the base, whatever the scale.
+        for (key, scale) in [
+            ("b", 0.0),
+            ("c", -1.0),
+            ("d", f64::NAN),
+            ("e", f64::INFINITY),
+        ] {
+            assert_eq!(limiter.take_n_scaled(&key, 10, scale, ts(0)), Ok(()));
+            assert!(limiter.take_n_scaled(&key, 1, scale, ts(0)).is_err());
+        }
+    }
+
+    #[test]
+    fn eviction_judges_a_scaled_bucket_by_its_own_capacity() {
+        let limiter = RateLimiter::new((1_000, Duration::from_secs(60)), 2);
+        // A scaled bucket nearly spent, though more than the base remains...
+        limiter.take_n_scaled(&"big", 23_000, 24.0, ts(0)).unwrap();
+        // ...and a plain one barely used.
+        limiter.take(&"small", ts(0)).unwrap();
+        // A new key evicts the fuller one, not the nearly spent one.
+        limiter.take(&"new", ts(0)).unwrap();
+        assert_eq!(
+            limiter.take_n_scaled(&"big", 1_001, 24.0, ts(0)),
+            Err(Duration::from_millis(3)),
+            "still nearly spent"
+        );
+    }
+
+    #[test]
+    fn agents_may_send_four_times_their_own_rate() {
+        assert_eq!(agent_results_scale(0.0), 1.0);
+        assert_eq!(agent_results_scale(250.0), 1.0);
+        // 2,000 monitors every 20 s: 6,000 a minute, allowed 24,000.
+        assert_eq!(agent_results_scale(6_000.0), 24.0);
     }
 
     #[test]

@@ -47,6 +47,8 @@ cut.
   loaded its monitors and schedules checks, and `engine.running` says so.
   The engine's counters now count from when the engine last started.
 
+## 0.5.0 - 2026-12-11
+
 ### Added
 
 - `[checks] location_id` (`UPTIMEFISH_CHECKS_LOCATION_ID`) sets the
@@ -61,6 +63,23 @@ cut.
   applied from different SQL. Nor does it create the default account: it
   refuses to start until a server that migrates has made it. Default true. SQLite refuses `false`.
   `uptimefish migrate` migrates either way.
+
+### Fixed
+
+- Push agents: one agent token can no longer flood the server with results.
+  The server keeps and applies at most one result per monitor per schedule
+  slot, so extra results with made-up start times no longer pad uptime
+  history or open and close incidents faster than the monitor's interval.
+  Each agent may also hand on at most four times the results its monitors
+  produce, and at least 1,000 a minute (429 `rate_limited` past it). Each
+  alert destination queues at most 256 notifications; past that, new ones
+  are dropped and logged.
+- Dependencies with security advisories: `lettre` 0.11.26, which fixes SMTP
+  command and header injection through line breaks, among others
+  (RUSTSEC-2026-0665 to 0669), and `serde_json` 1.0.157, which fixes a stack
+  overflow parsing untrusted JSON, among others (RUSTSEC-2026-0649, 0650,
+  0659). `serde` moves off a yanked release. A new **Audit** workflow runs
+  `cargo audit` daily and on dependency changes.
 
 ## 0.4.0 - 2026-12-11
 
