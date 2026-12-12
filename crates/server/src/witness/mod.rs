@@ -19,13 +19,21 @@
 //! - on `409`, does not hold it, from the moment the status arrives,
 //!   whatever the body says and before reading it. After an acquire whose reply was lost, the witness answers
 //!   `409` naming this node as the holder until that grant lapses; the
-//!   client waits like any other node;
-//! - on a timeout, a network error, any other status, or a `200` that is
-//!   not a grant or whose body does not arrive whole, keeps what it had (a held lease is still renewed with its
-//!   epoch) and marks the witness unreachable.
+//!   client waits like any other node. A `409` to a renewal that names no
+//!   holder means the lease lapsed with nobody holding it, so the client
+//!   acquires again at once rather than at its next poll;
+//! - on any other status below `500`, such as `401` or `403` for a wrong or
+//!   rotated token, `400`, `404`, or an unexpected `2xx` or `3xx`, also
+//!   does not hold it: the witness answered, and did not grant. The node
+//!   goes passive, and does not take over by rule 5, until the witness
+//!   grants it the lease. The status is logged as an error;
+//! - on a timeout, a network error, a `5xx`, or a `200` that is not a grant
+//!   or whose body does not arrive whole, keeps what it had (a held lease
+//!   is still renewed with its epoch) and marks the witness unreachable.
 //!
 //! It logs each change once: lease acquired (with its epoch), lease lost,
-//! witness unreachable, witness reachable again. On a graceful shutdown it
+//! request rejected (with its status), witness unreachable, witness
+//! reachable again. On a graceful shutdown it
 //! starts no new request, and lets one in flight finish, for up to 3 s, so
 //! a grant it brings is not lost. It then releases a held lease with
 //! `POST /v1/lease/release {"epoch": n}`, giving up after another 3 s, so
@@ -49,8 +57,9 @@
 //!   asks the other node first; with no peer to ask yet, this node takes it
 //!   as not answering. Either way the node polls every 2 s, takes the lease
 //!   as soon as the witness grants it, and turns passive at its first
-//!   `409`;
-//! - `passive` once the witness has refused it, or when its deadline passed
+//!   `409` or other refusal;
+//! - `passive` once the witness has refused it, with a `409` or another
+//!   status below `500`, or when its deadline passed
 //!   while the witness still counted as reachable (only a stalled client
 //!   leaves that);
 //! - `starting` before the first definite answer, for up to 2 minutes.
@@ -157,8 +166,9 @@ pub enum Lease {
     /// `until`, a deadline that passes before the witness would let another
     /// node take over, measured from when the granting request started.
     Held { epoch: u64, until: Instant },
-    /// The witness refused: another node holds the lease, or a grant whose
-    /// reply this node never got has yet to lapse.
+    /// The witness refused: another node holds the lease, a grant whose
+    /// reply this node never got has yet to lapse, or it rejected the
+    /// request, as for a token it does not accept.
     NotHeld,
 }
 
@@ -168,8 +178,9 @@ pub struct WitnessState {
     /// The last definite answer. While the witness is unreachable, a held
     /// lease stays held here, past `until`, until the witness answers.
     pub lease: Lease,
-    /// Whether the last request got a definite answer, `200` or `409`.
-    /// `None` before the first request finishes.
+    /// Whether the last request got a definite answer: a grant, or a
+    /// status below `500` other than a `200` that is not a grant. `None`
+    /// before the first request finishes.
     pub reachable: Option<bool>,
     /// While the witness is unreachable, when a node that does not hold the
     /// lease starts sending without it: [`TAKEOVER_AFTER`] after the first
@@ -444,6 +455,10 @@ enum Reply {
     /// `409`: it does not. Decided by the status alone; the body, still
     /// unread, only names the holder.
     Refused(Refused),
+    /// Any other status below `500` but a `200`: the witness answered and
+    /// did not grant, as for a token it does not accept. This node does not
+    /// hold the lease.
+    Rejected(StatusCode),
 }
 
 /// A `409` whose body has not been read.
@@ -454,11 +469,12 @@ struct Refused {
 }
 
 impl Refused {
-    /// The holder the body names, if it arrives soon and makes sense.
-    async fn holder(self) -> Option<String> {
+    /// The holder the body names, if it arrives soon and makes sense:
+    /// `Some(None)` when it names none.
+    async fn holder(self) -> Option<Option<String>> {
         let deadline = self.deadline.min(Instant::now() + HOLDER_READ_TIMEOUT);
         let bytes = read_body(self.response, deadline).await.ok()?;
-        serde_json::from_slice::<Refusal>(&bytes).ok()?.holder
+        Some(serde_json::from_slice::<Refusal>(&bytes).ok()?.holder)
     }
 }
 
@@ -470,7 +486,8 @@ struct Grant {
     ttl_ms: u64,
 }
 
-/// The part of a `409`'s body that is logged, if it can be read.
+/// The part of a `409`'s body that is read, if it can be: the holder,
+/// `null` when none.
 #[derive(Debug, Deserialize)]
 struct Refusal {
     holder: Option<String>,
@@ -542,7 +559,10 @@ impl WitnessClient {
                     _ => Err("the witness answered 200 without a valid grant".into()),
                 }
             }
-            status => Err(format!("the witness answered {status}")),
+            // The witness itself failing, or a proxy in front of it: no
+            // answer.
+            status if status.is_server_error() => Err(format!("the witness answered {status}")),
+            status => Ok(Reply::Rejected(status)),
         }
     }
 
@@ -630,6 +650,9 @@ async fn run(
 ) {
     let mut poll_every = timing.first_poll_every;
     let mut current = WitnessState::START;
+    // The status of the last rejection, while no grant or 409 has come
+    // since, so each is logged once.
+    let mut rejected: Option<StatusCode> = None;
     loop {
         // Once shutdown is requested, no new request starts: a grant it
         // brought might come too late to release.
@@ -674,24 +697,38 @@ async fn run(
             }
         };
         let Some(reply) = reply else { break };
+        // Whether to poll again at once rather than wait.
+        let mut poll_now = false;
         let next = match reply {
             Ok(Reply::Granted { epoch, ttl }) => {
                 if held != Some(epoch) {
                     tracing::info!(epoch, "witness: alert lease acquired");
                 }
+                rejected = None;
                 poll_every = (ttl / 3).max(timing.min_poll_every);
                 let until = t0 + ttl.saturating_sub(timing.deadline_margin);
                 answered(current, Lease::Held { epoch, until })
             }
             Ok(Reply::Refused(refused)) => {
-                // Drop the lease at once, then read who holds it, for the
-                // log only.
+                // Drop the lease at once, then read who holds it.
+                rejected = None;
                 let next = answered(current, Lease::NotHeld);
                 state.send_replace(next);
                 if current.lease != Lease::NotHeld && !stop.is_cancelled() {
                     let holder = refused.holder().await;
+                    // A renewal refused with nobody holding the lease: it
+                    // lapsed, as after a pause longer than its length.
+                    // Nothing stops this node taking it again now.
+                    poll_now = held.is_some() && holder == Some(None);
+                    let holder = holder.flatten();
                     let holder = holder.as_deref().unwrap_or("unknown");
                     match current.lease {
+                        Lease::Held { epoch, .. } if poll_now => {
+                            tracing::warn!(
+                                epoch,
+                                "witness: alert lease lapsed with nobody holding it; acquiring it again"
+                            );
+                        }
                         Lease::Held { epoch, .. } => {
                             tracing::warn!(epoch, holder, "witness: alert lease lost");
                         }
@@ -702,6 +739,17 @@ async fn run(
                     }
                 }
                 next
+            }
+            Ok(Reply::Rejected(status)) => {
+                if rejected != Some(status) {
+                    tracing::error!(
+                        status = status.as_u16(),
+                        "witness: request rejected, so this node does not hold the alert lease \
+                         and sends no alerts; a 401 or 403 means its token is wrong or was rotated"
+                    );
+                }
+                rejected = Some(status);
+                answered(current, Lease::NotHeld)
             }
             Err(reason) => {
                 if current.reachable != Some(false) {
@@ -716,6 +764,9 @@ async fn run(
         };
         current = next;
         state.send_replace(current);
+        if poll_now {
+            continue;
+        }
         if !wait_to_poll(&current, t0, poll_every, &timing, &stop).await {
             break;
         }

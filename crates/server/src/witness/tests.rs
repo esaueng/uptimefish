@@ -396,7 +396,7 @@ async fn timeouts_and_errors_keep_the_lease_and_one_request_in_flight() {
         Answer::Status(500),
         Answer::Hang,
         Answer::Garbage,
-        Answer::Status(401),
+        Answer::Status(502),
         grant(7),
         grant(7),
     ])
@@ -427,6 +427,96 @@ async fn timeouts_and_errors_keep_the_lease_and_one_request_in_flight() {
     let last_answer = states.iter().rev().find(|s| s.reachable.is_some()).unwrap();
     assert_eq!(last_answer.reachable, Some(true));
     assert_eq!(releases(&mock.seen())[0].body, json!({"epoch": 7}));
+}
+
+/// Regression: a status below 500 other than 200 and 409, as for a wrong or
+/// rotated token, is a definite answer that this node does not hold the
+/// lease: it drops a held lease at once and goes passive.
+#[tokio::test]
+async fn any_other_status_below_500_drops_the_lease_at_once() {
+    for status in [401, 403, 400, 404, 429, 204, 302] {
+        let mock = Mock::start([grant(7), Answer::Status(status), grant(9), grant(9)]).await;
+        let witness = mock.spawn(FAST);
+        let states = record_states(&witness);
+        mock.wait_for(4).await;
+        // Passive after it: an acquire with idle figures.
+        assert_eq!(
+            mock.bodies()[..4],
+            [json!({}), json!({"epoch": 7}), idle(), json!({"epoch": 9})],
+            "{status}"
+        );
+        witness.shut_down().await;
+        let states = states.await.unwrap();
+        assert_eq!(
+            states[1],
+            WitnessState {
+                lease: Lease::NotHeld,
+                reachable: Some(true),
+                takeover_at: None,
+            },
+            "{status}: {states:?}"
+        );
+        assert_eq!(states[1].role(Instant::now()), Role::Passive);
+    }
+}
+
+/// Regression: a node whose requests are rejected, for example with `401`,
+/// never takes over by rule 5, however long it lasts: the witness answers.
+#[tokio::test]
+async fn a_rejected_node_never_takes_over() {
+    let mock = Mock::start((0..100).map(|_| Answer::Status(401))).await;
+    let timing = Timing {
+        first_poll_every: Duration::from_millis(20),
+        takeover_after: Duration::from_millis(100),
+        ..FAST
+    };
+    let witness =
+        Witness::spawn_with(&mock.config("/"), Arc::new(Fixed::default()), timing).unwrap();
+    let states = record_states(&witness);
+    tokio::time::sleep(500 * MS).await;
+    let state = *witness.state().borrow();
+    witness.shut_down().await;
+    assert_eq!(state.role(Instant::now()), Role::Passive);
+    let states = states.await.unwrap();
+    assert!(states.len() >= 10, "{states:?}");
+    assert!(
+        states.iter().all(|s| s.lease == Lease::NotHeld
+            && s.reachable == Some(true)
+            && s.takeover_at.is_none()),
+        "{states:?}"
+    );
+    // Polled at the usual pace, not the fast one of a node sending without
+    // a grant.
+    let seen = mock.seen();
+    assert!(seen.windows(2).all(|w| w[1].at - w[0].at >= 15 * MS));
+    assert!(mock.bodies()[1..].iter().all(|b| *b == idle()));
+}
+
+/// A renewal refused with no holder named means the lease lapsed with
+/// nobody holding it: the node acquires again at once.
+#[tokio::test]
+async fn a_renewal_refused_with_no_holder_acquires_again_at_once() {
+    let lapsed = Answer::Refuse { holder: None };
+    let mock = Mock::start([grant(7), lapsed, grant(8), grant(8)]).await;
+    let witness = mock.spawn(FAST);
+    let seen = mock.wait_for(4).await;
+    assert_eq!(
+        mock.bodies()[..4],
+        [json!({}), json!({"epoch": 7}), idle(), json!({"epoch": 8})]
+    );
+    // At once, not a poll (100 ms) later.
+    let gap = seen[2].at - seen[1].at;
+    assert!(gap < 50 * MS, "{gap:?}");
+    assert_eq!(witness.state().borrow().held_epoch(), Some(8));
+    witness.shut_down().await;
+
+    // Named, another node holds it: the next poll waits as usual.
+    let mock = Mock::start([grant(7), Answer::Refuse { holder: Some("b") }, grant(8)]).await;
+    let witness = mock.spawn(FAST);
+    let seen = mock.wait_for(3).await;
+    let gap = seen[2].at - seen[1].at;
+    assert!(gap >= 90 * MS, "{gap:?}");
+    witness.shut_down().await;
 }
 
 #[tokio::test]

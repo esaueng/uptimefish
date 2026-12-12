@@ -29,6 +29,12 @@ cut.
   of at startup; a node restarted after a crash waits up to the lease
   length (60 s) before checking. Installs without `[witness]` are
   unchanged.
+- With a `[witness]` section, any status below `500` other than `200` and
+  `409`, such as `401` or `403` for a wrong or rotated token, now counts as
+  a refusal rather than as the witness being unreachable. **A node whose
+  token is refused goes passive** and stays so, logging the status as an
+  error, instead of taking over after 2 minutes. A `409` to a renewal that
+  names no holder makes the node acquire the lease again at once.
 - A heartbeat monitor's deadline now reads the last stored ping before it
   counts the ping missed, so a ping stored without reaching the engine,
   as on the other node, moves the deadline instead of taking the monitor

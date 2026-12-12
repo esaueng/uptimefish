@@ -306,10 +306,20 @@ node is calling. With `witness.url` set, the server:
   it holds the lease and acquiring otherwise, one request at a time with a
   10-second timeout;
 - treats any `409` as not holding the lease as soon as the status arrives,
-  whatever its body. A timeout, network error, other status, or a `200`
-  that is not a complete grant leaves the lease as it was, and is logged once as the witness being unreachable, and
-  once more when it answers again. Acquiring and losing the lease are
-  logged once each, with the epoch;
+  whatever its body. A `409` to a renewal that names no holder means the
+  lease lapsed with nobody holding it, and the node acquires it again at
+  once;
+- treats any other status below `500` the same way: `401` or `403` (a
+  wrong or rotated token), `400`, `404`, `429`, or an unexpected `2xx` or
+  `3xx`. The witness answered and did not grant, so the node goes passive
+  and does not take over by rule 5. The status is logged as an error, once
+  each time it changes: a node whose token is refused stays passive until
+  the token is fixed;
+- treats a timeout, a network error, a `5xx`, or a `200` that is not a
+  complete grant as no answer. It leaves the lease as it was, and is
+  logged once as the witness being unreachable, and once more when it
+  answers again. Acquiring and losing the lease are logged once each,
+  with the epoch;
 - on a graceful shutdown, after alerts have stopped, starts no new lease
   request and lets one in flight finish for up to 3 seconds, then releases the lease, waiting at
   most 3 seconds more, so another node can take it at once.
@@ -329,12 +339,13 @@ prunes old data only while it is active:
   starts once the witness has been unreachable for 2 minutes in a row. It
   then polls the witness every 2 seconds,
   keeps checking when the witness grants it the lease, and stops at its
-  first `409`. A node does not yet ask the other node whether it is
-  sending; it takes no answer as "not sending", so during a witness outage
+  first `409` or other refusal. A node does not yet ask the other node
+  whether it is sending; it takes no answer as "not sending", so during a witness outage
   both nodes can be active at once.
 - **passive**: the witness refused it, because the other node holds the
-  lease, or a grant whose reply was lost has yet to expire (up to the
-  lease length after a crash). The node starts no new check at once, and
+  lease, a grant whose reply was lost has yet to expire (up to the lease
+  length after a crash), or it does not accept the node's token. The node
+  starts no new check at once, and
   stops watching heartbeat deadlines, pruning and marking agents offline.
   Nothing under way is lost, because a missed alert is worse than a
   duplicate: checks in flight finish and are stored, and every alert and
@@ -1248,10 +1259,12 @@ while the node may send alerts under its grant, and `lapsed` once that
 deadline has passed before the next grant, whether or not the witness
 answers; a node whose lease lapsed while the witness could not be reached
 keeps sending, as `active_without_lease`. It is `not_held` when the
-witness refused, because another node holds the lease or because a grant
-whose reply was lost has yet to expire. It is `unknown` until the witness
-first answers. `reachable` says whether the last request got a valid `200`
-or `409`. Without a `[witness]` section, `configured` is false and the
+witness refused, because another node holds the lease, because a grant
+whose reply was lost has yet to expire, or because it does not accept the
+node's token. It is `unknown` until the witness
+first answers. `reachable` says whether the last request got a definite
+answer: a valid grant, or a status below `500` other than a `200` that is
+not a grant. Without a `[witness]` section, `configured` is false and the
 other two are `null`.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the
