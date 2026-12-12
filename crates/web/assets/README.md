@@ -26,6 +26,7 @@ There is no npm, Vite or other front-end build step.
 | `js/time.js` | Keeps `<time data-relative>` text such as "5 minutes ago" current. |
 | `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
 | `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
+| `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors. |
 | `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
 | `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs. |
 | `js/public.js` | The public status pages' entry module: theme toggle and relative times. |

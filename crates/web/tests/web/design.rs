@@ -1433,3 +1433,91 @@ async fn the_old_fish_decorations_are_gone() {
         assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
 }
+
+/// Fixes from a design review of the whole app, which nothing else pins.
+#[tokio::test]
+async fn design_review_fixes_hold() {
+    let (app, owner, _) = seeded().await;
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let rule = |selector: &str| -> &str {
+        let at = css
+            .find(&format!("\n{selector} {{"))
+            .unwrap_or_else(|| panic!("no rule for {selector}"));
+        let body = &css[at..];
+        &body[..body.find('}').unwrap()]
+    };
+    // The top bar's links scroll inside a box that would clip their focus
+    // rings, so it pads them room and takes it back.
+    let nav = rule(".nav");
+    assert!(nav.contains("padding: 4px; margin: -4px;"), "{nav}");
+    // Fields side by side keep their own height.
+    assert!(rule(".field").contains("align-content: start"));
+    // The bulk bar's select is as tall as its small buttons.
+    assert!(rule(".bulkbar select").contains("height: 30px; min-height: 30px;"));
+    assert!(rule(".button.small").contains("min-height: 30px;"));
+    // uPlot's stylesheet loads after ours, so the chart's font outranks it.
+    assert!(css.contains("\n.uplot.uplot { font-family: var(--font);"));
+    // Stacked tables' labels are in the page's font, not a figure's.
+    assert!(css.contains(
+        "table.stacked td[data-label]::before { content: attr(data-label); color: var(--muted); font-family: var(--font);"
+    ));
+
+    // The Group toggle is a link, which cannot be pressed: its state is in
+    // its name and a class, never aria-pressed.
+    let grouped = app.get("/").cookie(&owner).send().await;
+    grouped.ok();
+    assert!(
+        grouped
+            .text
+            .contains("<a class=\"toggle-button is-on\" href=\"")
+    );
+    assert!(grouped.text.contains("aria-label=\"Group monitors: on\""));
+    let flat = app.get("/?flat=1").cookie(&owner).send().await;
+    flat.ok();
+    assert!(flat.text.contains("<a class=\"toggle-button\" href=\""));
+    assert!(flat.text.contains("aria-label=\"Group monitors: off\""));
+    for page in [&grouped, &flat] {
+        let toggle = &page.text[page.text.find("class=\"toggle-button").unwrap()..];
+        let toggle = &toggle[..toggle.find('>').unwrap()];
+        assert!(!toggle.contains("aria-pressed"), "{toggle}");
+    }
+    assert!(!css.contains(".toggle-button[aria-pressed"));
+
+    // A form that comes back with errors can take focus at its notice, and
+    // forms.js moves focus there or to the first invalid field.
+    let invalid = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&[
+            ("name", ""),
+            ("type", "http"),
+            ("interval", "5"),
+            ("timeout", "10"),
+            ("failure_threshold", "1"),
+            ("url", "not a url"),
+        ])
+        .send()
+        .await;
+    assert_eq!(invalid.status.as_u16(), 422);
+    assert!(invalid.text.contains(
+        "<div class=\"notice error\" role=\"alert\" tabindex=\"-1\">Please correct the fields marked below.</div>"
+    ));
+    assert!(invalid.text.contains("aria-invalid=\"true\""));
+    let js = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "forms.js")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert!(js.contains("document.querySelector('main [aria-invalid=\"true\"]')"));
+    assert!(js.contains("verb !== \"post\""));
+}

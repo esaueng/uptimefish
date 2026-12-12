@@ -31,7 +31,8 @@
 //! are rendered with it, and public status pages, which may be cached,
 //! apply it before painting with `theme-init.js`. Signed-in pages use the
 //! fish look (ocean palette, rounded shapes) unless the look toggle stores
-//! `plain` in the `uf_look` cookie; public status pages are plain.
+//! `plain` in the `uf_look` cookie (shown as "Basic"); a public status page
+//! takes the look its owner chose for it, whatever the visitor's cookie.
 //! Collapsed dashboard groups are kept in the `uf_collapsed` cookie the
 //! same way.
 //!

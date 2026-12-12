@@ -56,6 +56,23 @@ cut.
   middle, and maintenance shows as a frame.
 - The dashboard's group toggle used the link colour in every state, so on
   and off looked alike.
+- The keyboard focus ring on the top bar's links was cut off at the top
+  and bottom.
+- Fields side by side in a form, such as the monitor form's Method and
+  Accepted status codes, no longer stretch to different heights when one
+  has a longer hint, and Basic's selects match its text fields.
+- A form that comes back with errors moves keyboard focus to the first
+  field to fix, instead of leaving it at the top of the page.
+- The bulk action bar's select and buttons are one height.
+- The response time chart's legend uses the page's fonts instead of the
+  system font, and shows "–" for the time while the cursor is off the
+  chart.
+- In Basic, the unread marker no longer covers the notification bell.
+- On phones, stacked tables label every value in the page's font, and a
+  monitor's latest results put the date above the time, leaving the
+  result room.
+- The group toggle no longer claims to be a pressed button, which a link
+  cannot be; its name says whether grouping is on.
 - Postgres: deleting several monitors at once no longer deadlocks with
   incoming check results or with tagging those monitors, and rollup pruning
   no longer deadlocks with incoming check results. Postgres used to abort

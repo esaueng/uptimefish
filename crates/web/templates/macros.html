@@ -38,8 +38,8 @@
 {% endmacro %}
 
 {% macro form_error(errors) %}
-{% if let Some(message) = errors.get("") %}<div class="notice error" role="alert">{{ message }}</div>{% endif %}
-{% if !errors.is_empty() %}{% if errors.get("").is_none() %}<div class="notice error" role="alert">Please correct the fields marked below.</div>{% endif %}{% endif %}
+{% if let Some(message) = errors.get("") %}<div class="notice error" role="alert" tabindex="-1">{{ message }}</div>{% endif %}
+{% if !errors.is_empty() %}{% if errors.get("").is_none() %}<div class="notice error" role="alert" tabindex="-1">Please correct the fields marked below.</div>{% endif %}{% endif %}
 {% endmacro %}
 
 {% macro status(view) %}<span class="status status-{{ view.class }}"><span class="status-icon" aria-hidden="true">{{ view.icon }}</span>{{ view.label }}</span>{% endmacro %}
