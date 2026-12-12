@@ -870,16 +870,41 @@ fn text_colours_meet_wcag_aa() {
                 );
             }
         }
-        // The fish look's ink outlines (3:1, as graphics) and the current
-        // page's label over the highlighter.
+        // The fish look's control edges (3:1, as graphics), the current
+        // page's label over the highlighter, and the solid buttons' labels
+        // at rest, hovered and pressed.
         if combo.starts_with("fish") {
             for background in backgrounds {
                 assert!(
-                    contrast(get("--line"), get(background)) >= 3.0,
-                    "{combo}: --line on {background}"
+                    contrast(get("--border-strong"), get(background)) >= 3.0,
+                    "{combo}: --border-strong on {background}"
                 );
             }
             assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
+            let buttons = [
+                ("--primary-text", "--primary-active"),
+                ("--text", "--btn-bg"),
+                ("--text", "--btn-hover"),
+                ("--text", "--btn-active"),
+                ("--text-2", "--btn-bg"),
+                ("--muted", "--btn-bg"),
+                ("--danger-text", "--danger-bg"),
+                ("--danger-text", "--danger-hover"),
+                ("--danger-text", "--danger-active"),
+                // The incident ribbon: the page colour on a down chip.
+                ("--bg", "--down"),
+            ];
+            for (label, fill) in buttons {
+                let ratio = contrast(get(label), get(fill));
+                assert!(ratio >= 4.5, "{combo}: {label} on {fill} is {ratio:.2}:1");
+            }
+            // The secondary buttons' edges against the page (3:1).
+            for background in backgrounds {
+                assert!(
+                    contrast(get("--btn-edge"), get(background)) >= 3.0,
+                    "{combo}: --btn-edge on {background}"
+                );
+            }
         }
         // Plain's early-web touches: visited links, the grey bevelled
         // buttons' labels, and the sunken fields' edges (3:1, as graphics).
@@ -966,6 +991,28 @@ fn basic_states_keep_their_own_colours() {
         .find(":root[data-look=\"plain\"] :is(.button, .button.subtle")
         .unwrap();
     assert!(bevel < css.find(":is(a, button).button:is(.danger").unwrap());
+}
+
+/// The incident ribbon's count was painted in the link colour, because the
+/// shared link rule (`main a:not(…)`, 0,4,2) outranked the fish ribbon rule
+/// (0,4,1): 1.8:1 on orange in dark and 1.27:1 in light. It is now a solid
+/// down chip in the page colour, under a selector that outranks the link
+/// rule (0,5,2), and its contrast is checked with the other tokens.
+#[test]
+fn the_incident_ribbon_is_a_readable_chip() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap();
+    let selector = ":root:not([data-look=\"plain\"]) main .incident-note a.signal.signal {";
+    let at = css.find(selector).expect("the ribbon rule");
+    let rule = &css[at..at + css[at..].find('}').unwrap()];
+    assert!(
+        rule.contains("background: var(--down); color: var(--bg);"),
+        "{rule}"
+    );
+    assert!(css.contains("main a:not(.button):not(.chip):not(.row-link):not(.toggle-button) {"));
+    // The old cut-out ribbon and the double rules are gone.
+    assert!(!css.contains("a.signal::before"));
+    assert!(!css.contains("4px double"));
 }
 
 /// The fish look is flat and needs nothing from another site: no blurred,

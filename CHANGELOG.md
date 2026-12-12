@@ -13,6 +13,13 @@ cut.
 
 ### Changed
 
+- The Fish look is calmer: a sans-serif for everything but headings, which
+  stay in Georgia, with five text sizes and two weights; labels are in
+  sentence case instead of spaced capitals. Colours follow the logo, navy
+  and cream, and orange now means only down or danger. Buttons are solid
+  (primary, secondary, danger and subtle), the toolbar's controls share one
+  height and show when they are on, and cards, menus and fields share one
+  corner radius. The Basic look is unchanged.
 - The Fish/Plain look choice moved from the top bar into the account menu,
   next to Theme, so the five main links fit beside the masthead again;
   "Settings" was cut off on wide screens with Georgia. The top bar's
@@ -52,6 +59,9 @@ cut.
 
 ### Fixed
 
+- The count on the dashboard's incident ribbon was hard to read (the link
+  colour on orange, below 2:1); it is now a solid down chip that meets
+  WCAG AA in both themes.
 - In the Plain look the dashboard's down count was coloured like a link;
   it now shows in the down colour on a tinted badge.
 - A public status page section listed only how many monitors were up, so
