@@ -132,3 +132,16 @@ format = "text"
 # # set UPTIMEFISH_WITNESS_TOKEN_FILE to a file holding it, such as a
 # # systemd credential.
 # token = "change-me"
+# # With two nodes: this node's name at the witness, "a" or "b", and the
+# # other node, so that each can ask the other whether it is sending.
+# # Set node and all three peer keys, or none of the peer keys.
+# node = "a"
+# # Serves GET /v1/peer/status to the other node. Bind it to this node's
+# # address on a private link such as WireGuard, never a public one.
+# peer_listen = "10.77.0.1:8081"
+# # The other node's peer_listen.
+# peer_url = "http://10.77.0.2:8081"
+# # A token both nodes share, at least 32 printable characters, not the
+# # witness token. Keep it out of this file: set
+# # UPTIMEFISH_WITNESS_PEER_TOKEN_FILE to a file holding it.
+# peer_token = "change-me-to-32-or-more-characters"

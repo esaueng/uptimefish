@@ -235,6 +235,10 @@ uptimefish check-config
 | `log.format` | `text` | `UPTIMEFISH_LOG_FORMAT` |
 | `witness.url` | unset, no witness client | `UPTIMEFISH_WITNESS_URL` |
 | `witness.token` | unset; required with `url` | `UPTIMEFISH_WITNESS_TOKEN` |
+| `witness.node` | unset; `a` or `b`, required with a peer | `UPTIMEFISH_WITNESS_NODE` |
+| `witness.peer_listen` | unset, no peer | `UPTIMEFISH_WITNESS_PEER_LISTEN` |
+| `witness.peer_url` | unset; required with `peer_listen` | `UPTIMEFISH_WITNESS_PEER_URL` |
+| `witness.peer_token` | unset; required with `peer_listen` | `UPTIMEFISH_WITNESS_PEER_TOKEN` |
 
 `database.url` is either `sqlite:///var/lib/uptimefish/uptimefish.db`
 (three slashes, then an absolute path) or
@@ -273,16 +277,17 @@ as unset.
 
 ### Secrets
 
-Three settings usually hold secrets: the database URL, when it carries a
-Postgres password, the SMTP password and the witness token. Each can be
-read from a file instead of the environment, by adding `_FILE` to the
-variable's name:
+Four settings usually hold secrets: the database URL, when it carries a
+Postgres password, the SMTP password, and the witness and peer tokens.
+Each can be read from a file instead of the environment, by adding
+`_FILE` to the variable's name:
 
 | Variable | File variant |
 | --- | --- |
 | `UPTIMEFISH_DATABASE_URL` | `UPTIMEFISH_DATABASE_URL_FILE` |
 | `UPTIMEFISH_SMTP_PASSWORD` | `UPTIMEFISH_SMTP_PASSWORD_FILE` |
 | `UPTIMEFISH_WITNESS_TOKEN` | `UPTIMEFISH_WITNESS_TOKEN_FILE` |
+| `UPTIMEFISH_WITNESS_PEER_TOKEN` | `UPTIMEFISH_WITNESS_PEER_TOKEN_FILE` |
 
 The file holds the value alone; one trailing newline is ignored. Any other
 setting takes a `_FILE` variant the same way. Use the file
@@ -342,12 +347,14 @@ prunes old data only while it is active:
   starts once the witness has been unreachable for 2 minutes in a row. It
   then polls the witness every 2 seconds,
   keeps checking when the witness grants it the lease, and stops at its
-  first `409` or other refusal. A node does not yet ask the other node
-  whether it is sending; it takes no answer as "not sending", so during a witness outage
-  both nodes can be active at once.
+  first `409` or other refusal. Without a [peer](#the-other-node), it
+  takes the other node as not answering, so during a witness outage both
+  nodes can be active at once. With one, it asks the other node first.
 - **passive**: the witness refused it, because the other node holds the
   lease, a grant whose reply was lost has yet to expire (up to the lease
-  length after a crash), or it does not accept the node's token. The node
+  length after a crash), or it does not accept the node's token; or, with
+  a peer, the other node's answers keep it from sending while the witness
+  cannot be reached, or node B is handing the lease back. The node
   starts no new check at once, and
   stops watching heartbeat deadlines, pruning and marking agents offline.
   Nothing under way is lost, because a missed alert is worse than a
@@ -436,6 +443,107 @@ token alone without a `url` stops the server, and `check-config`, at
 startup. `migrate` and `create-user` skip `[witness]` and its variables, so
 an admin who cannot read the service's token can still run them. The token
 never appears in logs, errors or `check-config` output.
+
+#### The other node
+
+With two nodes, set the `peer_*` keys on both, so each can ask the other
+whether it is sending. Without them, each node behaves as a single one
+would, which with two nodes lets node B take over whenever only node B
+loses the witness, and leaves the alerts on node B after every restart of
+node A.
+
+```toml
+[witness]
+url = "https://witness.example.workers.dev"
+node = "a"                          # "b" on the other node
+peer_listen = "10.77.0.1:8081"      # this node's WireGuard address
+peer_url = "http://10.77.0.2:8081"  # the other node's peer_listen
+# peer_token from UPTIMEFISH_WITNESS_PEER_TOKEN_FILE
+```
+
+- `node` is how the witness names this node, `a` or `b`, matching its
+  token. The two nodes must differ; an answer from a node that says it is
+  this one is taken as no answer, and logged as an error.
+- `peer_listen` is a second listener, serving only
+  `GET /v1/peer/status`. **Bind it to an address on a private link such
+  as WireGuard, never a public one, and let only the other node reach
+  it.** It answers in plain HTTP. The server warns at startup if it is
+  bound to every address.
+- `peer_url` is the other node's `peer_listen`, as `http://` over the
+  private link, or `https://`.
+- `peer_token` is one bearer token the two nodes share, at least 32
+  printable characters without spaces, and not the witness token. Read it
+  from a file with `UPTIMEFISH_WITNESS_PEER_TOKEN_FILE`, as for the
+  witness token. A request without it gets `401`; a `401` from the other
+  node is logged as an error and taken as no answer.
+
+Set all three `peer_*` keys and `node`, or none of the `peer_*` keys:
+anything in between stops the server at startup. `node` alone changes
+nothing.
+
+The status answers what the node does, with nothing secret in it:
+
+```json
+{"node":"a","sending":false,"role":"passive","holds_lease":false,"epoch":null,
+ "witness_reachable":true,"ready":true}
+```
+
+`sending` is whether it checks and sends alerts, `holds_lease` whether it
+holds a grant whose deadline has not passed, and `epoch` the lease it
+holds, or held at the witness's last definite answer. `ready` is
+whether it could take the alerts over at once: an active node while its
+engine schedules checks, and a passive one while the witness answers it
+and has not rejected its token, and its database answers.
+
+With a peer:
+
+- **Rule 5.** While the witness cannot be reached, a node asks the other
+  every 2 seconds, with a 3-second timeout. After 2 minutes, a node that
+  did not hold the lease starts checking only if the other node does not
+  answer (a timeout, a refused connection, any status but `200`, `401`
+  included), or answers that it is not sending and this is node A, which
+  breaks the tie. If the other node is sending, it stays passive. A node
+  checking without a grant, whether or not it held the lease, stops as
+  soon as the other node sends with a live grant; node B also stops if
+  node A checks without one, so that once the two can reach each other
+  again, only node A goes on.
+- **Hand-back.** The lease has no preferred node, so node B gives it back.
+  While it holds the lease it asks node A every 5 seconds. Once node A has
+  answered three times in a row that it is ready, reaches the witness and
+  is not sending, node B hands its engine over as on a lost lease, keeps
+  renewing until its engine has stopped checking, and then releases the
+  lease. Node A takes it at its next poll, within 20 seconds. Node B then
+  acquires nothing for up to twice the lease length, calling
+  `GET /v1/lease` instead so the watchdog still hears from it; it ends
+  that early once node A sends or the witness names a holder, and
+  acquires at once if node A stops answering as ready. If node A stops
+  being ready before the release, node B keeps the lease and checks
+  again. After a hand-back, done or called off, node B starts no other
+  for 5 minutes. Node A never hands back.
+
+From the start of the hand-over until node A checks, no new check runs:
+as long as node B's checks in flight take (at most 2 minutes, when a
+stuck one is aborted), plus up to 20 seconds. If node A fails just after
+the release, node B checks again within about 15 seconds; if it fails
+after taking the lease, node B takes it once it lapses, within about
+80 seconds of node A's grant, as for any holder that stops.
+
+`/readyz` gains a `peer` section: `configured`, `reachable` (whether the
+last question got an answer) and `last_seen_sending` (whether the other
+node said it was sending, in its last answer), each `null` before the
+first.
+
+With systemd, alongside the witness token:
+
+```ini
+# systemctl edit uptimefish
+[Service]
+LoadCredential=peer-token:/etc/uptimefish/peer-token
+Environment=UPTIMEFISH_WITNESS_NODE=a
+Environment=UPTIMEFISH_WITNESS_PEER_LISTEN=10.77.0.1:8081
+Environment=UPTIMEFISH_WITNESS_PEER_URL=http://10.77.0.2:8081
+Environment=UPTIMEFISH_WITNESS_PEER_TOKEN_FILE=%d/peer-token
+```
 
 ### Which addresses checks may reach
 
@@ -1277,7 +1385,8 @@ node's token. It is `unknown` until the witness
 first answers. `reachable` says whether the last request got a definite
 answer: a valid grant, or a status below `500` other than `429` or a `200`
 that is not a grant. Without a `[witness]` section, `configured` is false and the
-other two are `null`.
+other two are `null`. With a [peer](#the-other-node), a `peer` section
+follows: `{"configured":true,"reachable":true,"last_seen_sending":false}`.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the
 database does not answer within 2 seconds, an active node's engine is
