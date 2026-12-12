@@ -33,6 +33,18 @@ JavaScript build step and nothing else to run.
   arm64, a hardened systemd unit, `/healthz` and `/readyz`, and structured
   logs in text or JSON.
 
+## Dashboard appearance
+
+Use **Fish** for the illustrated watch log or **Plain** for compact tables
+and system fonts. The sun and moon button switches between light and dark.
+Choose **System** in the account menu to follow the device again. These
+preferences stay in the browser. Public status pages use the look selected
+by the page owner.
+
+On the Monitors page, expand a row for recent checks and uptime figures,
+or follow the monitor name to see its history. Status counts cover all
+monitors even when the list is filtered.
+
 ## Quick start
 
 From source, with the Rust toolchain installed:

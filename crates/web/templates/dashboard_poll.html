@@ -3,4 +3,8 @@
 {% import "icons.html" as i %}
 {% call i::fish_mood(table.sea, "", true) %}{% endcall %}
 {% call b::incident_banner(table.down, true) %}{% endcall %}
+{# Refresh only the numbers so a focused filter stays focused. #}
+{% for (key, _, count) in counts.chips() %}
+<span class="n" id="count-{{ key.unwrap_or("all") }}" hx-swap-oob="true">{{ count }}</span>
+{% endfor %}
 {% include "dashboard_table.html" %}

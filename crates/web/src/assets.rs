@@ -35,6 +35,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/app.css"),
     },
     Asset {
+        name: "mackerel.webp",
+        content_type: "image/webp",
+        bytes: include_bytes!("../assets/mackerel.webp"),
+    },
+    Asset {
         name: "favicon.svg",
         content_type: "image/svg+xml",
         bytes: include_bytes!("../assets/favicon.svg"),

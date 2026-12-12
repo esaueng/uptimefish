@@ -63,7 +63,39 @@
     (`oob`). fish.js skips the polls in the plain look. -#}
 {% macro fish_mood(sea, trigger, oob) %}<span id="fish-mood" class="fish-mood" data-sea="{{ sea }}"{% if !trigger.is_empty() %} hx-get="/fragments/mood" hx-trigger="{{ trigger }}" hx-swap="outerHTML"{% endif %}{% if oob %} hx-swap-oob="true"{% endif %} hidden></span>{% endmacro %}
 
+{% macro theme_toggle() -%}
+<button type="button" class="icon-button theme-toggle" data-theme-toggle aria-label="Light theme" title="Switch between light and dark theme">{% call icon("sun") %}{% endcall %}{% call icon("moon") %}{% endcall %}</button>
+{%- endmacro %}
+
+{# Decorative shoreline shared with public status pages. #}
+{% macro shoreline() %}
+<svg class="shoreline" viewBox="0 0 1000 114" aria-hidden="true" focusable="false" fill="none" stroke="var(--up)" stroke-linecap="round">
+  <defs>
+    <path id="swell" d="M-100 63q26 -11 54 -3t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0t54 0"/>
+    <g id="breakers">
+      <use href="#swell" stroke-width="1.5"/>
+      <use href="#swell" x="7" y="4" opacity=".7"/>
+      <use href="#swell" x="12" y="8" opacity=".6"/>
+      <use href="#swell" x="15" y="12" opacity=".5"/>
+    </g>
+  </defs>
+  <use href="#breakers" opacity=".5"/>
+  <g transform="translate(735 64) rotate(-5)" stroke="var(--text)" stroke-width="1.6" stroke-linejoin="round">
+    <path d="M-49 -9L-25 -6H21L56 -13 39 3H-41Z" fill="var(--bg)"/>
+    <path d="M-44 -4H40L35 0H-41Z" stroke="none" fill="var(--signal)"/>
+    <path d="M-28 -7V-23H1L5 -7M-32 -24H3L-1 -28H-25ZM-20 -28V-36H-13V-28M12 -8V-52M9 -52H15M-35 -10L12 -45 45 -12M-37 -10L-37 -32 12 -19M-37 -31L-10 -8M12 -24H36" fill="var(--bg)"/>
+    <path d="M12 -49L-4 -47 -1 -43 12 -43Z" fill="var(--signal)" stroke="none"/>
+    <path d="M-22 -19H-19M-13 -19H-10M-4 -19H-1" stroke-width="4"/>
+    <path d="M27 -23V-12M34 -23V-13M-25 -11H-8M-42 -15H-29" stroke-width=".9"/></g>
+  <path d="M612 26q6 -1 9 4q3 -7 9 -7M644 16q5 0 8 3q3 -6 8 -6M661 30q4 0 6 2q2 -4 7 -5" stroke="var(--text)" stroke-width="1.6"/>
+  <use href="#breakers" x="13" y="14" opacity=".8"/>
+  <use href="#breakers" x="2" y="29" opacity=".7"/>
+  <use href="#breakers" x="-10" y="44" opacity=".6"/>
+</svg>
+{% endmacro %}
+
 {% macro aquarium(fish, sea) %}<div class="aquarium fish-aquarium" id="aquarium" aria-hidden="true">
+{% call shoreline() %}{% endcall %}
 {%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>
 <div class="fish-track"><div class="fish-drift"><div class="fish-heading"><div class="fish-cover">{% call doodle("swimmer") %}{% endcall %}</div></div></div></div>{% endif -%}
 </div>{% endmacro %}
