@@ -22,8 +22,9 @@ use uptimefish_storage::StorageError;
 use crate::app::{self, Health};
 use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
 use crate::database::Database;
-use crate::events::EngineEvents;
-use crate::witness::{self, Witness, WitnessState};
+use crate::events::CurrentEngine;
+use crate::supervisor::{self, Builder, LeaseGate};
+use crate::witness::{self, Timing, Witness, WitnessState};
 
 /// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
 /// the engine and open connections.
@@ -32,13 +33,14 @@ const SHUTDOWN_MARGIN: Duration = Duration::from_secs(2);
 /// shutdown, for example by a request stuck on a lock.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Replacements for the clocks, for tests that move time forward. The
-/// defaults are the system clock for the API and a [`MonotonicClock`] for
-/// the engine.
+/// Replacements for the clocks and the witness client's timings, for tests
+/// that move time forward. The defaults are the system clock for the API, a
+/// [`MonotonicClock`] for the engine, and [`Timing::DEFAULT`].
 #[derive(Default)]
 pub struct Hooks {
     pub api_clock: Option<Arc<dyn ApiClock>>,
     pub engine_clock: Option<Arc<dyn EngineClock>>,
+    pub witness_timing: Option<Timing>,
 }
 
 /// The service could not start.
@@ -89,7 +91,7 @@ pub enum ServeError {
 pub struct Running {
     addr: SocketAddr,
     shutdown: CancellationToken,
-    engine: EngineHandle,
+    engine: CurrentEngine,
     witness: Option<watch::Receiver<WitnessState>>,
     task: JoinHandle<Result<(), ServeError>>,
 }
@@ -105,9 +107,11 @@ impl Running {
         self.shutdown.clone()
     }
 
-    /// The engine's handle, for its stats.
-    pub fn engine(&self) -> &EngineHandle {
-        &self.engine
+    /// The handle of the engine that runs now, or ran last, for its stats.
+    /// `None` with a `[witness]` section until this node first becomes
+    /// active.
+    pub fn engine(&self) -> Option<EngineHandle> {
+        self.engine.get()
     }
 
     /// The alert lease as the witness client last saw it, when a
@@ -181,18 +185,35 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?);
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
+    let current = CurrentEngine::default();
+    // With a witness, the lease decides when an engine runs and whether
+    // its alerts may go out. The client's state channel is made first, for
+    // the engine's alert gate.
+    let lease = config
+        .witness
+        .as_ref()
+        .map(|_| watch::channel(WitnessState::START));
+    let mut engine_config = config.engine_config();
+    if let Some((_, state)) = &lease {
+        engine_config.alert_gate = Arc::new(LeaseGate(state.clone()));
+    }
+    // Built here either way, so bad settings stop the start. With a
+    // witness the supervisor builds the engines it runs, and this one,
+    // never run, is dropped.
     let engine = Engine::new(
-        config.engine_config(),
+        engine_config.clone(),
         storage.clone(),
-        checker,
+        checker.clone(),
         dispatcher.clone(),
-        engine_clock,
+        engine_clock.clone(),
     )?;
-    let handle = engine.handle();
+    if lease.is_none() {
+        current.set(engine.handle());
+    }
 
-    let mut api = ApiState::new(storage.clone(), dispatcher, config.api_config())
+    let mut api = ApiState::new(storage.clone(), dispatcher.clone(), config.api_config())
         .with_clock(api_clock.clone())
-        .with_events(Arc::new(EngineEvents(handle.clone())));
+        .with_events(Arc::new(current.clone()));
     let shutdown = CancellationToken::new();
     let tailscale = config.checks.tailscale_socket.as_ref().map(|socket| {
         let tailscale = Tailscale::new();
@@ -222,21 +243,27 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         "listening"
     );
 
-    let witness = match &config.witness {
-        Some(witness) => {
+    let (witness, lease) = match (&config.witness, lease) {
+        (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
-            Some(Witness::spawn(witness, Arc::new(handle.clone()))?)
+            let client = Witness::spawn_publishing(
+                witness,
+                Arc::new(current.clone()),
+                hooks.witness_timing.unwrap_or_default(),
+                publish,
+            )?;
+            (Some(client), Some(state))
         }
-        None => None,
+        _ => (None, None),
     };
     let witness_state = witness.as_ref().map(Witness::state);
 
-    let engine_running = Arc::new(AtomicBool::new(true));
+    let engine_running = Arc::new(AtomicBool::new(lease.is_none()));
     let app = app::router(
         api,
         Health {
-            storage,
-            engine: handle.clone(),
+            storage: storage.clone(),
+            engine: current.clone(),
             engine_running: engine_running.clone(),
             shutdown: shutdown.clone(),
             email_configured: config.smtp.is_some(),
@@ -276,17 +303,36 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )
     .with_graceful_shutdown(shutdown.clone().cancelled_owned())
     .into_future();
-    let engine_task = {
-        let shutdown = shutdown.clone();
-        async move {
-            let result = engine.run(shutdown).await;
-            engine_running.store(false, Ordering::Relaxed);
-            result
+    let engine_task = match lease {
+        None => {
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                let result = engine.run(shutdown).await;
+                engine_running.store(false, Ordering::Relaxed);
+                result
+            })
+        }
+        Some(lease) => {
+            drop(engine);
+            let builder = Builder {
+                config: engine_config,
+                storage,
+                checker,
+                dispatcher,
+                clock: engine_clock,
+                current: current.clone(),
+            };
+            tokio::spawn(supervisor::supervise(
+                lease,
+                builder,
+                engine_running,
+                shutdown.clone(),
+            ))
         }
     };
     let task = tokio::spawn(supervise(
         tokio::spawn(http),
-        tokio::spawn(engine_task),
+        engine_task,
         [tailscale_watch, twingate_watch],
         shutdown.clone(),
         witness,
@@ -295,7 +341,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     Ok(Running {
         addr,
         shutdown,
-        engine: handle,
+        engine: current,
         witness: witness_state,
         task,
     })

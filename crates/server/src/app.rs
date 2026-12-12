@@ -34,11 +34,11 @@ use tower_http::request_id::{
 use tower_http::trace::TraceLayer;
 use uptimefish_api::ApiState;
 use uptimefish_core::Timestamp;
-use uptimefish_engine::EngineHandle;
 use uptimefish_storage::Storage;
 use uptimefish_web::WebState;
 
-use crate::witness::{Lease, WitnessState};
+use crate::events::CurrentEngine;
+use crate::witness::{Lease, Role, WitnessState};
 
 /// How long the readiness probe waits for storage.
 const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,8 +47,9 @@ const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct Health {
     pub storage: Arc<dyn Storage>,
-    pub engine: EngineHandle,
-    /// True while the engine runs.
+    /// The engine that runs now, or ran last.
+    pub engine: CurrentEngine,
+    /// True while an engine runs.
     pub engine_running: Arc<AtomicBool>,
     /// Cancelled once shutdown starts.
     pub shutdown: CancellationToken,
@@ -80,12 +81,14 @@ pub fn router(api: ApiState, health: Health) -> Router {
         .layer(SetRequestIdLayer::x_request_id(RandomRequestId))
 }
 
-/// `GET /readyz`: 200 when storage answers and the engine runs, else 503.
-/// Also reports how the parts are doing: the database's response time, the
-/// engine's counters and when checks and notifications last ran, whether
-/// email is set up, and the alert lease as the witness client last saw it.
-/// Reports no secrets, settings or error text, so it is safe to leave
-/// public.
+/// `GET /readyz`: 200 when storage answers and the node does its part,
+/// else 503. An active node does its part while its engine runs; a passive
+/// one while its witness client runs; a starting one not yet. Also reports
+/// the node's role and how the parts are doing: the database's response
+/// time, the engine's counters and when checks and notifications last ran,
+/// whether email is set up, and the alert lease as the witness client last
+/// saw it. Reports no secrets, settings or error text, so it is safe to
+/// leave public.
 async fn readyz(State(health): State<Health>) -> Response {
     let probe = Instant::now();
     let storage = tokio::time::timeout(STORAGE_PROBE_TIMEOUT, health.storage.count_users()).await;
@@ -94,7 +97,17 @@ async fn readyz(State(health): State<Health>) -> Response {
         storage_ok.then(|| u64::try_from(probe.elapsed().as_millis()).unwrap_or(u64::MAX));
     let engine_running = health.engine_running.load(Ordering::Relaxed);
     let stopping = health.shutdown.is_cancelled();
-    let ready = storage_ok && engine_running && !stopping;
+    let role = role(health.witness.as_ref(), Instant::now());
+    let doing_its_part = match role {
+        Role::Active | Role::ActiveWithoutLease => engine_running,
+        // The witness client stops only at shutdown, or if it fails.
+        Role::Passive => health
+            .witness
+            .as_ref()
+            .is_some_and(|witness| witness.has_changed().is_ok()),
+        Role::Starting => false,
+    };
+    let ready = storage_ok && doing_its_part && !stopping;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -103,6 +116,7 @@ async fn readyz(State(health): State<Health>) -> Response {
     let stats = health.engine.stats();
     let body = json!({
         "status": if ready { "ready" } else if stopping { "stopping" } else { "unavailable" },
+        "role": role.as_str(),
         "version": env!("CARGO_PKG_VERSION"),
         "started_at": health.started_at,
         "uptime_seconds": health.started.elapsed().as_secs(),
@@ -123,6 +137,11 @@ async fn readyz(State(health): State<Health>) -> Response {
         Json(body),
     )
         .into_response()
+}
+
+/// The node's role: always active without a witness.
+fn role(witness: Option<&watch::Receiver<WitnessState>>, now: Instant) -> Role {
+    witness.map_or(Role::Active, |witness| witness.borrow().role(now))
 }
 
 /// The witness section of `/readyz`. `lease` is `held` while this node may
@@ -221,7 +240,11 @@ mod tests {
     #[test]
     fn the_witness_section_names_each_lease_state() {
         let view = |lease, reachable| {
-            let (_tx, rx) = watch::channel(WitnessState { lease, reachable });
+            let (_tx, rx) = watch::channel(WitnessState {
+                lease,
+                reachable,
+                takeover_at: None,
+            });
             witness_view(Some(&rx))
         };
         let now = Instant::now();
@@ -267,12 +290,131 @@ mod tests {
         let (_tx, rx) = watch::channel(WitnessState {
             lease: Lease::Held { epoch: 3, until },
             reachable: Some(true),
+            takeover_at: None,
         });
         assert_eq!(witness_view(Some(&rx))["lease"], "held");
         tokio::time::advance(Duration::from_millis(9_999)).await;
         assert_eq!(witness_view(Some(&rx))["lease"], "held");
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(witness_view(Some(&rx))["lease"], "lapsed");
+    }
+
+    /// A probe over an empty in-memory database, with or without a
+    /// witness state, and the engine running or not.
+    async fn probe(
+        witness: Option<WitnessState>,
+        engine_running: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        let (tx, rx) = watch::channel(witness.unwrap_or(WitnessState::START));
+        let health = Health {
+            storage: crate::database::Database::Sqlite(store).storage(),
+            engine: CurrentEngine::default(),
+            engine_running: Arc::new(AtomicBool::new(engine_running)),
+            shutdown: CancellationToken::new(),
+            email_configured: false,
+            started_at: Timestamp::from_unix_millis(1_000),
+            started: Instant::now(),
+            witness: witness.map(|_| rx),
+        };
+        let response = readyz(State(health)).await;
+        drop(tx);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn readyz_reports_the_role_and_a_passive_node_is_ready() {
+        let hour = Duration::from_secs(3600);
+        let held = WitnessState {
+            lease: Lease::Held {
+                epoch: 3,
+                until: Instant::now() + hour,
+            },
+            reachable: Some(true),
+            takeover_at: None,
+        };
+        let refused = WitnessState {
+            lease: Lease::NotHeld,
+            reachable: Some(true),
+            takeover_at: None,
+        };
+
+        // Without a witness, as before, with the role added.
+        let (status, body) = probe(None, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["role"], "active");
+        assert_eq!(body["engine"]["running"], true);
+        assert_eq!(body["storage"]["reachable"], true);
+        assert_eq!(body["engine"]["stats"]["checks_completed"], 0);
+        assert_eq!(body["email"]["configured"], false);
+        assert_eq!(body["witness"]["configured"], false);
+        let (status, body) = probe(None, false).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+
+        // Holding the lease: ready while the engine runs.
+        let (status, body) = probe(Some(held), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "active");
+        assert_eq!(body["engine"]["running"], true);
+        assert_eq!(body["witness"]["lease"], "held");
+        let (status, _) = probe(Some(held), false).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Passive: ready with no engine, while the witness client runs.
+        let (status, body) = probe(Some(refused), false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["role"], "passive");
+        assert_eq!(body["engine"]["running"], false);
+        assert_eq!(body["witness"]["lease"], "not_held");
+
+        // Starting: not ready yet.
+        let (status, body) = probe(Some(WitnessState::START), false).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["role"], "starting");
+
+        // Active without the lease: ready while the engine runs.
+        let cut_off = WitnessState {
+            lease: Lease::Unknown,
+            reachable: Some(false),
+            takeover_at: Some(Instant::now()),
+        };
+        let (status, body) = probe(Some(cut_off), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "active_without_lease");
+    }
+
+    #[tokio::test]
+    async fn a_passive_node_whose_witness_client_stopped_is_not_ready() {
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        let (tx, rx) = watch::channel(WitnessState {
+            lease: Lease::NotHeld,
+            reachable: Some(true),
+            takeover_at: None,
+        });
+        drop(tx);
+        let health = Health {
+            storage: crate::database::Database::Sqlite(store).storage(),
+            engine: CurrentEngine::default(),
+            engine_running: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+            email_configured: false,
+            started_at: Timestamp::from_unix_millis(1_000),
+            started: Instant::now(),
+            witness: Some(rx),
+        };
+        let response = readyz(State(health)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

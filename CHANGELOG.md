@@ -11,6 +11,25 @@ cut.
 
 ## Unreleased
 
+### Changed
+
+- **With a `[witness]` section, a node now checks and alerts only while it
+  is active.** Before, every node checked and alerted whatever the lease
+  said. Now the node runs checks, incidents, alerts, subscriber notices,
+  heartbeat deadlines, agent-offline marks and pruning only while it holds
+  the alert lease, or while the witness cannot be reached: at once for a
+  node that held the lease, and after 2 minutes for one that did not.
+  Otherwise it is passive: it checks nothing, drops alerts still being
+  retried, answers push agents `503`, and reports idle figures (`0 / 0`)
+  to the witness. Operators see the engine start once the witness first
+  grants the lease, usually at the first request, instead of at startup;
+  a node restarted after a crash waits up to the lease length (60 s)
+  before checking. Installs without `[witness]` are unchanged.
+- `/readyz` reports the node's `role`: `active`, `active_without_lease`,
+  `passive` or `starting`. A passive node that is otherwise healthy answers
+  200, though its engine is not running; a starting node answers 503. The
+  engine's counters now count from when the engine last started.
+
 ### Added
 
 - `[checks] location_id` (`UPTIMEFISH_CHECKS_LOCATION_ID`) sets the

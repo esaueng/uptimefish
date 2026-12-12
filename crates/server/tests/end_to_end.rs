@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 use uptimefish_core::schedule::first_due;
 use uptimefish_core::{Interval, LocationId, MonitorId, Timestamp};
 use uptimefish_server::server::{self, Hooks, Running};
+use uptimefish_server::witness::Timing;
 use uptimefish_server::{Config, config::DatabaseUrl};
 
 /// How far before a slot the clock is moved. Leaves the engine this long to
@@ -223,6 +224,13 @@ impl Harness {
     }
 
     async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with_witness_timing(configure, None).await
+    }
+
+    async fn start_with_witness_timing(
+        configure: impl FnOnce(&mut Config),
+        witness_timing: Option<Timing>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         configure(&mut config);
@@ -233,6 +241,7 @@ impl Harness {
             Hooks {
                 api_clock: Some(clock.clone()),
                 engine_clock: Some(clock.clone()),
+                witness_timing,
             },
         )
         .await
@@ -368,10 +377,13 @@ where
 async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
     let (mock, mock_addr) = Mock::start().await;
     let mut app = Harness::start().await;
+    // Without a witness, the engine starts with the server, as before.
+    assert!(app.running.engine().is_some());
     app.set_up_owner().await;
 
     let ready = app.get("/readyz").await;
     assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["role"], "active");
     assert_eq!(ready["storage"]["reachable"], true);
     assert!(ready["storage"]["latency_ms"].is_u64(), "{ready}");
     assert_eq!(ready["engine"]["running"], true);
@@ -443,7 +455,7 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
     .await;
     let results = app.results(id).await;
     assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(app.running.engine().stats().monitors_scheduled, 1);
+    assert_eq!(app.running.engine().unwrap().stats().monitors_scheduled, 1);
     let monitor_view = app.get(&format!("/api/v1/monitors/{id}")).await;
     assert_eq!(monitor_view["state"]["status"], "up", "{monitor_view}");
 
@@ -552,7 +564,7 @@ async fn a_heartbeat_ping_reaches_the_engine() {
     let id = created["id"].as_u64().unwrap();
     let token = created["ping_token"].as_str().unwrap().to_owned();
     eventually("the engine to schedule the heartbeat", || async {
-        app.running.engine().stats().monitors_scheduled == 1
+        app.running.engine().unwrap().stats().monitors_scheduled == 1
     })
     .await;
     assert_eq!(
@@ -884,4 +896,225 @@ async fn the_witness_lease_is_taken_at_start_and_released_at_shutdown() {
         requests.last().unwrap(),
         &("release".into(), json!({"epoch": 5}))
     );
+}
+
+/// A witness that grants the lease, a 9-second one, only while the test
+/// says so, and refuses it otherwise.
+#[derive(Clone, Default)]
+struct SwitchedWitness {
+    grant: Arc<std::sync::atomic::AtomicBool>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl SwitchedWitness {
+    async fn start() -> (Self, SocketAddr) {
+        let witness = Self::default();
+        let app = Router::new()
+            .route("/v1/lease", post(Self::lease))
+            .route("/v1/lease/release", post(Self::release))
+            .with_state(witness.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (witness, addr)
+    }
+
+    fn grant(&self, grant: bool) {
+        self.grant.store(grant, Ordering::SeqCst);
+    }
+
+    async fn lease(
+        State(witness): State<Self>,
+        body: axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
+        witness.bodies.lock().unwrap().push(body.0.clone());
+        let current = witness.epoch.load(Ordering::SeqCst);
+        let refused = (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"held": false, "holder": "b", "epoch": current,
+                              "retry_after_ms": 1000})),
+        );
+        if !witness.grant.load(Ordering::SeqCst) {
+            return refused;
+        }
+        let epoch = match body.0["epoch"].as_u64() {
+            Some(epoch) if epoch == current => epoch,
+            Some(_) => return refused,
+            None => witness.epoch.fetch_add(1, Ordering::SeqCst) + 1,
+        };
+        (
+            StatusCode::OK,
+            axum::Json(json!({"held": true, "holder": "a", "epoch": epoch, "ttl_ms": 9000})),
+        )
+    }
+
+    async fn release(State(witness): State<Self>) -> axum::Json<Value> {
+        witness.grant(false);
+        axum::Json(json!({"released": true}))
+    }
+}
+
+/// `/readyz`, whatever its status, and the role it reports.
+async fn role(app: &Harness) -> (StatusCode, String, Value) {
+    let (status, ready) = app.send(reqwest::Method::GET, "/readyz", None).await;
+    let role = ready["role"].as_str().unwrap_or_default().to_owned();
+    (status, role, ready)
+}
+
+/// With a witness, a node checks and alerts only while it may send: not
+/// before its first grant, not after losing the lease, and again once
+/// granted, when the new engine picks up the saved state and the open
+/// incident instead of alerting again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_checks_and_alerts_only_while_it_holds_the_alert_lease() {
+    let (mock, mock_addr) = Mock::start().await;
+    let (witness, witness_addr) = SwitchedWitness::start().await;
+    let mut app = Harness::start_with_witness_timing(
+        |config| {
+            config.witness = Some(uptimefish_server::config::WitnessConfig {
+                url: url::Url::parse(&format!("http://{witness_addr}/")).unwrap(),
+                token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+            });
+        },
+        Some(Timing {
+            first_poll_every: Duration::from_millis(200),
+            ..Timing::DEFAULT
+        }),
+    )
+    .await;
+
+    // Refused: passive, ready, running no engine, and reporting idle
+    // figures to the witness.
+    eventually("the node to be passive", || async {
+        role(&app).await.1 == "passive"
+    })
+    .await;
+    let (status, _, ready) = role(&app).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["engine"]["running"], false);
+    assert_eq!(ready["witness"]["lease"], "not_held");
+    assert!(app.running.engine().is_none());
+    eventually("idle figures", || async {
+        witness.bodies.lock().unwrap().iter().any(|body| {
+            body["stats"] == json!({"results_per_minute": 0.0, "expected_per_minute": 0.0})
+        })
+    })
+    .await;
+
+    app.set_up_owner().await;
+    let channel = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/channels",
+            json!({
+                "name": "hook",
+                "config": {"kind": "webhook", "url": format!("http://{mock_addr}/hook")}
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut monitor = json!({
+        "name": "Target",
+        "check": {
+            "type": "http",
+            "url": format!("http://{mock_addr}/health"),
+            "method": "GET",
+            "headers": [],
+            "accepted_status": [{"min": 200, "max": 299}],
+            "follow_redirects": false
+        },
+        "interval": 20,
+        "timeout": 5000,
+        "failure_threshold": 1,
+        "paused": true
+    });
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            monitor.clone(),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    app.call(
+        reqwest::Method::PUT,
+        &format!("/api/v1/monitors/{id}/channels"),
+        json!({"channels": [channel["id"]]}),
+        StatusCode::OK,
+    )
+    .await;
+
+    // The target is down, but a passive node neither checks nor alerts.
+    mock.set_status(503);
+    app.check_soon(id, &mut monitor, 21).await;
+    tokio::time::sleep(LEAD + Duration::from_millis(1500)).await;
+    assert!(app.results(id).await.is_empty());
+    assert!(mock.events().is_empty());
+
+    // Granted: it checks, opens an incident and alerts.
+    witness.grant(true);
+    eventually("the node to be active", || async {
+        let (status, role, ready) = role(&app).await;
+        status == StatusCode::OK && role == "active" && ready["engine"]["running"] == true
+    })
+    .await;
+    app.check_soon(id, &mut monitor, 20).await;
+    eventually("the down alert", || async {
+        mock.events() == ["monitor_down"]
+    })
+    .await;
+
+    // The lease is lost: the engine stops.
+    witness.grant(false);
+    eventually("the node to be passive again", || async {
+        let (status, role, ready) = role(&app).await;
+        status == StatusCode::OK && role == "passive" && ready["engine"]["running"] == false
+    })
+    .await;
+    let checked = app.results(id).await.len();
+    app.check_soon(id, &mut monitor, 21).await;
+    tokio::time::sleep(LEAD + Duration::from_millis(1500)).await;
+    assert_eq!(app.results(id).await.len(), checked);
+
+    // Granted again: a new engine, which loads the monitor down with its
+    // incident open, checks on without alerting again.
+    witness.grant(true);
+    eventually("the node to be active again", || async {
+        let (_, role, ready) = role(&app).await;
+        role == "active" && ready["engine"]["running"] == true
+    })
+    .await;
+    app.check_soon(id, &mut monitor, 20).await;
+    eventually("a check by the new engine", || async {
+        app.results(id).await.len() > checked
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mock.events(), ["monitor_down"]);
+    let incidents = app.get("/api/v1/incidents").await;
+    assert_eq!(
+        incidents["items"].as_array().unwrap().len(),
+        1,
+        "{incidents}"
+    );
+    assert_eq!(incidents["items"][0]["open"], true, "{incidents}");
+
+    // And it recovers the same incident.
+    mock.set_status(200);
+    app.check_soon(id, &mut monitor, 21).await;
+    eventually("the recovery alert", || async {
+        mock.events() == ["monitor_down", "monitor_recovered"]
+    })
+    .await;
+    let incidents = app.get("/api/v1/incidents").await;
+    assert_eq!(
+        incidents["items"].as_array().unwrap().len(),
+        1,
+        "{incidents}"
+    );
+    assert_eq!(incidents["items"][0]["open"], false, "{incidents}");
+    app.running.shutdown().await.unwrap();
 }

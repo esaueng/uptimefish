@@ -25,6 +25,9 @@ const MS: Duration = Duration::from_millis(1);
 const FAST: Timing = Timing {
     first_poll_every: Duration::from_millis(400),
     min_poll_every: Duration::from_millis(10),
+    ungranted_poll_every: Duration::from_millis(20),
+    // Never taken over unless a test says so.
+    takeover_after: Duration::from_secs(3600),
     request_timeout: Duration::from_millis(250),
     release_timeout: Duration::from_millis(250),
     deadline_margin: Duration::from_millis(50),
@@ -261,6 +264,11 @@ fn figures_are_counts_per_minute_of_the_window() {
     );
 }
 
+/// A passive node's lease request: an acquire with idle figures.
+fn idle() -> Value {
+    json!({"stats": {"results_per_minute": 0.0, "expected_per_minute": 0.0}})
+}
+
 fn grant(epoch: u64) -> Answer {
     Answer::Grant { epoch, ttl_ms: 300 }
 }
@@ -337,8 +345,9 @@ async fn a_conflict_means_not_held_and_the_next_request_acquires() {
         [
             json!({}),
             json!({"epoch": 7}),
-            json!({}),
-            json!({}),
+            // Passive: idle figures.
+            idle(),
+            idle(),
             json!({"epoch": 9}),
         ]
     );
@@ -374,13 +383,7 @@ async fn after_a_lost_acquire_it_waits_like_anyone_else() {
     mock.wait_for(5).await;
     assert_eq!(
         mock.bodies()[..5],
-        [
-            json!({}),
-            json!({}),
-            json!({}),
-            json!({}),
-            json!({"epoch": 4})
-        ]
+        [json!({}), json!({}), idle(), idle(), json!({"epoch": 4})]
     );
     assert_eq!(witness.state().borrow().held_epoch(), Some(4));
     witness.shut_down().await;
@@ -440,12 +443,12 @@ async fn a_witness_that_cannot_be_reached_at_all_leaves_the_lease_unknown() {
     let mut rx = witness.state();
     let state = *rx.wait_for(|s| s.reachable.is_some()).await.unwrap();
     assert_eq!(
-        state,
-        WitnessState {
-            lease: Lease::Unknown,
-            reachable: Some(false),
-        }
+        (state.lease, state.reachable),
+        (Lease::Unknown, Some(false))
     );
+    // It still waits for the takeover time before sending without a grant.
+    assert!(state.takeover_at.is_some());
+    assert_eq!(state.role(Instant::now()), Role::Starting);
     witness.shut_down().await;
 }
 
@@ -500,12 +503,7 @@ async fn a_conflict_with_a_bad_body_still_means_not_held() {
     mock.wait_for(4).await;
     assert_eq!(
         mock.bodies()[..4],
-        [
-            json!({}),
-            json!({"epoch": 7}),
-            json!({}),
-            json!({"epoch": 8})
-        ]
+        [json!({}), json!({"epoch": 7}), idle(), json!({"epoch": 8})]
     );
     witness.shut_down().await;
     let states = states.await.unwrap();
@@ -731,12 +729,12 @@ async fn a_grant_cut_short_is_not_a_grant() {
     let mut rx = witness.state();
     let state = *rx.wait_for(|s| s.reachable.is_some()).await.unwrap();
     assert_eq!(
-        state,
-        WitnessState {
-            lease: Lease::Unknown,
-            reachable: Some(false),
-        }
+        (state.lease, state.reachable),
+        (Lease::Unknown, Some(false))
     );
+    // It still waits for the takeover time before sending without a grant.
+    assert!(state.takeover_at.is_some());
+    assert_eq!(state.role(Instant::now()), Role::Starting);
     witness.shut_down().await;
 }
 
@@ -792,4 +790,147 @@ fn endpoints_sit_under_the_base_url() {
         let base = Url::parse(base).unwrap();
         assert_eq!(endpoint(&base, "v1/lease").as_str(), expected);
     }
+}
+
+/// Each role, by the protocol's rules, and when it may next change.
+#[tokio::test(start_paused = true)]
+async fn the_role_follows_the_lease_the_deadline_and_the_takeover_time() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(30);
+    let state = |lease, reachable, takeover_at| WitnessState {
+        lease,
+        reachable,
+        takeover_at,
+    };
+    let held = |until| Lease::Held { epoch: 2, until };
+    let earlier = now - Duration::from_secs(1);
+
+    assert_eq!(WitnessState::START.role(now), Role::Starting);
+    assert_eq!(WitnessState::START.next_change(now), None);
+    // Unreachable at startup: starting until the takeover time.
+    let waiting = state(Lease::Unknown, Some(false), Some(later));
+    assert_eq!(waiting.role(now), Role::Starting);
+    assert_eq!(waiting.next_change(now), Some(later));
+    assert_eq!(waiting.role(later), Role::ActiveWithoutLease);
+    assert_eq!(waiting.next_change(later), None);
+    // Refused: passive, until unreachable for the takeover time.
+    assert_eq!(
+        state(Lease::NotHeld, Some(true), None).role(now),
+        Role::Passive
+    );
+    let refused_then_cut_off = state(Lease::NotHeld, Some(false), Some(later));
+    assert_eq!(refused_then_cut_off.role(now), Role::Passive);
+    assert_eq!(refused_then_cut_off.role(later), Role::ActiveWithoutLease);
+    // Held: active until the deadline.
+    let granted = state(held(later), Some(true), None);
+    assert_eq!(granted.role(now), Role::Active);
+    assert_eq!(granted.next_change(now), Some(later));
+    // Past it with the witness answering, only a stalled client: passive.
+    assert_eq!(granted.role(later), Role::Passive);
+    // Past it with the witness unreachable: active without the lease at
+    // once, whatever the takeover time.
+    let cut_off = state(held(earlier), Some(false), Some(later));
+    assert_eq!(cut_off.role(now), Role::ActiveWithoutLease);
+    let cut_off_early = state(held(later), Some(false), Some(later));
+    assert_eq!(cut_off_early.role(now), Role::Active);
+    assert_eq!(cut_off_early.role(later), Role::ActiveWithoutLease);
+
+    assert!(Role::Active.may_send() && Role::ActiveWithoutLease.may_send());
+    assert!(!Role::Passive.may_send() && !Role::Starting.may_send());
+    let names: Vec<_> = [
+        Role::Starting,
+        Role::Active,
+        Role::ActiveWithoutLease,
+        Role::Passive,
+    ]
+    .map(Role::as_str)
+    .into();
+    assert_eq!(
+        names,
+        ["starting", "active", "active_without_lease", "passive"]
+    );
+}
+
+/// Rule 5 with no peer: a node that never had an answer polls as usual
+/// until the witness has been unreachable for the takeover time, then
+/// every `ungranted_poll_every`, and stops at its first `409`, after which
+/// it polls as usual again and sends idle figures.
+#[tokio::test]
+async fn unreachable_for_the_takeover_time_it_sends_without_a_grant_and_polls_fast() {
+    let refused = Answer::Refuse { holder: Some("b") };
+    let script = (0..12)
+        .map(|_| Answer::Status(503))
+        .chain([refused, grant(5)]);
+    let mock = Mock::start(script).await;
+    let timing = Timing {
+        first_poll_every: Duration::from_millis(100),
+        takeover_after: Duration::from_millis(300),
+        ..FAST
+    };
+    let started = std::time::Instant::now();
+    let witness =
+        Witness::spawn_with(&mock.config("/"), Arc::new(Fixed::default()), timing).unwrap();
+    let states = record_states(&witness);
+    let seen = mock.wait_for(14).await;
+    witness.shut_down().await;
+
+    // Every 100 ms until 300 ms after the first failed request started,
+    // then every 20 ms.
+    let gaps: Vec<_> = seen.windows(2).map(|w| w[1].at - w[0].at).collect();
+    for (i, gap) in gaps.iter().enumerate().take(3) {
+        assert!(*gap >= 90 * MS, "gap {i}: {gaps:?}");
+    }
+    for (i, gap) in gaps.iter().enumerate().take(11).skip(4) {
+        assert!(*gap < 80 * MS, "gap {i}: {gaps:?}");
+    }
+    // After the 409, the usual interval again.
+    assert!(gaps[12] >= 90 * MS, "{gaps:?}");
+    assert!(seen[3].at - started >= 290 * MS);
+    let bodies = mock.bodies();
+    assert!(bodies[..12].iter().all(|b| *b == json!({})), "{bodies:?}");
+    assert_eq!(bodies[12], json!({}));
+    assert_eq!(bodies[13], idle());
+
+    let states = states.await.unwrap();
+    let roles: Vec<_> = states
+        .iter()
+        .map(|s| match (s.lease, s.reachable, s.takeover_at) {
+            (Lease::Unknown, Some(false), Some(_)) => "unreachable",
+            (Lease::NotHeld, Some(true), None) => "refused",
+            (Lease::Held { .. }, Some(true), None) => "granted",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(roles[..14].last(), Some(&"granted"), "{states:?}");
+    assert!(roles[..12].iter().all(|r| *r == "unreachable"), "{roles:?}");
+    assert_eq!(roles[12], "refused");
+    // The takeover time counts from the first failed request, unbroken.
+    let takeover: Vec<_> = states[..12].iter().map(|s| s.takeover_at).collect();
+    assert!(takeover.windows(2).all(|w| w[0] == w[1]), "{takeover:?}");
+}
+
+/// Rule 5 for a holder: past its deadline with the witness unreachable it
+/// still renews with its epoch, every `ungranted_poll_every`.
+#[tokio::test]
+async fn a_holder_cut_off_past_its_deadline_renews_fast() {
+    let script = [grant(7)]
+        .into_iter()
+        .chain((0..12).map(|_| Answer::Status(503)))
+        .chain([grant(7), grant(7)]);
+    let mock = Mock::start(script).await;
+    let witness = mock.spawn(FAST);
+    let mut rx = witness.state();
+    let seen = mock.wait_for(15).await;
+    let state = *rx.borrow_and_update();
+    witness.shut_down().await;
+
+    assert!(seen[1..14].iter().all(|s| s.body == json!({"epoch": 7})));
+    // Every 100 ms (a third of the 300 ms lease) until the 250 ms deadline,
+    // then every 20 ms.
+    let gaps: Vec<_> = seen.windows(2).map(|w| w[1].at - w[0].at).collect();
+    assert!(gaps[0] >= 90 * MS, "{gaps:?}");
+    for (i, gap) in gaps.iter().enumerate().take(12).skip(4) {
+        assert!(*gap < 80 * MS, "gap {i}: {gaps:?}");
+    }
+    assert_eq!(state.held_epoch(), Some(7));
 }

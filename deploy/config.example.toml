@@ -122,7 +122,9 @@ format = "text"
 
 # The alert-lease witness, for a node that runs alongside another one.
 # Optional, and a single self-hosted node never needs it: leave the whole
-# section out to run no witness client.
+# section out to run no witness client. With it, the node checks and sends
+# alerts only while the witness grants it the lease, or while the witness
+# cannot be reached (see deploy/README.md).
 # [witness]
 # # The witness's https URL. Requests go to v1/lease under it.
 # url = "https://witness.example.workers.dev"
