@@ -3,9 +3,8 @@
 {% block content %}
 <section class="message-page">
   {% if not_found %}
-  {% call i::lost_fish() %}{% endcall %}
+  <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>
   <h1 class="fish-only">This page swam off</h1>
-  <span class="empty-icon plain-only">{% call i::icon("alert") %}{% endcall %}</span>
   <h1 class="plain-only">{{ heading }}</h1>
   {% else %}
   <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>

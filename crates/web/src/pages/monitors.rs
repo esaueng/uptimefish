@@ -154,12 +154,10 @@ pub(crate) struct Figure {
     pub value: String,
 }
 
-/// An uptime figure, with the water level its card fills to in the fish
-/// look (see [`format::water_level`]).
+/// An uptime figure.
 pub(crate) struct UptimeFigure {
     pub label: &'static str,
     pub value: String,
-    pub water: Option<u8>,
 }
 
 /// One check result.
@@ -350,7 +348,6 @@ async fn monitor_page(
         uptimes.push(UptimeFigure {
             label: figure.key,
             value: format::uptime(uptime),
-            water: format::water_level(uptime),
         });
     }
 

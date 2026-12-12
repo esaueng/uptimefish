@@ -28,6 +28,12 @@ cut.
 - The fish at the foot of signed-in pages no longer swims: it rests under
   the boat, still showing its mood, while the boat rocks on the swell and
   the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The fish look's older decorations are gone: the fish peeking over the
+  login and setup cards, the 404 page's lost fish, the empty fishbowls,
+  rising bubbles (while loading and in maintenance), the water filling
+  uptime cards and the bubbles on a recovered row. Empty states and the
+  404 page show the same plain icon in both looks, and loading shows three
+  still dots.
 
 ### Fixed
 
