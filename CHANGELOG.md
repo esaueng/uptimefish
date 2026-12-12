@@ -27,7 +27,10 @@ cut.
   node does not send it again. Checks still stuck 2 minutes after the
   hand-over are aborted and logged, so the node can become active again;
   a write stuck that long that commits later may lose its alert. A grant
-  under a new epoch restarts the engine, so it reloads the saved state.
+  under a new epoch restarts the engine, so it reloads the saved state;
+  a heartbeat deadline counted before a restart is not counted again
+  after it. An engine schedules its checks before it claims maintenance
+  starts, so a claim held up by a database lock delays only the notice.
   Operators see the engine start once the
   witness first grants the lease, usually at the first request, instead
   of at startup; a node restarted after a crash waits up to the lease
@@ -43,7 +46,8 @@ cut.
 - A heartbeat monitor's deadline now reads the last stored ping before it
   counts the ping missed, so a ping stored without reaching the engine,
   as on the other node, moves the deadline instead of taking the monitor
-  down. A read that fails or takes over 5 seconds counts the miss.
+  down. A read that fails or takes over 40 seconds (the database pool's
+  30-second wait for a connection, plus 10) counts the miss.
 - `/readyz` reports the node's `role`: `active`, `active_without_lease`,
   `passive` or `starting`. A passive node that is otherwise healthy answers
   200, though its engine is not running; a starting node answers 503. An

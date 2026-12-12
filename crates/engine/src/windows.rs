@@ -26,11 +26,15 @@
 //! start's emails then follow the usual monthly email limit and delivery
 //! retries, so a claim is not a promise that every subscriber is emailed.
 //!
+//! As the engine starts it only reads the windows, which is all its checks
+//! need, and schedules its monitors; the windows task then claims the
+//! starts due. So a claim that waits, as on a row an idle transaction
+//! holds locked, holds up announcements, never checks.
+//!
 //! Once the engine stops or hands over, a reload under way makes no new
 //! claim, and a claim or read it is waiting on is dropped, so the engine
-//! is never held up by one. A claim dropped this way, like one cut off when
-//! a hand-over interrupts the engine's startup, may still commit in the
-//! database after it is dropped. That window is then marked announced, but
+//! is never held up by one. A claim dropped this way may still commit in
+//! the database after it is dropped. That window is then marked announced, but
 //! its notice is never sent: an accepted edge case, as it needs the stop
 //! to land inside the claim's own round trip.
 //!
@@ -155,12 +159,22 @@ fn next_wake(
 
 /// Reloads the windows every `maintenance_refresh`, at [`next_wake`], or
 /// sooner when told of a change, and tells subscribers about windows that
-/// started. `loaded` is whether the startup reload read the windows.
-pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken, loaded: bool) {
+/// started. `loaded` is the windows the engine read as it started, if it
+/// could: their starts are claimed here first, so that a claim that waits,
+/// as on a row another transaction holds locked, never holds up the
+/// monitors' checks.
+pub(crate) async fn run(
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+    loaded: Option<Vec<MaintenanceWindow>>,
+) {
     let every = shared.config.maintenance_refresh;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut read_failures = u32::from(!loaded);
+    let mut read_failures = u32::from(loaded.is_none());
+    if let Some(windows) = loaded {
+        claim_started(&shared, &windows, &stop).await;
+    }
     let mut claim_attempts = 0u32;
     loop {
         let now = shared.clock.now();
@@ -207,15 +221,23 @@ fn retry_delay(attempts: u32, cap: Duration) -> Duration {
 /// Loads the windows once and starts any notices due. `false` if the
 /// windows could not be read, keeping the last ones.
 ///
-/// Which windows run is judged after the read, and again after each round
-/// of claims, so a window that starts during the read or during another
-/// window's claim gets its claim in this reload, not a retry that may come
-/// after it ends. Each window is tried at most once per reload: a refused
-/// or failed claim waits for the retry.
-///
 /// Once `stop` is cancelled, no further claim starts, and a read or claim
 /// under way is dropped; what this returns then does not matter.
-pub(crate) async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bool {
+async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bool {
+    let Some(windows) = read(shared, stop).await else {
+        return false;
+    };
+    claim_started(shared, &windows, stop).await;
+    true
+}
+
+/// Reads the windows and keeps them, which is all a check needs to know
+/// whether its monitor is in maintenance. `None` if they could not be
+/// read, keeping the last ones, or `stop` came first.
+pub(crate) async fn read(
+    shared: &Arc<Shared>,
+    stop: &CancellationToken,
+) -> Option<Vec<MaintenanceWindow>> {
     let keep = i64::try_from(KEEP_ENDED.as_millis()).unwrap_or(i64::MAX);
     let since = shared.clock.now().as_unix_millis().saturating_sub(keep);
     let read = shared
@@ -223,17 +245,34 @@ pub(crate) async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bo
         .current_maintenance(Timestamp::from_unix_millis(since));
     let read = tokio::select! {
         biased;
-        () = stop.cancelled() => return false,
+        () = stop.cancelled() => return None,
         read = read => read,
     };
     let windows = match read {
         Ok(windows) => windows,
         Err(error) => {
             tracing::warn!(%error, "could not load maintenance windows; keeping the last ones");
-            return false;
+            return None;
         }
     };
     shared.windows.replace(windows.clone());
+    Some(windows)
+}
+
+/// Claims and announces the starts of the `windows` just read that run
+/// and have not been announced.
+///
+/// Which windows run is judged now, and again after each round of claims,
+/// so a window that starts during the read or during another window's
+/// claim gets its claim here, not in a retry that may come after it ends.
+/// Each window is tried at most once per call: a refused or failed claim
+/// waits for the retry. Once `stop` is cancelled, no further claim starts,
+/// and one under way is dropped.
+async fn claim_started(
+    shared: &Arc<Shared>,
+    windows: &[MaintenanceWindow],
+    stop: &CancellationToken,
+) {
     // Windows started by the last judgement were tried then.
     let mut judged: Option<Timestamp> = None;
     loop {
@@ -244,7 +283,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bo
             .filter(|w| judged.is_none_or(|judged| w.starts_at > judged))
             .collect();
         if started.is_empty() {
-            return true;
+            return;
         }
         judged = Some(now);
         for window in started {
@@ -252,7 +291,7 @@ pub(crate) async fn reload(shared: &Arc<Shared>, stop: &CancellationToken) -> bo
                 biased;
                 () = stop.cancelled() => {
                     tracing::info!("engine stopping; leaving maintenance starts unclaimed");
-                    return true;
+                    return;
                 }
                 () = claim_start(shared, window) => {}
             }

@@ -15,7 +15,7 @@ use tracing::Instrument;
 use uptimefish_checker::Checker;
 use uptimefish_core::MonitorId;
 use uptimefish_notify::Dispatcher;
-use uptimefish_storage::{Storage, StorageError};
+use uptimefish_storage::{MaintenanceWindow, Storage, StorageError};
 
 use crate::agents;
 use crate::alert::Alerts;
@@ -173,12 +173,12 @@ impl Engine {
     /// engine stops scheduling at once: no check, heartbeat deadline,
     /// maintenance claim, prune or agent mark starts after it, and changes
     /// reported after it are dropped. An engine still loading stops loading,
-    /// and a maintenance start claim under way, at startup or later, is
-    /// dropped; one the database commits anyway loses its notice (see the
-    /// `windows` module). What is already under way is not lost: checks in flight
-    /// finish and go through the whole pipeline, storage writes included,
-    /// and every alert and notice raised by a committed transition or claim
-    /// is delivered, with its retries. Checks still in flight
+    /// and a maintenance start claim under way is dropped; one the database
+    /// commits anyway loses its notice (see the `windows` module). What is
+    /// already under way is not lost: checks in flight finish and go
+    /// through the whole pipeline, storage writes included, and every alert
+    /// and notice raised by a committed transition or claim is delivered,
+    /// with its retries. Checks still in flight
     /// [`HAND_OVER_DRAIN`] after the hand-over are aborted, and their
     /// monitors logged. Notifications are not cut short until `shutdown` is
     /// cancelled too, which gives them, and the checks if sooner,
@@ -222,9 +222,11 @@ impl Engine {
                 tokio::try_join!(shared.store.active_monitors(), shared.store.states())
                     .map_err(EngineError::Startup)?;
             tracing::info!(monitors = monitors.len(), "engine starting");
-            // Before any check, so none runs outside a window it is in.
-            // The windows task retries what this could not do.
-            let loaded = windows::reload(&shared, &stop).await;
+            // Read before any check, so none runs outside a window it is
+            // in; whether a monitor is in maintenance comes from this read
+            // alone. Starts are claimed by the windows task, after the
+            // monitors are scheduled, and it retries a read that failed.
+            let loaded = windows::read(&shared, &stop).await;
             Ok::<_, EngineError>((monitors, states, loaded))
         };
         let started = tokio::select! {
@@ -291,7 +293,11 @@ struct Background {
 }
 
 impl Background {
-    fn spawn(shared: &Arc<Shared>, stop: &CancellationToken, loaded: bool) -> Self {
+    fn spawn(
+        shared: &Arc<Shared>,
+        stop: &CancellationToken,
+        loaded: Option<Vec<MaintenanceWindow>>,
+    ) -> Self {
         Self {
             maintenance: tokio::spawn(
                 maintenance::run(shared.clone(), stop.clone()).in_current_span(),

@@ -51,6 +51,8 @@
 //! and then records a failed result, [`Failure::HeartbeatOverdue`], which
 //! goes through the same pipeline. Each further interval without a ping
 //! counts as one more failure, so `failure_threshold` means missed intervals.
+//! A deadline counted before the engine restarts is not counted again: the
+//! next is due an interval after the state's last failure.
 //! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
 //! at once, so recovery needs no wait. A ping stored but never reported, for
 //! example because the process stopped in between, is applied when the
@@ -126,6 +128,9 @@
 //! every [`EngineConfig::maintenance_refresh`] and on
 //! [`EngineHandle::maintenance_changed`]; when a window starts, the first
 //! engine to notice emails the subscribers of the status pages it affects.
+//! At startup the engine reads the windows before it schedules any check,
+//! and claims their starts only after, so a claim that waits on a lock
+//! holds up the notice, never the checks.
 //!
 //! # Shutdown
 //!

@@ -396,21 +396,25 @@ async fn a_restart_replays_only_pings_newer_than_the_last_miss() {
     engine.stop().await;
     assert!(hook.bodies().is_empty());
 
-    // A ping from before that miss is no reason to clear it.
+    // A ping from before that miss is no reason to clear it, so the next
+    // miss, an interval after it, takes the monitor down. The restart does
+    // not count the first miss again, so the engine's clock starts an
+    // interval ahead rather than the test waiting for it.
+    let ahead = || {
+        let interval = i64::try_from(Interval::MIN.duration().as_millis()).unwrap();
+        Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() + interval)
+    };
     let old = Timestamp::from_unix_millis(created.as_unix_millis() + 1_000);
     setup.store.record_ping(id, old).await.unwrap();
-    let engine = setup.start_at(MonotonicClock::new());
+    let engine = setup.start_at(MonotonicClock::starting_at(ahead()));
     eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
     assert_eq!(hook.bodies()[0]["event"], "monitor_down");
     engine.stop().await;
 
     // A ping stored after it, but never reported, recovers on restart.
-    setup
-        .store
-        .record_ping(id, SystemClock.now())
-        .await
-        .unwrap();
-    let engine = setup.start_at(MonotonicClock::new());
+    let later = ahead();
+    setup.store.record_ping(id, later).await.unwrap();
+    let engine = setup.start_at(MonotonicClock::starting_at(later));
     eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
     assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
     assert!(!setup.incidents(id).await[0].incident.is_open());

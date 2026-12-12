@@ -365,7 +365,12 @@ prunes old data only while it is active:
   Edits take effect when the node is next active. Heartbeat pings are
   stored; the active node reads the last stored ping before it counts a
   deadline missed, so a ping that reached the passive node counts too. A
-  read that takes over 5 seconds counts the miss.
+  read that takes over 40 seconds (the database pool's 30-second wait for
+  a connection, plus 10) counts the miss. A deadline counted before the
+  engine restarts, as at a hand-over, is not counted again after it.
+  An engine that starts reads the maintenance windows and schedules its
+  checks before it claims any window's start, so a claim held up by a
+  database lock delays only the maintenance notice.
   Push agents get `503` with `Retry-After` and keep their results to send
   again.
 - **starting**: no answer yet, for up to 2 minutes while the witness

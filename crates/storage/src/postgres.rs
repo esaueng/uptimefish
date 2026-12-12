@@ -81,6 +81,7 @@ impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(MAX_CONNECTIONS)
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
             .connect(url)
             .await?;
         Self::from_pool(pool).await
@@ -100,6 +101,7 @@ impl PostgresStore {
     pub async fn connect_verified(url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(MAX_CONNECTIONS)
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
             .connect(url)
             .await?;
         Self::from_pool_verified(pool).await
