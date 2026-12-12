@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-11
+
 ### Added
 
 - Tailscale: with `[checks] tailscale_socket` set, checks may reach the
