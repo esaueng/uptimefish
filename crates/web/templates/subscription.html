@@ -15,6 +15,7 @@
 <body class="public">
 <main id="main" class="auth-wrap">
   <section class="card narrow sub-card">
+    <div class="sp-top">{% call i::theme_toggle() %}{% endcall %}</div>
     <span class="empty-icon">{% call i::icon("mail") %}{% endcall %}</span>
     <h1>{{ title }}</h1>
     <p class="meta">{{ message }}</p>

@@ -530,7 +530,7 @@ async fn monitor_page(
             .filter(|_| !monitor.paused)
             .map(|at| When::of(now, at)),
         paused: monitor.paused,
-        strip: strip::strip(&strip_checks, status.class),
+        strip: strip::strip(&strip_checks),
         avg,
         ranges: RANGES
             .into_iter()

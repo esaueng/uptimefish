@@ -4,26 +4,25 @@
 {% block content %}
 <div id="monitors">
 <div class="page-head">
-  <h1>Monitors <span class="count-badge">{{ counts.all }}</span></h1>
+  <h1>Monitors</h1>
+  {% call b::incident_banner(table.down, false) %}{% endcall %}
   {% if layout.can_edit() %}<a class="button primary" href="/monitors/new">{% call i::icon("plus") %}{% endcall %}New monitor</a>{% endif %}
 </div>
-{% if table.any %}
-<div class="toolbar" hx-boost="true" hx-select="#monitors" hx-target="#monitors" hx-swap="outerHTML">
+<div class="toolbar" hx-boost="true" hx-select="#monitors" hx-target="#monitors" hx-swap="outerHTML show:none">
   <nav class="chips" aria-label="Filter by status">
-    <a class="chip" href="{{ filters.chip_href(None) }}" aria-current="{{ filters.chip_current(None) }}">All <span class="n">{{ counts.all }}</span></a>
-    <a class="chip" href="{{ filters.chip_href(Some("down")) }}" aria-current="{{ filters.chip_current(Some("down")) }}"><span class="dot dot-sm dot-down" aria-hidden="true"></span>Down <span class="n">{{ counts.down }}</span></a>
-    <a class="chip" href="{{ filters.chip_href(Some("pending")) }}" aria-current="{{ filters.chip_current(Some("pending")) }}"><span class="dot dot-sm dot-pending" aria-hidden="true"></span>Pending <span class="n">{{ counts.pending }}</span></a>
-    <a class="chip" href="{{ filters.chip_href(Some("paused")) }}" aria-current="{{ filters.chip_current(Some("paused")) }}"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Paused <span class="n">{{ counts.paused }}</span></a>
-    {% if counts.maintenance > 0 %}<a class="chip" href="{{ filters.chip_href(Some("maint")) }}" aria-current="{{ filters.chip_current(Some("maint")) }}"><span class="dot dot-sm dot-maint" aria-hidden="true"></span>Maintenance <span class="n">{{ counts.maintenance }}</span></a>{% endif %}
+    {% for (key, label, count) in counts.chips() %}
+    <a class="chip" href="{{ filters.chip_href(*key) }}" aria-current="{{ filters.chip_current(*key) }}">{{ label }} <span class="n" id="count-{{ key.unwrap_or("all") }}">{{ count }}</span></a>
+    {% endfor %}
   </nav>
+  {% if table.any %}
+  {% if layout.can_edit() %}<span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"><label for="select-all">Select all</label></span>{% endif %}
   <form id="filters" class="toolbar-form" method="get" action="/" role="search" aria-label="Filter monitors"
     hx-get="/" hx-push-url="true" hx-trigger="change, input changed delay:250ms from:#monitor-search, submit">
     <div class="toolbar-search">
       {% call i::icon("search") %}{% endcall %}
       <label for="monitor-search" class="visually-hidden">Search monitors</label>
-      <input id="monitor-search" type="search" name="q" value="{{ filters.q }}" placeholder="Search…" autocomplete="off" spellcheck="false">
+      <input id="monitor-search" type="search" name="q" value="{{ filters.q }}" placeholder="Filter monitors…" autocomplete="off" spellcheck="false">
     </div>
-    {% if layout.can_edit() %}<span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"></span>{% endif %}
     <details class="dropdown">
       <summary>Status{% if !filters.statuses.is_empty() %} <span class="n">{{ filters.statuses.len() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
       <fieldset class="menu-panel left">
@@ -56,8 +55,9 @@
       {% for (key, label, current) in filters.sorts() %}<a class="menu-item" href="{{ filters.sort_href(key) }}" aria-current="{{ current }}">{{ label }}</a>{% endfor %}
     </nav>
   </details>
+  {% endif %}
 </div>
-{% if layout.can_edit() %}
+{% if table.any && layout.can_edit() %}
 <form id="bulk" class="bulkbar" method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hidden>
   <span class="count" id="bulk-count" aria-live="polite">0 selected</span>
   <input type="hidden" name="return" value="/{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}">
@@ -85,8 +85,6 @@
   <button class="button small subtle" type="button" id="bulk-clear">Clear selection</button>
 </form>
 {% endif %}
-{% endif %}
-{% call b::incident_banner(table.down, false) %}{% endcall %}
 {% include "dashboard_table.html" %}
 </div>
 {% endblock %}

@@ -84,6 +84,11 @@ async fn published_pages_show_listed_monitors_by_display_name() {
     ] {
         assert!(!page.text.contains(absent), "status page shows {absent}");
     }
+    // On narrow screens the daily history wraps into two rows of 45.
+    assert!(
+        page.text
+            .contains(r#"90 days ago<em class="axis-origin"> (top left)</em>"#)
+    );
     // 90 daily squares for the one listed monitor.
     assert_eq!(
         page.text.matches("<li class=\"q-").count(),

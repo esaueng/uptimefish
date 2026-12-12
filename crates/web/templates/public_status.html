@@ -18,7 +18,7 @@
       </li>
       {% endfor %}
     </ul>
-    <div class="sp-axis" aria-hidden="true"><span></span><span></span><span><span>{{ axis_start }}</span><span>now</span></span></div>
+    <div class="sp-axis" aria-hidden="true"><span></span><span></span><span><span>{{ axis_start }}{% if squares == 90 %}<em class="axis-origin"> (top left)</em>{% endif %}</span><span>now</span></span></div>
 {% endmacro %}
 <!doctype html>
 <html lang="en" data-look="{{ look }}">
@@ -37,7 +37,7 @@
 <main id="main" class="wrap" tabindex="-1">
   <div class="sp-top">
     <span class="sp-updated"><span class="dot dot-sm dot-up dot-pulse" aria-hidden="true"></span>Updated <time datetime="{{ updated_iso }}" data-relative>{{ updated }}</time></span>
-    <button type="button" class="icon-button" data-theme-toggle aria-label="Switch between light and dark theme">{% call i::icon("sun") %}{% endcall %}</button>
+    {% call i::theme_toggle() %}{% endcall %}
   </div>
   <header class="sp-head">
     {% if look == "fish" %}{% call i::doodle("brand-mark") %}{% endcall %}{% else %}<img class="brand-mark" src="{{ mark() }}" alt="" width="40" height="40">{% endif %}
@@ -108,6 +108,7 @@
   {% endif %}
 
   <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span>{% call i::doodle("sp-foot-mark") %}{% endcall %}<span class="wordmark">Uptime Fish</span>{% else %}Powered by Uptime Fish{% endif %}</footer>
+  {% if look == "fish" %}{% call i::shoreline() %}{% endcall %}{% endif %}
 </main>
 </body>
 </html>

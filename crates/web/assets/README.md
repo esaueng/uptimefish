@@ -13,7 +13,8 @@ There is no npm, Vite or other front-end build step.
 | File | Purpose |
 | --- | --- |
 | `app.css` | Hand-written styles: design tokens as CSS variables, the fish and plain looks in dark and light themes, system fonts. |
-| `favicon.svg`, `favicon-plain.svg` | The tab's mark: the doodle fish on a paper badge, and its monochrome silhouette, which the plain look also shows in the top bar. The fish look draws the doodle inline (`icons.html`), coloured by app.css. |
+| `mackerel.webp` | The Fish masthead, an original AI-generated woodcut-style wordmark encoded as a transparent WebP. |
+| `favicon.svg`, `favicon-plain.svg` | The tab's mark: the doodle fish on a paper badge, and its monochrome silhouette, which the plain look also shows in the top bar. The status page and aquarium draw the doodle inline (`icons.html`), coloured by app.css. |
 | `fonts/kalam-bold.woff2` | Kalam Bold (SIL Open Font License 1.1, `fonts/OFL.txt`), subset to the letters of the "Uptime Fish" wordmark, the only handwriting in the fish look. |
 | `favicon-down.svg`, `favicon-plain-down.svg` | The same with a red badge, shown while a monitor is down. |
 | `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
