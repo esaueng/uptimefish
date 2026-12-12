@@ -426,7 +426,9 @@ pub trait Storage: Send + Sync + 'static {
     /// before the highest cutoff so far from them.
     async fn prune_results(&self, before: Timestamp) -> Result<u64>;
 
-    /// Deletes rollups for hours that started before `before`.
+    /// Deletes rollups for hours that started before `before`. On Postgres
+    /// it skips a rollup another transaction is writing, rather than wait
+    /// for it, so a later run deletes that one.
     async fn prune_rollups(&self, before: Timestamp) -> Result<u64>;
 
     // Monitor state.

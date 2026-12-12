@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use sqlx::{FromRow, QueryBuilder};
 use uptimefish_core::{MonitorId, Timestamp};
 
-use super::{Conn, Db, Pool, id_from, ms, one, sql_id, time};
+use super::{
+    Conn, Db, LOCK_TO_DELETE, LOCK_TO_SHARE, LOCK_TO_UPDATE, Pool, id_from, ms, one, sql_id, time,
+};
 use crate::error::{Result, StorageError};
 use crate::group::{MAX_LABELS, label};
 use crate::id::{AccountId, MonitorGroupId, TagId};
@@ -94,6 +96,32 @@ pub(super) async fn ensure_monitors(
     push_ids(&mut query, ids);
     let (found,): (i64,) = query.build_query_as().fetch_one(conn).await?;
     if usize::try_from(found).ok() == Some(ids.len()) {
+        Ok(())
+    } else {
+        Err(StorageError::NotFound)
+    }
+}
+
+/// Locks the monitors `ids` in id order, with `lock` (`LOCK_TO_DELETE`,
+/// `LOCK_TO_UPDATE` or `LOCK_TO_SHARE`), before a bulk change writes them or
+/// rows that refer to them, so that it takes its monitor locks in the same
+/// order as a result batch and the two cannot deadlock. `NotFound` unless
+/// every id is a monitor of the account. `ids` must be distinct and not
+/// empty. Run in a transaction.
+async fn lock_monitors(
+    conn: &mut Conn,
+    account: AccountId,
+    ids: &[i64],
+    lock: &'static str,
+) -> Result<()> {
+    let mut query = QueryBuilder::<Db>::new("SELECT id FROM monitors WHERE account_id = ");
+    query.push_bind(sql_id(account.get()));
+    query.push(" AND id IN ");
+    push_ids(&mut query, ids);
+    query.push(" ORDER BY id");
+    query.push(lock);
+    let found: Vec<(i64,)> = query.build_query_as().fetch_all(conn).await?;
+    if found.len() == ids.len() {
         Ok(())
     } else {
         Err(StorageError::NotFound)
@@ -254,6 +282,7 @@ pub(super) async fn set_monitors_group(
     if ids.is_empty() {
         return Ok(());
     }
+    lock_monitors(&mut *conn, account, &ids, LOCK_TO_UPDATE).await?;
     let mut query = QueryBuilder::<Db>::new("UPDATE monitors SET group_id = ");
     query.push_bind(group.map(|g| sql_id(g.get())));
     query.push(", updated_at = ");
@@ -393,7 +422,7 @@ pub(super) async fn tag_monitors(
     if ids.is_empty() {
         return Ok(());
     }
-    ensure_monitors(&mut *conn, account, &ids).await?;
+    lock_monitors(&mut *conn, account, &ids, LOCK_TO_SHARE).await?;
     let mut query = if add {
         let mut q =
             QueryBuilder::<Db>::new("INSERT INTO monitor_tags (monitor_id, tag_id) SELECT id, ");
@@ -425,7 +454,7 @@ pub(super) async fn set_monitors_paused(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    ensure_monitors(&mut *conn, account, &ids).await?;
+    lock_monitors(&mut *conn, account, &ids, LOCK_TO_UPDATE).await?;
     let mut query = QueryBuilder::<Db>::new("UPDATE monitors SET paused = ");
     query.push_bind(paused);
     query.push(", updated_at = ");
@@ -456,6 +485,7 @@ pub(super) async fn delete_monitors(
     if ids.is_empty() {
         return Ok(());
     }
+    lock_monitors(&mut *conn, account, &ids, LOCK_TO_DELETE).await?;
     let mut query = QueryBuilder::<Db>::new("DELETE FROM monitors WHERE account_id = ");
     query.push_bind(sql_id(account.get()));
     query.push(" AND id IN ");
