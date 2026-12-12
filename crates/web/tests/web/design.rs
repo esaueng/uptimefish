@@ -870,16 +870,41 @@ fn text_colours_meet_wcag_aa() {
                 );
             }
         }
-        // The fish look's ink outlines (3:1, as graphics) and the current
-        // page's label over the highlighter.
+        // The fish look's control edges (3:1, as graphics), the current
+        // page's label over the highlighter, and the solid buttons' labels
+        // at rest, hovered and pressed.
         if combo.starts_with("fish") {
             for background in backgrounds {
                 assert!(
-                    contrast(get("--line"), get(background)) >= 3.0,
-                    "{combo}: --line on {background}"
+                    contrast(get("--border-strong"), get(background)) >= 3.0,
+                    "{combo}: --border-strong on {background}"
                 );
             }
             assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
+            let buttons = [
+                ("--primary-text", "--primary-active"),
+                ("--text", "--btn-bg"),
+                ("--text", "--btn-hover"),
+                ("--text", "--btn-active"),
+                ("--text-2", "--btn-bg"),
+                ("--muted", "--btn-bg"),
+                ("--danger-text", "--danger-bg"),
+                ("--danger-text", "--danger-hover"),
+                ("--danger-text", "--danger-active"),
+                // The incident ribbon: the page colour on a down chip.
+                ("--bg", "--down"),
+            ];
+            for (label, fill) in buttons {
+                let ratio = contrast(get(label), get(fill));
+                assert!(ratio >= 4.5, "{combo}: {label} on {fill} is {ratio:.2}:1");
+            }
+            // The secondary buttons' edges against the page (3:1).
+            for background in backgrounds {
+                assert!(
+                    contrast(get("--btn-edge"), get(background)) >= 3.0,
+                    "{combo}: --btn-edge on {background}"
+                );
+            }
         }
         // Plain's early-web touches: visited links, the grey bevelled
         // buttons' labels, and the sunken fields' edges (3:1, as graphics).
@@ -966,6 +991,83 @@ fn basic_states_keep_their_own_colours() {
         .find(":root[data-look=\"plain\"] :is(.button, .button.subtle")
         .unwrap();
     assert!(bevel < css.find(":is(a, button).button:is(.danger").unwrap());
+}
+
+/// The incident ribbon's count was painted in the link colour, because the
+/// shared link rule (`main a:not(…)`, 0,4,2) outranked the fish ribbon rule
+/// (0,4,1): 1.8:1 on orange in dark and 1.27:1 in light. It is now a solid
+/// down chip in the page colour, under a selector that outranks the link
+/// rule (0,5,2), and its contrast is checked with the other tokens.
+#[test]
+fn the_incident_ribbon_is_a_readable_chip() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap();
+    let selector = ":root:not([data-look=\"plain\"]) main .incident-note a.signal.signal {";
+    let at = css.find(selector).expect("the ribbon rule");
+    let rule = &css[at..at + css[at..].find('}').unwrap()];
+    assert!(
+        rule.contains("background: var(--down); color: var(--bg);"),
+        "{rule}"
+    );
+    assert!(css.contains("main a:not(.button):not(.chip):not(.row-link):not(.toggle-button) {"));
+    // The old cut-out ribbon and the double rules are gone.
+    assert!(!css.contains("a.signal::before"));
+    assert!(!css.contains("4px double"));
+}
+
+/// Review fixes: the chosen range keeps an edge as well as a fill, a
+/// monitor's name keeps its room where the row runs short, and quick search
+/// shows where focus is.
+#[test]
+fn the_clean_fish_look_keeps_its_cues() {
+    let css = include_str!("../../assets/app.css");
+    let rule = |selector: &str| {
+        let at = css.find(selector).unwrap_or_else(|| panic!("{selector}"));
+        &css[at..at + css[at..].find('}').unwrap()]
+    };
+    // The selected segment's fill alone is under 3:1 against its card.
+    let chosen = rule(".segmented a[aria-current=\"true\"]) {");
+    assert!(
+        chosen.contains("box-shadow: inset 0 0 0 1px var(--text);"),
+        "{chosen}"
+    );
+    // The glyph carries a row's status, and the words stay out of the
+    // name's way. Forced colours would drop the glyph's fills, so it is drawn
+    // in system colours there.
+    assert!(css.contains(
+        ".row-pill, :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }"
+    ));
+    let at = css
+        .find("@media (forced-colors: active) {")
+        .expect("forced colours");
+    let forced = &css[at..at + css[at..].find("\n}").unwrap()];
+    for line in [
+        ":root:not([data-look=\"plain\"]) .dot { forced-color-adjust: none; background: CanvasText; box-shadow: none; }",
+        ":root:not([data-look=\"plain\"]) .dot::after { background: Canvas; }",
+    ] {
+        assert!(forced.contains(line), "{forced}");
+    }
+    assert!(!forced.contains("row-pill"), "{forced}");
+    let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .name-cell .cell { gap: 5px; }").expect("the narrow row");
+    let narrow = &css[at..at + css[at..].find("\n}").unwrap()];
+    for line in [
+        ".mtable td.name-cell { padding-right: var(--s2); }",
+        ".name-cell .tag { padding: 0 4px; }",
+        ".name-cell .row-tags { max-width: 22%; }",
+    ] {
+        assert!(narrow.contains(line), "{line}");
+    }
+    // On phones a long name wraps rather than being cut short.
+    let at = css.find("@media (max-width: 720px) {\n  :root:not([data-look=\"plain\"]) .mtable .name-cell .cell { gap: 4px; }").expect("the phone row");
+    let phone = &css[at..at + css[at..].find("\n}").unwrap()];
+    assert!(
+        phone.contains(
+            ".mtable .name-cell .row-link { white-space: normal; overflow-wrap: break-word; }"
+        ),
+        "{phone}"
+    );
+    // The field hides its own outline, so its row shows the ring.
+    assert!(css.contains(".palette-input:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }"));
 }
 
 /// The fish look is flat and needs nothing from another site: no blurred,
