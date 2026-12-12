@@ -12,7 +12,7 @@
     </p>
   </div>
 </div>
-<section class="stats" aria-label="Timing">
+<section class="stats timing" aria-label="Timing">
   <div class="stat"><span class="micro">Started</span><span class="v">{{ incident.started }}</span></div>
   <div class="stat"><span class="micro">Resolved</span><span class="v">{% if let Some(resolved) = incident.resolved %}{{ resolved }}{% else %}Not yet{% endif %}</span></div>
   <div class="stat"><span class="micro">Duration</span><span class="v">{{ incident.duration }}{% if incident.open %} <small>so far</small>{% endif %}</span></div>

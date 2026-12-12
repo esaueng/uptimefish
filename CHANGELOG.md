@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-11
+
 ### Changed
 
 - **With a `[witness]` section, a node now checks and alerts only while it
@@ -61,6 +63,7 @@ cut.
 
 ### Fixed
 
+- Incident start and resolution times stay readable on narrow screens.
 - Selecting all monitors no longer refreshes the list and clears the selection.
 
 ## 0.5.0 - 2026-12-11
