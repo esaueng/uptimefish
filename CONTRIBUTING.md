@@ -21,6 +21,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+Every pull request must also pass the `cargo-audit` check, which runs
+`cargo audit` on `Cargo.lock`. It fails on any dependency with a known
+vulnerability, including one published after the dependency reached `main`.
+Update the dependency, or, if the advisory cannot affect Uptime Fish, add it
+to `.cargo/audit.toml` with the reason.
+
 ### Postgres tests
 
 The storage tests always run against SQLite. Set

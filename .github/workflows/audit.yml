@@ -1,25 +1,34 @@
 name: Audit
 
 # Checks Cargo.lock against the RustSec advisory database and fails on any
-# known vulnerability. Advisories appear without any change here, so it also
-# runs daily on main; pull requests run it when they touch the dependencies,
-# so a new advisory does not block unrelated work. Unmaintained and yanked
-# crates are reported as warnings and do not fail it.
+# known vulnerability. Unmaintained and yanked crates are reported as warnings
+# and do not fail it.
+#
+# cargo-audit is a required check, so it runs on every pull request. An
+# advisory published for a dependency already on main therefore fails every
+# pull request until the dependency is updated or the advisory is accepted in
+# .cargo/audit.toml. Advisories appear without any change here, so it also
+# runs daily on main.
 
 on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - .github/workflows/audit.yml
+    # edited covers a retarget to main; a title or description edit also
+    # re-runs it, which costs only time.
+    types: [opened, synchronize, reopened, edited]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
 
+# One run per pull request and head commit: a run for an older head, such as
+# one an edit queued just before a push, cannot cancel the audit of the newer
+# head, and pull requests that share a head do not cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number
+    && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)
+    || github.ref }}
   cancel-in-progress: true
 
 permissions:
