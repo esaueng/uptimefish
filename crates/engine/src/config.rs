@@ -44,6 +44,10 @@ pub struct EngineConfig {
     /// are online. Monitors assigned to an agent are never checked here,
     /// whatever this says.
     pub agents_enabled: bool,
+    /// Asked before every delivery attempt, of alerts and of subscriber
+    /// notices, whether this node may still send. [`AlwaysSend`] by
+    /// default.
+    pub alert_gate: Arc<dyn AlertGate>,
 }
 
 impl EngineConfig {
@@ -61,6 +65,7 @@ impl EngineConfig {
             shutdown_grace: Duration::from_secs(15),
             maintenance_refresh: Duration::from_secs(60),
             agents_enabled: false,
+            alert_gate: Arc::new(AlwaysSend),
         }
     }
 
@@ -159,6 +164,33 @@ pub trait LimitsSource: Send + Sync + 'static {
 impl LimitsSource for Limits {
     async fn limits(&self, _account: AccountId) -> Limits {
         *self
+    }
+}
+
+/// Whether this node may send alerts now.
+///
+/// A delivery can keep retrying for minutes, so the engine asks before
+/// every attempt, the first included, and drops the attempt when the answer
+/// is no. A server that shares the sending of alerts with another node
+/// answers from its alert lease; one that sends alone uses [`AlwaysSend`].
+/// It must answer at once, without blocking.
+pub trait AlertGate: Send + Sync + 'static {
+    fn may_send(&self) -> bool;
+}
+
+/// Always allows sending: a node that is the only one sending alerts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AlwaysSend;
+
+impl AlertGate for AlwaysSend {
+    fn may_send(&self) -> bool {
+        true
+    }
+}
+
+impl<F: Fn() -> bool + Send + Sync + 'static> AlertGate for F {
+    fn may_send(&self) -> bool {
+        self()
     }
 }
 

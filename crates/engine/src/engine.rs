@@ -133,11 +133,32 @@ impl Engine {
     ///
     /// Fails only if the monitors cannot be loaded at startup.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), EngineError> {
-        let span = tracing::info_span!("engine", location = %self.shared.config.location);
-        self.run_inner(shutdown).instrument(span).await
+        self.run_with(shutdown, CancellationToken::new()).await
     }
 
-    async fn run_inner(self, shutdown: CancellationToken) -> Result<(), EngineError> {
+    /// Like [`Engine::run`], with a second way to stop that cannot wait.
+    /// Once `abandon` is cancelled, before `shutdown` or during its grace,
+    /// the engine stops as it would for `shutdown`, but at once: checks in
+    /// flight are dropped before they store anything more, and so are
+    /// pending notifications. Cancelling `shutdown` as well is not needed.
+    ///
+    /// The server abandons when this node may no longer send alerts, so
+    /// that no state, incident or alert from it lands after another node
+    /// may have taken over.
+    pub async fn run_with(
+        self,
+        shutdown: CancellationToken,
+        abandon: CancellationToken,
+    ) -> Result<(), EngineError> {
+        let span = tracing::info_span!("engine", location = %self.shared.config.location);
+        self.run_inner(shutdown, abandon).instrument(span).await
+    }
+
+    async fn run_inner(
+        self,
+        shutdown: CancellationToken,
+        abandon: CancellationToken,
+    ) -> Result<(), EngineError> {
         let Self {
             shared,
             mut commands,
@@ -147,17 +168,27 @@ impl Engine {
         // channel open, and dropping it lets `recv` end when the server drops
         // its own.
         drop(handle);
+        // What the engine's own tasks stop on, cancelled once the engine
+        // stops either way.
+        let stop = shutdown.child_token();
 
-        let (monitors, states) =
+        let loading = async {
             tokio::try_join!(shared.store.active_monitors(), shared.store.states())
-                .map_err(EngineError::Startup)?;
+                .map_err(EngineError::Startup)
+        };
+        let (monitors, states) = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok(()),
+            () = abandon.cancelled() => return Ok(()),
+            loaded = loading => loaded?,
+        };
         let mut states: HashMap<_, _> = states.into_iter().collect();
         tracing::info!(monitors = monitors.len(), "engine starting");
         // Before any check, so none runs outside a window it is in.
         // The windows task retries what this could not do.
         let loaded = windows::reload(&shared).await;
 
-        let mut tasks = Tasks::new(shared.clone(), shutdown.clone());
+        let mut tasks = Tasks::new(shared.clone(), stop.clone());
         for record in monitors {
             let id = record.monitor.id;
             let state = states.remove(&id).unwrap_or_default();
@@ -165,19 +196,20 @@ impl Engine {
         }
         shared.ledger.start();
         let maintenance =
-            tokio::spawn(maintenance::run(shared.clone(), shutdown.clone()).in_current_span());
+            tokio::spawn(maintenance::run(shared.clone(), stop.clone()).in_current_span());
         let windows =
-            tokio::spawn(windows::run(shared.clone(), shutdown.clone(), loaded).in_current_span());
+            tokio::spawn(windows::run(shared.clone(), stop.clone(), loaded).in_current_span());
         let agents = shared
             .config
             .agents_enabled
-            .then(|| tokio::spawn(agents::run(shared.clone(), shutdown.clone()).in_current_span()));
+            .then(|| tokio::spawn(agents::run(shared.clone(), stop.clone()).in_current_span()));
 
         let mut commands_open = true;
         loop {
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => break,
+                () = stop.cancelled() => break,
+                () = abandon.cancelled() => break,
                 command = commands.recv(), if commands_open => match command {
                     Some(command) => tasks.route(command),
                     None => commands_open = false,
@@ -187,10 +219,11 @@ impl Engine {
         }
 
         tracing::info!("engine stopping");
+        stop.cancel();
         shared.ledger.stop();
         let deadline = Instant::now() + shared.config.shutdown_grace;
-        tasks.drain(deadline).await;
-        shared.alerts.shut_down(deadline).await;
+        tasks.drain(deadline, &abandon).await;
+        shared.alerts.shut_down(deadline, &abandon).await;
         maintenance.abort();
         let _ = maintenance.await;
         windows.abort();
@@ -292,18 +325,27 @@ impl Tasks {
         }
     }
 
-    /// Lets tasks finish their current check until `deadline`, then aborts.
-    async fn drain(&mut self, deadline: Instant) {
+    /// Lets tasks finish their current check until `deadline`, or until
+    /// `abandon` is cancelled, then aborts them.
+    async fn drain(&mut self, deadline: Instant, abandon: &CancellationToken) {
         self.senders.clear();
-        let finished = tokio::time::timeout_at(deadline, async {
-            while self.set.join_next().await.is_some() {}
-        })
-        .await;
-        if finished.is_err() {
-            tracing::warn!(
-                running = self.set.len(),
-                "checks still running at the shutdown deadline; abandoning them"
-            );
+        let set = &mut self.set;
+        let finished = tokio::select! {
+            biased;
+            () = abandon.cancelled() => false,
+            waited = tokio::time::timeout_at(deadline, async {
+                while set.join_next().await.is_some() {}
+            }) => waited.is_ok(),
+        };
+        if !finished {
+            if abandon.is_cancelled() {
+                tracing::info!(running = self.set.len(), "abandoning checks in flight");
+            } else {
+                tracing::warn!(
+                    running = self.set.len(),
+                    "checks still running at the shutdown deadline; abandoning them"
+                );
+            }
             self.set.shutdown().await;
         }
     }

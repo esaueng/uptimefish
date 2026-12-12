@@ -114,6 +114,12 @@
 //! Status-page subscribers get down and recovery notices by email too, as
 //! described in the `alert` module, counted against the same limit.
 //!
+//! Before every attempt, the first included, a delivery asks
+//! [`EngineConfig::alert_gate`] whether this node may still send, and is
+//! dropped, unsent and unlogged, if not. A server that shares the sending
+//! of alerts with another node answers from its alert lease; by default
+//! ([`AlwaysSend`]) the answer is always yes.
+//!
 //! # Maintenance windows
 //!
 //! While a maintenance window covers a monitor, its checks still run and
@@ -133,7 +139,15 @@
 //! start. Checks in flight finish and go through the pipeline, and pending
 //! notifications keep trying, until [`EngineConfig::shutdown_grace`] runs
 //! out; whatever is left then is dropped. State is written after every
-//! result, so there is nothing else to flush.
+//! result, so there is nothing else to flush. [`Engine::run_with`] adds a
+//! second token that drops checks in flight and pending notifications at
+//! once, for a node that has lost the right to send.
+//!
+//! An engine runs once. To start again, as when a node becomes active once
+//! more, build a new one over the same storage: it loads every monitor and
+//! its saved state, as at startup, so a monitor that is down with an open
+//! incident stays down without a second incident or alert. Its counters
+//! and figures start afresh.
 //!
 //! # Time
 //!
@@ -162,7 +176,7 @@ mod store;
 mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
-pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
+pub use config::{AlertGate, AlwaysSend, ConfigError, EngineConfig, LimitsSource, Retention};
 pub use engine::{Engine, EngineError};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};

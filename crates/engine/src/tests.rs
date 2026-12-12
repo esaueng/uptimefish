@@ -853,6 +853,7 @@ struct Harness {
 struct Running {
     handle: EngineHandle,
     shutdown: CancellationToken,
+    abandon: CancellationToken,
     task: JoinHandle<std::result::Result<(), EngineError>>,
 }
 
@@ -976,10 +977,12 @@ impl Harness {
         .unwrap();
         let handle = engine.handle();
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(engine.run(shutdown.clone()));
+        let abandon = CancellationToken::new();
+        let task = tokio::spawn(engine.run_with(shutdown.clone(), abandon.clone()));
         Running {
             handle,
             shutdown,
+            abandon,
             task,
         }
     }
@@ -1756,6 +1759,171 @@ async fn shutdown_lets_a_check_in_flight_finish() {
     handle.monitor_changed(MonitorId(1));
     tokio::time::sleep(100 * SEC).await;
     assert_eq!(h.probe.calls(1).len(), 1);
+}
+
+/// Abandoning, as when the node loses the alert lease, stops at once: the
+/// check in flight stores nothing and raises nothing.
+#[tokio::test(start_paused = true)]
+async fn abandoning_drops_a_check_in_flight_at_once() {
+    let h = Harness::new();
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    assert_eq!(engine.handle.stats().checks_in_flight, 1);
+
+    let stopping = Instant::now();
+    let handle = engine.handle.clone();
+    engine.abandon.cancel();
+    engine.task.await.unwrap().unwrap();
+    assert_eq!(Instant::now(), stopping);
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    assert_eq!(handle.stats().checks_in_flight, 0);
+    tokio::time::sleep(100 * SEC).await;
+    assert!(h.notifier.sent("hook").is_empty());
+    assert_eq!(h.probe.calls(1).len(), 1);
+    assert!(!handle.throughput(Duration::from_secs(300)).started);
+}
+
+/// Abandoning during a graceful stop cuts its grace short.
+#[tokio::test(start_paused = true)]
+async fn abandoning_cuts_a_graceful_stop_short() {
+    let h = Harness::new();
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    h.add(http_monitor(1, 20, 1));
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    let stopping = Instant::now();
+    engine.shutdown.cancel();
+    tokio::time::sleep(2 * SEC).await;
+    assert!(
+        !engine.task.is_finished(),
+        "the check in flight gets its grace"
+    );
+    engine.abandon.cancel();
+    engine.task.await.unwrap().unwrap();
+    assert_eq!(Instant::now() - stopping, 2 * SEC);
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+}
+
+/// An engine abandoned while it loads its monitors schedules none.
+#[tokio::test(start_paused = true)]
+async fn abandoning_while_loading_schedules_nothing() {
+    let h = Harness::new();
+    h.store.with(|s| s.startup_delay = 10 * SEC);
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    tokio::time::sleep(SEC).await;
+    engine.abandon.cancel();
+    engine.task.await.unwrap().unwrap();
+    tokio::time::sleep(100 * SEC).await;
+    assert!(h.probe.calls(1).is_empty());
+}
+
+/// A gate that answers from a flag the test sets.
+fn gate(open: &Arc<std::sync::atomic::AtomicBool>) -> Arc<dyn crate::AlertGate> {
+    let open = open.clone();
+    Arc::new(move || open.load(Ordering::SeqCst))
+}
+
+/// Regression for the alert lease: a delivery retrying when the node loses
+/// the lease is not attempted again, and a new alert is not attempted at
+/// all, to channels or subscribers.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_whose_lease_is_lost_between_retries_is_not_attempted() {
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut h = Harness::new();
+    h.config.alert_gate = gate(&open);
+    h.add(http_monitor(1, 60, 1));
+    h.add(http_monitor(2, 60, 1));
+    h.link(1, 10, "webhook", "flaky");
+    h.link(1, 11, "email", "ops@example.com");
+    h.link(2, 20, "webhook", "other");
+    h.subscriber(7, "sub@example.com", &[2]);
+    h.notifier.script(
+        "flaky",
+        vec![Err(DeliveryError::HttpUnavailable { status: 500 }), Ok(())],
+    );
+    h.notifier.script(
+        "ops@example.com",
+        vec![Err(DeliveryError::Transport), Ok(())],
+    );
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.notifier.sent("flaky").len(), 1);
+    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
+
+    // The lease is lost while both wait to retry.
+    open.store(false, Ordering::SeqCst);
+    // Monitor 2 goes down meanwhile: its alert is not attempted at all.
+    h.probe.set(2, down());
+    tokio::time::sleep(200 * SEC).await;
+    assert!(!h.store.incidents().is_empty());
+    assert_eq!(h.notifier.sent("flaky").len(), 1);
+    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
+    assert!(h.notifier.sent("other").is_empty());
+    assert!(h.notifier.emails().is_empty());
+    // Only the attempts made are logged; a dropped one is not a delivery.
+    let mut log = h.store.deliveries();
+    log.sort();
+    assert_eq!(
+        log,
+        vec![
+            (10, "down".into(), false, Some("http_unavailable".into())),
+            (11, "down".into(), false, Some("transport".into())),
+        ]
+    );
+    let stats = engine.handle.stats();
+    assert_eq!(
+        (stats.notifications_sent, stats.notification_failures),
+        (0, 0)
+    );
+    engine.stop().await;
+}
+
+/// The email a dropped delivery had reserved is given back.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_email_gives_its_reservation_back() {
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut h = Harness::new();
+    h.config.alert_gate = gate(&open);
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(1),
+        ..Limits::UNLIMITED
+    });
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 11, "email", "ops@example.com");
+    h.notifier.script(
+        "ops@example.com",
+        vec![Err(DeliveryError::Transport), Ok(()), Ok(())],
+    );
+    h.probe.script(1, [down(), up(), down()]);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
+    // Lost before the retry, which is dropped; regained before the
+    // recovery, which may use the email held for the dropped one.
+    open.store(false, Ordering::SeqCst);
+    tokio::time::sleep(30 * SEC).await;
+    open.store(true, Ordering::SeqCst);
+    h.sleep_past(h.first_slot(1, 60).saturating_add(60 * SEC))
+        .await;
+    settle().await;
+    assert_eq!(
+        h.notifier.events("ops@example.com"),
+        ["down", "recovered"],
+        "{:?}",
+        h.store.deliveries()
+    );
+    engine.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
