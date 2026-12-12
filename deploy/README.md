@@ -206,6 +206,7 @@ uptimefish check-config
 | `server.base_url` | `http://localhost:8080` | `UPTIMEFISH_SERVER_BASE_URL` |
 | `server.trusted_proxy_header` | unset | `UPTIMEFISH_SERVER_TRUSTED_PROXY_HEADER` |
 | `database.url` | see below | `UPTIMEFISH_DATABASE_URL` |
+| `database.migrate` | `true`; see below | `UPTIMEFISH_DATABASE_MIGRATE` |
 | `checks.network` | `any` | `UPTIMEFISH_CHECKS_NETWORK` |
 | `checks.allow_cidrs` | none | `UPTIMEFISH_CHECKS_ALLOW_CIDRS` (comma-separated) |
 | `checks.tailscale_socket` | unset | `UPTIMEFISH_CHECKS_TAILSCALE_SOCKET` |
@@ -214,6 +215,7 @@ uptimefish check-config
 | `checks.max_concurrent` | `256`, at most 100000 | `UPTIMEFISH_CHECKS_MAX_CONCURRENT` |
 | `checks.dns_upstream` | unset, system resolver | `UPTIMEFISH_CHECKS_DNS_UPSTREAM` |
 | `checks.location_name` | `local` | `UPTIMEFISH_CHECKS_LOCATION_NAME` |
+| `checks.location_id` | `1`; 1 to 4294967295 | `UPTIMEFISH_CHECKS_LOCATION_ID` |
 | `retention.results_days` | `90` | `UPTIMEFISH_RETENTION_RESULTS_DAYS` |
 | `retention.rollups_days` | `400` | `UPTIMEFISH_RETENTION_ROLLUPS_DAYS` |
 | `retention.deliveries_days` | `400` | `UPTIMEFISH_RETENTION_DELIVERIES_DAYS` |
@@ -248,6 +250,17 @@ uses `sqlite:///var/lib/uptimefish/uptimefish.db` if
 `/var/lib/uptimefish` exists and is writable, and
 `sqlite://./uptimefish.db` in the working directory otherwise. Run
 `uptimefish check-config` to see the value it picks.
+
+`database.migrate = false` is for a node that shares another node's
+Postgres, or reads a read-only standby of it. The server then never
+migrates and never writes to `_sqlx_migrations`; it reads that table and
+refuses to start, naming the migration, if one this version needs is
+missing, one is unknown to this version, one failed, or one was applied
+from different SQL. It works on a standby, as it only reads. `uptimefish
+migrate` still migrates, so run it only against the primary. SQLite refuses
+`false`: its file belongs to one server, which migrates it. Give each node
+that shares a database its own `checks.location_id`, so their results stay
+apart; ids from 4294967296 up belong to push agents.
 
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from
@@ -1014,6 +1027,10 @@ sudo systemctl start uptimefish
 
 To run migrations by themselves first, for example to watch them on a large
 database, run `uptimefish migrate`.
+
+A node with `database.migrate = false` never migrates. Upgrade the server
+that owns the database first, or run `uptimefish migrate` against the
+primary, then the node: until its migrations match, it refuses to start.
 
 Read the release notes before skipping versions.
 

@@ -27,7 +27,7 @@ use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 use uptimefish_api::ApiConfig;
 use uptimefish_checker::Cidr;
-use uptimefish_core::{Limits, LocationId};
+use uptimefish_core::{AGENT_LOCATION_MIN, Limits, LocationId};
 use uptimefish_engine::{EngineConfig, Retention};
 use uptimefish_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
 use url::Url;
@@ -38,7 +38,8 @@ use raw::{Num, Raw};
 
 use crate::secret::Secret;
 
-/// The location id of a self-hosted node's checks.
+/// The default `[checks] location_id`, which every node used before it
+/// could be set.
 pub const SELF_HOSTED_LOCATION: LocationId = LocationId(1);
 /// How long shutdown waits for checks, notifications and requests in flight.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -55,6 +56,13 @@ pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseUrl,
+    /// `[database] migrate`: whether opening the database runs pending
+    /// migrations. Default true. When false, the server only checks that
+    /// the database's applied migrations are exactly this build's, with
+    /// reads alone, and refuses to start otherwise: for a node that shares
+    /// another node's Postgres or reads a standby. Postgres only.
+    /// `uptimefish migrate` migrates either way.
+    pub migrate: bool,
     pub checks: ChecksConfig,
     pub retention: Retention,
     /// `None` when no `[smtp]` section is given: email channels then fail.
@@ -113,6 +121,11 @@ pub struct ChecksConfig {
     pub dns_upstream: Option<SocketAddr>,
     /// This node's name, for logs. Default `local`.
     pub location_name: String,
+    /// The location id stored with this node's results. Default
+    /// [`SELF_HOSTED_LOCATION`]. Must be below [`AGENT_LOCATION_MIN`], where
+    /// push agents' ids start. Nodes that share a database each need their
+    /// own.
+    pub location_id: LocationId,
     /// tailscaled's socket, to read its status from. While the node is
     /// connected as a tagged device, checks may reach its peers. `None`
     /// leaves Tailscale alone.
@@ -367,6 +380,13 @@ impl Config {
                 .map_err(|reason| invalid("database.url", reason))?,
             None => default_database(),
         };
+        let migrate = raw.database.migrate.is_none_or(|f| f.0);
+        if !migrate && !matches!(database, DatabaseUrl::Postgres(_)) {
+            return Err(invalid(
+                "database.migrate",
+                "false needs a postgres:// database.url; a SQLite file belongs to this server alone, which migrates it",
+            ));
+        }
 
         let checks = ChecksConfig {
             network: {
@@ -464,6 +484,22 @@ impl Config {
                 }
                 name
             },
+            location_id: {
+                let id = raw
+                    .checks
+                    .location_id
+                    .map_or(SELF_HOSTED_LOCATION.0, |n| n.0);
+                if id == 0 || id >= AGENT_LOCATION_MIN {
+                    return Err(invalid(
+                        "checks.location_id",
+                        format!(
+                            "must be from 1 to {}; higher ids belong to push agents",
+                            AGENT_LOCATION_MIN - 1
+                        ),
+                    ));
+                }
+                LocationId(id)
+            },
         };
 
         if checks.twingate_key_path.is_some() && checks.twingate_interface.is_none() {
@@ -540,6 +576,7 @@ impl Config {
         Ok(Self {
             server,
             database,
+            migrate,
             checks,
             retention,
             smtp,
@@ -566,7 +603,7 @@ impl Config {
 
     /// Settings for the engine.
     pub fn engine_config(&self) -> EngineConfig {
-        let mut config = EngineConfig::new(SELF_HOSTED_LOCATION);
+        let mut config = EngineConfig::new(self.checks.location_id);
         config.max_concurrent_checks = self.checks.max_concurrent;
         config.retention = self.retention;
         config.notification_timeout = NOTIFICATION_TIMEOUT;
@@ -580,7 +617,7 @@ impl Config {
     /// Settings for the checker.
     pub fn checker_config(&self) -> uptimefish_checker::Config {
         let mut config =
-            uptimefish_checker::Config::new(SELF_HOSTED_LOCATION, self.checks.network.clone());
+            uptimefish_checker::Config::new(self.checks.location_id, self.checks.network.clone());
         config.dns_upstream = self.checks.dns_upstream;
         config
     }
@@ -748,6 +785,7 @@ impl fmt::Display for Redacted<'_> {
         }
         writeln!(f, "\n[database]")?;
         writeln!(f, "url = {}", quote(&c.database.to_string()))?;
+        writeln!(f, "migrate = {}", c.migrate)?;
         writeln!(f, "\n[checks]")?;
         let network = match c.checks.network {
             Network::Any => "any",
@@ -764,6 +802,7 @@ impl fmt::Display for Redacted<'_> {
             writeln!(f, "dns_upstream = {}", quote(&dns.to_string()))?;
         }
         writeln!(f, "location_name = {}", quote(&c.checks.location_name))?;
+        writeln!(f, "location_id = {}", c.checks.location_id.0)?;
         if let Some(socket) = &c.checks.tailscale_socket {
             writeln!(
                 f,

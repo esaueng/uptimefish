@@ -1,13 +1,17 @@
 //! Opening a database again reruns migrations without harm, later
-//! migrations keep existing data, and the in-memory SQLite store works.
+//! migrations keep existing data, the in-memory SQLite store works, and a
+//! Postgres store opened without migrating checks the applied migrations
+//! with reads alone.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use uptimefish_storage::{
-    AccountId, DeliveryKey, EMAIL_KIND, NewDelivery, Page, PageLook, PostgresStore, SqliteStore,
-    StatusPageInput, Storage,
+    AccountId, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, Page, PageLook, PostgresStore,
+    SchemaMismatch, SqliteStore, StatusPageInput, Storage, StorageError,
 };
 
 use crate::harness::{
@@ -260,5 +264,242 @@ async fn postgres_page_looks_migrate_existing_pages() {
         .unwrap();
     old_pages_stay_plain(&store).await;
     store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// The newest migration, which every check below expects to be applied.
+const NEWEST: i64 = 5;
+
+/// Why opening `schema` without migrating failed.
+async fn mismatch(pool: sqlx::PgPool) -> SchemaMismatch {
+    match PostgresStore::from_pool_verified(pool).await {
+        Ok(_) => panic!("the store opened"),
+        Err(StorageError::Backend(error)) => error
+            .downcast_ref::<SchemaMismatch>()
+            .unwrap_or_else(|| panic!("not a schema mismatch: {error}"))
+            .clone(),
+        Err(error) => panic!("not a schema mismatch: {error}"),
+    }
+}
+
+/// A pool on `schema` whose transactions are all read-only, as on a hot
+/// standby.
+async fn read_only_pool(url: &str, schema: &str) -> sqlx::PgPool {
+    let options = PgConnectOptions::from_str(url).unwrap().options([
+        ("search_path", schema),
+        ("default_transaction_read_only", "on"),
+    ]);
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+/// The versions recorded in `schema`'s migrations table, or `None` without
+/// one.
+async fn recorded(url: &str, schema: &str) -> Option<Vec<i64>> {
+    let pool = postgres_pool(url, schema).await;
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let versions = if exists {
+        Some(
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    pool.close().await;
+    versions
+}
+
+/// Migrates `schema` fully, then runs `sql` against it.
+async fn migrated_then(url: &str, schema: &str, sql: &str) {
+    let store = PostgresStore::from_pool(postgres_pool(url, schema).await)
+        .await
+        .unwrap();
+    store.close().await;
+    let pool = postgres_pool(url, schema).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_accepts_an_up_to_date_schema() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    let acme = account(&store, "Acme").await;
+    store.close().await;
+
+    let store = PostgresStore::from_pool_verified(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    assert_eq!(store.account(acme.id).await.unwrap(), acme);
+    store.close().await;
+    assert_eq!(recorded(&url, &schema).await, Some((1..=NEWEST).collect()));
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_works_read_only() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    let acme = account(&store, "Acme").await;
+    store.close().await;
+
+    let store = PostgresStore::from_pool_verified(read_only_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    assert_eq!(store.account(acme.id).await.unwrap(), acme);
+    // The session really is read-only: a write fails.
+    assert!(store.create_account("Other", now()).await.is_err());
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_refuses_a_database_never_migrated() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    for pool in [
+        postgres_pool(&url, &schema).await,
+        read_only_pool(&url, &schema).await,
+    ] {
+        assert_eq!(mismatch(pool).await, SchemaMismatch::NeverMigrated);
+    }
+    // Nothing was created, not even the migrations table.
+    assert_eq!(recorded(&url, &schema).await, None);
+
+    // An empty migrations table is the same.
+    let pool = postgres_pool(&url, &schema).await;
+    sqlx::raw_sql(
+        "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, \
+         description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), \
+         success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mismatch(pool).await, SchemaMismatch::NeverMigrated);
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_refuses_a_missing_migration() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", NEWEST - 1, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    for pool in [
+        postgres_pool(&url, &schema).await,
+        read_only_pool(&url, &schema).await,
+    ] {
+        let error = mismatch(pool).await;
+        assert_eq!(
+            error,
+            SchemaMismatch::Missing(vec![MigrationName {
+                version: NEWEST,
+                description: "agents".into(),
+            }])
+        );
+        assert!(
+            error.to_string().contains("lacks migration 0005 agents"),
+            "{error}"
+        );
+    }
+    // Checking applied nothing.
+    assert_eq!(recorded(&url, &schema).await, Some((1..NEWEST).collect()));
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_refuses_an_unknown_migration() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(
+        &url,
+        &schema,
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'from a newer build', TRUE, '\\x00', 0)",
+    )
+    .await;
+    let error = mismatch(read_only_pool(&url, &schema).await).await;
+    assert_eq!(
+        error,
+        SchemaMismatch::Extra(vec![MigrationName {
+            version: 9999,
+            description: "from a newer build".into(),
+        }])
+    );
+    assert!(error.to_string().contains("upgrade this node"), "{error}");
+    drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn postgres_verified_open_refuses_a_changed_or_failed_migration() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(
+        &url,
+        &schema,
+        "UPDATE _sqlx_migrations SET checksum = '\\xdeadbeef' WHERE version = 3",
+    )
+    .await;
+    let error = mismatch(read_only_pool(&url, &schema).await).await;
+    assert!(
+        matches!(&error, SchemaMismatch::Changed(names)
+            if names.iter().map(|n| n.version).eq([3])),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    drop_schema(&url, &schema).await;
+
+    let schema = fresh_schema(&url).await;
+    migrated_then(
+        &url,
+        &schema,
+        &format!("UPDATE _sqlx_migrations SET success = FALSE WHERE version = {NEWEST}"),
+    )
+    .await;
+    let error = mismatch(read_only_pool(&url, &schema).await).await;
+    assert!(
+        matches!(&error, SchemaMismatch::Failed(names)
+            if names.iter().map(|n| n.version).eq([NEWEST])),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("dirty"), "{error}");
     drop_schema(&url, &schema).await;
 }

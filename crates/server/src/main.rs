@@ -27,7 +27,8 @@ struct Cli {
 enum Command {
     /// Run the server and check engine (the default).
     Serve,
-    /// Run database migrations and exit.
+    /// Run database migrations and exit, even with [database] migrate =
+    /// false.
     Migrate,
     /// Create a user in the default account. The password is read from
     /// UPTIMEFISH_PASSWORD, or asked for on a terminal.

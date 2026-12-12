@@ -132,10 +132,17 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .engine_clock
         .unwrap_or_else(|| Arc::new(MonotonicClock::new()));
 
-    let database = Database::open(&config.database)
+    let database = Database::open(&config.database, config.migrate)
         .await
         .map_err(StartError::Database)?;
-    tracing::info!(database = %config.database, "database open and migrated");
+    if config.migrate {
+        tracing::info!(database = %config.database, "database open and migrated");
+    } else {
+        tracing::info!(
+            database = %config.database,
+            "database open; not migrating, and its migrations match this build"
+        );
+    }
     let storage = database.storage();
     let account = storage
         .ensure_default_account(api_clock.now())
