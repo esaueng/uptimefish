@@ -1015,6 +1015,38 @@ fn the_incident_ribbon_is_a_readable_chip() {
     assert!(!css.contains("4px double"));
 }
 
+/// Review fixes: the chosen range keeps an edge as well as a fill, a
+/// monitor's name keeps its room where the row runs short, and quick search
+/// shows where focus is.
+#[test]
+fn the_clean_fish_look_keeps_its_cues() {
+    let css = include_str!("../../assets/app.css");
+    let rule = |selector: &str| {
+        let at = css.find(selector).unwrap_or_else(|| panic!("{selector}"));
+        &css[at..at + css[at..].find('}').unwrap()]
+    };
+    // The selected segment's fill alone is under 3:1 against its card.
+    let chosen = rule(".segmented a[aria-current=\"true\"]) {");
+    assert!(
+        chosen.contains("box-shadow: inset 0 0 0 1px var(--text);"),
+        "{chosen}"
+    );
+    // Glyph and words would crowd the name: the words go first.
+    let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }").expect("the narrow row");
+    let narrow = &css[at..at + css[at..].find("\n}").unwrap()];
+    for line in [
+        ".name-cell .cell { gap: 5px; }",
+        ".mtable td.name-cell { padding-right: var(--s2); }",
+        ".name-cell .tag { padding: 0 4px; }",
+        ".name-cell .row-tags { max-width: 22%; }",
+    ] {
+        assert!(narrow.contains(line), "{line}");
+    }
+    assert!(css.contains("@media (max-width: 720px) {\n  :root:not([data-look=\"plain\"]) .mtable .name-cell .cell { gap: 4px; }\n}"));
+    // The field hides its own outline, so its row shows the ring.
+    assert!(css.contains(".palette-input:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }"));
+}
+
 /// The fish look is flat and needs nothing from another site: no blurred,
 /// glowing or graded fills, and its one font is bundled.
 #[test]

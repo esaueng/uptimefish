@@ -111,6 +111,8 @@ cut.
   Bulk monitor changes now lock their monitors in id order, the order
   result batches use, and pruning skips rollups being written, leaving them
   to its next run.
+- Quick search shows a focus ring around its field when it opens from the
+  keyboard; the field hid its own outline.
 
 ## 0.6.1 - 2026-12-11
 
