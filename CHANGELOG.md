@@ -29,6 +29,9 @@ cut.
 - The fish at the foot of signed-in pages is gone, and "Feed the fish"
   with it: the sea now shows only the boat rocking on the swell and the
   gulls drifting, in a band no taller than the drawing.
+- Public status pages in the Uptime Fish look no longer draw the doodle
+  fish: the header is the page's title alone, and the footer reads
+  "Powered by Uptime Fish".
 - The fish look's older decorations are gone: the fish peeking over the
   login and setup cards, the 404 page's lost fish, the empty fishbowls,
   rising bubbles (while loading and in maintenance), the water filling

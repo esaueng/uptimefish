@@ -40,7 +40,7 @@
     {% call i::theme_toggle() %}{% endcall %}
   </div>
   <header class="sp-head">
-    {% if look == "fish" %}{% call i::doodle("brand-mark") %}{% endcall %}{% else %}<img class="brand-mark" src="{{ mark() }}" alt="" width="48" height="48">{% endif %}
+    {% if look == "plain" %}<img class="brand-mark" src="{{ mark() }}" alt="" width="48" height="48">{% endif %}
     <div>
       <h1>{{ title }}</h1>
       {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
@@ -107,7 +107,7 @@
   </section>
   {% endif %}
 
-  <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span>{% call i::doodle("sp-foot-mark") %}{% endcall %}<span class="wordmark">Uptime Fish</span>{% else %}Powered by Uptime Fish{% endif %}</footer>
+  <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span><span class="wordmark">Uptime Fish</span>{% else %}Powered by Uptime Fish{% endif %}</footer>
   {% if look == "fish" %}{% call i::shoreline() %}{% endcall %}{% endif %}
 </main>
 </body>

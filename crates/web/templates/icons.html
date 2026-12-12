@@ -40,10 +40,6 @@
 {%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {%- endif %}</svg>{% endmacro %}
 
-{#- The doodle fish: the fish look's mark on public status pages and in
-    their footer. app.css colours it from the look's tokens. -#}
-{% macro doodle(class) %}<svg class="doodle {{ class }}" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="df-body" d="M22 44c6-20 26-33 47-33 23 0 41 14 41 32 0 19-18 32-42 32-21 0-40-12-46-31z"/><path class="df-tail" d="M23 44 6 27c-2 9-2 25 0 33z"/><path d="M58 13c3-6 12-9 20-6M62 74c4 5 10 6 16 4"/><path class="df-thin" d="M54 30c6 8 6 22 0 30"/><path class="df-fin" d="M72 50c6 3 12 3 17-1"/><g class="df-eye"><circle class="df-white" cx="90" cy="35" r="7.5"/><circle class="df-pupil" cx="92" cy="35" r="3.6"/><circle class="df-shine" cx="93.4" cy="33.4" r="1.2"/></g><path class="df-thin" d="M104 47c-2 2-5 2-7 1"/><ellipse class="df-blush" cx="82" cy="47" rx="4" ry="2.2"/></svg>{% endmacro %}
-
 {#- The sea along the bottom of the page: decorative, so hidden from
     assistive technology. Signed-in pages (`mood` true) also carry the
     account's sea for the favicon. -#}
