@@ -86,12 +86,13 @@ impl fmt::Debug for Store {
 
 /// An id as stored. Ids above `i64::MAX` are never assigned, and wrap to a
 /// negative number that matches no row.
-/// A batch's results by monitor id, each monitor's in batch order, so
-/// batches that touch the same monitors take their row locks (monitor and
-/// hourly rollup) in the same order and cannot deadlock with each other.
+/// A batch's results by monitor id and then start time, so every batch
+/// takes its row locks (monitor, then each hourly rollup, which follows
+/// the start time) in one global order and no two can deadlock. Results
+/// with the same monitor and start keep their batch order.
 fn in_lock_order(batch: &[CheckResult]) -> Vec<&CheckResult> {
     let mut ordered: Vec<&CheckResult> = batch.iter().collect();
-    ordered.sort_by_key(|result| result.monitor);
+    ordered.sort_by_key(|result| (result.monitor, result.started_at));
     ordered
 }
 

@@ -26,6 +26,7 @@ suite!(
     a_mixed_batch_does_not_deadlock_with_an_agent_write,
     an_unguarded_observation_keeps_one_agent_result_per_slot,
     node_batches_in_opposite_orders_do_not_deadlock,
+    node_batches_over_several_hours_do_not_deadlock,
 );
 
 const ROUNDS: i64 = 20;
@@ -521,6 +522,48 @@ async fn node_batches_in_opposite_orders_do_not_deadlock(store: Arc<dyn Storage>
                 if i % 2 == 1 {
                     batch.reverse();
                 }
+                tokio::spawn(async move { store.append_results(&batch).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+    }
+}
+
+/// Node result batches that share a first row, then write one monitor's
+/// rollups for two hours in opposite orders: both commit.
+async fn node_batches_over_several_hours_do_not_deadlock(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let mut ids = Vec::new();
+    for name in ["a", "b"] {
+        let created = store
+            .create_monitor(acme.id, &monitor(name), None, now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    let (low, high) = (ids[0].min(ids[1]), ids[0].max(ids[1]));
+    let result = |id: MonitorId, at: i64| CheckResult {
+        monitor: id,
+        location: LocationId(1),
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        let nine = BASE + round * 2 * 3_600_000;
+        let ten = nine + 3_600_000;
+        let writers: Vec<_> = (0..4_i64)
+            .map(|i| {
+                let store = store.clone();
+                let mut later = vec![result(low, nine + i), result(low, ten + i)];
+                if i % 2 == 1 {
+                    later.reverse();
+                }
+                let mut batch = vec![result(high, nine + i)];
+                batch.extend(later);
                 tokio::spawn(async move { store.append_results(&batch).await })
             })
             .collect();
