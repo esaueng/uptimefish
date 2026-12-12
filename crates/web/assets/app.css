@@ -834,6 +834,10 @@ tbody.collapsed tr.mon-row, tbody.collapsed tr.row-details, .mtable .row-details
 .subtitle .meta-group { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); }
 .subtitle .tag { font-size: 10.5px; color: var(--muted); background: var(--surface-3); border-radius: 3px; padding: 0 5px; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); margin-bottom: var(--s4); overflow: hidden; }
+/* Incident timestamps include a date, clock time and UTC. Stack them
+   before the narrower uptime columns would cut off the clock. */
+.stats.timing { grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); }
+.timing .stat .v { white-space: normal; overflow-wrap: anywhere; }
 .stat { padding: var(--s3) var(--s4); border-right: 1px solid var(--border); min-width: 0; }
 .stat:last-child { border-right: 0; }
 .stat .micro { display: block; margin-bottom: 4px; }

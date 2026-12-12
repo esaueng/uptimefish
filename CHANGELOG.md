@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-11
+
 ### Changed
 
 - The web dashboard and public status pages have an illustrated Fish look
@@ -20,6 +22,7 @@ cut.
 
 ### Fixed
 
+- Incident start and resolution times stay readable on narrow screens.
 - Selecting all monitors no longer refreshes the list and clears the selection.
 
 ## 0.5.0 - 2026-12-11

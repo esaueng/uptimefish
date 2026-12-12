@@ -729,6 +729,18 @@ fn tokens(css: &str, selector: &str) -> std::collections::BTreeMap<String, Strin
         .collect()
 }
 
+/// A timestamp was clipped inside the 130px uptime columns on phones.
+#[test]
+fn incident_timestamps_can_wrap_in_their_own_grid() {
+    let incident = include_str!("../../templates/incident.html");
+    let css = include_str!("../../assets/app.css");
+    assert!(incident.contains(r#"class="stats timing""#));
+    assert!(css.contains(
+        ".stats.timing { grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); }"
+    ));
+    assert!(css.contains(".timing .stat .v { white-space: normal; overflow-wrap: anywhere; }"));
+}
+
 /// The WCAG 2 contrast ratio of two `#rrggbb` colours.
 fn contrast(a: &str, b: &str) -> f64 {
     fn luminance(hex: &str) -> f64 {
