@@ -36,6 +36,12 @@ cut.
   produce, and at least 1,000 a minute (429 `rate_limited` past it). Each
   alert destination queues at most 256 notifications; past that, new ones
   are dropped and logged.
+- Dependencies with security advisories: `lettre` 0.11.26, which fixes SMTP
+  command and header injection through line breaks, among others
+  (RUSTSEC-2026-0665 to 0669), and `serde_json` 1.0.157, which fixes a stack
+  overflow parsing untrusted JSON, among others (RUSTSEC-2026-0649, 0650,
+  0659). `serde` moves off a yanked release. A new **Audit** workflow runs
+  `cargo audit` daily and on dependency changes.
 
 ## 0.4.0 - 2026-12-11
 
