@@ -11,6 +11,12 @@ cut.
 
 ## Unreleased
 
+### Changed
+
+- Edits made through another node reach a running engine within 30 s:
+  the engine reads the active monitors every 30 s and starts, reloads,
+  pauses or stops its monitors to match, without waiting for a restart.
+
 ## 0.6.1 - 2026-12-11
 
 ### Fixed

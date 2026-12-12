@@ -26,6 +26,7 @@ use crate::ledger::Ledger;
 use crate::maintenance;
 use crate::monitor_task::{Loaded, MonitorTask, Msg};
 use crate::ports::{Notifier, Probe};
+use crate::resync::{Plan, Resync};
 use crate::store::{StorageStore, Store};
 use crate::windows::{self, Windows};
 
@@ -171,7 +172,8 @@ impl Engine {
     /// Like [`Engine::run`], with a second way to stop, for when this node
     /// hands its work over to another. Once `hand_over` is cancelled, the
     /// engine stops scheduling at once: no check, heartbeat deadline,
-    /// maintenance claim, prune or agent mark starts after it, and changes
+    /// maintenance claim, prune, agent mark or reconcile with storage
+    /// starts after it, a reconcile's read under way is dropped, and changes
     /// reported after it are dropped. An engine still loading stops loading,
     /// and a maintenance start claim under way is dropped; one the database
     /// commits anyway loses its notice (see the `windows` module). What is
@@ -242,6 +244,11 @@ impl Engine {
         };
         match started {
             Some((monitors, loaded)) => {
+                let mut resync = Resync::new(
+                    shared.store.clone(),
+                    shared.config.monitor_resync,
+                    &monitors,
+                );
                 let mut tasks = Tasks::new(shared.clone(), stop.clone());
                 for (record, state) in monitors {
                     let id = record.monitor.id;
@@ -257,10 +264,24 @@ impl Engine {
                         () = stop.cancelled() => break,
                         () = hand_over.cancelled() => break,
                         command = commands.recv(), if commands_open => match command {
-                            Some(command) => tasks.route(command),
+                            Some(command) => {
+                                if let Command::Removed(id) = command {
+                                    resync.removed(id);
+                                }
+                                tasks.route(command);
+                            }
                             None => commands_open = false,
                         },
                         Some(joined) = tasks.set.join_next_with_id() => tasks.reap(joined),
+                        monitors = resync.read() => {
+                            // Checked again, so a hand-over that began
+                            // while the read ran starts nothing.
+                            if stop.is_cancelled() || hand_over.is_cancelled() {
+                                break;
+                            }
+                            let plan = resync.plan(monitors, |id| tasks.has_task(id));
+                            tasks.resync(plan);
+                        }
                     }
                 }
                 if hand_over.is_cancelled() {
@@ -432,6 +453,36 @@ impl Tasks {
             .spawn(task.run(rx, self.stop.clone()).instrument(span));
         self.ids.insert(handle.id(), id);
         self.senders.entry(id).insert_entry(tx).into_mut()
+    }
+
+    /// Whether the monitor has a task that has not ended.
+    fn has_task(&self, id: MonitorId) -> bool {
+        self.senders.get(&id).is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Carries out a reconcile's [`Plan`]: offers the settings read to the
+    /// tasks that have them, which reload if theirs differ, starts the
+    /// monitors without a task from what was read, as at startup, and has
+    /// the tasks of monitors no longer active reload them.
+    fn resync(&mut self, plan: Plan) {
+        for (record, state) in plan.changed {
+            let id = record.monitor.id;
+            if let Some(tx) = self.senders.get(&id)
+                && tx.send(Msg::Offer(Box::new(record.clone()))).is_ok()
+            {
+                continue;
+            }
+            tracing::debug!(%id, "monitor found in storage; scheduling it");
+            let state = state.unwrap_or_default();
+            self.spawn(id, Some(Loaded { record, state }));
+        }
+        for id in plan.gone {
+            if let Some(tx) = self.senders.get(&id)
+                && tx.send(Msg::Gone).is_err()
+            {
+                self.senders.remove(&id);
+            }
+        }
     }
 
     /// Sends `msg` to the monitor's task, starting one if it has none.

@@ -2,10 +2,10 @@
 //!
 //! It sleeps until the monitor's next slot or heartbeat deadline, runs the
 //! check, and feeds the result through the pipeline. Reloads, heartbeats,
-//! agents' results and removal arrive as messages and are handled between
-//! checks, so nothing about one monitor ever runs concurrently. A monitor
-//! assigned to an agent has no slot or deadline: only its agent's results
-//! move it.
+//! agents' results, the settings the engine's reconcile read, and removal
+//! arrive as messages and are handled between checks, so nothing about one
+//! monitor ever runs concurrently. A monitor assigned to an agent has no
+//! slot or deadline: only its agent's results move it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,11 +38,17 @@ pub(crate) const PING_READ_TIMEOUT: Duration =
     ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// Messages from the engine to a monitor's task.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Msg {
     Reload,
     Heartbeat(Timestamp),
     AgentResult(Box<CheckResult>, AgentAck),
+    /// The engine's reconcile read these settings, changed since its last
+    /// read: the task reloads the monitor if they differ from its own.
+    Offer(Box<MonitorRecord>),
+    /// The engine's reconcile no longer reads the monitor as active: the
+    /// task reloads it, and ends if it is gone.
+    Gone,
     Remove,
 }
 
@@ -154,6 +160,22 @@ impl MonitorTask {
                 let handled = !ack.monitor_failed() && self.agent_result(*result).await;
                 ack.done(handled);
             }
+            Some(Msg::Offer(record)) => {
+                if self.holds_other_settings(&record) {
+                    tracing::debug!("monitor changed in storage; reloading it");
+                    self.reload().await;
+                }
+            }
+            Some(Msg::Gone) => {
+                tracing::debug!("monitor no longer active in storage; reloading it");
+                self.reload().await;
+                if self.record.is_none() && self.retry_reload.is_none() {
+                    // Deleted: end as on a reported removal.
+                    tracing::debug!("monitor removed");
+                    self.set_next(None);
+                    return false;
+                }
+            }
             Some(Msg::Remove) | None => {
                 tracing::debug!("monitor removed");
                 // A deliberate end: the slots not started were never owed.
@@ -162,6 +184,18 @@ impl MonitorTask {
             }
         }
         true
+    }
+
+    /// Whether `record`'s settings differ from those this task holds. The
+    /// last ping is left out: a deadline reads it again, and the API
+    /// reports pings it takes.
+    fn holds_other_settings(&self, record: &MonitorRecord) -> bool {
+        self.record.as_ref().is_none_or(|held| {
+            held.account != record.account
+                || held.monitor != record.monitor
+                || held.location != record.location
+                || held.created_at != record.created_at
+        })
     }
 
     /// When to wake next. While a failed reload waits to be retried, nothing
@@ -437,12 +471,16 @@ impl MonitorTask {
         self.set_next(Some(Next::Check(next)));
 
         while let Ok(msg) = messages.try_recv() {
-            if msg == Msg::Remove {
+            if matches!(msg, Msg::Remove) {
                 // Ends the task, which is all the result is still for.
                 self.deferred = Some(Some(msg));
                 return;
             }
-            self.handle(Some(msg)).await;
+            if !self.handle(Some(msg)).await {
+                // The monitor was deleted: end the task, as above.
+                self.deferred = Some(None);
+                return;
+            }
         }
         let Some(current) = self.record.as_ref() else {
             return;
