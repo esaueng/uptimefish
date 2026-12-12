@@ -282,6 +282,9 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 hooks.witness_timing.unwrap_or_default(),
                 publish,
                 checking_rx,
+                // A hand-back stops at once when the service starts
+                // shutting down, not once the engine has drained.
+                shutdown.clone(),
             )?;
             (Some(client), Some(state))
         }
@@ -496,7 +499,14 @@ async fn finish<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use tokio::time::Instant;
+    use uptimefish_engine::Throughput;
+
     use super::*;
+    use crate::witness::peer::{PeerApi, PeerError, Reply as PeerReply};
+    use crate::witness::{Figures, LeaseApi, Node, RELEASE_TIMEOUT, Reply, Stats, StatusReply};
 
     #[tokio::test(start_paused = true)]
     async fn closing_gives_up_on_connections_still_in_use() {
@@ -564,5 +574,195 @@ mod tests {
             "{result:?}"
         );
         assert!(shutdown.is_cancelled());
+    }
+
+    /// A witness that grants epoch 1 for a minute, and records releases;
+    /// with `lost`, each release's reply is lost after 3 s.
+    #[derive(Clone, Default)]
+    struct Leases {
+        lost: bool,
+        released: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl LeaseApi for Leases {
+        async fn lease(&self, _: Option<u64>, _: Option<Stats>) -> Result<Reply, String> {
+            Ok(Reply::Granted {
+                epoch: 1,
+                ttl: Duration::from_secs(60),
+            })
+        }
+
+        async fn release(&self, _: u64) -> Result<bool, String> {
+            self.released.lock().unwrap().push(Instant::now());
+            if self.lost {
+                tokio::time::sleep(RELEASE_TIMEOUT).await;
+                return Err("no answer in time".into());
+            }
+            Ok(true)
+        }
+
+        async fn status(&self) -> Result<StatusReply, String> {
+            Ok(StatusReply::Answered { holder: None })
+        }
+    }
+
+    /// Node A, always ready to take the lease.
+    struct ReadyA;
+
+    impl PeerApi for ReadyA {
+        async fn status(&self) -> Result<PeerReply, PeerError> {
+            Ok(PeerReply {
+                node: Node::A,
+                sending: false,
+                holds_lease: false,
+                epoch: None,
+                ready: true,
+                witness_reachable: true,
+            })
+        }
+    }
+
+    struct NoFigures;
+
+    impl Figures for NoFigures {
+        fn throughput(&self, _: Duration) -> Throughput {
+            Throughput {
+                started: false,
+                span: Duration::ZERO,
+                expected: 0,
+                stored: 0,
+                booked_per_minute: 0.0,
+            }
+        }
+    }
+
+    /// Node B, handing the lease back, with the service's shutdown token.
+    fn node_b(
+        leases: &Leases,
+        shutdown: &CancellationToken,
+        checking: watch::Receiver<bool>,
+    ) -> (Witness, watch::Receiver<WitnessState>) {
+        let (tx, state) = watch::channel(WitnessState::START);
+        let witness = Witness::spawn_parts(
+            url::Url::parse("https://witness.invalid/").unwrap(),
+            leases.clone(),
+            Some((Node::B, ReadyA)),
+            Arc::new(NoFigures),
+            Timing::DEFAULT,
+            tx,
+            checking,
+            shutdown.clone(),
+        );
+        (witness, state)
+    }
+
+    /// The service's HTTP connections, which take `drain` to close once
+    /// shutdown starts, and an engine that stops at once.
+    fn draining(
+        shutdown: &CancellationToken,
+        drain: Duration,
+    ) -> (
+        JoinHandle<io::Result<()>>,
+        JoinHandle<Result<(), EngineError>>,
+    ) {
+        let http = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(drain).await;
+                Ok(())
+            }
+        });
+        let engine = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.cancelled().await;
+                Ok(())
+            }
+        });
+        (http, engine)
+    }
+
+    /// The service shuts down while node B waits to send its release
+    /// again, and its HTTP connections take 10 s to drain before the
+    /// witness client is stopped: no release is sent in the meantime, or
+    /// after.
+    #[tokio::test]
+    async fn a_release_retry_never_goes_out_once_the_service_shuts_down() {
+        // Opened before the clock is paused: SQLite works on another
+        // thread, and a paused clock would run on while it does.
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let leases = Leases {
+            lost: true,
+            ..Leases::default()
+        };
+        let shutdown = CancellationToken::new();
+        let (_checking, checking) = watch::channel(false);
+        let (witness, state) = node_b(&leases, &shutdown, checking);
+        while leases.released.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let first = leases.released.lock().unwrap()[0];
+        // Into the 2 s wait after the first release's timeout.
+        tokio::time::sleep_until(first + RELEASE_TIMEOUT + Duration::from_secs(1)).await;
+        let (http, engine) = draining(&shutdown, Duration::from_secs(10));
+        shutdown.cancel();
+        let result = supervise(
+            http,
+            engine,
+            [None, None],
+            shutdown,
+            Some(witness),
+            Database::Sqlite(store),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(leases.released.lock().unwrap().len(), 1);
+        assert_eq!(state.borrow().held_epoch(), None);
+    }
+
+    /// The service shuts down while node B hands the lease back and its
+    /// engine still checks; the engine stops a second later, while the
+    /// service drains. The release does not go out then: node B keeps the
+    /// lease, and releases it once, when the witness client stops.
+    #[tokio::test]
+    async fn a_hand_back_sends_no_release_while_the_service_drains() {
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let leases = Leases::default();
+        let shutdown = CancellationToken::new();
+        let (checking_tx, checking) = watch::channel(true);
+        let (witness, state) = node_b(&leases, &shutdown, checking);
+        while !state.borrow().peer.is_some_and(|p| p.handing_back) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (http, engine) = draining(&shutdown, Duration::from_secs(10));
+        shutdown.cancel();
+        let drained = Instant::now() + Duration::from_secs(10);
+        let stopping = tokio::spawn(supervise(
+            http,
+            engine,
+            [None, None],
+            shutdown,
+            Some(witness),
+            Database::Sqlite(store),
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        checking_tx.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(leases.released.lock().unwrap().is_empty());
+        assert_eq!(state.borrow().held_epoch(), Some(1));
+        let result = stopping.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let released = leases.released.lock().unwrap().clone();
+        assert_eq!(released.len(), 1);
+        assert!(released[0] >= drained, "{:?}", drained - released[0]);
+        assert_eq!(state.borrow().held_epoch(), None);
     }
 }

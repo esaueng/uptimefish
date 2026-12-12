@@ -29,7 +29,10 @@ cut.
   whose epochs never repeat, even after a storage wipe. If node A fails
   right after a hand-back while node B's releases get no answer, node B
   now stops retrying and takes the alerts back within about 15 s, instead
-  of about 23 s; no release retry is sent once the node is shutting down.
+  of about 23 s, taking back its own lease if no release reached the
+  witness. A late renewal answer never restores a lease the other node's
+  newer one replaced. Once the service starts shutting down, a hand-back
+  sends no release or retry; the lease is released once at the end.
 
 ### Changed
 

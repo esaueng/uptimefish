@@ -453,6 +453,9 @@ pub struct Witness {
     url: Url,
     state: watch::Receiver<WitnessState>,
     stop: CancellationToken,
+    /// Ends a hand-back: cancelled with `stop`, or at the service's
+    /// shutdown.
+    halt: CancellationToken,
     task: JoinHandle<()>,
     /// Asks the other node, with a peer.
     poller: Option<JoinHandle<()>>,
@@ -483,20 +486,31 @@ impl Witness {
         let (tx, _) = watch::channel(WitnessState::START);
         // No engine ever checks, as far as a hand-back goes.
         let (_, checking) = watch::channel(false);
-        Self::spawn_publishing(config, figures, timing, tx, checking)
+        Self::spawn_publishing(
+            config,
+            figures,
+            timing,
+            tx,
+            checking,
+            CancellationToken::new(),
+        )
     }
 
     /// [`Witness::spawn_with`], publishing its state on `tx`, so that what
     /// reads it can be set up before the client starts. With a peer, node B
     /// releases a lease it hands back only once `checking`, which the
     /// [`supervisor`](crate::supervisor) sets while an engine checks, is
-    /// false.
+    /// false, and sends nothing more of a hand-back to the witness once
+    /// `stopping`, the service's shutdown, is cancelled: the lease is then
+    /// kept, renewed while the service drains, and released once by
+    /// [`Witness::shut_down`].
     pub fn spawn_publishing(
         config: &WitnessConfig,
         figures: Arc<dyn Figures>,
         timing: Timing,
         tx: watch::Sender<WitnessState>,
         checking: watch::Receiver<bool>,
+        stopping: CancellationToken,
     ) -> Result<Self, BuildError> {
         let client = WitnessClient::new(config, timing)?;
         let peer = match &config.peer {
@@ -511,11 +525,13 @@ impl Witness {
             timing,
             tx,
             checking,
+            stopping,
         ))
     }
 
     /// Starts the client over `lease`, and with `peer`, the poller that
     /// asks the other node: the real ones, or fakes in tests.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_parts(
         url: Url,
         lease: impl LeaseApi,
@@ -524,8 +540,11 @@ impl Witness {
         timing: Timing,
         tx: watch::Sender<WitnessState>,
         checking: watch::Receiver<bool>,
+        stopping: CancellationToken,
     ) -> Self {
         let stop = CancellationToken::new();
+        // Ends a hand-back at the service's shutdown, or this client's.
+        let halt = stopping.child_token();
         let (poller, side) = match peer {
             Some((node, client)) => {
                 tx.send_modify(|state| state.peer = Some(PeerState::new(node)));
@@ -542,7 +561,14 @@ impl Witness {
                     stop.clone(),
                     timing,
                 ));
-                (Some(poller), Some(PeerSide { answers, checking }))
+                (
+                    Some(poller),
+                    Some(PeerSide {
+                        answers,
+                        checking,
+                        halt: halt.clone(),
+                    }),
+                )
             }
             None => (None, None),
         };
@@ -552,6 +578,7 @@ impl Witness {
             url,
             state,
             stop,
+            halt,
             task,
             poller,
             release_timeout: timing.release_timeout,
@@ -577,6 +604,7 @@ impl Witness {
     /// [`RELEASE_TIMEOUT`], and releases the lease if this node holds it,
     /// waiting up to as long again. Call it once alerts have stopped.
     pub async fn shut_down(self) {
+        self.halt.cancel();
         self.stop.cancel();
         let mut task = self.task;
         // Both steps have their own timeouts; this only guards against a
@@ -613,9 +641,9 @@ pub(crate) enum Reply {
     Rejected(StatusCode),
 }
 
-/// The holder a `409` names, once read: `Some(None)` when it names none,
-/// `None` when the body does not arrive soon or makes no sense.
-type HolderRead = Pin<Box<dyn Future<Output = Option<Option<String>>> + Send>>;
+/// The holder a `409` names, and its epoch, once read; `None` when the
+/// body does not arrive soon or makes no sense.
+type HolderRead = Pin<Box<dyn Future<Output = Option<Holder>> + Send>>;
 
 /// A `409` whose body has not been read.
 pub(crate) struct Refused {
@@ -630,17 +658,15 @@ impl fmt::Debug for Refused {
 
 impl Refused {
     /// A refusal whose holder is read by `holder`.
-    pub(crate) fn new(
-        holder: impl Future<Output = Option<Option<String>>> + Send + 'static,
-    ) -> Self {
+    pub(crate) fn new(holder: impl Future<Output = Option<Holder>> + Send + 'static) -> Self {
         Self {
             holder: Box::pin(holder),
         }
     }
 
-    /// The holder the body names, if it arrives soon and makes sense:
-    /// `Some(None)` when it names none.
-    async fn holder(self) -> Option<Option<String>> {
+    /// The holder the body names, and its epoch, if it arrives soon and
+    /// makes sense.
+    async fn holder(self) -> Option<Holder> {
         self.holder.await
     }
 }
@@ -681,10 +707,12 @@ struct Grant {
 }
 
 /// The part of a `409`'s body, or of the lease's status, that is read, if
-/// it can be: the holder, `null` when none.
-#[derive(Debug, Deserialize)]
-struct Holder {
-    holder: Option<String>,
+/// it can be: the holder, `null` when none, and the lease's epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Holder {
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
 }
 
 /// The lease requests themselves.
@@ -770,7 +798,7 @@ impl LeaseApi for WitnessClient {
             StatusCode::CONFLICT => Ok(Reply::Refused(Refused::new(async move {
                 let deadline = deadline.min(Instant::now() + HOLDER_READ_TIMEOUT);
                 let bytes = read_body(response, deadline).await.ok()?;
-                Some(serde_json::from_slice::<Holder>(&bytes).ok()?.holder)
+                serde_json::from_slice::<Holder>(&bytes).ok()
             }))),
             // A grant must arrive whole to be trusted.
             StatusCode::OK => {
@@ -879,6 +907,10 @@ struct PeerSide {
     answers: watch::Receiver<Polled>,
     /// Whether an engine checks, from the supervisor.
     checking: watch::Receiver<bool>,
+    /// Once cancelled, at the service's shutdown or this client's, a
+    /// hand-back sends nothing more to the witness: no release, and no
+    /// retry.
+    halt: CancellationToken,
 }
 
 /// One request the loop sent, and its outcome.
@@ -907,6 +939,13 @@ async fn run(
     let mut rejected: Option<StatusCode> = None;
     // Whether to poll again at once rather than wait.
     let mut poll_now = false;
+    // The epoch node B gave up when a hand-back ended early, until the
+    // witness next answers a lease request: if it then names node B with
+    // that epoch, no release got through, and node B still holds it.
+    let mut given_up: Option<u64> = None;
+    // That epoch, to renew rather than acquire, as the witness still
+    // grants it to node B.
+    let mut take_back: Option<u64> = None;
     loop {
         // Once shutdown is requested, no new request starts: a grant it
         // brought might come too late to release.
@@ -916,13 +955,14 @@ async fn run(
         let t0 = Instant::now();
         // Node B handing the lease back, once its engine has stopped
         // checking: the release is this round's request.
-        if ready_to_release(&current, peer.as_ref()) {
-            let answers = peer.as_mut().map(|side| &mut side.answers);
-            let acquire_now;
-            (current, acquire_now) =
-                hand_back(&client, current, ttl, &timing, &stop, answers).await;
+        if let Some(side) = peer.as_mut()
+            && ready_to_release(&current, Some(side))
+        {
+            let ended_early;
+            (current, ended_early) = hand_back(&client, current, ttl, &timing, side).await;
             state.send_replace(current);
-            if acquire_now {
+            if ended_early.is_some() {
+                given_up = ended_early;
                 continue;
             }
             if !wait_to_poll(
@@ -959,7 +999,12 @@ async fn run(
             let counts = figures.throughput(timing.stats_window);
             Stats::from_counts(counts, timing.stats_min_span)
         };
-        let held = current.held_epoch();
+        let held = current.held_epoch().or(take_back);
+        // The highest epoch of a live grant the other node reported, in an
+        // answer to a question asked since this request started. A new
+        // grant must be above it, as it would be dropped on that answer
+        // were it folded after the grant rather than before.
+        let mut newest: Option<u64> = None;
         // Reading the figures may have taken a while: check again, and once
         // more when the request first runs, so nothing is sent after it.
         if stop.is_cancelled() {
@@ -993,6 +1038,12 @@ async fn run(
                         .flatten();
                 }
                 polled = next_answer(peer.as_mut()) => {
+                    if polled.asked_at >= t0
+                        && let Seen::Answered(answer) = polled.seen
+                        && answer.holds_lease
+                    {
+                        newest = newest.max(answer.epoch);
+                    }
                     poll_now |= fold(&mut current, polled, Instant::now(), &timing);
                     state.send_replace(current);
                 }
@@ -1004,37 +1055,92 @@ async fn run(
                 epoch,
                 ttl: granted,
             })) => {
-                if held != Some(epoch) {
-                    tracing::info!(epoch, "witness: alert lease acquired");
-                }
                 rejected = None;
-                ttl = granted;
-                poll_every = (granted / 3).max(timing.min_poll_every);
-                let until = t0 + granted.saturating_sub(timing.deadline_margin);
-                let mut next = answered(current, Lease::Held { epoch, until });
-                if let Some(p) = next.peer.as_mut() {
-                    p.granted_at = Some(Instant::now());
-                }
-                // A new grant is not the lease that was being handed back.
-                if held != Some(epoch) {
+                given_up = None;
+                take_back = None;
+                let renewal = held == Some(epoch);
+                // A grant for a lease the other node's newer one replaced:
+                // one dropped while this request was out, or one granted
+                // before the other node's, which an answer since says is
+                // live. Whichever of the two arrived first.
+                let floor = current.peer.and_then(|p| p.superseded_by);
+                let newer = newest.filter(|&theirs| !renewal && theirs > epoch);
+                if floor.is_some_and(|floor| epoch <= floor) || newer.is_some() {
+                    tracing::warn!(
+                        epoch,
+                        theirs = newer.or(floor),
+                        "witness: a grant for an alert lease the other node's newer one \
+                         replaced; not taking it"
+                    );
+                    let mut next = answered(current, Lease::NotHeld);
                     keep_lease(&mut next, &timing);
+                    if let Some(p) = next.peer.as_mut() {
+                        p.superseded_by = p.superseded_by.max(newer);
+                    }
+                    next
+                } else {
+                    if !renewal {
+                        tracing::info!(epoch, "witness: alert lease acquired");
+                    } else if current.held_epoch() != Some(epoch) {
+                        tracing::info!(
+                            epoch,
+                            "witness: alert lease taken back; no release reached the witness"
+                        );
+                    }
+                    ttl = granted;
+                    poll_every = (granted / 3).max(timing.min_poll_every);
+                    let until = t0 + granted.saturating_sub(timing.deadline_margin);
+                    let mut next = answered(current, Lease::Held { epoch, until });
+                    // Freshness counts from the request that first granted
+                    // this epoch, not from its renewals, so an answer is
+                    // judged the same whichever arrives first.
+                    if !renewal && let Some(p) = next.peer.as_mut() {
+                        p.granted_at = Some(t0);
+                    }
+                    // A new grant is not the lease that was being handed back.
+                    if !renewal {
+                        keep_lease(&mut next, &timing);
+                    }
+                    next
                 }
-                next
             }
             Sent::Lease(Ok(Reply::Refused(refused))) => {
                 // Drop the lease at once, then read who holds it.
                 rejected = None;
+                take_back = None;
+                let gave_up = given_up.take();
                 let mut next = answered(current, Lease::NotHeld);
                 keep_lease(&mut next, &timing);
                 state.send_replace(next);
-                if current.lease != Lease::NotHeld && !stop.is_cancelled() {
-                    let holder = refused.holder().await;
+                if (held.is_some() || gave_up.is_some()) && !stop.is_cancelled() {
+                    let read = refused.holder().await;
                     // A renewal refused with nobody holding the lease: it
                     // lapsed, as after a pause longer than its length.
                     // Nothing stops this node taking it again now.
-                    let lapsed = held.is_some() && holder == Some(None);
+                    let lapsed =
+                        held.is_some() && read.as_ref().is_some_and(|read| read.holder.is_none());
                     poll_now |= lapsed;
-                    let holder = holder.flatten();
+                    // After a hand-back that ended early, the witness names
+                    // this node, with the very epoch it gave up, as the live
+                    // holder: no release reached it. Renewing that epoch
+                    // takes it back; the witness grants it only while that
+                    // grant is still this node's and live.
+                    let node = current.peer.map(|p| p.node.as_str());
+                    if let Some(epoch) = gave_up
+                        && let Some(read) = &read
+                        && read.epoch == Some(epoch)
+                        && read.holder.is_some()
+                        && read.holder.as_deref() == node
+                    {
+                        tracing::info!(
+                            epoch,
+                            "witness: no release reached the witness, which still names this \
+                             node; taking the alert lease back"
+                        );
+                        take_back = Some(epoch);
+                        poll_now = true;
+                    }
+                    let holder = read.and_then(|read| read.holder);
                     let holder = holder.as_deref().unwrap_or("unknown");
                     match current.lease {
                         Lease::Held { epoch, .. } if lapsed => {
@@ -1046,6 +1152,7 @@ async fn run(
                         Lease::Held { epoch, .. } => {
                             tracing::warn!(epoch, holder, "witness: alert lease lost");
                         }
+                        _ if take_back.is_some() || lapsed => {}
                         _ => tracing::info!(
                             holder,
                             "witness: alert lease not granted; waiting for it"
@@ -1056,6 +1163,8 @@ async fn run(
             }
             Sent::Lease(Ok(Reply::Rejected(status)))
             | Sent::Status(Ok(StatusReply::Rejected(status))) => {
+                given_up = None;
+                take_back = None;
                 if rejected != Some(status) {
                     tracing::error!(
                         status = status.as_u16(),
@@ -1199,11 +1308,13 @@ async fn next_answer(peer: Option<&mut PeerSide>) -> Polled {
     changed(peer.map(|side| &mut side.answers)).await
 }
 
-/// Whether a lease being handed back can be released: no engine checks.
+/// Whether a lease being handed back can be released: no engine checks,
+/// and the service is not shutting down. Once it is, the lease is kept,
+/// and released once at the end, as at any shutdown.
 fn ready_to_release(current: &WitnessState, peer: Option<&PeerSide>) -> bool {
     current.peer.is_some_and(|p| p.handing_back)
         && current.held_epoch().is_some()
-        && peer.is_some_and(|side| !*side.checking.borrow())
+        && peer.is_some_and(|side| !*side.checking.borrow() && !side.halt.is_cancelled())
 }
 
 /// Applies the other node's latest answer: what rule 5 acts on, and, for
@@ -1216,7 +1327,7 @@ fn fold(current: &mut WitnessState, polled: Polled, now: Instant, timing: &Timin
         return false;
     };
     peer.was_sending = role == Role::ActiveWithoutLease;
-    note(peer, polled.seen);
+    note(peer, polled);
     // The other node holds a newer lease than this one, by an answer to a
     // question asked since this node's last grant: the witness granted it
     // after this one's, so this one is gone, whatever its deadline says.
@@ -1235,6 +1346,9 @@ fn fold(current: &mut WitnessState, polled: Polled, now: Instant, timing: &Timin
             peer.handing_back = false;
             peer.hold_down_until = Some(now + timing.hand_back_hold_down);
         }
+        // No grant at or below it is taken from now on, such as a renewal's
+        // that was still on its way.
+        peer.superseded_by = peer.superseded_by.max(answer.epoch);
         current.lease = Lease::NotHeld;
         return false;
     }
@@ -1280,7 +1394,8 @@ fn fold(current: &mut WitnessState, polled: Polled, now: Instant, timing: &Timin
 }
 
 /// Records the other node's latest answer, for rule 5 and `/readyz`.
-fn note(peer: &mut PeerState, seen: Seen) {
+fn note(peer: &mut PeerState, polled: Polled) {
+    let seen = polled.seen;
     peer.seen = seen;
     peer.reachable = Some(matches!(seen, Seen::Answered(_)));
     if let Seen::Answered(answer) = seen {
@@ -1309,29 +1424,35 @@ fn keep_lease(next: &mut WitnessState, timing: &Timing) {
 /// none is, the witness may still count the lease, which then lapses
 /// within its length, and node A, or node B once done backing off,
 /// acquires it. Meanwhile node B stays passive, and neither renews nor
-/// acquires. None is sent once `stop` is cancelled, and the wait between
-/// two ends with it.
+/// acquires. None is sent once [`PeerSide::halt`] is cancelled, at the
+/// service's shutdown or the client's, and the wait between two ends with
+/// it.
 ///
-/// An answer to a question asked since the first release that shows node A
-/// not [taking over](peer::Answer::taking_over), as when it fails right
-/// after the release, ends the retries at once, the release in flight
-/// included. Node B then does not back off, and the second value returned
-/// says to acquire at once: either a release went through and the lease is
-/// free, or none did and the witness names node B until it lapses. A late
-/// release cannot free a lease granted since, as it carries the old epoch,
-/// which the witness never grants again.
+/// An answer from node A that arrives after the first release went out
+/// and shows it not [taking over](peer::Answer::taking_over), as when it
+/// fails right after the release, ends the retries at once, the release in
+/// flight included; so does a question asked just before the release that
+/// times out after it. Node B then does not back off, and the epoch
+/// returned says to acquire at once: either a release went through and the
+/// lease is free, or none did and the witness still names node B with that
+/// epoch, which node B then renews to take it back. A late release cannot
+/// free a lease granted since, as it carries the old epoch, which the
+/// witness never grants again.
 async fn hand_back(
     client: &impl LeaseApi,
     current: WitnessState,
     ttl: Duration,
     timing: &Timing,
-    stop: &CancellationToken,
-    mut answers: Option<&mut watch::Receiver<Polled>>,
-) -> (WitnessState, bool) {
+    side: &mut PeerSide,
+) -> (WitnessState, Option<u64>) {
     let t0 = Instant::now();
     let Some(epoch) = current.held_epoch() else {
-        return (current, false);
+        return (current, None);
     };
+    let halt = side.halt.clone();
+    let answers = &mut side.answers;
+    // Only answers that arrive from now on.
+    answers.borrow_and_update();
     let mut current = current;
     let mut tries = 1;
     // The last release's answer, if one came back before node A's.
@@ -1341,12 +1462,12 @@ async fn hand_back(
         tokio::select! {
             biased;
             reply = client.release(epoch) => last = Some(reply),
-            polled = not_taking_over(answers.as_deref_mut(), t0) => break Some(polled),
+            polled = not_taking_over(answers) => break Some(polled),
         }
         let Some(Err(reason)) = &last else {
             break None;
         };
-        if tries >= timing.release_tries || stop.is_cancelled() {
+        if tries >= timing.release_tries || halt.is_cancelled() {
             break None;
         }
         tracing::warn!(
@@ -1360,12 +1481,12 @@ async fn hand_back(
         tries += 1;
         tokio::select! {
             biased;
-            () = stop.cancelled() => break None,
-            polled = not_taking_over(answers.as_deref_mut(), t0) => break Some(polled),
+            () = halt.cancelled() => break None,
+            polled = not_taking_over(answers) => break Some(polled),
             () = tokio::time::sleep(timing.release_retry_after) => {}
         }
         // Shutdown may have come as the wait ended.
-        if stop.is_cancelled() {
+        if halt.is_cancelled() {
             break None;
         }
     };
@@ -1408,7 +1529,7 @@ async fn hand_back(
     };
     let now = Instant::now();
     let Some(p) = next.peer.as_mut() else {
-        return (next, false);
+        return (next, None);
     };
     p.hold_down_until = Some(now + timing.hand_back_hold_down);
     match gone {
@@ -1419,28 +1540,24 @@ async fn hand_back(
                 "witness: node A is not taking the alert lease after the hand-back; no more \
                  releases, acquiring it again"
             );
-            note(p, polled.seen);
-            (next, true)
+            note(p, polled);
+            (next, Some(epoch))
         }
         None => {
             p.back_off_until = Some(now + 2 * ttl);
-            (next, false)
+            (next, None)
         }
     }
 }
 
-/// The next answer from the other node to a question asked at or after
-/// `since` that shows it not [taking over](peer::Answer::taking_over):
-/// not ready, not reaching the witness, sending, or not answering. Never,
-/// without a peer.
-async fn not_taking_over(answers: Option<&mut watch::Receiver<Polled>>, since: Instant) -> Polled {
-    if let Some(answers) = answers {
-        while answers.changed().await.is_ok() {
-            let polled = *answers.borrow_and_update();
-            let taking_over = matches!(polled.seen, Seen::Answered(answer) if answer.taking_over());
-            if polled.asked_at >= since && !taking_over {
-                return polled;
-            }
+/// The next answer from the other node that shows it not
+/// [taking over](peer::Answer::taking_over): not ready, not reaching the
+/// witness, sending, or not answering.
+async fn not_taking_over(answers: &mut watch::Receiver<Polled>) -> Polled {
+    while answers.changed().await.is_ok() {
+        let polled = *answers.borrow_and_update();
+        if !matches!(polled.seen, Seen::Answered(answer) if answer.taking_over()) {
+            return polled;
         }
     }
     std::future::pending().await
