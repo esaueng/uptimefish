@@ -334,13 +334,22 @@ prunes old data only while it is active:
   both nodes can be active at once.
 - **passive**: the witness refused it, because the other node holds the
   lease, or a grant whose reply was lost has yet to expire (up to the
-  lease length after a crash). The node stops checking at once. Checks in
-  flight and alerts still being retried are dropped, and every delivery
-  attempt checks the lease first, so none goes out after the lease is
-  lost. The dashboard, API and status pages keep working from the shared
-  database. Edits take effect when the node is next active. Heartbeat pings
-  are stored and applied then. Push agents get `503` with `Retry-After`
-  and keep their results to send again.
+  lease length after a crash). The node starts no new check at once, and
+  stops watching heartbeat deadlines, pruning and marking agents offline.
+  Nothing under way is lost, because a missed alert is worse than a
+  duplicate: checks in flight finish and are stored, and every alert and
+  subscriber notice of an incident already opened or resolved, or a
+  maintenance start already claimed, is still delivered, with its
+  retries, until it succeeds, runs out of attempts, or the server shuts
+  down. So a delivery can go out after the lease is lost, and the other
+  node, which adopts the saved state, does not send it again. The node
+  becomes active again only once its checks in flight have finished. The
+  dashboard, API and status pages keep working from the shared database.
+  Edits take effect when the node is next active. Heartbeat pings are
+  stored; the active node reads the last stored ping before it counts a
+  deadline missed, so a ping that reached the passive node counts too.
+  Push agents get `503` with `Retry-After` and keep their results to send
+  again.
 - **starting**: no answer yet, for up to 2 minutes while the witness
   cannot be reached. Nothing is checked yet.
 
@@ -1200,7 +1209,8 @@ journalctl -u uptimefish -f
 
 `GET /healthz` answers `200 {"status":"ok"}` while the process serves
 requests: use it for liveness. `GET /readyz` also checks that the database
-answers and the check engine runs, and reports how each part is doing:
+answers and the check engine schedules checks, and reports how each part
+is doing:
 
 ```json
 {"status":"ready","role":"active","version":"0.3.0","started_at":1796800000000,"uptime_seconds":86400,
@@ -1228,8 +1238,10 @@ reached; `passive` when it checks nothing because the witness refused it
 the lease; and `starting` before the witness first answers (see
 [Alert-lease witness](#alert-lease-witness)). The engine's counters count
 from when the engine last started, which with a witness is when the node
-last became active. While the node is passive, `engine.running` is false
-and the counters are those of its last active spell.
+last became active. `engine.running` is true once the engine has loaded
+its monitors and schedules checks, and false while it loads, after it
+stops, and while the node is passive, when the counters are those of its
+last active spell.
 
 `witness` is the alert lease as the node last saw it. `lease` is `held`
 while the node may send alerts under its grant, and `lapsed` once that
@@ -1243,10 +1255,10 @@ or `409`. Without a `[witness]` section, `configured` is false and the
 other two are `null`.
 
 It answers 503, with `status` `unavailable` or `stopping`, when the
-database does not answer within 2 seconds, an active node's engine has
-stopped, the node is still `starting`, a passive node's witness client has
-stopped, or shutdown has begun; the other details never change the status
-code. A passive node that is otherwise healthy answers 200. Use it for
+database does not answer within 2 seconds, an active node's engine is
+still loading its monitors or has stopped, the node is still `starting`,
+a passive node's witness client has stopped, or shutdown has begun; the
+other details never change the status code. A passive node that is otherwise healthy answers 200. Use it for
 readiness and for load balancer health checks. Neither endpoint needs
 authentication or shows secrets, settings or error messages.
 

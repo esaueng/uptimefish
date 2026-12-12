@@ -408,8 +408,12 @@ impl MonitorTask {
         self.set_next(Some(Next::Check(next)));
     }
 
-    /// Records an overdue heartbeat as a failed result.
+    /// Records an overdue heartbeat as a failed result, unless a newer
+    /// ping is stored.
     async fn overdue(&mut self) {
+        if self.pinged_since().await {
+            return;
+        }
         let Some(record) = self.record.clone() else {
             return;
         };
@@ -430,6 +434,54 @@ impl MonitorTask {
             .await;
         let next = self.schedule(Some(&record), now);
         self.set_next(next);
+    }
+
+    /// Reads the monitor's stored last ping, once per deadline, before
+    /// counting it overdue. A ping can be stored without this task hearing
+    /// of it: the API stores a ping before it reports it, and while this
+    /// node's engine was not running, or on the other node, a report goes
+    /// nowhere. If a ping newer than the one held is stored, it is applied
+    /// as a stored ping is at a reload, and the deadline moves with it.
+    /// Returns `true` if the new deadline has not passed, so nothing is
+    /// overdue yet.
+    ///
+    /// If the read fails, the deadline counts as passed: a database that
+    /// cannot be read must not hold back an alert.
+    async fn pinged_since(&mut self) -> bool {
+        let Some(record) = self.record.as_ref() else {
+            return false;
+        };
+        let held = record.last_ping_at;
+        let stored = match self
+            .shared
+            .store
+            .monitor(Some(record.account), self.id)
+            .await
+        {
+            Ok(Some(stored)) => stored.last_ping_at,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the last ping; counting the heartbeat overdue");
+                return false;
+            }
+        };
+        let Some(ping) = stored.filter(|&ping| held.is_none_or(|held| ping > held)) else {
+            return false;
+        };
+        let Some(record) = self.record.as_mut() else {
+            return false;
+        };
+        tracing::debug!("a newer ping is stored; moving the deadline");
+        record.last_ping_at = Some(ping);
+        if self.missed_at.is_some_and(|missed| missed < ping) {
+            self.missed_at = None;
+        }
+        self.apply_stored_ping().await;
+        let now = self.shared.clock.now();
+        let next = self.schedule(self.record.as_ref(), now);
+        let due = matches!(next, Some(Next::Deadline(at)) if at <= now);
+        self.set_next(next);
+        !due
     }
 
     /// A ping arrived at `at`. The API stored it; this observes the monitor

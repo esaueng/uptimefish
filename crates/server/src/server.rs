@@ -4,7 +4,6 @@ use std::future::IntoFuture;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -23,7 +22,7 @@ use crate::app::{self, Health};
 use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
 use crate::database::Database;
 use crate::events::CurrentEngine;
-use crate::supervisor::{self, Builder, LeaseGate};
+use crate::supervisor::{self, Builder};
 use crate::witness::{self, Timing, Witness, WitnessState};
 
 /// Extra time, beyond [`SHUTDOWN_GRACE`], before shutdown stops waiting for
@@ -186,17 +185,12 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
     let current = CurrentEngine::default();
-    // With a witness, the lease decides when an engine runs and whether
-    // its alerts may go out. The client's state channel is made first, for
-    // the engine's alert gate.
+    // With a witness, the lease decides when an engine runs.
     let lease = config
         .witness
         .as_ref()
         .map(|_| watch::channel(WitnessState::START));
-    let mut engine_config = config.engine_config();
-    if let Some((_, state)) = &lease {
-        engine_config.alert_gate = Arc::new(LeaseGate(state.clone()));
-    }
+    let engine_config = config.engine_config();
     // Built here either way, so bad settings stop the start. With a
     // witness the supervisor builds the engines it runs, and this one,
     // never run, is dropped.
@@ -258,13 +252,11 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     };
     let witness_state = witness.as_ref().map(Witness::state);
 
-    let engine_running = Arc::new(AtomicBool::new(lease.is_none()));
     let app = app::router(
         api,
         Health {
             storage: storage.clone(),
             engine: current.clone(),
-            engine_running: engine_running.clone(),
             shutdown: shutdown.clone(),
             email_configured: config.smtp.is_some(),
             started_at,
@@ -306,11 +298,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let engine_task = match lease {
         None => {
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let result = engine.run(shutdown).await;
-                engine_running.store(false, Ordering::Relaxed);
-                result
-            })
+            tokio::spawn(engine.run(shutdown))
         }
         Some(lease) => {
             drop(engine);
@@ -322,12 +310,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 clock: engine_clock,
                 current: current.clone(),
             };
-            tokio::spawn(supervisor::supervise(
-                lease,
-                builder,
-                engine_running,
-                shutdown.clone(),
-            ))
+            tokio::spawn(supervisor::supervise(lease, builder, shutdown.clone()))
         }
     };
     let task = tokio::spawn(supervise(

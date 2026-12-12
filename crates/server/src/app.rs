@@ -12,7 +12,6 @@
 //! a 406.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -49,8 +48,6 @@ pub struct Health {
     pub storage: Arc<dyn Storage>,
     /// The engine that runs now, or ran last.
     pub engine: CurrentEngine,
-    /// True while an engine runs.
-    pub engine_running: Arc<AtomicBool>,
     /// Cancelled once shutdown starts.
     pub shutdown: CancellationToken,
     /// Whether an `[smtp]` server is configured, so email channels can send.
@@ -82,7 +79,8 @@ pub fn router(api: ApiState, health: Health) -> Router {
 }
 
 /// `GET /readyz`: 200 when storage answers and the node does its part,
-/// else 503. An active node does its part while its engine runs; a passive
+/// else 503. An active node does its part while its engine schedules
+/// checks, which it does once it has loaded its monitors; a passive
 /// one while its witness client runs; a starting one not yet. Also reports
 /// the node's role and how the parts are doing: the database's response
 /// time, the engine's counters and when checks and notifications last ran,
@@ -95,7 +93,7 @@ async fn readyz(State(health): State<Health>) -> Response {
     let storage_ok = matches!(storage, Ok(Ok(_)));
     let latency_ms =
         storage_ok.then(|| u64::try_from(probe.elapsed().as_millis()).unwrap_or(u64::MAX));
-    let engine_running = health.engine_running.load(Ordering::Relaxed);
+    let engine_running = health.engine.scheduling();
     let stopping = health.shutdown.is_cancelled();
     let role = role(health.witness.as_ref(), Instant::now());
     let doing_its_part = match role {
@@ -300,7 +298,8 @@ mod tests {
     }
 
     /// A probe over an empty in-memory database, with or without a
-    /// witness state, and the engine running or not.
+    /// witness state, and an engine that schedules checks or one that has
+    /// not started to.
     async fn probe(
         witness: Option<WitnessState>,
         engine_running: bool,
@@ -309,10 +308,21 @@ mod tests {
             .await
             .unwrap();
         let (tx, rx) = watch::channel(witness.unwrap_or(WitnessState::START));
+        let engine = crate::events::test_engine().await;
+        let current = CurrentEngine::default();
+        current.set(engine.handle());
+        let stop = CancellationToken::new();
+        let run = engine_running.then(|| tokio::spawn(engine.run(stop.clone())));
+        if run.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !current.scheduling() {
+                assert!(Instant::now() < deadline, "never started");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         let health = Health {
             storage: crate::database::Database::Sqlite(store).storage(),
-            engine: CurrentEngine::default(),
-            engine_running: Arc::new(AtomicBool::new(engine_running)),
+            engine: current,
             shutdown: CancellationToken::new(),
             email_configured: false,
             started_at: Timestamp::from_unix_millis(1_000),
@@ -321,6 +331,10 @@ mod tests {
         };
         let response = readyz(State(health)).await;
         drop(tx);
+        stop.cancel();
+        if let Some(run) = run {
+            run.await.unwrap().unwrap();
+        }
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
@@ -359,7 +373,8 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], "unavailable");
 
-        // Holding the lease: ready while the engine runs.
+        // Holding the lease: ready once the engine schedules checks, not
+        // while it is still loading.
         let (status, body) = probe(Some(held), true).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["role"], "active");
@@ -406,7 +421,6 @@ mod tests {
         let health = Health {
             storage: crate::database::Database::Sqlite(store).storage(),
             engine: CurrentEngine::default(),
-            engine_running: Arc::new(AtomicBool::new(false)),
             shutdown: CancellationToken::new(),
             email_configured: false,
             started_at: Timestamp::from_unix_millis(1_000),

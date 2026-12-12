@@ -81,6 +81,10 @@ impl uptimefish_engine::Clock for TestClock {
 struct Mock {
     status: Arc<AtomicU16>,
     hooks: Arc<Mutex<Vec<Value>>>,
+    /// Webhook calls still to refuse with `429`, asking for a retry in 4 s.
+    refuse_hooks: Arc<Mutex<u16>>,
+    /// Webhook calls refused so far.
+    refused_hooks: Arc<AtomicU16>,
 }
 
 impl Mock {
@@ -101,15 +105,27 @@ impl Mock {
         StatusCode::from_u16(mock.status.load(Ordering::SeqCst)).unwrap()
     }
 
-    async fn hook(State(mock): State<Self>, body: axum::Json<Value>) -> StatusCode {
+    async fn hook(State(mock): State<Self>, body: axum::Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let refuse = {
+            let mut left = mock.refuse_hooks.lock().unwrap();
+            let refuse = *left > 0;
+            *left = left.saturating_sub(1);
+            refuse
+        };
+        if refuse {
+            mock.refused_hooks.fetch_add(1, Ordering::SeqCst);
+            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "4")]).into_response();
+        }
         mock.hooks.lock().unwrap().push(body.0);
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     }
 
     fn set_status(&self, status: u16) {
         self.status.store(status, Ordering::SeqCst);
     }
 
+    /// Events delivered: the webhook calls not refused.
     fn events(&self) -> Vec<String> {
         self.hooks
             .lock()
@@ -903,6 +919,8 @@ async fn the_witness_lease_is_taken_at_start_and_released_at_shutdown() {
 #[derive(Clone, Default)]
 struct SwitchedWitness {
     grant: Arc<std::sync::atomic::AtomicBool>,
+    /// Refuses the next renewal with no holder, as when the lease lapsed.
+    lapse: Arc<std::sync::atomic::AtomicBool>,
     epoch: Arc<std::sync::atomic::AtomicU64>,
     bodies: Arc<Mutex<Vec<Value>>>,
 }
@@ -937,6 +955,13 @@ impl SwitchedWitness {
         );
         if !witness.grant.load(Ordering::SeqCst) {
             return refused;
+        }
+        if body.0["epoch"].is_u64() && witness.lapse.swap(false, Ordering::SeqCst) {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"held": false, "holder": null, "epoch": current,
+                                  "retry_after_ms": 0})),
+            );
         }
         let epoch = match body.0["epoch"].as_u64() {
             Some(epoch) if epoch == current => epoch,
@@ -1116,5 +1141,129 @@ async fn a_node_checks_and_alerts_only_while_it_holds_the_alert_lease() {
         "{incidents}"
     );
     assert_eq!(incidents["items"][0]["open"], false, "{incidents}");
+    app.running.shutdown().await.unwrap();
+}
+
+/// Regression: on a single node, a renewal refused because the lease lapsed
+/// with nobody holding it hands the engine over and acquires again at once.
+/// The down alert, committed before the refusal and still retrying across
+/// it, is delivered once, by the old engine; the new one adopts the outage
+/// without alerting again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapsed_lease_taken_again_alerts_once() {
+    let (mock, mock_addr) = Mock::start().await;
+    let (witness, witness_addr) = SwitchedWitness::start().await;
+    witness.grant(true);
+    let mut app = Harness::start_with_witness_timing(
+        |config| {
+            config.witness = Some(uptimefish_server::config::WitnessConfig {
+                url: url::Url::parse(&format!("http://{witness_addr}/")).unwrap(),
+                token: uptimefish_server::Secret::new("node-a-token-0123456789abcdef01234567"),
+            });
+        },
+        Some(Timing {
+            first_poll_every: Duration::from_millis(200),
+            ..Timing::DEFAULT
+        }),
+    )
+    .await;
+    eventually("the node to be active", || async {
+        let (status, role, _) = role(&app).await;
+        status == StatusCode::OK && role == "active"
+    })
+    .await;
+
+    app.set_up_owner().await;
+    let channel = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/channels",
+            json!({
+                "name": "hook",
+                "config": {"kind": "webhook", "url": format!("http://{mock_addr}/hook")}
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut monitor = json!({
+        "name": "Target",
+        "check": {
+            "type": "http",
+            "url": format!("http://{mock_addr}/health"),
+            "method": "GET",
+            "headers": [],
+            "accepted_status": [{"min": 200, "max": 299}],
+            "follow_redirects": false
+        },
+        "interval": 20,
+        "timeout": 5000,
+        "failure_threshold": 1,
+        "paused": true
+    });
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            monitor.clone(),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    app.call(
+        reqwest::Method::PUT,
+        &format!("/api/v1/monitors/{id}/channels"),
+        json!({"channels": [channel["id"]]}),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Down: the incident commits, and the first delivery is refused, to be
+    // retried in 4 s.
+    mock.set_status(503);
+    *mock.refuse_hooks.lock().unwrap() = 1;
+    app.check_soon(id, &mut monitor, 20).await;
+    eventually("the first delivery attempt", || async {
+        mock.refused_hooks.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(mock.events().is_empty());
+
+    // The next renewal, at most 3 s away, finds the lease lapsed.
+    let requests = witness.bodies.lock().unwrap().len();
+    witness.lapse.store(true, Ordering::SeqCst);
+    eventually("the lease taken again", || async {
+        let bodies = witness.bodies.lock().unwrap().clone();
+        bodies.len() >= requests + 2 && !witness.lapse.load(Ordering::SeqCst) && {
+            let last = &bodies[bodies.len() - 1];
+            last.get("epoch").is_none()
+        }
+    })
+    .await;
+    eventually("the node to be active again", || async {
+        let (status, role, ready) = role(&app).await;
+        status == StatusCode::OK && role == "active" && ready["engine"]["running"] == true
+    })
+    .await;
+
+    // The retry goes out once, and nothing more.
+    eventually("the down alert", || async {
+        mock.events() == ["monitor_down"]
+    })
+    .await;
+    let checked = app.results(id).await.len();
+    app.check_soon(id, &mut monitor, 21).await;
+    eventually("a check by the new engine", || async {
+        app.results(id).await.len() > checked
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mock.events(), ["monitor_down"]);
+    let incidents = app.get("/api/v1/incidents").await;
+    assert_eq!(
+        incidents["items"].as_array().unwrap().len(),
+        1,
+        "{incidents}"
+    );
+    assert_eq!(mock.refused_hooks.load(Ordering::SeqCst), 1);
     app.running.shutdown().await.unwrap();
 }

@@ -23,8 +23,9 @@
 //! 6. with a `[witness]` section, starts the [`witness`] client, which
 //!    holds the alert lease and reports the node's figures. The engine then
 //!    runs only while this node may send alerts: the [`supervisor`] starts
-//!    it on the first grant, stops it when the lease is lost, and starts a
-//!    new one on a later grant.
+//!    it on the first grant, hands it over when the lease is lost (no new
+//!    checks; those in flight and their alerts finish), and starts a new
+//!    one on a later grant.
 //!
 //! # Shutdown
 //!
@@ -42,7 +43,8 @@
 //! `GET /readyz` checks that storage answers and that the node does its
 //! part, reports its role, the engine's counters and the alert lease, and
 //! answers 503 otherwise or while shutting down. An active node does its
-//! part while its engine runs, a passive one while its witness client runs.
+//! part while its engine schedules checks, a passive one while its witness
+//! client runs.
 
 pub mod app;
 pub mod commands;

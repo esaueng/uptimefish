@@ -32,6 +32,12 @@ impl CurrentEngine {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
+    /// Whether the current engine schedules checks: it has loaded its
+    /// monitors and has not begun to stop or hand over.
+    pub fn scheduling(&self) -> bool {
+        self.get().is_some_and(|engine| engine.scheduling())
+    }
+
     /// The engine's counters, counted since it started; all zero before
     /// the first engine starts.
     pub fn stats(&self) -> EngineStats {
@@ -94,70 +100,75 @@ impl Figures for CurrentEngine {
     }
 }
 
+/// A new engine over an empty in-memory database, with the default
+/// settings.
+#[cfg(test)]
+pub(crate) async fn test_engine() -> uptimefish_engine::Engine {
+    use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
+    use crate::database::Database;
+
+    let config = Config::from_sources(
+        None,
+        Vec::new(),
+        |_| unreachable!(),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap();
+    let store = uptimefish_storage::SqliteStore::open_in_memory()
+        .await
+        .unwrap();
+    let checker = uptimefish_checker::Checker::new(config.checker_config()).unwrap();
+    let dispatcher = uptimefish_notify::Dispatcher::new(
+        config.checks.network.clone(),
+        NOTIFICATION_TIMEOUT,
+        None,
+    )
+    .unwrap();
+    uptimefish_engine::Engine::new(
+        config.engine_config(),
+        Database::Sqlite(store).storage(),
+        checker,
+        Arc::new(dispatcher),
+        Arc::new(uptimefish_engine::MonotonicClock::new()),
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use tokio_util::sync::CancellationToken;
     use uptimefish_core::LocationId;
-    use uptimefish_engine::Engine;
 
     use super::*;
-    use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
-    use crate::database::Database;
 
     const WINDOW: Duration = Duration::from_secs(300);
-
-    /// A new engine over an empty in-memory database.
-    async fn engine(config: &Config) -> Engine {
-        let store = uptimefish_storage::SqliteStore::open_in_memory()
-            .await
-            .unwrap();
-        let checker = uptimefish_checker::Checker::new(config.checker_config()).unwrap();
-        let dispatcher = uptimefish_notify::Dispatcher::new(
-            config.checks.network.clone(),
-            NOTIFICATION_TIMEOUT,
-            None,
-        )
-        .unwrap();
-        Engine::new(
-            config.engine_config(),
-            Database::Sqlite(store).storage(),
-            checker,
-            Arc::new(dispatcher),
-            Arc::new(uptimefish_engine::MonotonicClock::new()),
-        )
-        .unwrap()
-    }
 
     /// Before any engine, after one stops, and before the next has started,
     /// the figures read as not started, so no slot counts while none runs,
     /// and what the API reports is dropped rather than queued.
     #[tokio::test]
     async fn no_engine_and_a_stopped_engine_count_nothing_and_take_nothing() {
-        let config = Config::from_sources(
-            None,
-            Vec::new(),
-            |_| unreachable!(),
-            || DatabaseUrl::SqliteMemory,
-        )
-        .unwrap();
         let current = CurrentEngine::default();
         assert!(!current.throughput(WINDOW).started);
         assert_eq!(current.stats(), EngineStats::default());
         current.monitor_changed(MonitorId(1));
         assert!(!current.agent_results(Vec::new()).await);
 
-        let first = engine(&config).await;
+        let first = test_engine().await;
         current.set(first.handle());
         let stop = CancellationToken::new();
         let run = tokio::spawn(first.run(stop.clone()));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(!current.scheduling());
         while !current.throughput(WINDOW).started {
             assert!(tokio::time::Instant::now() < deadline, "never started");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(current.scheduling());
         stop.cancel();
         run.await.unwrap().unwrap();
         assert!(!current.throughput(WINDOW).started);
+        assert!(!current.scheduling());
         // Its queue is closed: changes are dropped, results not taken.
         current.monitor_changed(MonitorId(1));
         current.heartbeat(MonitorId(1), Timestamp::from_unix_millis(1));
@@ -173,7 +184,7 @@ mod tests {
         assert!(!current.agent_results(vec![pushed]).await);
 
         // The next engine counts from its own start.
-        let second = engine(&config).await;
+        let second = test_engine().await;
         current.set(second.handle());
         assert!(!current.throughput(WINDOW).started);
         let stop = CancellationToken::new();

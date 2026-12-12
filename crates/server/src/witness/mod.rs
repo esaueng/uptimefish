@@ -34,8 +34,7 @@
 //!
 //! The current [`WitnessState`] is published on a `watch` channel. The
 //! [`supervisor`](crate::supervisor) reads it to run the check engine only
-//! while this node may send alerts, each delivery attempt asks it again
-//! before it goes out, and `/readyz` reports it.
+//! while this node may send alerts, and `/readyz` reports it.
 //!
 //! # Roles
 //!

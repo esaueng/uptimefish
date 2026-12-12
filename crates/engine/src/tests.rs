@@ -853,7 +853,9 @@ struct Harness {
 struct Running {
     handle: EngineHandle,
     shutdown: CancellationToken,
-    abandon: CancellationToken,
+    hand_over: CancellationToken,
+    /// Ends once the engine has stopped checking.
+    checks_stopped: JoinHandle<()>,
     task: JoinHandle<std::result::Result<(), EngineError>>,
 }
 
@@ -976,13 +978,15 @@ impl Harness {
         )
         .unwrap();
         let handle = engine.handle();
+        let checks_stopped = tokio::spawn(engine.checks_stopped());
         let shutdown = CancellationToken::new();
-        let abandon = CancellationToken::new();
-        let task = tokio::spawn(engine.run_with(shutdown.clone(), abandon.clone()));
+        let hand_over = CancellationToken::new();
+        let task = tokio::spawn(engine.run_with(shutdown.clone(), hand_over.clone()));
         Running {
             handle,
             shutdown,
-            abandon,
+            hand_over,
+            checks_stopped,
             task,
         }
     }
@@ -1761,169 +1765,149 @@ async fn shutdown_lets_a_check_in_flight_finish() {
     assert_eq!(h.probe.calls(1).len(), 1);
 }
 
-/// Abandoning, as when the node loses the alert lease, stops at once: the
-/// check in flight stores nothing and raises nothing.
+/// Handing over, as when the node loses the alert lease, starts no new
+/// check, but the check in flight finishes: its result and transition are
+/// stored and its alert is sent. The next engine adopts the outage without
+/// a second alert.
 #[tokio::test(start_paused = true)]
-async fn abandoning_drops_a_check_in_flight_at_once() {
+async fn handing_over_finishes_the_check_in_flight_and_its_alert() {
     let h = Harness::new();
     *h.probe.delay.lock().unwrap() = 5 * SEC;
     h.add(http_monitor(1, 20, 1));
     h.link(1, 10, "webhook", "hook");
     h.probe.set(1, down());
-    let engine = h.start();
+    let first = h.start();
     h.sleep_past(h.first_slot(1, 20)).await;
-    assert_eq!(engine.handle.stats().checks_in_flight, 1);
+    assert_eq!(first.handle.stats().checks_in_flight, 1);
 
-    let stopping = Instant::now();
-    let handle = engine.handle.clone();
-    engine.abandon.cancel();
-    engine.task.await.unwrap().unwrap();
-    assert_eq!(Instant::now(), stopping);
-    assert!(h.store.results(1).is_empty());
-    assert!(h.store.incidents().is_empty());
-    assert_eq!(handle.stats().checks_in_flight, 0);
-    tokio::time::sleep(100 * SEC).await;
-    assert!(h.notifier.sent("hook").is_empty());
+    let handing_over = Instant::now();
+    first.hand_over.cancel();
+    settle().await;
+    assert!(!first.handle.scheduling());
+    assert!(!first.checks_stopped.is_finished());
+    first.checks_stopped.await.unwrap();
+    assert_eq!(
+        Instant::now() - handing_over,
+        5 * SEC - Duration::from_millis(1)
+    );
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(h.store.incidents().len(), 1);
+    first.task.await.unwrap().unwrap();
+    assert_eq!(h.notifier.events("hook"), ["down"]);
     assert_eq!(h.probe.calls(1).len(), 1);
-    assert!(!handle.throughput(Duration::from_secs(300)).started);
+
+    // The next engine, still failing, keeps the outage and stays quiet.
+    let second = h.start();
+    tokio::time::sleep(100 * SEC).await;
+    assert!(h.probe.calls(1).len() >= 5);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    second.stop().await;
 }
 
-/// Abandoning during a graceful stop cuts its grace short.
+/// Regression: a transition committed just before the lease is lost still
+/// has its alert delivered, retries included, however long they take.
 #[tokio::test(start_paused = true)]
-async fn abandoning_cuts_a_graceful_stop_short() {
+async fn an_alert_committed_before_a_hand_over_is_delivered_with_its_retries() {
     let h = Harness::new();
-    *h.probe.delay.lock().unwrap() = 5 * SEC;
-    h.add(http_monitor(1, 20, 1));
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "flaky");
+    h.link(1, 11, "email", "ops@example.com");
+    h.subscriber(7, "sub@example.com", &[1]);
+    h.notifier.script(
+        "flaky",
+        vec![
+            Err(DeliveryError::HttpUnavailable { status: 500 }),
+            Err(DeliveryError::HttpUnavailable { status: 500 }),
+            Ok(()),
+        ],
+    );
     h.probe.set(1, down());
     let engine = h.start();
-    h.sleep_past(h.first_slot(1, 20)).await;
-    let stopping = Instant::now();
-    engine.shutdown.cancel();
-    tokio::time::sleep(2 * SEC).await;
-    assert!(
-        !engine.task.is_finished(),
-        "the check in flight gets its grace"
-    );
-    engine.abandon.cancel();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.sent("flaky").len(), 1);
+
+    engine.hand_over.cancel();
+    engine.checks_stopped.await.unwrap();
+    assert!(!engine.task.is_finished(), "the alert is still retrying");
     engine.task.await.unwrap().unwrap();
-    assert_eq!(Instant::now() - stopping, 2 * SEC);
-    assert!(h.store.results(1).is_empty());
-    assert!(h.store.incidents().is_empty());
+    assert_eq!(h.notifier.events("flaky"), ["down", "down", "down"]);
+    assert_eq!(h.notifier.events("ops@example.com"), ["down"]);
+    assert_eq!(h.notifier.emails().len(), 1);
+    let mut log = h.store.deliveries();
+    log.sort();
+    assert_eq!(log.iter().filter(|d| d.0 == 10 && d.2).count(), 1);
+    // No check started after the hand-over.
+    assert_eq!(h.probe.calls(1).len(), 1);
 }
 
-/// An engine abandoned while it loads its monitors schedules none.
+/// A shutdown during a hand-over still gives up at the grace deadline.
 #[tokio::test(start_paused = true)]
-async fn abandoning_while_loading_schedules_nothing() {
+async fn a_shutdown_during_a_hand_over_ends_it_within_the_grace() {
+    let mut h = Harness::new();
+    h.config.shutdown_grace = 10 * SEC;
+    *h.probe.delay.lock().unwrap() = 500 * SEC;
+    h.add(http_monitor(1, 20, 1));
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    engine.hand_over.cancel();
+    tokio::time::sleep(100 * SEC).await;
+    assert!(!engine.task.is_finished(), "a hand-over has no deadline");
+    let stopping = Instant::now();
+    engine.shutdown.cancel();
+    engine.task.await.unwrap().unwrap();
+    assert_eq!(Instant::now() - stopping, 10 * SEC);
+    assert!(engine.checks_stopped.is_finished());
+}
+
+/// An engine handed over while it loads its monitors stops at once and
+/// schedules none.
+#[tokio::test(start_paused = true)]
+async fn handing_over_while_loading_schedules_nothing() {
     let h = Harness::new();
-    h.store.with(|s| s.startup_delay = 10 * SEC);
+    h.store.with(|s| s.startup_delay = 3600 * SEC);
     h.add(http_monitor(1, 20, 1));
     let engine = h.start();
     tokio::time::sleep(SEC).await;
-    engine.abandon.cancel();
+    assert!(!engine.handle.scheduling());
+    let handing_over = Instant::now();
+    engine.hand_over.cancel();
+    engine.checks_stopped.await.unwrap();
     engine.task.await.unwrap().unwrap();
+    assert_eq!(Instant::now(), handing_over);
     tokio::time::sleep(100 * SEC).await;
     assert!(h.probe.calls(1).is_empty());
+    assert!(!engine.handle.scheduling());
 }
 
-/// A gate that answers from a flag the test sets.
-fn gate(open: &Arc<std::sync::atomic::AtomicBool>) -> Arc<dyn crate::AlertGate> {
-    let open = open.clone();
-    Arc::new(move || open.load(Ordering::SeqCst))
-}
-
-/// Regression for the alert lease: a delivery retrying when the node loses
-/// the lease is not attempted again, and a new alert is not attempted at
-/// all, to channels or subscribers.
+/// Regression: a hand-over during the maintenance claims at startup stops
+/// at once too, and a new engine can start after it.
 #[tokio::test(start_paused = true)]
-async fn a_delivery_whose_lease_is_lost_between_retries_is_not_attempted() {
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut h = Harness::new();
-    h.config.alert_gate = gate(&open);
-    h.add(http_monitor(1, 60, 1));
-    h.add(http_monitor(2, 60, 1));
-    h.link(1, 10, "webhook", "flaky");
-    h.link(1, 11, "email", "ops@example.com");
-    h.link(2, 20, "webhook", "other");
-    h.subscriber(7, "sub@example.com", &[2]);
-    h.notifier.script(
-        "flaky",
-        vec![Err(DeliveryError::HttpUnavailable { status: 500 }), Ok(())],
-    );
-    h.notifier.script(
-        "ops@example.com",
-        vec![Err(DeliveryError::Transport), Ok(())],
-    );
-    h.probe.set(1, down());
-    let engine = h.start();
-    h.sleep_past(h.first_slot(1, 60)).await;
-    settle().await;
-    assert_eq!(h.notifier.sent("flaky").len(), 1);
-    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
+async fn handing_over_during_the_startup_claims_stops_at_once() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.window(1, ts(T0 - 60_000), ts(T0 + 3_600_000), &[1]);
+    h.subscriber(7, "sub@example.com", &[1]);
+    h.store.with(|s| s.slow_claim = 3600 * SEC);
+    let first = h.start();
+    tokio::time::sleep(SEC).await;
+    assert!(!first.handle.scheduling());
+    let handing_over = Instant::now();
+    first.hand_over.cancel();
+    first.checks_stopped.await.unwrap();
+    first.task.await.unwrap().unwrap();
+    assert_eq!(Instant::now(), handing_over);
+    assert!(h.probe.calls(1).is_empty());
 
-    // The lease is lost while both wait to retry.
-    open.store(false, Ordering::SeqCst);
-    // Monitor 2 goes down meanwhile: its alert is not attempted at all.
-    h.probe.set(2, down());
-    tokio::time::sleep(200 * SEC).await;
-    assert!(!h.store.incidents().is_empty());
-    assert_eq!(h.notifier.sent("flaky").len(), 1);
-    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
-    assert!(h.notifier.sent("other").is_empty());
-    assert!(h.notifier.emails().is_empty());
-    // Only the attempts made are logged; a dropped one is not a delivery.
-    let mut log = h.store.deliveries();
-    log.sort();
-    assert_eq!(
-        log,
-        vec![
-            (10, "down".into(), false, Some("http_unavailable".into())),
-            (11, "down".into(), false, Some("transport".into())),
-        ]
-    );
-    let stats = engine.handle.stats();
-    assert_eq!(
-        (stats.notifications_sent, stats.notification_failures),
-        (0, 0)
-    );
-    engine.stop().await;
-}
-
-/// The email a dropped delivery had reserved is given back.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_email_gives_its_reservation_back() {
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut h = Harness::new();
-    h.config.alert_gate = gate(&open);
-    h.config.limits = Arc::new(Limits {
-        monthly_alert_emails: Some(1),
-        ..Limits::UNLIMITED
-    });
-    h.add(http_monitor(1, 60, 1));
-    h.link(1, 11, "email", "ops@example.com");
-    h.notifier.script(
-        "ops@example.com",
-        vec![Err(DeliveryError::Transport), Ok(()), Ok(())],
-    );
-    h.probe.script(1, [down(), up(), down()]);
-    let engine = h.start();
-    h.sleep_past(h.first_slot(1, 60)).await;
+    // The cut-off claim did not commit; the next engine claims and
+    // announces the window, and schedules.
+    let second = h.start();
     settle().await;
-    assert_eq!(h.notifier.sent("ops@example.com").len(), 1);
-    // Lost before the retry, which is dropped; regained before the
-    // recovery, which may use the email held for the dropped one.
-    open.store(false, Ordering::SeqCst);
-    tokio::time::sleep(30 * SEC).await;
-    open.store(true, Ordering::SeqCst);
-    h.sleep_past(h.first_slot(1, 60).saturating_add(60 * SEC))
-        .await;
-    settle().await;
-    assert_eq!(
-        h.notifier.events("ops@example.com"),
-        ["down", "recovered"],
-        "{:?}",
-        h.store.deliveries()
-    );
-    engine.stop().await;
+    assert!(second.handle.scheduling());
+    assert_eq!(h.notifier.emails().len(), 1);
+    second.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -2261,6 +2245,49 @@ async fn a_failed_observation_write_stores_and_counts_nothing() {
     engine.stop().await;
 }
 
+/// Regression: a ping stored without a report, as by the other node's API
+/// or while no engine ran here, is read at the deadline and moves it, so
+/// the monitor does not go down.
+#[tokio::test(start_paused = true)]
+async fn a_ping_stored_without_a_report_moves_the_deadline() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 30, 5 * SEC, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    // Due 35 s after creation; a ping is stored at 20 s, never reported.
+    tokio::time::sleep(20 * SEC).await;
+    store_unreported_ping(&h, h.clock.now());
+    tokio::time::sleep(16 * SEC).await;
+    assert!(h.store.incidents().is_empty());
+    assert!(h.store.results(1).is_empty());
+    assert_eq!(h.store.state(1).consecutive_failures, 0);
+    // The deadline counts from the stored ping: 55 s.
+    tokio::time::sleep(18 * SEC).await;
+    assert!(h.store.incidents().is_empty());
+    tokio::time::sleep(2 * SEC).await;
+    let incidents = h.store.incidents();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].started_at, ts(T0 + 55_000));
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// A heartbeat whose last ping cannot be read at the deadline still goes
+/// down: a failing database never holds back an alert.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_of_the_last_ping_still_counts_the_deadline() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 30, 5 * SEC, 1));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    tokio::time::sleep(30 * SEC).await;
+    h.store.with(|s| s.fail_monitor = 1);
+    tokio::time::sleep(6 * SEC).await;
+    assert_eq!(h.store.incidents().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
 /// Stores a heartbeat ping for monitor 1 at `at` without reporting it, as
 /// the API does when its report to the engine is lost.
 fn store_unreported_ping(h: &Harness, at: Timestamp) {
@@ -2276,10 +2303,12 @@ async fn an_unreported_ping_does_not_end_a_later_outage_after_pruning() {
     h.link(1, 10, "webhook", "hook");
     let engine = h.start();
     // A miss at 60 s, a ping at 70 s that the engine never hears about,
-    // then a miss at 120 s that takes the monitor down.
+    // then a miss at 120 s that takes the monitor down: the read of the
+    // last ping at that deadline fails, so the ping is not seen.
     tokio::time::sleep(61 * SEC).await;
     tokio::time::sleep(9 * SEC).await;
     store_unreported_ping(&h, h.clock.now());
+    h.store.with(|s| s.fail_monitor = 1);
     tokio::time::sleep(51 * SEC).await;
     assert_eq!(h.notifier.events("hook"), ["down"]);
     assert_eq!(h.store.incidents()[0].started_at, ts(T0 + 120_000));
@@ -2306,8 +2335,12 @@ async fn an_unreported_ping_does_not_outlast_a_later_miss_after_pruning() {
     tokio::time::sleep(9 * SEC).await;
     store_unreported_ping(&h, h.clock.now());
     // The miss at 120 s comes after the ping, but writing it fails; the one
-    // at 180 s is stored, result and state together.
-    h.store.with(|s| s.fail_record = 1);
+    // at 180 s is stored, result and state together. The reads of the last
+    // ping at both deadlines fail, so the ping is not seen.
+    h.store.with(|s| {
+        s.fail_record = 1;
+        s.fail_monitor = 2;
+    });
     tokio::time::sleep(51 * SEC).await;
     assert_eq!(h.store.results(1).len(), 1);
     assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 60_000)));
@@ -2335,8 +2368,11 @@ async fn a_clock_stepping_back_does_not_let_an_older_ping_outlast_a_miss() {
     h.link(1, 10, "webhook", "hook");
     let engine = h.start();
     // Down at 60 s, a ping at 70 s that is never reported, a miss at 120 s.
+    // The reads of the last ping at both deadlines fail, so the ping is
+    // not seen.
     tokio::time::sleep(70 * SEC).await;
     store_unreported_ping(&h, h.clock.now());
+    h.store.with(|s| s.fail_monitor = 2);
     tokio::time::sleep(51 * SEC).await;
     assert_eq!(h.store.state(1).last_failure_at, Some(ts(T0 + 120_000)));
     // The clock steps back 115 s; the deadline already armed for 180 s
@@ -3433,16 +3469,19 @@ async fn the_engine_reports_started_only_once_it_schedules() {
     let throughput = figures(&engine);
     assert!(!throughput.started);
     assert_eq!(throughput.expected, 0);
+    assert!(!engine.handle.scheduling());
 
     tokio::time::sleep(301 * SEC).await;
     let throughput = figures(&engine);
     assert!(throughput.started);
+    assert!(engine.handle.scheduling());
     // Started, but no slot has settled yet.
     assert_eq!(throughput.span, Duration::ZERO);
     assert_near(rate(&engine), 3.0, 1e-6);
     let handle = engine.handle.clone();
     engine.stop().await;
     assert!(!handle.throughput(WINDOW).started);
+    assert!(!handle.scheduling());
 }
 
 #[tokio::test(start_paused = true)]

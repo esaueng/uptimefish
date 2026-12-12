@@ -19,16 +19,26 @@ cut.
   heartbeat deadlines, agent-offline marks and pruning only while it holds
   the alert lease, or while the witness cannot be reached: at once for a
   node that held the lease, and after 2 minutes for one that did not.
-  Otherwise it is passive: it checks nothing, drops alerts still being
-  retried, answers push agents `503`, and reports idle figures (`0 / 0`)
-  to the witness. Operators see the engine start once the witness first
-  grants the lease, usually at the first request, instead of at startup;
-  a node restarted after a crash waits up to the lease length (60 s)
-  before checking. Installs without `[witness]` are unchanged.
+  Otherwise it is passive: it starts no checks, answers push agents
+  `503`, and reports idle figures (`0 / 0`) to the witness. A node that
+  turns passive loses nothing under way: checks in flight finish and are
+  stored, and alerts and notices already raised are still delivered, with
+  their retries, so one may go out after the lease is lost; the other
+  node does not send it again. Operators see the engine start once the
+  witness first grants the lease, usually at the first request, instead
+  of at startup; a node restarted after a crash waits up to the lease
+  length (60 s) before checking. Installs without `[witness]` are
+  unchanged.
+- A heartbeat monitor's deadline now reads the last stored ping before it
+  counts the ping missed, so a ping stored without reaching the engine,
+  as on the other node, moves the deadline instead of taking the monitor
+  down.
 - `/readyz` reports the node's `role`: `active`, `active_without_lease`,
   `passive` or `starting`. A passive node that is otherwise healthy answers
-  200, though its engine is not running; a starting node answers 503. The
-  engine's counters now count from when the engine last started.
+  200, though its engine is not running; a starting node answers 503. An
+  active node, with a witness or without, answers 503 until its engine has
+  loaded its monitors and schedules checks, and `engine.running` says so.
+  The engine's counters now count from when the engine last started.
 
 ### Added
 

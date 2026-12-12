@@ -26,20 +26,9 @@
 //! without it, or without SMTP settings. Each monitor's or window's
 //! notices go out in order, one subscriber at a time, in their own lane,
 //! so they never hold up channel alerts.
-//!
-//! # The alert gate
-//!
-//! Before every delivery attempt, the first included, of an alert or a
-//! notice, the engine asks [`EngineConfig::alert_gate`] whether this node
-//! may still send. When it may not, as once another node holds the alert
-//! lease, the attempt is dropped: it is neither sent nor logged as a
-//! delivery, and an email it had reserved is given back. A dropped alert is
-//! logged once, however many channels and subscribers it had.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
@@ -57,6 +46,7 @@ use url::Url;
 
 use crate::clock::Clock;
 use crate::config::EngineConfig;
+use crate::engine::Grace;
 use crate::handle::Counters;
 use crate::lanes::Lanes;
 use crate::ports::Notifier;
@@ -218,17 +208,11 @@ impl Alerts {
         let this = self.clone();
         let monitor = alert.monitor.id;
         let notice = alert.clone();
-        let withheld = Arc::new(Withheld::default());
-        let job = {
-            let withheld = withheld.clone();
-            Box::pin(async move { this.fan_out(alert, withheld).await }.instrument(span.clone()))
-        };
+        let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span.clone()));
         self.monitor_lanes
             .push(monitor, job, &self.tasks, &self.abandon);
         let this = self.clone();
-        let job = Box::pin(
-            async move { this.notify_subscribers(&notice, &withheld).await }.instrument(span),
-        );
+        let job = Box::pin(async move { this.notify_subscribers(&notice).await }.instrument(span));
         self.notice_lanes.push(
             NoticeLane::Monitor(monitor),
             job,
@@ -242,54 +226,33 @@ impl Alerts {
         let span = tracing::info_span!("maintenance", window = %window.id);
         let this = self.clone();
         let id = window.id;
-        let job = Box::pin(
-            async move {
-                this.notify_maintenance(&window, &Withheld::default()).await;
-            }
-            .instrument(span),
-        );
+        let job = Box::pin(async move { this.notify_maintenance(&window).await }.instrument(span));
         self.notice_lanes
             .push(NoticeLane::Window(id), job, &self.tasks, &self.abandon);
     }
 
-    /// Waits for pending deliveries until `deadline`, or until `abandon` is
-    /// cancelled, then drops the rest.
-    pub async fn shut_down(&self, deadline: Instant, abandon: &CancellationToken) {
+    /// Waits for pending deliveries, with their retries, until `grace`
+    /// expires, then drops the rest.
+    pub async fn shut_down(&self, grace: &Grace) {
         self.tasks.close();
         let finished = tokio::select! {
             biased;
-            waited = tokio::time::timeout_at(deadline, self.tasks.wait()) => waited.is_ok(),
-            () = abandon.cancelled() => false,
+            () = self.tasks.wait() => true,
+            () = grace.expired() => false,
         };
         if !finished {
-            if abandon.is_cancelled() {
-                tracing::info!(
-                    pending = self.tasks.len(),
-                    "dropping pending notifications at once"
-                );
-            } else {
-                tracing::warn!(
-                    pending = self.tasks.len(),
-                    "notifications still pending at the shutdown deadline; dropping them"
-                );
-            }
+            tracing::warn!(
+                pending = self.tasks.len(),
+                "notifications still pending at the shutdown deadline; dropping them"
+            );
             self.abandon.cancel();
             self.tasks.wait().await;
         }
     }
 
-    /// Whether this node may still send, logging a dropped alert once.
-    fn may_send(&self, withheld: &Withheld) -> bool {
-        if self.config.alert_gate.may_send() {
-            return true;
-        }
-        withheld.log_once();
-        false
-    }
-
     /// Looks up the monitor's channels and queues a delivery to each. Runs
     /// in the monitor's lane, so deliveries are queued in alert order.
-    async fn fan_out(self: &Arc<Self>, alert: Alert, withheld: Arc<Withheld>) {
+    async fn fan_out(self: &Arc<Self>, alert: Alert) {
         let Some(channels) = self.channels(&alert).await else {
             self.counters.failed(false, self.clock.now());
             return;
@@ -300,10 +263,8 @@ impl Alerts {
             let span = tracing::info_span!("delivery", channel = %channel.id, kind = %channel.kind);
             let key = (alert.monitor.id, channel.id);
             let (this, alert, event) = (self.clone(), alert.clone(), event.clone());
-            let withheld = withheld.clone();
             let job = Box::pin(
-                async move { this.deliver(&channel, &alert, &event, &withheld).await }
-                    .instrument(span),
+                async move { this.deliver(&channel, &alert, &event).await }.instrument(span),
             );
             self.channel_lanes
                 .push(key, job, &self.tasks, &self.abandon);
@@ -360,9 +321,8 @@ impl Alerts {
         }
     }
 
-    /// Delivers to one channel, retrying as the policy allows, while this
-    /// node may send.
-    async fn deliver(&self, channel: &Channel, alert: &Alert, event: &Event, withheld: &Withheld) {
+    /// Delivers to one channel, retrying as the policy allows.
+    async fn deliver(&self, channel: &Channel, alert: &Alert, event: &Event) {
         let config = match serde_json::from_value::<ChannelConfig>(channel.config.expose().clone())
         {
             Ok(config) => config,
@@ -383,11 +343,6 @@ impl Alerts {
             }
         };
         let email = matches!(config, ChannelConfig::Email { .. });
-        // Asked again before each attempt; this saves reserving an email
-        // that will not be sent.
-        if !self.may_send(withheld) {
-            return;
-        }
         let reserved = if email {
             match self.reserve_email(alert.account).await {
                 Some(reserved) => reserved,
@@ -406,10 +361,6 @@ impl Alerts {
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
-            if !self.may_send(withheld) {
-                self.release_email(alert.account, reserved).await;
-                return;
-            }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
                 self.notifier.send(&config, event),
@@ -547,19 +498,6 @@ enum Reserved {
     Email,
 }
 
-/// Logs, once per alert or notice run, that it was dropped because this
-/// node may no longer send.
-#[derive(Debug, Default)]
-struct Withheld(AtomicBool);
-
-impl Withheld {
-    fn log_once(&self) {
-        if !self.0.swap(true, Ordering::Relaxed) {
-            tracing::warn!("this node may no longer send alerts; not sending this one");
-        }
-    }
-}
-
 /// What one notice run sends.
 struct NoticeRun<'a> {
     account: AccountId,
@@ -567,12 +505,11 @@ struct NoticeRun<'a> {
     event: &'static str,
     notice: Notice,
     targets: &'a [SubscriberTarget],
-    withheld: &'a Withheld,
 }
 
 impl Alerts {
     /// Emails a monitor's alert to its status pages' subscribers.
-    async fn notify_subscribers(&self, alert: &Alert, withheld: &Withheld) {
+    async fn notify_subscribers(&self, alert: &Alert) {
         if !self.can_email_subscribers() {
             return;
         }
@@ -606,13 +543,12 @@ impl Alerts {
             event,
             notice,
             targets: &targets,
-            withheld,
         })
         .await;
     }
 
     /// Emails a started window to its status pages' subscribers.
-    async fn notify_maintenance(&self, window: &MaintenanceWindow, withheld: &Withheld) {
+    async fn notify_maintenance(&self, window: &MaintenanceWindow) {
         if !self.can_email_subscribers() {
             return;
         }
@@ -633,7 +569,6 @@ impl Alerts {
                 ends_at: window.ends_at,
             },
             targets: &targets,
-            withheld,
         })
         .await;
     }
@@ -719,9 +654,6 @@ impl Alerts {
     /// Sends one notice within the account's email limit, retrying as the
     /// policy allows, and logs each attempt.
     async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
-        if !self.may_send(run.withheld) {
-            return;
-        }
         let Some(reserved) = self.reserve_email(run.account).await else {
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
             let at = self.clock.now();
@@ -733,10 +665,6 @@ impl Alerts {
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
-            if !self.may_send(run.withheld) {
-                self.release_email(run.account, reserved).await;
-                return;
-            }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
                 self.notifier.send_email(email),

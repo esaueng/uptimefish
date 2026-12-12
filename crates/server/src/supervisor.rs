@@ -16,14 +16,21 @@
 //!   the server starts, and goes to running. A grant at startup starts the
 //!   engine as soon as its reply arrives.
 //! - **Running** one engine. When the role no longer allows sending, on a
-//!   `409`, or once the lease's deadline passes while the witness counts as
-//!   reachable, it abandons the engine: checks in flight and pending
-//!   notifications are dropped at once, so nothing more lands after another
-//!   node may have taken over. On shutdown it stops the engine gracefully,
-//!   as without a witness, unless the role is lost meanwhile. Either way it
-//!   waits until the engine has stopped completely before it goes back to
-//!   idle, so a grant that arrives during a stop starts the next engine only
-//!   then, and there is never more than one.
+//!   `409` or another definite refusal, or once the lease's deadline passes
+//!   while the witness counts as reachable, it hands the engine over
+//!   ([`Engine::run_with`]): no new check, heartbeat deadline, maintenance
+//!   claim, prune or agent mark starts. What is under way is not lost,
+//!   because a missed alert is worse than a duplicate: checks in flight
+//!   finish and go through the whole pipeline, storage writes included,
+//!   and every alert and notice of a committed transition or claim is
+//!   delivered, with its retries. The supervisor goes back to idle once
+//!   the engine has stopped checking ([`Engine::checks_stopped`]), so a
+//!   grant that arrives during a hand-over starts the next engine only
+//!   then, and two engines never check at once. The old engine's last
+//!   deliveries may still be going out as the next one starts.
+//!
+//! On shutdown every engine, running or still delivering, gets the
+//! server's shutdown grace, as without a witness.
 //!
 //! An engine that fails, or stops by itself, ends the supervisor, and the
 //! server stops, as it does without a witness.
@@ -35,12 +42,15 @@
 //!
 //! The API's change notifications go to
 //! [`CurrentEngine`](crate::events::CurrentEngine), the engine that runs
-//! now or ran last. One that has stopped drops what it is sent:
+//! now or ran last. One that has stopped, or is handing over, drops what
+//! it is sent:
 //!
 //! - edits, pauses, removals and maintenance changes are ignored. They are
 //!   in the database, and the next engine loads them as it starts;
-//! - a heartbeat ping is stored by the API before the engine hears of it,
-//!   and the next engine applies the stored ping when it loads the monitor;
+//! - a heartbeat ping is stored by the API before the engine hears of it.
+//!   The next engine applies the stored ping when it loads the monitor, and
+//!   an engine reads the last ping again at each deadline before it counts
+//!   one missed, so a ping that reached the passive node counts too;
 //! - a push agent's results are not taken: the API answers `503` with
 //!   `Retry-After`, and the agent keeps them and sends them again.
 //!
@@ -49,13 +59,14 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uptimefish_checker::Checker;
-use uptimefish_engine::{AlertGate, Clock, Engine, EngineConfig, EngineError};
+use uptimefish_engine::{Clock, Engine, EngineConfig, EngineError};
 use uptimefish_notify::Dispatcher;
 use uptimefish_storage::Storage;
 
@@ -65,22 +76,20 @@ use crate::witness::WitnessState;
 /// An engine's run, until it stops.
 pub(crate) type Run = Pin<Box<dyn Future<Output = Result<(), EngineError>> + Send>>;
 
+/// An engine that has started.
+pub(crate) struct Started {
+    /// Its run, until it stops, deliveries included.
+    pub run: Run,
+    /// Resolves once it has stopped checking.
+    pub checks_stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
 /// Builds engines, a new one for each start.
 pub(crate) trait Engines: Send + 'static {
     /// A new engine, which loads every monitor and its saved state as it
-    /// starts, and runs until `shutdown` is cancelled, gracefully, or
-    /// `abandon`, at once.
-    fn start(&mut self, shutdown: CancellationToken, abandon: CancellationToken) -> Run;
-}
-
-/// Answers the engine's alert gate from the alert lease.
-#[derive(Debug, Clone)]
-pub(crate) struct LeaseGate(pub watch::Receiver<WitnessState>);
-
-impl AlertGate for LeaseGate {
-    fn may_send(&self) -> bool {
-        self.0.borrow().role(Instant::now()).may_send()
-    }
+    /// starts, and runs until `shutdown` is cancelled, or is handed over
+    /// once `hand_over` is.
+    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started;
 }
 
 /// Builds the server's engines over its storage, checker and dispatcher.
@@ -94,7 +103,7 @@ pub(crate) struct Builder {
 }
 
 impl Engines for Builder {
-    fn start(&mut self, shutdown: CancellationToken, abandon: CancellationToken) -> Run {
+    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
         let engine = Engine::new(
             self.config.clone(),
             self.storage.clone(),
@@ -106,19 +115,23 @@ impl Engines for Builder {
         .expect("engine settings were checked at startup");
         // Before it runs, so changes reported while it loads are queued.
         self.current.set(engine.handle());
-        Box::pin(engine.run_with(shutdown, abandon))
+        Started {
+            checks_stopped: Box::pin(engine.checks_stopped()),
+            run: Box::pin(engine.run_with(shutdown, hand_over)),
+        }
     }
 }
 
 /// Runs an engine from `engines` whenever `witness` allows this node to
-/// send, until `shutdown`. `running` is true while an engine runs. See the
+/// send, until `shutdown`, then waits for every engine to stop. See the
 /// [module docs](self).
 pub(crate) async fn supervise(
     mut witness: watch::Receiver<WitnessState>,
     mut engines: impl Engines,
-    running: Arc<AtomicBool>,
     shutdown: CancellationToken,
 ) -> Result<(), EngineError> {
+    // Engines handed over, still delivering their last notifications.
+    let mut delivering = JoinSet::new();
     let mut witness_open = true;
     let mut waited = false;
     loop {
@@ -139,7 +152,8 @@ pub(crate) async fn supervise(
             }
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return Ok(()),
+                () = shutdown.cancelled() => return finish(delivering).await,
+                Some(joined) = delivering.join_next() => delivered(joined)?,
                 changed = witness.changed(), if witness_open => {
                     witness_open = changed.is_ok();
                 }
@@ -147,7 +161,7 @@ pub(crate) async fn supervise(
             }
         };
         if shutdown.is_cancelled() {
-            return Ok(());
+            return finish(delivering).await;
         }
 
         // Running: one engine, until this node may no longer send.
@@ -155,47 +169,75 @@ pub(crate) async fn supervise(
             role = role.as_str(),
             "this node may send alerts; starting the engine"
         );
-        let stop = CancellationToken::new();
-        let abandon = CancellationToken::new();
-        let mut run = engines.start(stop.clone(), abandon.clone());
-        running.store(true, Ordering::Relaxed);
-        let result = loop {
+        let hand_over = CancellationToken::new();
+        let Started {
+            mut run,
+            mut checks_stopped,
+        } = engines.start(shutdown.clone(), hand_over.clone());
+        let ended = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();
             let role = state.role(now);
-            if !role.may_send() && !abandon.is_cancelled() {
+            if !role.may_send() && !hand_over.is_cancelled() {
                 tracing::warn!(
                     role = role.as_str(),
-                    "this node may no longer send alerts; stopping the engine at once"
+                    "this node may no longer send alerts; handing the engine over"
                 );
-                abandon.cancel();
+                hand_over.cancel();
             }
-            let wake = if abandon.is_cancelled() {
+            let wake = if hand_over.is_cancelled() {
                 None
             } else {
                 state.next_change(now)
             };
             tokio::select! {
                 biased;
-                result = &mut run => break result,
-                () = shutdown.cancelled(), if !stop.is_cancelled() => stop.cancel(),
+                result = &mut run => break Some(result),
+                () = &mut checks_stopped, if hand_over.is_cancelled() => break None,
+                Some(joined) = delivering.join_next() => delivered(joined)?,
                 changed = witness.changed(), if witness_open => {
                     witness_open = changed.is_ok();
                 }
                 () = sleep_until(wake) => {}
             }
         };
-        running.store(false, Ordering::Relaxed);
-        result?;
+        match ended {
+            // Stopped checking; it may still be delivering.
+            None => {
+                delivering.spawn(run.in_current_span());
+            }
+            Some(result) => {
+                result?;
+                if !hand_over.is_cancelled() && !shutdown.is_cancelled() {
+                    // Stopped by itself: the server treats this as a failure.
+                    return finish(delivering).await;
+                }
+            }
+        }
         if shutdown.is_cancelled() {
-            return Ok(());
+            return finish(delivering).await;
         }
-        if !abandon.is_cancelled() {
-            // Stopped by itself: the server treats this as a failure.
-            return Ok(());
-        }
-        tracing::info!("engine stopped; waiting until this node may send alerts again");
+        tracing::info!("engine stopped checking; waiting until this node may send alerts again");
         waited = true;
+    }
+}
+
+/// Waits for the engines still delivering. The server bounds this with
+/// its shutdown deadline, which each engine keeps too.
+async fn finish(mut delivering: JoinSet<Result<(), EngineError>>) -> Result<(), EngineError> {
+    while let Some(joined) = delivering.join_next().await {
+        delivered(joined)?;
+    }
+    Ok(())
+}
+
+/// The result of an engine that ended while delivering.
+fn delivered(joined: Result<Result<(), EngineError>, JoinError>) -> Result<(), EngineError> {
+    match joined {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // Only aborted when the supervisor itself is dropped.
+        Err(_) => Ok(()),
     }
 }
 

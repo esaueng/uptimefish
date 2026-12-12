@@ -2,6 +2,7 @@
 //! under Tokio's paused clock.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -16,21 +17,27 @@ const SEC: Duration = Duration::from_secs(1);
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Log {
     starts: usize,
-    /// Engines started and not yet stopped.
-    live: usize,
-    max_live: usize,
+    /// Engines started that have not stopped checking.
+    checking: usize,
+    max_checking: usize,
+    /// Engines whose run has not ended: checking or still delivering.
+    running: usize,
     graceful: usize,
-    abandoned: usize,
+    handed_over: usize,
 }
 
-/// Engines that run until told to stop, and take a while to stop: as long
-/// as `graceful` for a graceful stop, which an abandon cuts short, and
-/// `abandoning` for an abandon.
+/// Engines that check until told to stop, then take a while to stop: as
+/// long as `graceful` for a shutdown, or `finishing` for a hand-over, after
+/// which they deliver for `delivering` more, cut off `graceful` after a
+/// shutdown.
 #[derive(Clone)]
 struct Fake {
     log: Arc<Mutex<Log>>,
     graceful: Duration,
-    abandoning: Duration,
+    finishing: Duration,
+    delivering: Duration,
+    /// Engines load until stopped or handed over, never scheduling.
+    stuck_loading: Arc<AtomicBool>,
     /// The next engine fails as it starts.
     fail: Arc<AtomicBool>,
 }
@@ -40,7 +47,9 @@ impl Fake {
         Self {
             log: Arc::default(),
             graceful: 5 * SEC,
-            abandoning: Duration::ZERO,
+            finishing: Duration::ZERO,
+            delivering: Duration::ZERO,
+            stuck_loading: Arc::default(),
             fail: Arc::default(),
         }
     }
@@ -51,49 +60,76 @@ impl Fake {
 }
 
 impl Engines for Fake {
-    fn start(&mut self, shutdown: CancellationToken, abandon: CancellationToken) -> Run {
+    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
         {
             let mut log = self.log.lock().unwrap();
             log.starts += 1;
-            log.live += 1;
-            log.max_live = log.max_live.max(log.live);
+            log.checking += 1;
+            log.running += 1;
+            log.max_checking = log.max_checking.max(log.checking);
         }
-        let (log, graceful, abandoning) = (self.log.clone(), self.graceful, self.abandoning);
+        let (log, graceful, finishing, delivering) = (
+            self.log.clone(),
+            self.graceful,
+            self.finishing,
+            self.delivering,
+        );
         let fail = self.fail.swap(false, Ordering::SeqCst);
-        Box::pin(async move {
-            let abandoned = if fail {
+        let stuck_loading = self.stuck_loading.load(Ordering::SeqCst);
+        let checks_stopped = CancellationToken::new();
+        let stopped = checks_stopped.clone();
+        let run = Box::pin(async move {
+            let handed_over = if fail {
                 false
-            } else {
+            } else if stuck_loading {
                 tokio::select! {
-                    () = shutdown.cancelled() => tokio::select! {
-                        () = tokio::time::sleep(graceful) => false,
-                        () = abandon.cancelled() => true,
-                    },
-                    () = abandon.cancelled() => true,
+                    () = shutdown.cancelled() => false,
+                    () = hand_over.cancelled() => true,
                 }
-            };
-            if abandoned {
-                tokio::time::sleep(abandoning).await;
-            }
-            let mut log = log.lock().unwrap();
-            log.live -= 1;
-            if abandoned {
-                log.abandoned += 1;
             } else {
-                log.graceful += 1;
+                let handed_over = tokio::select! {
+                    () = shutdown.cancelled() => false,
+                    () = hand_over.cancelled() => true,
+                };
+                let wait = if handed_over { finishing } else { graceful };
+                tokio::time::sleep(wait).await;
+                handed_over
+            };
+            {
+                let mut log = log.lock().unwrap();
+                log.checking -= 1;
+                if handed_over {
+                    log.handed_over += 1;
+                } else {
+                    log.graceful += 1;
+                }
             }
+            stopped.cancel();
+            if handed_over {
+                tokio::select! {
+                    () = tokio::time::sleep(delivering) => {}
+                    () = async {
+                        shutdown.cancelled().await;
+                        tokio::time::sleep(graceful).await;
+                    } => {}
+                }
+            }
+            log.lock().unwrap().running -= 1;
             if fail {
                 return Err(EngineError::Startup(StorageError::NotFound));
             }
             Ok(())
-        })
+        });
+        Started {
+            run,
+            checks_stopped: Box::pin(checks_stopped.cancelled_owned()),
+        }
     }
 }
 
 struct Harness {
     fake: Fake,
     witness: watch::Sender<WitnessState>,
-    running: Arc<AtomicBool>,
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), EngineError>>,
 }
@@ -101,18 +137,11 @@ struct Harness {
 impl Harness {
     fn start(fake: Fake) -> Self {
         let (witness, state) = watch::channel(WitnessState::START);
-        let running = Arc::new(AtomicBool::new(false));
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(supervise(
-            state,
-            fake.clone(),
-            running.clone(),
-            shutdown.clone(),
-        ));
+        let task = tokio::spawn(supervise(state, fake.clone(), shutdown.clone()));
         Self {
             fake,
             witness,
-            running,
             shutdown,
             task,
         }
@@ -122,8 +151,9 @@ impl Harness {
         self.witness.send_replace(state);
     }
 
-    fn running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+    /// Whether an engine is checking.
+    fn checking(&self) -> bool {
+        self.log().checking > 0
     }
 
     fn log(&self) -> Log {
@@ -132,6 +162,13 @@ impl Harness {
 
     fn role(&self) -> Role {
         self.witness.borrow().role(Instant::now())
+    }
+
+    /// Shuts down and waits for the supervisor, returning the final log.
+    async fn shut_down(self) -> Log {
+        self.shutdown.cancel();
+        self.task.await.unwrap().unwrap();
+        self.fake.log()
     }
 }
 
@@ -177,27 +214,25 @@ async fn no_engine_runs_before_a_grant() {
     let h = Harness::start(Fake::new());
     tokio::time::sleep(60 * SEC).await;
     assert_eq!(h.log().starts, 0);
-    assert!(!h.running());
     // A refusal keeps it that way.
     h.set(refused());
     tokio::time::sleep(600 * SEC).await;
     assert_eq!(h.log().starts, 0);
     // Shutdown while passive returns at once.
     let stopping = Instant::now();
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    h.shut_down().await;
     assert_eq!(Instant::now(), stopping);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_grant_starts_the_engine_at_once_and_a_conflict_stops_it_at_once() {
+async fn a_grant_starts_the_engine_at_once_and_a_conflict_hands_it_over_at_once() {
     let h = Harness::start(Fake::new());
     settle().await;
     let granted_at = Instant::now();
     h.set(granted(1, 55 * SEC));
     settle().await;
     assert_eq!(h.log().starts, 1);
-    assert!(h.running());
+    assert!(h.checking());
     assert!(Instant::now() - granted_at <= Duration::from_millis(1));
 
     // Renewals keep it running past the first deadline.
@@ -207,38 +242,33 @@ async fn a_grant_starts_the_engine_at_once_and_a_conflict_stops_it_at_once() {
     }
     settle().await;
     assert_eq!(h.log().starts, 1);
-    assert!(h.running());
+    assert!(h.checking());
 
     let refused_at = Instant::now();
     h.set(refused());
     settle().await;
     let log = h.log();
     assert_eq!(
-        (log.live, log.abandoned, log.graceful),
+        (log.checking, log.handed_over, log.graceful),
         (0, 1, 0),
         "{log:?}"
     );
-    assert!(!h.running());
     assert!(Instant::now() - refused_at <= Duration::from_millis(1));
     tokio::time::sleep(600 * SEC).await;
     assert_eq!(h.log().starts, 1);
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_deadline_passing_without_a_renewal_stops_the_engine() {
+async fn the_deadline_passing_without_a_renewal_hands_the_engine_over() {
     let h = Harness::start(Fake::new());
     h.set(granted(1, 55 * SEC));
     tokio::time::sleep(55 * SEC - Duration::from_millis(2)).await;
-    assert!(h.running());
-    assert_eq!(h.log().live, 1);
+    assert!(h.checking());
     tokio::time::sleep(Duration::from_millis(3)).await;
     let log = h.log();
-    assert_eq!((log.live, log.abandoned), (0, 1), "{log:?}");
-    assert!(!h.running());
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    assert_eq!((log.checking, log.handed_over), (0, 1), "{log:?}");
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -248,55 +278,65 @@ async fn a_regrant_starts_a_new_engine() {
     settle().await;
     h.set(refused());
     tokio::time::sleep(30 * SEC).await;
-    assert!(!h.running());
+    assert!(!h.checking());
     h.set(granted(2, 55 * SEC));
     settle().await;
     let log = h.log();
-    assert_eq!((log.starts, log.live, log.max_live), (2, 1, 1), "{log:?}");
-    assert!(h.running());
-    h.shutdown.cancel();
-    let log = h.fake.clone();
-    h.task.await.unwrap().unwrap();
-    let log = log.log();
     assert_eq!(
-        (log.abandoned, log.graceful, log.live),
+        (log.starts, log.checking, log.max_checking),
+        (2, 1, 1),
+        "{log:?}"
+    );
+    let log = h.shut_down().await;
+    assert_eq!(
+        (log.handed_over, log.graceful, log.running),
         (1, 1, 0),
         "{log:?}"
     );
 }
 
+/// The next engine starts once the last has stopped checking, not before,
+/// while the last may still be delivering.
 #[tokio::test(start_paused = true)]
-async fn a_grant_during_a_stop_never_runs_two_engines() {
+async fn a_grant_during_a_hand_over_never_runs_two_checking_engines() {
     let mut fake = Fake::new();
-    // An abandoned engine still takes a while to wind down.
-    fake.abandoning = 5 * SEC;
+    // Its checks in flight take a while to finish, then its alerts.
+    fake.finishing = 5 * SEC;
+    fake.delivering = 60 * SEC;
     let h = Harness::start(fake);
     h.set(granted(1, 55 * SEC));
     settle().await;
     h.set(refused());
     tokio::time::sleep(SEC).await;
-    // The lease comes back while the first engine is still stopping.
+    // The lease comes back while the first engine is still finishing.
     h.set(granted(2, 55 * SEC));
     tokio::time::sleep(SEC).await;
     let log = h.log();
-    assert_eq!((log.starts, log.live), (1, 1), "{log:?}");
-    // Only once it has stopped does the next one start.
+    assert_eq!((log.starts, log.checking), (1, 1), "{log:?}");
+    // Once its checks have stopped, the next one starts, while the first
+    // is still delivering.
     tokio::time::sleep(3 * SEC + Duration::from_millis(1)).await;
     let log = h.log();
     assert_eq!(
-        (log.starts, log.live, log.max_live, log.abandoned),
-        (2, 1, 1, 1),
+        (
+            log.starts,
+            log.checking,
+            log.max_checking,
+            log.handed_over,
+            log.running
+        ),
+        (2, 1, 1, 1, 2),
         "{log:?}"
     );
-    assert!(h.running());
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.log().running, 1);
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lease_regained_and_lost_again_during_a_stop_starts_nothing() {
+async fn a_lease_regained_and_lost_again_during_a_hand_over_starts_nothing() {
     let mut fake = Fake::new();
-    fake.abandoning = 5 * SEC;
+    fake.finishing = 5 * SEC;
     let h = Harness::start(fake);
     h.set(granted(1, 55 * SEC));
     settle().await;
@@ -307,29 +347,50 @@ async fn a_lease_regained_and_lost_again_during_a_stop_starts_nothing() {
     h.set(refused());
     tokio::time::sleep(10 * SEC).await;
     let log = h.log();
-    assert_eq!((log.starts, log.live), (1, 0), "{log:?}");
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    assert_eq!((log.starts, log.checking), (1, 0), "{log:?}");
+    h.shut_down().await;
+}
+
+/// Regression: an engine stuck loading its monitors is handed over at
+/// once, and the next grant starts a new one.
+#[tokio::test(start_paused = true)]
+async fn an_engine_stuck_loading_is_handed_over_and_the_next_grant_starts_another() {
+    let fake = Fake::new();
+    fake.stuck_loading.store(true, Ordering::SeqCst);
+    let h = Harness::start(fake);
+    h.set(granted(1, 55 * SEC));
+    tokio::time::sleep(30 * SEC).await;
+    h.set(refused());
+    settle().await;
+    let log = h.log();
+    assert_eq!(
+        (log.starts, log.checking, log.running, log.handed_over),
+        (1, 0, 0, 1),
+        "{log:?}"
+    );
+    h.fake.stuck_loading.store(false, Ordering::SeqCst);
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    let log = h.log();
+    assert_eq!((log.starts, log.checking), (2, 1), "{log:?}");
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_stops_the_engine_gracefully_unless_the_lease_is_lost_meanwhile() {
+async fn shutdown_stops_the_engine_gracefully_even_if_the_lease_is_lost_meanwhile() {
     let h = Harness::start(Fake::new());
     h.set(granted(1, 55 * SEC));
     settle().await;
     let stopping = Instant::now();
-    h.shutdown.cancel();
-    let fake = h.fake.clone();
-    h.task.await.unwrap().unwrap();
+    let log = h.shut_down().await;
     assert_eq!(Instant::now() - stopping, 5 * SEC);
-    let log = fake.log();
     assert_eq!(
-        (log.graceful, log.abandoned, log.live),
+        (log.graceful, log.handed_over, log.running),
         (1, 0, 0),
         "{log:?}"
     );
 
-    // The lease lost during the graceful stop cuts it short.
+    // The lease lost during the graceful stop does not cut it short.
     let h = Harness::start(Fake::new());
     h.set(granted(1, 55 * SEC));
     settle().await;
@@ -339,13 +400,27 @@ async fn shutdown_stops_the_engine_gracefully_unless_the_lease_is_lost_meanwhile
     h.set(refused());
     let fake = h.fake.clone();
     h.task.await.unwrap().unwrap();
-    assert!(Instant::now() - stopping <= SEC + Duration::from_millis(1));
+    assert_eq!(Instant::now() - stopping, 5 * SEC);
     let log = fake.log();
-    assert_eq!(
-        (log.graceful, log.abandoned, log.live),
-        (0, 1, 0),
-        "{log:?}"
-    );
+    assert_eq!((log.graceful, log.running), (1, 0), "{log:?}");
+}
+
+/// Shutdown waits for an engine still delivering after a hand-over, for
+/// its grace, and no longer.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_an_engine_still_delivering_within_its_grace() {
+    let mut fake = Fake::new();
+    fake.delivering = 600 * SEC;
+    let h = Harness::start(fake);
+    h.set(granted(1, 55 * SEC));
+    settle().await;
+    h.set(refused());
+    tokio::time::sleep(10 * SEC).await;
+    assert_eq!(h.log().running, 1);
+    let stopping = Instant::now();
+    let log = h.shut_down().await;
+    assert_eq!(Instant::now() - stopping, 5 * SEC);
+    assert_eq!(log.running, 0);
 }
 
 /// Rule 5: a node that held the lease at its last answer keeps checking
@@ -363,21 +438,23 @@ async fn a_holder_stays_active_while_the_witness_is_unreachable() {
     assert_eq!(h.role(), Role::ActiveWithoutLease);
     tokio::time::sleep(600 * SEC).await;
     let log = h.log();
-    assert_eq!((log.starts, log.live, log.abandoned), (1, 1, 0), "{log:?}");
-    assert!(h.running());
-    // Its first definite answer is a refusal: it stops.
+    assert_eq!(
+        (log.starts, log.checking, log.handed_over),
+        (1, 1, 0),
+        "{log:?}"
+    );
+    // Its first definite answer is a refusal: it hands over.
     h.set(refused());
     settle().await;
-    assert_eq!(h.log().abandoned, 1);
-    assert!(!h.running());
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    assert_eq!(h.log().handed_over, 1);
+    assert!(!h.checking());
+    h.shut_down().await;
 }
 
 /// Rule 5 with no peer: a node that did not hold the lease, whether it
 /// never had an answer or was refused, starts once the witness has been
 /// unreachable for two minutes, keeps running when the witness grants it
-/// the lease, and stops at its first `409`.
+/// the lease, and hands over at its first `409`.
 #[tokio::test(start_paused = true)]
 async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
     for before in [WitnessState::START, refused()] {
@@ -393,40 +470,42 @@ async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
         h.set(same);
         tokio::time::sleep(Duration::from_millis(3)).await;
         assert_eq!(h.log().starts, 1, "{before:?}");
-        assert!(h.running());
+        assert!(h.checking());
         assert_eq!(h.role(), Role::ActiveWithoutLease);
         tokio::time::sleep(600 * SEC).await;
-        assert_eq!(h.log().live, 1);
+        assert_eq!(h.log().checking, 1);
 
         // The witness answers with a grant: the same engine runs on.
         h.set(granted(4, 55 * SEC));
         settle().await;
-        assert_eq!((h.log().starts, h.log().live), (1, 1));
-        // Unreachable again while holding, then a refusal: it stops.
+        assert_eq!((h.log().starts, h.log().checking), (1, 1));
+        // Unreachable again while holding, then a refusal: it hands over.
         h.set(unreachable(granted(4, 55 * SEC), Duration::ZERO));
         tokio::time::sleep(300 * SEC).await;
-        assert_eq!(h.log().live, 1);
+        assert_eq!(h.log().checking, 1);
         h.set(refused());
         settle().await;
         let log = h.log();
-        assert_eq!((log.starts, log.live, log.abandoned), (1, 0, 1), "{log:?}");
-        h.shutdown.cancel();
-        h.task.await.unwrap().unwrap();
+        assert_eq!(
+            (log.starts, log.checking, log.handed_over),
+            (1, 0, 1),
+            "{log:?}"
+        );
+        h.shut_down().await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_node_active_without_the_lease_stops_at_its_first_conflict() {
+async fn a_node_active_without_the_lease_hands_over_at_its_first_conflict() {
     let h = Harness::start(Fake::new());
     h.set(unreachable(WitnessState::START, 121 * SEC));
     settle().await;
-    assert!(h.running());
+    assert!(h.checking());
     h.set(refused());
     settle().await;
-    assert!(!h.running());
-    assert_eq!(h.log().abandoned, 1);
-    h.shutdown.cancel();
-    h.task.await.unwrap().unwrap();
+    assert!(!h.checking());
+    assert_eq!(h.log().handed_over, 1);
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -437,28 +516,5 @@ async fn an_engine_that_fails_ends_the_supervisor_with_its_error() {
     h.set(granted(1, 55 * SEC));
     let result = h.task.await.unwrap();
     assert!(matches!(result, Err(EngineError::Startup(_))), "{result:?}");
-    assert!(!h.running.load(Ordering::Relaxed));
-}
-
-/// The gate deliveries ask follows the role, deadline included.
-#[tokio::test(start_paused = true)]
-async fn the_alert_gate_follows_the_lease() {
-    let (tx, rx) = watch::channel(WitnessState::START);
-    let gate = LeaseGate(rx);
-    assert!(!gate.may_send(), "starting");
-    tx.send_replace(granted(1, 55 * SEC));
-    assert!(gate.may_send());
-    tokio::time::sleep(55 * SEC).await;
-    assert!(
-        !gate.may_send(),
-        "past the deadline, with the witness reachable"
-    );
-    tx.send_replace(unreachable(granted(1, Duration::ZERO), Duration::ZERO));
-    assert!(gate.may_send(), "rule 5, as the holder");
-    tx.send_replace(refused());
-    assert!(!gate.may_send());
-    tx.send_replace(unreachable(refused(), 119 * SEC));
-    assert!(!gate.may_send(), "rule 5, before two minutes");
-    tx.send_replace(unreachable(refused(), 120 * SEC));
-    assert!(gate.may_send(), "rule 5, after two minutes");
+    assert_eq!(h.fake.log().running, 0);
 }
