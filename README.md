@@ -35,9 +35,10 @@ JavaScript build step and nothing else to run.
 
 ## Dashboard appearance
 
-Use **Fish** for the illustrated watch log or **Plain** for compact tables
-and system fonts. The sun and moon button switches between light and dark.
-Choose **System** in the account menu to follow the device again. These
+Choose **Fish** for the illustrated watch log or **Basic** for a plain,
+hand-written page from the early web, under Look in the account menu. The
+sun and moon button switches between light and dark. Choose **System** in
+the account menu to follow the device again. These
 preferences stay in the browser. Public status pages use the look selected
 by the page owner.
 

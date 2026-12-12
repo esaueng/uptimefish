@@ -40,7 +40,7 @@
     {% call i::theme_toggle() %}{% endcall %}
   </div>
   <header class="sp-head">
-    {% if look == "fish" %}{% call i::doodle("brand-mark") %}{% endcall %}{% else %}<img class="brand-mark" src="{{ mark() }}" alt="" width="40" height="40">{% endif %}
+    {% if look == "fish" %}{% call i::doodle("brand-mark") %}{% endcall %}{% else %}<img class="brand-mark" src="{{ mark() }}" alt="" width="48" height="48">{% endif %}
     <div>
       <h1>{{ title }}</h1>
       {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}

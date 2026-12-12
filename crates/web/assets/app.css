@@ -213,31 +213,32 @@
   --shadow: 0 0 0 1.5px var(--line);
 }
 
-/* Plain, dark: a hand-written page from the early web, after dark. A navy
-   page in web-safe colours, Times for words and Courier for numbers, grey
-   bevelled buttons and square corners. */
+/* Basic (data-look="plain"), dark: a hand-written page from the early web,
+   after dark. Black and greys, basic link blue and bright status colours,
+   Times for words and Courier for numbers, grey bevelled buttons and square
+   corners. */
 :root[data-look="plain"] {
-  --bg: #000033;
-  --surface: #000033;
-  --surface-2: #000066;
-  --surface-3: #003366;
-  --border: #6666cc;
-  --border-strong: #9999cc;
+  --bg: #000000;
+  --surface: #000000;
+  --surface-2: #1a1a1a;
+  --surface-3: #333333;
+  --border: #666666;
+  --border-strong: #999999;
   --text: #ffffff;
   --text-2: #e0e0e0;
-  --muted: #cccccc;
-  --accent: #00ffff;
-  --visited: #ff99ff;
-  --focus: #ffff00;
+  --muted: #c0c0c0;
+  --accent: #9999ff;
+  --visited: #cc99ff;
+  --focus: #ffffff;
   --primary-bg: #ffffff;
-  --primary-text: #000033;
-  --primary-hover: #cccccc;
+  --primary-text: #000000;
+  --primary-hover: #c0c0c0;
   --bevel: #c0c0c0;
   --bevel-text: #000000;
   --bevel-danger: #990000;
-  --chart-line: #00ff00;
-  --chart-fill: rgba(0, 255, 0, 0.12);
-  --chart-line-2: #00ffff;
+  --chart-line: #00cc00;
+  --chart-fill: rgba(0, 204, 0, 0.12);
+  --chart-line-2: #999999;
   --ui: "Times New Roman", Times, serif;
   --font: var(--ui);
   --font-hand: var(--font);
@@ -259,29 +260,29 @@
   --r-chip: 0;
   --r-button: 0;
   --line: var(--border);
-  --up: #00ff00;
-  --up-text: #00ff00;
+  --up: #00cc00;
+  --up-text: #00cc00;
   --warn: #ffcc00;
   --warn-text: #ffcc00;
-  --down: #ff8080;
-  --down-text: #ff8080;
-  --paused: #bbbbbb;
-  --paused-text: #cccccc;
-  --maint: #99ccff;
-  --maint-text: #99ccff;
-  --none: #333366;
+  --down: #ff7777;
+  --down-text: #ff7777;
+  --paused: #999999;
+  --paused-text: #c0c0c0;
+  --maint: #66cccc;
+  --maint-text: #66cccc;
+  --none: #333333;
   --up-soft: transparent;
-  --up-line: #00ff00;
+  --up-line: #00cc00;
   --warn-soft: transparent;
   --warn-line: #ffcc00;
   --down-soft: transparent;
-  --down-line: #ff8080;
+  --down-line: #ff7777;
   --maint-soft: transparent;
-  --maint-line: #99ccff;
+  --maint-line: #66cccc;
   --shadow: none;
 }
 
-/* Plain, light. */
+/* Basic, light. */
 @media (prefers-color-scheme: light) {
   :root[data-look="plain"]:not([data-theme="dark"]) {
     --bg: #ffffff;
@@ -471,6 +472,8 @@ svg.i-lg { width: 18px; height: 18px; }
 .brand-name { font-size: 18px; letter-spacing: -.035em; }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 24px; height: 24px; flex: none; }
+:root[data-look="plain"] .brand-mark { width: 32px; height: 32px; image-rendering: pixelated; }
+:root[data-look="plain"] .sp-head .brand-mark { width: 48px; height: 48px; }
 /* The logo in each look: the fish artwork, or its monochrome silhouette. */
 :root[data-look="plain"] .bm-fish, :root:not([data-look="plain"]) .bm-plain { display: none; }
 .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }

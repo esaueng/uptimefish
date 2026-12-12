@@ -35,10 +35,12 @@ cut.
   uptime cards and the bubbles on a recovered row. Empty states and the
   404 page show the same plain icon in both looks, and loading shows three
   still dots.
-- The Plain look is now a hand-written page from the early web: Times and
-  Courier, blue underlined links that turn purple once visited, grey
-  bevelled buttons, sunken fields, ruled tables and square corners, on a
-  white page or, in dark, a navy one in web-safe colours.
+- The Plain look is now called Basic, and it is a hand-written page from
+  the early web: Times and Courier, blue underlined links that turn purple
+  once visited, grey bevelled buttons, sunken fields, ruled tables and
+  square corners, in basic colours on a white page or, in dark, a black
+  one. Its logo and tab icon are a new pixel-art fish. Saved choices carry
+  over: the cookie and the status page setting still say `plain`.
 
 ### Fixed
 
