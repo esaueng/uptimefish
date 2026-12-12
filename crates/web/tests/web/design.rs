@@ -884,6 +884,26 @@ fn text_colours_meet_wcag_aa() {
             }
             assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
         }
+        // Plain's early-web touches: visited links, the grey bevelled
+        // buttons' labels, and the sunken fields' edges (3:1, as graphics).
+        if combo.starts_with("plain") {
+            for background in backgrounds {
+                let ratio = contrast(get("--visited"), get(background));
+                assert!(ratio >= 4.5, "{combo}: --visited on {background}");
+                assert!(
+                    contrast(get("--border-strong"), get(background)) >= 3.0,
+                    "{combo}: --border-strong on {background}"
+                );
+            }
+            for label in ["--bevel-text", "--bevel-danger"] {
+                let ratio = contrast(get(label), get("--bevel"));
+                assert!(ratio >= 4.5, "{combo}: {label} on --bevel is {ratio:.2}:1");
+            }
+            assert!(
+                contrast(get("--bevel"), get("--bevel-text")) >= 4.5,
+                "{combo}: the look switch's chosen side"
+            );
+        }
     }
     assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
 }

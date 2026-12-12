@@ -28,6 +28,10 @@ cut.
 - The fish at the foot of signed-in pages no longer swims: it rests under
   the boat, still showing its mood, while the boat rocks on the swell and
   the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The Plain look is now a hand-written page from the early web: Times and
+  Courier, blue underlined links that turn purple once visited, grey
+  bevelled buttons, sunken fields, ruled tables and square corners, on a
+  white page or, in dark, a navy one in web-safe colours.
 
 ### Fixed
 
