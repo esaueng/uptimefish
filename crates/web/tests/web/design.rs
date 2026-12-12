@@ -1344,10 +1344,31 @@ async fn the_old_fish_decorations_are_gone() {
         assert!(!js.contains(old), "fish.js {old}");
     }
     assert!(!css.contains("loader-rise"));
-    for path in paths.iter().chain(["/login".to_owned()].iter()) {
+    for path in &paths {
         let page = app.get(path).cookie(&owner).send().await;
         for old in gone {
             assert!(!page.text.contains(old), "{path} {old}");
         }
+    }
+    // The uptime cards keep their figures without the water.
+    let monitor = paths
+        .iter()
+        .find(|path| {
+            path.starts_with("/monitors/") && !path.ends_with("/edit") && *path != "/monitors/new"
+        })
+        .unwrap();
+    let page = app.get(monitor).cookie(&owner).send().await;
+    let card = "<div class=\"stat\"><span class=\"micro\">Uptime 24h</span><span class=\"v\">";
+    let at = page.text.find(card).expect("uptime card") + card.len();
+    assert!(page.text[at..].split('<').next().unwrap().ends_with('%'));
+    // The signed-out forms: login, and first-run setup on a new install.
+    let fresh = crate::harness::app().await;
+    for (on, path) in [(&app, "/login"), (&fresh, "/setup")] {
+        let page = on.get(path).send().await;
+        page.ok();
+        for old in gone {
+            assert!(!page.text.contains(old), "{path} {old}");
+        }
+        assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
 }
