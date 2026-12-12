@@ -37,6 +37,10 @@
   --primary-text: #03283c;
   --primary-hover: #ffffff;
   --hi: #185065;
+  --mark-body: #ffe6b6;
+  --mark-ink: #102e39;
+  --mark-eye: #ff692e;
+  --mark-edge: #ffe6b6;
 
   --up: #83dbc0;
   --up-text: #83dbc0;
@@ -67,9 +71,6 @@
   --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
   --font: Georgia, "Times New Roman", serif;
   --signal: #ff743d;
-  /* Handwriting only for the wordmark: a subset of Kalam Bold (OFL-1.1),
-     bundled in assets/fonts. */
-  --font-hand: "Uptime Fish Hand", var(--font);
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --fs-xs: 11px;
   --fs-sm: 12px;
@@ -121,6 +122,10 @@
     --primary-text: #fff2d6;
     --primary-hover: #184c58;
     --hi: #f6da97;
+    --mark-body: #ffe6b6;
+    --mark-ink: #102e39;
+    --mark-eye: #ff692e;
+    --mark-edge: #102e39;
     --signal: #ae370b;
     --up: #08765e;
     --up-text: #066a52;
@@ -166,6 +171,10 @@
   --primary-text: #fff2d6;
   --primary-hover: #184c58;
   --hi: #f6da97;
+  --mark-body: #ffe6b6;
+  --mark-ink: #102e39;
+  --mark-eye: #ff692e;
+  --mark-edge: #102e39;
   --signal: #ae370b;
   --up: #08765e;
   --up-text: #066a52;
@@ -220,7 +229,6 @@
   --chart-line-2: #999999;
   --ui: "Times New Roman", Times, serif;
   --font: var(--ui);
-  --font-hand: var(--font);
   --mono: "Courier New", Courier, monospace;
   --fs-base: 16px;
   --fs-md: 19px;
@@ -925,7 +933,7 @@ body.public .wrap { max-width: 880px; padding-top: var(--s4); }
 .sp-updated { display: inline-flex; align-items: center; gap: 6px; }
 .sp-head { display: flex; align-items: center; gap: var(--s3); margin: var(--s3) 0 var(--s5); }
 .sp-head .brand-mark { width: 40px; height: 40px; }
-.sp-foot .wordmark { font-size: var(--fs-md); }
+.sp-foot .sp-foot-mark { width: 132px; }
 .sp-head h1 { font-size: var(--fs-2xl); }
 .sp-head .description { color: var(--muted); margin: 2px 0 0; }
 .banner {
@@ -995,21 +1003,20 @@ ul.sp-card { list-style: none; margin: 0; }
 .subscribe form { display: flex; gap: var(--s2); flex: 0 1 360px; }
 .subscribe input { flex: 1; min-width: 0; height: 32px; }
 .subscribe .button { height: 32px; }
-.sp-foot { display: flex; justify-content: center; align-items: baseline; gap: var(--s2); padding: var(--s4) 0 0; color: var(--muted); font-size: var(--fs-sm); }
+.sp-foot { display: flex; justify-content: center; align-items: center; gap: var(--s2); padding: var(--s4) 0 0; color: var(--muted); font-size: var(--fs-sm); }
 .message-page { max-width: 440px; margin: 12vh auto 0; text-align: center; }
 .message-page .empty-icon { margin-bottom: var(--s4); }
 .message-page h1 { margin-bottom: var(--s2); }
 .message-page p { color: var(--muted); }
 
-/* ---------- Fish look and the public footer wordmark ---------- */
+/* ---------- Fish look ---------- */
 
-@font-face {
-  font-family: "Uptime Fish Hand";
-  src: url("kalam-bold.woff2") format("woff2");
-  font-weight: 700;
-  font-display: swap;
-}
-:root:not([data-look="plain"]) .wordmark { font-family: var(--font-hand); font-weight: 700; }
+/* The wordmark (icons.html): cream body and fins, navy lettering and
+   stripes, an orange eye. On a light page the body takes a navy edge. */
+.logo { display: block; height: auto; fill: var(--mark-ink); }
+.logo .wm-body { fill: var(--mark-body); stroke: var(--mark-edge); }
+.logo .wm-cream { fill: var(--mark-body); }
+.logo .wm-eye { fill: var(--mark-eye); }
 
 /* Watch log. Keep the engraving and serif headings out of Plain. */
 :root:not([data-look="plain"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }
@@ -1263,7 +1270,8 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   :root { --topbar: 64px; }
   .topbar-inner { flex-wrap: wrap; row-gap: 0; gap: 0 var(--s2); padding: 0 var(--s2) 0 var(--s4); }
   .topbar-inner > .brand, .topbar-inner > .topbar-tools { height: var(--topbar); }
-  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: 0 calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 0 var(--s2) var(--s2); }
+  /* 4px above, taken back, for the links' focus rings, as on wide screens. */
+  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: -4px calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 4px var(--s2) var(--s2); }
   .nav { justify-content: space-between; }
   .nav a { flex-direction: column; gap: 3px; padding: 4px 2px; font-size: clamp(10px, 3vw, 13px); }
   .nav a .i { width: 18px; height: 18px; }
@@ -1354,7 +1362,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 @media (max-width: 450px) {
   .brand-name { font-size: 15px; }
   .topbar-inner { gap: 0 4px; padding-inline: 8px; }
-  .topbar-inner > .nav { margin: 0; padding-inline: 0; }
+  .topbar-inner > .nav { margin: -4px -4px 0; padding-inline: 4px; }
   .topbar-tools .search-trigger { width: 30px; }
   .avatar-button svg.i { display: none; }
   .nav a { padding-inline: 0; }

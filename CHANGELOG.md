@@ -29,9 +29,14 @@ cut.
 - The fish at the foot of signed-in pages is gone, and "Feed the fish"
   with it: the sea now shows only the boat rocking on the swell and the
   gulls drifting, in a band no taller than the drawing.
+- A new Uptime Fish logo: a woodcut mackerel lettered UPTIME.FISH heads
+  the top bar, and the tab icon is the mackerel's head on a navy tile,
+  turning to its bones on red while a monitor is down. The logo is drawn
+  in the page, so it keeps its colours in light and dark, and the old
+  masthead image and the handwriting font are gone.
 - Public status pages in the Uptime Fish look no longer draw the doodle
   fish: the header is the page's title alone, and the footer reads
-  "Powered by Uptime Fish".
+  "Powered by" beside the logo.
 - The fish look's older decorations are gone: the fish peeking over the
   login and setup cards, the 404 page's lost fish, the empty fishbowls,
   rising bubbles (while loading and in maintenance), the water filling

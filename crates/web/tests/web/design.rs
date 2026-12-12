@@ -183,8 +183,9 @@ async fn every_page_renders_in_both_looks() {
         // Both looks' logos are on the page; CSS shows one.
         for page in [&fish, &plain] {
             assert!(
-                page.text.contains("class=\"masthead bm-fish\"")
-                    && page.text.contains(&assets::url("mackerel.webp")),
+                page.text.contains(
+                    "<svg class=\"logo masthead bm-fish\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
+                ),
                 "{path}"
             );
             assert!(
@@ -411,12 +412,12 @@ async fn status_pages_take_the_owners_look() {
     assert_eq!(fish.text, visitor.text, "shared caches keep one copy");
     assert!(fish.text.contains("<html lang=\"en\" data-look=\"fish\">"));
     assert!(fish.text.contains(&icon_link("favicon.svg")));
-    // No fish is drawn on the page: the header is the page's own title,
-    // and the footer names Uptime Fish in the handwritten wordmark.
+    // The header is the page's own title, with no mark; the footer is
+    // "Powered by" and the Uptime Fish wordmark.
     assert!(!fish.text.contains("class=\"doodle"));
     assert!(!fish.text.contains("class=\"brand-mark"));
     assert!(fish.text.contains(
-        "<footer class=\"sp-foot\"><span>Powered by</span><span class=\"wordmark\">Uptime Fish</span></footer>"
+        "<footer class=\"sp-foot\"><span>Powered by</span><svg class=\"logo sp-foot-mark\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
     ));
     for dashboard_only in ["id=\"aquarium\"", "data-look-set", "hx-", "htmx", "fish.js"] {
         assert!(!fish.text.contains(dashboard_only), "{dashboard_only}");
@@ -989,13 +990,16 @@ fn the_fish_look_is_flat_and_self_hosted() {
     // Plain's frosted top bar and the down symbol's halo are off in fish.
     assert!(css.contains(":root:not([data-look=\"plain\"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }"));
     assert!(css.contains(":root:not([data-look=\"plain\"]) .dot-down { box-shadow: none; }"));
-    assert!(css.contains("src: url(\"kalam-bold.woff2\") format(\"woff2\");"));
-    let licence = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/OFL.txt");
-    assert!(
-        std::fs::read_to_string(licence)
-            .unwrap()
-            .contains("SIL OPEN FONT LICENSE Version 1.1")
-    );
+    // Both looks use the system's fonts; the wordmark is drawn, not set.
+    assert!(!css.contains("@font-face"));
+    // The wordmark takes its colours from the look, never fixed ones, and
+    // its body is edged in navy on a light page.
+    let icons = include_str!("../../templates/icons.html");
+    let mark = &icons[icons.find("{% macro wordmark(class) %}").unwrap()..];
+    let mark = &mark[..mark.find("{% endmacro %}").unwrap()];
+    assert!(!mark.contains("fill=\"#"), "{mark}");
+    assert!(!mark.contains("stroke=\"#"), "{mark}");
+    assert!(css.contains(".logo .wm-body { fill: var(--mark-body); stroke: var(--mark-edge); }"));
 }
 
 /// Marks a monitor down, as the engine would after failed checks.
@@ -1457,6 +1461,12 @@ async fn design_review_fixes_hold() {
     // rings, so it pads them room and takes it back.
     let nav = rule(".nav");
     assert!(nav.contains("padding: 4px; margin: -4px;"), "{nav}");
+    // So do the narrower layouts, which move the links to their own row.
+    assert!(css.contains(
+        "  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: -4px calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 4px var(--s2) var(--s2); }"
+    ));
+    assert!(css.contains("  .topbar-inner > .nav { margin: -4px -4px 0; padding-inline: 4px; }"));
+    assert!(!css.contains(".topbar-inner > .nav { margin: 0;"));
     // Fields side by side keep their own height.
     assert!(rule(".field").contains("align-content: start"));
     // The bulk bar's select is as tall as its small buttons.
@@ -1520,4 +1530,8 @@ async fn design_review_fixes_hold() {
     .unwrap();
     assert!(js.contains("document.querySelector('main [aria-invalid=\"true\"]')"));
     assert!(js.contains("verb !== \"post\""));
+    // htmx scrolls a boosted swap to the top as it settles, so the field is
+    // focused and scrolled to a frame later.
+    assert!(js.contains("requestAnimationFrame(() => {"));
+    assert!(js.contains("target.scrollIntoView({ block: \"center\" });"));
 }

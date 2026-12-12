@@ -107,7 +107,7 @@
   </section>
   {% endif %}
 
-  <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span><span class="wordmark">Uptime Fish</span>{% else %}Powered by Uptime Fish{% endif %}</footer>
+  <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span>{% call i::wordmark("sp-foot-mark") %}{% endcall %}{% else %}Powered by Uptime Fish{% endif %}</footer>
   {% if look == "fish" %}{% call i::shoreline() %}{% endcall %}{% endif %}
 </main>
 </body>

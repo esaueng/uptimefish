@@ -10,5 +10,13 @@ document.addEventListener("htmx:afterSettle", (event) => {
     return;
   }
   const target = document.querySelector('main [aria-invalid="true"]') || document.querySelector("main .notice.error[tabindex]");
-  target?.focus();
+  if (!target) {
+    return;
+  }
+  // htmx scrolls a boosted swap back to the top once it settles, so wait a
+  // frame, then focus and bring the field into view.
+  requestAnimationFrame(() => {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "center" });
+  });
 });
