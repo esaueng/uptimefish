@@ -17,7 +17,7 @@ use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimefish_storage::MonitorRecord;
+use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord};
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
@@ -27,6 +27,15 @@ use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
 const RELOAD_RETRY: Duration = Duration::from_secs(30);
+/// The longest a heartbeat deadline waits to read the stored last ping:
+/// the storage pool's [`ACQUIRE_TIMEOUT`] for a connection, and 10 s more
+/// for the read itself. A read that merely queued for a connection behind
+/// a busy pool is not cut off before the pool itself would give up, so it
+/// does not turn a ping it would have found into a false miss. A read that
+/// takes longer counts as failed, so the miss is counted, at most this
+/// late.
+pub(crate) const PING_READ_TIMEOUT: Duration =
+    ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +72,8 @@ pub(crate) struct MonitorTask {
     /// if that is later than the last ping.
     resumed_at: Option<Timestamp>,
     /// When the last overdue heartbeat was recorded. The next one is due an
-    /// interval later, until a ping arrives.
+    /// interval later, until a ping arrives. `None` after a restart, when
+    /// the saved state stands in for it (see [`MonitorTask::last_miss`]).
     missed_at: Option<Timestamp>,
     retry_reload: Option<Instant>,
     /// A message that arrived while a check waited for a permit. It is
@@ -331,7 +341,7 @@ impl MonitorTask {
                 let last = record.last_ping_at.max(self.resumed_at);
                 let deadline = heartbeat.overdue_at(monitor.interval, record.created_at, last);
                 let after_miss = self
-                    .missed_at
+                    .last_miss(now)
                     .map(|missed| missed.saturating_add(monitor.interval.duration()));
                 Some(Next::Deadline(deadline.max(after_miss.unwrap_or(deadline))))
             }
@@ -408,8 +418,34 @@ impl MonitorTask {
         self.set_next(Some(Next::Check(next)));
     }
 
-    /// Records an overdue heartbeat as a failed result.
+    /// When the last miss of a heartbeat monitor was counted, if one counts
+    /// still. The task's own record of it, or, when it has none, as after a
+    /// restart, the saved state's last failure, if failures are still
+    /// counted or an outage is open: a heartbeat monitor fails only by
+    /// missing a deadline, and a ping that came after the miss would have
+    /// cleared them (see [`MonitorTask::apply_stored_ping`]). So a deadline
+    /// counted before a restart is not counted again after it; the next is
+    /// due an interval after it. A time ahead of `now`, from a clock that
+    /// has since stepped back, counts as `now`. A state saved without a
+    /// failure time gives none, and its deadline counts from the last ping.
+    fn last_miss(&self, now: Timestamp) -> Option<Timestamp> {
+        self.missed_at.or_else(|| {
+            let uncleared = self.state.consecutive_failures > 0
+                || self.state.outage_since.is_some()
+                || self.state.status == Status::Down;
+            self.state
+                .last_failure_at
+                .filter(|_| uncleared)
+                .map(|at| at.min(now))
+        })
+    }
+
+    /// Records an overdue heartbeat as a failed result, unless a newer
+    /// ping is stored.
     async fn overdue(&mut self) {
+        if self.pinged_since().await {
+            return;
+        }
         let Some(record) = self.record.clone() else {
             return;
         };
@@ -430,6 +466,57 @@ impl MonitorTask {
             .await;
         let next = self.schedule(Some(&record), now);
         self.set_next(next);
+    }
+
+    /// Reads the monitor's stored last ping, once per deadline, before
+    /// counting it overdue. A ping can be stored without this task hearing
+    /// of it: the API stores a ping before it reports it, and while this
+    /// node's engine was not running, or on the other node, a report goes
+    /// nowhere. If a ping newer than the one held is stored, it is applied
+    /// as a stored ping is at a reload, and the deadline moves with it.
+    /// Returns `true` if the new deadline has not passed, so nothing is
+    /// overdue yet.
+    ///
+    /// If the read fails, or takes longer than [`PING_READ_TIMEOUT`], the
+    /// deadline counts as passed: a database that cannot be read must not
+    /// hold back an alert.
+    async fn pinged_since(&mut self) -> bool {
+        let Some(record) = self.record.as_ref() else {
+            return false;
+        };
+        let held = record.last_ping_at;
+        let read = self.shared.store.monitor(Some(record.account), self.id);
+        let stored = match tokio::time::timeout(PING_READ_TIMEOUT, read).await {
+            Ok(Ok(Some(stored))) => stored.last_ping_at,
+            Ok(Ok(None)) => return false,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not read the last ping; counting the heartbeat overdue");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "reading the last ping took too long; counting the heartbeat overdue"
+                );
+                return false;
+            }
+        };
+        let Some(ping) = stored.filter(|&ping| held.is_none_or(|held| ping > held)) else {
+            return false;
+        };
+        let Some(record) = self.record.as_mut() else {
+            return false;
+        };
+        tracing::debug!("a newer ping is stored; moving the deadline");
+        record.last_ping_at = Some(ping);
+        if self.missed_at.is_some_and(|missed| missed < ping) {
+            self.missed_at = None;
+        }
+        self.apply_stored_ping().await;
+        let now = self.shared.clock.now();
+        let next = self.schedule(self.record.as_ref(), now);
+        let due = matches!(next, Some(Next::Deadline(at)) if at <= now);
+        self.set_next(next);
+        !due
     }
 
     /// A ping arrived at `at`. The API stored it; this observes the monitor

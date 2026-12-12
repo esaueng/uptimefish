@@ -130,6 +130,11 @@ impl Ledger {
         self.inner().started_at = None;
     }
 
+    /// Whether the engine is scheduling: started and not stopping.
+    pub fn started(&self) -> bool {
+        self.inner().started_at.is_some()
+    }
+
     /// Books `monitor`'s check every `interval` from the slot at `first`.
     pub fn book(&self, monitor: MonitorId, interval: Interval, first: Timestamp) -> Booking {
         self.inner().book(monitor, interval, first)

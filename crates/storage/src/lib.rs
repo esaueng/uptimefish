@@ -108,3 +108,8 @@ pub use status_page::{
 };
 pub use store::Storage;
 pub use subscriber::{Subscriber, SubscriberTarget, Subscription};
+
+/// How long a call waits for a free connection from either store's pool
+/// before it fails. SQLx's default, set explicitly so that callers that
+/// bound a call of their own can allow for it.
+pub const ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

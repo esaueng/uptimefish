@@ -29,7 +29,6 @@
 
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
@@ -47,6 +46,7 @@ use url::Url;
 
 use crate::clock::Clock;
 use crate::config::EngineConfig;
+use crate::engine::Grace;
 use crate::handle::Counters;
 use crate::lanes::Lanes;
 use crate::ports::Notifier;
@@ -264,13 +264,16 @@ impl Alerts {
         }
     }
 
-    /// Waits for pending deliveries until `deadline`, then drops the rest.
-    pub async fn shut_down(&self, deadline: Instant) {
+    /// Waits for pending deliveries, with their retries, until `grace`
+    /// expires, then drops the rest.
+    pub async fn shut_down(&self, grace: &Grace) {
         self.tasks.close();
-        if tokio::time::timeout_at(deadline, self.tasks.wait())
-            .await
-            .is_err()
-        {
+        let finished = tokio::select! {
+            biased;
+            () = self.tasks.wait() => true,
+            () = grace.expired() => false,
+        };
+        if !finished {
             tracing::warn!(
                 pending = self.tasks.len(),
                 "notifications still pending at the shutdown deadline; dropping them"

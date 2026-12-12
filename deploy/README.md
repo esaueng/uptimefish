@@ -296,24 +296,89 @@ and the service user.
 
 A self-hosted node needs none of this; leave `[witness]` out. It is for a
 node that runs alongside a second one, where a small outside service, the
-witness, decides which of them sends alerts by granting an alert lease.
+witness, decides which of them is active by granting an alert lease.
 Each node has its own bearer token, and the token tells the witness which
 node is calling. With `witness.url` set, the server:
 
-- calls `POST <url>/v1/lease` every third of the lease length (every 20 s
-  until the witness first grants it), renewing with its epoch while it
-  holds the lease and acquiring otherwise, one request at a time with a
+- calls `POST <url>/v1/lease` as it starts and then every third of the
+  lease length (every 20 s until the witness first grants it, every 2 s
+  while it checks without a grant, below), renewing with its epoch while
+  it holds the lease and acquiring otherwise, one request at a time with a
   10-second timeout;
 - treats any `409` as not holding the lease as soon as the status arrives,
-  whatever its body. A timeout, network error, other status, or a `200`
-  that is not a complete grant leaves the lease as it was, and is logged once as the witness being unreachable, and
-  once more when it answers again. Acquiring and losing the lease are
-  logged once each, with the epoch;
+  whatever its body. A `409` to a renewal that names no holder means the
+  lease lapsed with nobody holding it, and the node acquires it again at
+  once;
+- treats any other status below `500` but `429` the same way: `401` or
+  `403` (a wrong or rotated token), `400`, `404`, or an unexpected `2xx`
+  or `3xx`. The witness answered and did not grant, so the node goes passive
+  and does not take over by rule 5. The status is logged as an error, once
+  each time it changes: a node whose token is refused stays passive until
+  the token is fixed;
+- treats a timeout, a network error, a `5xx`, a `429` (try later, as when
+  rate-limited), or a `200` that is not a complete grant as no answer. It leaves the lease as it was, and is
+  logged once as the witness being unreachable, and once more when it
+  answers again. Acquiring and losing the lease are logged once each,
+  with the epoch;
 - on a graceful shutdown, after alerts have stopped, starts no new lease
   request and lets one in flight finish for up to 3 seconds, then releases the lease, waiting at
   most 3 seconds more, so another node can take it at once.
 
-Alerts do not depend on the lease yet: every node sends them as before.
+**Only the active node checks and alerts.** With `[witness]` set, the
+server runs its checks, opens and resolves incidents, sends alerts and
+subscriber notices, watches heartbeat deadlines and push agents, and
+prunes old data only while it is active:
+
+- **active**: it holds the lease, until 5 seconds before the lease runs
+  out unless renewed. The check engine starts as soon as the first grant
+  arrives, loading every monitor and its saved state, so a monitor already
+  down with an open incident is not alerted again. A grant under a new
+  epoch (the lease lapsed or changed hands since the engine started, or
+  the engine started without a grant, below) restarts the engine, so it
+  reloads the saved state, which the other node may have moved on.
+- **active without the lease**, while the witness cannot be reached (a
+  timeout, a network error or a `5xx`): a node that held the lease at its
+  last answer keeps checking past its deadline, and one that did not
+  starts once the witness has been unreachable for 2 minutes in a row. It
+  then polls the witness every 2 seconds,
+  keeps checking when the witness grants it the lease, and stops at its
+  first `409` or other refusal. A node does not yet ask the other node
+  whether it is sending; it takes no answer as "not sending", so during a witness outage
+  both nodes can be active at once.
+- **passive**: the witness refused it, because the other node holds the
+  lease, a grant whose reply was lost has yet to expire (up to the lease
+  length after a crash), or it does not accept the node's token. The node
+  starts no new check at once, and
+  stops watching heartbeat deadlines, pruning and marking agents offline.
+  Nothing under way is lost, because a missed alert is worse than a
+  duplicate: checks in flight finish and are stored, and every alert and
+  subscriber notice of an incident already opened or resolved, or a
+  maintenance start already claimed, is still delivered, with its
+  retries, until it succeeds, runs out of attempts, or the server shuts
+  down. So a delivery can go out after the lease is lost, and the other
+  node, which adopts the saved state, does not send it again. The node
+  becomes active again only once its checks in flight have finished, or
+  after 2 minutes, when a check still stuck, as on a database lock, is
+  aborted and its monitor logged; a write stuck that long that commits
+  later may lose its alert. The
+  dashboard, API and status pages keep working from the shared database.
+  Edits take effect when the node is next active. Heartbeat pings are
+  stored; the active node reads the last stored ping before it counts a
+  deadline missed, so a ping that reached the passive node counts too. A
+  read that takes over 40 seconds (the database pool's 30-second wait for
+  a connection, plus 10) counts the miss. A deadline counted before the
+  engine restarts, as at a hand-over, is not counted again after it.
+  An engine that starts reads the maintenance windows and schedules its
+  checks before it claims any window's start, so a claim held up by a
+  database lock delays only the maintenance notice.
+  Push agents get `503` with `Retry-After` and keep their results to send
+  again.
+- **starting**: no answer yet, for up to 2 minutes while the witness
+  cannot be reached. Nothing is checked yet.
+
+A restart hands the lease back on purpose, so a restarted node is usually
+granted it again at its first request.
+
 Because each node polls every 20 s, the witness also records when it last
 heard from each node, which an outside watchdog reads as the node's
 heartbeat. Each lease request carries two figures for it,
@@ -328,10 +393,13 @@ heartbeat. Each lease request carries two figures for it,
 - The window is the 5 minutes of slot times that ended 90 s ago, so that
   every check in it, at up to the 60 s timeout, has had time to run and
   store its result. While the check engine has been scheduling for less
-  than that, the window starts when it did. Both figures are left out
-  until the engine has loaded its monitors and the window is a minute
-  long, about 2½ minutes after it starts, so an engine stuck at startup
-  sends no figures rather than a healthy-looking `0 / 0`.
+  than that, the window starts when it did, each time the node becomes
+  active. Both figures are left out until the engine has loaded its
+  monitors and the window is a minute long, about 2½ minutes after it
+  starts, so an engine stuck at startup sends no figures rather than a
+  healthy-looking `0 / 0`.
+- A passive node runs no checks and sends `0 / 0`, so the watchdog sees
+  it as idle rather than as a node that stopped sending figures.
 - `expected_per_minute` is the number of slots in the window, per minute.
   A slot counts whether or not its check runs, so a stuck or crashing
   check still counts. A slot not yet started when its monitor was paused,
@@ -1164,10 +1232,11 @@ journalctl -u uptimefish -f
 
 `GET /healthz` answers `200 {"status":"ok"}` while the process serves
 requests: use it for liveness. `GET /readyz` also checks that the database
-answers and the check engine runs, and reports how each part is doing:
+answers and the check engine schedules checks, and reports how each part
+is doing:
 
 ```json
-{"status":"ready","version":"0.3.0","started_at":1796800000000,"uptime_seconds":86400,
+{"status":"ready","role":"active","version":"0.3.0","started_at":1796800000000,"uptime_seconds":86400,
  "storage":{"reachable":true,"latency_ms":2},
  "engine":{"running":true,"stats":{"monitors_scheduled":12,"checks_in_flight":0,
   "checks_completed":3456,"skipped_slots":0,"notifications_sent":2,"notification_failures":0,
@@ -1180,21 +1249,41 @@ answers and the check engine runs, and reports how each part is doing:
 ```
 
 Times are Unix milliseconds, and `null` when it has not happened since the
-server started. `last_check_at` falling behind while monitors are scheduled
-means checks have stalled; a recent `email.last_failure_at` means alert
-emails are failing, and `email.configured` is false when no `[smtp]` server
-is set. `witness` is the alert lease as the node last saw it. `lease` is
-`held` while the node may send alerts and `lapsed` once that deadline has
-passed before the next grant, whether or not the witness answers. It is
-`not_held` when the witness refused, because another node holds the lease
-or because a grant whose reply was lost has yet to expire. It is `unknown`
-until the witness first answers. `reachable` says whether the last request
-got a valid `200` or `409`. Without a `[witness]` section, `configured` is
-false and the other two are `null`.
+engine started. `last_check_at` falling behind while monitors are
+scheduled means checks have stalled; a recent `email.last_failure_at`
+means alert emails are failing, and `email.configured` is false when no
+`[smtp]` server is set.
 
-It answers 503, with `status` `unavailable` or `stopping`, when the database
-does not answer within 2 seconds, the engine has stopped, or shutdown has
-begun; the other details never change the status code. Use it for
+`role` is what the node does: `active` when it checks and sends alerts,
+which is always the case without a `[witness]` section;
+`active_without_lease` when it does so while the witness cannot be
+reached; `passive` when it checks nothing because the witness refused it
+the lease; and `starting` before the witness first answers (see
+[Alert-lease witness](#alert-lease-witness)). The engine's counters count
+from when the engine last started, which with a witness is when the node
+last became active. `engine.running` is true once the engine has loaded
+its monitors and schedules checks, and false while it loads, after it
+stops, and while the node is passive, when the counters are those of its
+last active spell.
+
+`witness` is the alert lease as the node last saw it. `lease` is `held`
+while the node may send alerts under its grant, and `lapsed` once that
+deadline has passed before the next grant, whether or not the witness
+answers; a node whose lease lapsed while the witness could not be reached
+keeps sending, as `active_without_lease`. It is `not_held` when the
+witness refused, because another node holds the lease, because a grant
+whose reply was lost has yet to expire, or because it does not accept the
+node's token. It is `unknown` until the witness
+first answers. `reachable` says whether the last request got a definite
+answer: a valid grant, or a status below `500` other than `429` or a `200`
+that is not a grant. Without a `[witness]` section, `configured` is false and the
+other two are `null`.
+
+It answers 503, with `status` `unavailable` or `stopping`, when the
+database does not answer within 2 seconds, an active node's engine is
+still loading its monitors or has stopped, the node is still `starting`,
+a passive node's witness client has stopped, or shutdown has begun; the
+other details never change the status code. A passive node that is otherwise healthy answers 200. Use it for
 readiness and for load balancer health checks. Neither endpoint needs
 authentication or shows secrets, settings or error messages.
 

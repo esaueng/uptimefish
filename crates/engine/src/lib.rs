@@ -51,6 +51,8 @@
 //! and then records a failed result, [`Failure::HeartbeatOverdue`], which
 //! goes through the same pipeline. Each further interval without a ping
 //! counts as one more failure, so `failure_threshold` means missed intervals.
+//! A deadline counted before the engine restarts is not counted again: the
+//! next is due an interval after the state's last failure.
 //! [`EngineHandle::heartbeat`] moves the deadline and observes the monitor up
 //! at once, so recovery needs no wait. A ping stored but never reported, for
 //! example because the process stopped in between, is applied when the
@@ -126,6 +128,9 @@
 //! every [`EngineConfig::maintenance_refresh`] and on
 //! [`EngineHandle::maintenance_changed`]; when a window starts, the first
 //! engine to notice emails the subscribers of the status pages it affects.
+//! At startup the engine reads the windows before it schedules any check,
+//! and claims their starts only after, so a claim that waits on a lock
+//! holds up the notice, never the checks.
 //!
 //! # Shutdown
 //!
@@ -134,6 +139,24 @@
 //! notifications keep trying, until [`EngineConfig::shutdown_grace`] runs
 //! out; whatever is left then is dropped. State is written after every
 //! result, so there is nothing else to flush.
+//!
+//! [`Engine::run_with`] adds a second token, for a node handing its work
+//! over to another. It stops the scheduling at once, but loses nothing
+//! already under way: checks in flight finish and go through the whole
+//! pipeline, for up to [`HAND_OVER_DRAIN`], and every alert and notice
+//! raised by a committed transition is delivered, with its retries, with no
+//! deadline until shutdown begins. A missed alert is worse than a
+//! duplicate. [`Engine::checks_stopped`] says when the checks are done, so
+//! the next engine can start once they are, while the last notifications
+//! may still be going out. A check still running at [`HAND_OVER_DRAIN`] is
+//! stuck, and is aborted so that it cannot keep the next engine from
+//! starting; see there for what that risks.
+//!
+//! An engine runs once. To start again, as when a node becomes active once
+//! more, build a new one over the same storage: it loads every monitor and
+//! its saved state, as at startup, so a monitor that is down with an open
+//! incident stays down without a second incident or alert. Its counters
+//! and figures start afresh.
 //!
 //! # Time
 //!
@@ -163,7 +186,7 @@ mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
 pub use config::{ConfigError, EngineConfig, LimitsSource, Retention};
-pub use engine::{Engine, EngineError};
+pub use engine::{Engine, EngineError, HAND_OVER_DRAIN};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};
 pub use retry::RetryPolicy;

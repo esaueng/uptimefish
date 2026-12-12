@@ -14,14 +14,18 @@
 //! 2. logs how to create the first user if there is none;
 //! 3. builds the checker, the notification dispatcher and the engine, and
 //!    connects the API's change notifications to the engine
-//!    ([`events::EngineEvents`]), so edits and heartbeat pings take effect at
-//!    once;
+//!    ([`events::CurrentEngine`]), so edits and heartbeat pings take effect
+//!    at once;
 //! 4. builds the HTTP application ([`app::router`]): the API, the web UI,
 //!    `/readyz`, request ids, request spans, panic recovery and asset
 //!    compression;
 //! 5. listens, and runs the server and engine until shutdown;
 //! 6. with a `[witness]` section, starts the [`witness`] client, which
-//!    holds the alert lease and reports the node's figures.
+//!    holds the alert lease and reports the node's figures. The engine then
+//!    runs only while this node may send alerts: the [`supervisor`] starts
+//!    it on the first grant, hands it over when the lease is lost (no new
+//!    checks; those in flight and their alerts finish), and starts a new
+//!    one on a later grant.
 //!
 //! # Shutdown
 //!
@@ -36,9 +40,11 @@
 //! # Health
 //!
 //! `GET /healthz` (from the API) answers while the process serves requests.
-//! `GET /readyz` checks that storage answers and the engine runs, reports
-//! the engine's counters and the alert lease, and answers 503 otherwise or
-//! while shutting down.
+//! `GET /readyz` checks that storage answers and that the node does its
+//! part, reports its role, the engine's counters and the alert lease, and
+//! answers 503 otherwise or while shutting down. An active node does its
+//! part while its engine schedules checks, a passive one while its witness
+//! client runs.
 
 pub mod app;
 pub mod commands;
@@ -48,6 +54,7 @@ pub mod events;
 pub mod logging;
 mod secret;
 pub mod server;
+pub mod supervisor;
 pub mod witness;
 
 pub use config::Config;

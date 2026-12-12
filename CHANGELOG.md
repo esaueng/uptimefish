@@ -13,6 +13,47 @@ cut.
 
 ### Changed
 
+- **With a `[witness]` section, a node now checks and alerts only while it
+  is active.** Before, every node checked and alerted whatever the lease
+  said. Now the node runs checks, incidents, alerts, subscriber notices,
+  heartbeat deadlines, agent-offline marks and pruning only while it holds
+  the alert lease, or while the witness cannot be reached: at once for a
+  node that held the lease, and after 2 minutes for one that did not.
+  Otherwise it is passive: it starts no checks, answers push agents
+  `503`, and reports idle figures (`0 / 0`) to the witness. A node that
+  turns passive loses nothing under way: checks in flight finish and are
+  stored, and alerts and notices already raised are still delivered, with
+  their retries, so one may go out after the lease is lost; the other
+  node does not send it again. Checks still stuck 2 minutes after the
+  hand-over are aborted and logged, so the node can become active again;
+  a write stuck that long that commits later may lose its alert. A grant
+  under a new epoch restarts the engine, so it reloads the saved state;
+  a heartbeat deadline counted before a restart is not counted again
+  after it. An engine schedules its checks before it claims maintenance
+  starts, so a claim held up by a database lock delays only the notice.
+  Operators see the engine start once the
+  witness first grants the lease, usually at the first request, instead
+  of at startup; a node restarted after a crash waits up to the lease
+  length (60 s) before checking. Installs without `[witness]` are
+  unchanged.
+- With a `[witness]` section, any status below `500` other than `200`,
+  `409` and `429`, such as `401` or `403` for a wrong or rotated token, now
+  counts as a refusal rather than as the witness being unreachable. A
+  `429` still counts as unreachable, like a `5xx`. **A node whose
+  token is refused goes passive** and stays so, logging the status as an
+  error, instead of taking over after 2 minutes. A `409` to a renewal that
+  names no holder makes the node acquire the lease again at once.
+- A heartbeat monitor's deadline now reads the last stored ping before it
+  counts the ping missed, so a ping stored without reaching the engine,
+  as on the other node, moves the deadline instead of taking the monitor
+  down. A read that fails or takes over 40 seconds (the database pool's
+  30-second wait for a connection, plus 10) counts the miss.
+- `/readyz` reports the node's `role`: `active`, `active_without_lease`,
+  `passive` or `starting`. A passive node that is otherwise healthy answers
+  200, though its engine is not running; a starting node answers 503. An
+  active node, with a witness or without, answers 503 until its engine has
+  loaded its monitors and schedules checks, and `engine.running` says so.
+  The engine's counters now count from when the engine last started.
 - The web dashboard and public status pages have an illustrated Fish look
   and a compact Plain look. Switch looks and light or dark themes from
   the dashboard header. Expand monitor rows for check summaries and

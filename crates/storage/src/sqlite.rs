@@ -67,6 +67,7 @@ impl SqliteStore {
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
             .max_connections(MAX_CONNECTIONS)
             .connect_with(options)
             .await?;
@@ -82,6 +83,7 @@ impl SqliteStore {
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
             .min_connections(1)
             .max_connections(1)
             .idle_timeout(None)

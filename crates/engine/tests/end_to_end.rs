@@ -18,8 +18,8 @@ use tokio::task::JoinHandle;
 use uptimefish_checker::{Checker, Config, Network};
 use uptimefish_core::schedule::first_due;
 use uptimefish_core::{
-    Check, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, LocationId, Monitor, MonitorId,
-    MonitorState, Outcome, Status, Timestamp,
+    Check, CheckResult, Failure, HeartbeatCheck, HttpCheck, Incident, Interval, LocationId,
+    Monitor, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
 use uptimefish_engine::{
     CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MonotonicClock,
@@ -396,21 +396,25 @@ async fn a_restart_replays_only_pings_newer_than_the_last_miss() {
     engine.stop().await;
     assert!(hook.bodies().is_empty());
 
-    // A ping from before that miss is no reason to clear it.
+    // A ping from before that miss is no reason to clear it, so the next
+    // miss, an interval after it, takes the monitor down. The restart does
+    // not count the first miss again, so the engine's clock starts an
+    // interval ahead rather than the test waiting for it.
+    let ahead = || {
+        let interval = i64::try_from(Interval::MIN.duration().as_millis()).unwrap();
+        Timestamp::from_unix_millis(SystemClock.now().as_unix_millis() + interval)
+    };
     let old = Timestamp::from_unix_millis(created.as_unix_millis() + 1_000);
     setup.store.record_ping(id, old).await.unwrap();
-    let engine = setup.start_at(MonotonicClock::new());
+    let engine = setup.start_at(MonotonicClock::starting_at(ahead()));
     eventually("the down alert", || async { hook.bodies().len() == 1 }).await;
     assert_eq!(hook.bodies()[0]["event"], "monitor_down");
     engine.stop().await;
 
     // A ping stored after it, but never reported, recovers on restart.
-    setup
-        .store
-        .record_ping(id, SystemClock.now())
-        .await
-        .unwrap();
-    let engine = setup.start_at(MonotonicClock::new());
+    let later = ahead();
+    setup.store.record_ping(id, later).await.unwrap();
+    let engine = setup.start_at(MonotonicClock::starting_at(later));
     eventually("the recovery alert", || async { hook.bodies().len() == 2 }).await;
     assert_eq!(hook.bodies()[1]["event"], "monitor_recovered");
     assert!(!setup.incidents(id).await[0].incident.is_open());
@@ -454,20 +458,22 @@ async fn an_unreported_ping_does_not_outlast_a_later_pruned_miss() {
     };
 
     // The API stores a ping after the outage began, but its report to the
-    // engine is lost. The deadline then passes: the miss is stored with the
-    // state that counts it.
-    let engine = setup.start_at(MonotonicClock::new());
-    eventually("the monitor to load", || async {
-        engine.handle.stats().monitors_scheduled == 1
-    })
-    .await;
-    let ping = SystemClock.now();
+    // engine is lost, and so is the deadline's read of it, so a miss after
+    // the ping is stored with the state that counts it.
+    let ping = at(now - 5_000);
     setup.store.record_ping(id, ping).await.unwrap();
-    eventually("the miss after the ping", || async {
-        last_failure().await > Some(ping)
-    })
-    .await;
-    engine.stop().await;
+    let missed_at = at(now - 1_000);
+    down.observe(&overdue, missed_at, NonZeroU32::MIN);
+    let miss = CheckResult {
+        monitor: id,
+        location: LocationId(1),
+        started_at: missed_at,
+        elapsed: Duration::ZERO,
+        outcome: overdue,
+        tls_days_remaining: None,
+    };
+    setup.store.record_observation(&miss, &down).await.unwrap();
+    assert!(last_failure().await > Some(ping));
 
     // Retention prunes that miss's result.
     let everything = TimeRange::new(at(0), at(i64::MAX));
@@ -479,8 +485,8 @@ async fn an_unreported_ping_does_not_outlast_a_later_pruned_miss() {
         .unwrap();
     assert!(left.is_empty());
 
-    // After a restart, the saved state alone keeps the older ping from
-    // ending the outage.
+    // On the engine's start, the saved state alone keeps the older ping
+    // from ending the outage.
     let engine = setup.start_at(MonotonicClock::new());
     tokio::time::sleep(Duration::from_millis(300)).await;
     let incidents = setup.incidents(id).await;
@@ -488,6 +494,48 @@ async fn an_unreported_ping_does_not_outlast_a_later_pruned_miss() {
     assert!(incidents[0].incident.is_open());
     let states = setup.store.states().await.unwrap();
     assert_eq!(states[0].1.status, Status::Down);
+    assert!(hook.bodies().is_empty());
+    engine.stop().await;
+}
+
+/// A ping stored without a report to the engine, as by the other node's
+/// API, is read at the deadline from the database and moves it, so the
+/// monitor does not go down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_stored_without_a_report_is_read_at_the_deadline() {
+    let hook = Mock::start(200).await;
+    let setup = Setup::new().await;
+    let check = Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::ZERO,
+    });
+    let now = SystemClock.now().as_unix_millis();
+    // Never pinged, so its deadline is an interval after creation, two
+    // seconds from now.
+    let created = Timestamp::from_unix_millis(now - 18_000);
+    let id = setup.monitor(check, 1, created).await;
+    setup.webhooks(id, &[hook.url("/hook")]).await;
+    let engine = setup.start_at(MonotonicClock::new());
+    eventually("the monitor to load", || async {
+        engine.handle.stats().monitors_scheduled == 1
+    })
+    .await;
+    setup
+        .store
+        .record_ping(id, SystemClock.now())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(setup.incidents(id).await.is_empty());
+    let everything = TimeRange::new(
+        Timestamp::from_unix_millis(0),
+        Timestamp::from_unix_millis(i64::MAX),
+    );
+    let results = setup
+        .store
+        .results(setup.account, id, everything, Page::first(10))
+        .await
+        .unwrap();
+    assert!(results.is_empty(), "{results:?}");
     assert!(hook.bodies().is_empty());
     engine.stop().await;
 }

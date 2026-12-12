@@ -240,6 +240,12 @@ impl EngineHandle {
         }
     }
 
+    /// Whether the engine is scheduling checks: it has loaded its monitors
+    /// and has not begun to stop. False while it loads and once it stops.
+    pub fn scheduling(&self) -> bool {
+        self.ledger.started()
+    }
+
     /// Current counters, for a health endpoint.
     pub fn stats(&self) -> EngineStats {
         self.counters.snapshot()
