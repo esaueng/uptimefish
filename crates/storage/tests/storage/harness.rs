@@ -65,6 +65,37 @@ impl Holder {
         }
     }
 
+    /// Waits until a connection waits for one that waits for this lock: a
+    /// chain of two. Postgres reports it; SQLite cannot, so there it waits
+    /// half a second.
+    pub async fn wait_for_chain(&mut self) {
+        match self {
+            Self::Sqlite(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Self::Postgres(conn) => {
+                for _ in 0..500 {
+                    sqlx::query("SELECT pg_stat_clear_snapshot()")
+                        .execute(&mut *conn)
+                        .await
+                        .unwrap();
+                    let chained: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity first \
+                         JOIN pg_stat_activity second \
+                         ON first.pid = ANY (pg_blocking_pids(second.pid)) \
+                         WHERE pg_backend_pid() = ANY (pg_blocking_pids(first.pid)))",
+                    )
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                    if chained {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("no chain of two waited for the lock within 10 seconds");
+            }
+        }
+    }
+
     /// Reads the database's clock, then lets the lock go, changing nothing.
     /// Returns the reading: anything waiting for the lock runs after it.
     pub async fn release(self) -> Timestamp {

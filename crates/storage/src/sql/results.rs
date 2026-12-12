@@ -8,7 +8,8 @@ use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
 use super::{
-    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time,
+    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, PRUNE_ROLLUPS, Pool, SHARE_MONITOR, id_from,
+    ms, sql_id, time,
 };
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{ConflictKind, Result, StorageError};
@@ -515,8 +516,10 @@ pub(super) async fn prune_results(conn: &mut Conn, before: Timestamp) -> Result<
     Ok(done.rows_affected())
 }
 
+/// Deletes hourly rollups before `before`. On Postgres it skips rows another
+/// transaction has locked (see `PRUNE_ROLLUPS`), which a later run deletes.
 pub(super) async fn prune_rollups(pool: &Pool, before: Timestamp) -> Result<u64> {
-    let done = sqlx::query("DELETE FROM check_rollups WHERE hour_start < $1")
+    let done = sqlx::query(PRUNE_ROLLUPS)
         .bind(ms(before))
         .execute(pool)
         .await?;

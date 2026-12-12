@@ -28,6 +28,10 @@ const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1"
 const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1";
 const LOCK_AGENT_RESULTS: &str = "SELECT $1, $2";
 const LOCK_STATE: &str = "SELECT state FROM monitor_states WHERE monitor_id = $1";
+const LOCK_TO_DELETE: &str = "";
+const LOCK_TO_UPDATE: &str = "";
+const LOCK_TO_SHARE: &str = "";
+const PRUNE_ROLLUPS: &str = "DELETE FROM check_rollups WHERE hour_start < $1";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)). Claims run in a `BEGIN IMMEDIATE`

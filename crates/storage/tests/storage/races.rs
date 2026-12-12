@@ -12,10 +12,11 @@ use uptimefish_core::{
     Outcome, Status,
 };
 use uptimefish_storage::{
-    ChannelConfig, ChannelInput, Page, StatusPageInput, StatusPageMonitor, Storage, TimeRange,
+    ChannelConfig, ChannelInput, Page, StatusPageInput, StatusPageMonitor, Storage, StorageError,
+    TimeRange,
 };
 
-use crate::harness::{BASE, DAY, account, monitor, now, suite, ts};
+use crate::harness::{BASE, Backend, DAY, account, backend_suite, monitor, now, suite, ts};
 
 suite!(
     open_and_resolve_race_keeps_state_and_incident_in_step,
@@ -29,7 +30,11 @@ suite!(
     node_batches_in_opposite_orders_do_not_deadlock,
     node_batches_over_several_hours_do_not_deadlock,
     a_change_of_check_kind_keeps_an_outage_opened_meanwhile,
+    bulk_tagging_does_not_deadlock_with_bulk_deletes,
+    rollup_pruning_does_not_deadlock_with_batches,
 );
+
+backend_suite!(a_bulk_delete_does_not_deadlock_with_a_batch);
 
 const ROUNDS: i64 = 20;
 
@@ -641,4 +646,155 @@ async fn a_change_of_check_kind_keeps_an_outage_opened_meanwhile(store: Arc<dyn 
             "round {round}: {saved:?}"
         );
     }
+}
+
+/// Four new monitors of `account`, in id order. The first two are then
+/// paused, which on Postgres moves their rows after the others in the
+/// table, so a statement that scans it finds them last, out of id order.
+async fn shuffled_monitors(
+    store: &dyn Storage,
+    account: uptimefish_storage::AccountId,
+) -> Vec<MonitorId> {
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let created = store
+            .create_monitor(account, &monitor(name), None, now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    ids.sort();
+    store
+        .set_monitors_paused(account, &ids[..2], true, now())
+        .await
+        .unwrap();
+    ids
+}
+
+/// A node result for every monitor in `ids`, in each of `hours` hours from
+/// `from`, by monitor and then time, as batches are written.
+fn hourly_results(ids: &[MonitorId], from: i64, hours: i64) -> Vec<CheckResult> {
+    ids.iter()
+        .flat_map(|&id| {
+            (0..hours).map(move |hour| CheckResult {
+                monitor: id,
+                location: LocationId(1),
+                started_at: ts(from + hour * 3_600_000),
+                elapsed: Duration::from_millis(5),
+                outcome: Outcome::Up { status: Some(200) },
+                tls_days_remaining: None,
+            })
+        })
+        .collect()
+}
+
+/// Regression for #79: tagging monitors whose rows lie out of id order
+/// (which locks each against deletion), racing a bulk delete of them:
+/// neither deadlocks. The tagging finds them gone or tags them first.
+async fn bulk_tagging_does_not_deadlock_with_bulk_deletes(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let tag = store.create_tag(acme.id, "prod", now()).await.unwrap();
+    for _ in 0..ROUNDS {
+        let ids = shuffled_monitors(&*store, acme.id).await;
+        let tagging = {
+            let store = store.clone();
+            let ids = ids.clone();
+            tokio::spawn(async move { store.tag_monitors(acme.id, &ids, tag.id).await })
+        };
+        let delete = {
+            let store = store.clone();
+            let ids = ids.clone();
+            tokio::spawn(async move { store.delete_monitors(acme.id, &ids).await })
+        };
+        match tagging.await.unwrap() {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(other) => panic!("tagging failed: {other}"),
+        }
+        delete.await.unwrap().unwrap();
+    }
+}
+
+/// Regression for #79: rollup pruning, which finds a monitor's hourly
+/// rollups newest first here, racing a batch that adds to each of them
+/// oldest first: both commit.
+async fn rollup_pruning_does_not_deadlock_with_batches(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = store
+        .create_monitor(acme.id, &monitor("api"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    const HOURS: i64 = 12;
+    for round in 0..ROUNDS {
+        let from = BASE + round * DAY;
+        // One result an hour, newest hour first, so Postgres stores the
+        // rollup rows in that order and pruning finds them so.
+        for hour in (0..HOURS).rev() {
+            store
+                .append_results(&hourly_results(&[id], from + hour * 3_600_000, 1))
+                .await
+                .unwrap();
+        }
+        let batch = {
+            let store = store.clone();
+            let batch = hourly_results(&[id], from + 1_000, HOURS);
+            tokio::spawn(async move { store.append_results(&batch).await })
+        };
+        let prune = {
+            let store = store.clone();
+            tokio::spawn(async move { store.prune_rollups(ts(from + DAY)).await })
+        };
+        batch.await.unwrap().unwrap();
+        prune.await.unwrap().unwrap();
+    }
+}
+
+/// Regression for #79: a bulk delete of two monitors, the lower of which
+/// Postgres finds second, while a batch has written the lower one and is
+/// about to write the higher. The batch holds the lower monitor against
+/// deletion; a delete that took the higher one first would wait for the
+/// lower one while the batch waits for the higher: a deadlock. Locking in
+/// id order, the delete waits for the batch first. Both commit, and the
+/// higher monitor's result is skipped or kept with the monitor gone.
+async fn a_bulk_delete_does_not_deadlock_with_a_batch(backend: &Backend) {
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await;
+    let group = store.create_group(acme.id, "Edge", now()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["low", "high"] {
+        let created = store
+            .create_monitor(acme.id, &monitor(name), None, now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    ids.sort();
+    let (low, high) = (ids[0], ids[1]);
+    // Changing an indexed column moves the low monitor's row, and its index
+    // entries, after the high one's, so a scan for both finds it second.
+    store
+        .set_monitors_group(acme.id, &[low], Some(group.id), now())
+        .await
+        .unwrap();
+
+    // Holding the rollups stops the batch after it has taken the low
+    // monitor and written its result, before its rollup.
+    let mut rollups = backend.hold_table("check_rollups", "").await;
+    let batch = {
+        let store = store.clone();
+        let batch = hourly_results(&[low, high], BASE, 1);
+        tokio::spawn(async move { store.append_results(&batch).await })
+    };
+    rollups.wait_for_waiter().await;
+    let delete = {
+        let store = store.clone();
+        tokio::spawn(async move { store.delete_monitors(acme.id, &[low, high]).await })
+    };
+    // The delete now waits for the low monitor, which the batch holds.
+    rollups.wait_for_chain().await;
+    rollups.release().await;
+    batch.await.unwrap().unwrap();
+    delete.await.unwrap().unwrap();
+    assert!(store.monitors(acme.id).await.unwrap().is_empty());
 }
