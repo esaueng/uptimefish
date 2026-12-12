@@ -9,7 +9,7 @@ use uptimefish_core::{
     Status, Timestamp,
 };
 
-use crate::harness::{Recorded, START, app, app_with, http_monitor};
+use crate::harness::{Recorded, START, app, app_with, heartbeat_monitor, http_monitor};
 
 #[tokio::test]
 async fn crud_pause_resume_and_events() {
@@ -362,4 +362,118 @@ async fn incidents_and_notes() {
         .send()
         .await;
     assert_eq!(monitor.body["state"]["status"], "down");
+}
+
+/// Regression for #87: a monitor that fails an HTTP check at 3,599 s and
+/// becomes a one-hour heartbeat monitor before an engine starts. The saved
+/// state starts over, so the engine does not take the HTTP failure for a
+/// counted heartbeat miss and postpone the deadline due at 3,600 s.
+#[tokio::test]
+async fn changing_to_or_from_a_heartbeat_starts_the_state_over() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let created = app
+        .post("/api/v1/monitors")
+        .auth(&owner)
+        .json(http_monitor("Backup", 3600))
+        .send()
+        .await;
+    created.expect(StatusCode::CREATED, "");
+    let id = created.body["id"].as_u64().unwrap();
+    let at = |secs: i64| Timestamp::from_unix_millis(START + secs * 1000);
+    let threshold = std::num::NonZeroU32::new(2).unwrap();
+    let mut state = MonitorState::new();
+    state.observe(&Outcome::Up { status: Some(200) }, at(1), threshold);
+    state.observe(
+        &Outcome::Down {
+            failure: Failure::Timeout,
+        },
+        at(3599),
+        threshold,
+    );
+    app.store.save_state(MonitorId(id), &state).await.unwrap();
+    app.advance(Duration::from_millis(3_600_500));
+
+    let path = format!("/api/v1/monitors/{id}");
+    let mut heartbeat = heartbeat_monitor("Backup");
+    heartbeat["interval"] = json!(3600);
+    let switched = app.put(&path).auth(&owner).json(heartbeat).send().await;
+    switched.expect(StatusCode::OK, "");
+    let now = app.clock_now().as_unix_millis();
+    assert_eq!(
+        switched.body["state"],
+        json!({
+            "status": "pending",
+            "consecutive_failures": 0,
+            "since": now,
+            "outage_since": null,
+            "last_failure_at": null,
+        })
+    );
+    assert_eq!(
+        app.events.take().last(),
+        Some(&Recorded::Changed(MonitorId(id)))
+    );
+
+    // An edit that keeps it a heartbeat keeps its counted miss.
+    let mut missed = MonitorState::new();
+    missed.observe(
+        &Outcome::Down {
+            failure: Failure::HeartbeatOverdue,
+        },
+        at(7200),
+        threshold,
+    );
+    app.store.save_state(MonitorId(id), &missed).await.unwrap();
+    let renamed = app
+        .put(&path)
+        .auth(&owner)
+        .json(heartbeat_monitor("Backup job"))
+        .send()
+        .await;
+    renamed.expect(StatusCode::OK, "");
+    assert_eq!(renamed.body["state"]["consecutive_failures"], 1);
+    assert_eq!(
+        renamed.body["state"]["last_failure_at"],
+        at(7200).as_unix_millis()
+    );
+
+    // Back to HTTP with an incident open: the misses no longer count, and
+    // the outage stays open for the new check's first pass to close.
+    let down = at(7260);
+    app.store
+        .open_incident(
+            &Incident {
+                monitor: MonitorId(id),
+                started_at: down,
+                resolved_at: None,
+                cause: Failure::HeartbeatOverdue,
+            },
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 2,
+                since: Some(down),
+                outage_since: Some(down),
+                last_failure_at: Some(down),
+            },
+        )
+        .await
+        .unwrap();
+    let back = app
+        .put(&path)
+        .auth(&owner)
+        .json(http_monitor("Backup", 3600))
+        .send()
+        .await;
+    back.expect(StatusCode::OK, "");
+    assert_eq!(back.body["state"]["status"], "pending");
+    assert_eq!(back.body["state"]["consecutive_failures"], 0);
+    assert_eq!(back.body["state"]["last_failure_at"], json!(null));
+    assert_eq!(back.body["state"]["outage_since"], down.as_unix_millis());
+    let incidents = app
+        .get(&format!("/api/v1/monitors/{id}/incidents"))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(incidents.body["items"][0]["open"], true);
 }

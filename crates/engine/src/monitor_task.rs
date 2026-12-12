@@ -232,13 +232,28 @@ impl MonitorTask {
             // read the newest again when an agent's result next needs it.
             self.newest_result = None;
         }
+        // A change between a heartbeat and an active check starts the state
+        // over, as the API did in storage: the failures counted, and any
+        // miss this task counted, were the old check's. Doing it here too
+        // keeps this task's next write from saving them again.
+        let switched = self.record.as_ref().is_some_and(|old| {
+            is_heartbeat(&old.monitor.check) != is_heartbeat(&record.monitor.check)
+        });
+        if switched {
+            tracing::debug!("check kind changed; starting the state over");
+            self.state.start_over(now);
+            self.missed_at = None;
+        }
         // The schedule changes before any write, so a write that hangs
         // cannot leave the expected results out of step with it.
         if record.monitor.paused {
             self.record = Some(record);
             self.set_next(None);
-            if self.state.status != Status::Paused {
+            let pausing = self.state.status != Status::Paused;
+            if pausing {
                 self.state.pause(now);
+            }
+            if pausing || switched {
                 self.save_state().await;
             }
             tracing::debug!("monitor paused");
@@ -252,8 +267,10 @@ impl MonitorTask {
         let previous = self.record.replace(record);
         let next = self.schedule(previous.as_ref(), now);
         self.set_next(next);
-        if resuming {
+        if resuming || switched {
             self.save_state().await;
+        }
+        if resuming {
             tracing::debug!("monitor resumed");
         }
         self.apply_stored_ping().await;
@@ -422,8 +439,10 @@ impl MonitorTask {
     /// still. The task's own record of it, or, when it has none, as after a
     /// restart, the saved state's last failure, if failures are still
     /// counted or an outage is open: a heartbeat monitor fails only by
-    /// missing a deadline, and a ping that came after the miss would have
-    /// cleared them (see [`MonitorTask::apply_stored_ping`]). So a deadline
+    /// missing a deadline, as a change to or from a heartbeat starts the
+    /// state over (see [`MonitorState::start_over`]), and a ping that came
+    /// after the miss would have cleared them (see
+    /// [`MonitorTask::apply_stored_ping`]). So a deadline
     /// counted before a restart is not counted again after it; the next is
     /// due an interval after it. A time ahead of `now`, from a clock that
     /// has since stepped back, counts as `now`. A state saved without a
@@ -785,6 +804,11 @@ async fn sleep_until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// Whether the monitor is pinged by the target rather than checked.
+fn is_heartbeat(check: &Check) -> bool {
+    matches!(check, Check::Heartbeat(_))
 }
 
 /// Slots strictly between `due` and `next` on a grid of `step`: the ones

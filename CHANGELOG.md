@@ -62,6 +62,12 @@ cut.
 ### Fixed
 
 - Selecting all monitors no longer refreshes the list and clears the selection.
+- A monitor that changes between a heartbeat and an active check now starts
+  its state over: failures the old check counted no longer count toward the
+  new one, so an HTTP failure just before a switch to a heartbeat no longer
+  postpones its first missed-ping deadline by up to an interval. It shows
+  as pending until the new check's first result; an open incident stays
+  open until the new check passes.
 
 ## 0.5.0 - 2026-12-11
 

@@ -2357,6 +2357,151 @@ async fn a_ping_after_a_restart_clears_a_counted_miss() {
     engine.stop().await;
 }
 
+/// Regression for #87: a monitor created at 0 s fails an HTTP check at
+/// 3,599 s, then becomes a one-hour heartbeat monitor while no engine runs,
+/// and an engine starts at 3,601 s. The API started its saved state over,
+/// so the HTTP failure is not taken for a counted miss: the deadline due at
+/// 3,600 s is counted at once, not postponed to 7,199 s.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_heartbeat_before_a_start_does_not_postpone_its_deadline() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 3600, Duration::ZERO, 1));
+    h.link(1, 10, "webhook", "hook");
+    let created = ts(T0 - 3_601_000);
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().created_at = created;
+        let threshold = NonZeroU32::new(2).unwrap();
+        let mut state = MonitorState::new();
+        state.observe(&up(), ts(T0 - 3_000_000), threshold);
+        state.observe(&down(), ts(T0 - 2_000), threshold);
+        // As the API leaves it when the check changes, at 3,600.5 s.
+        state.start_over(ts(T0 - 500));
+        s.states.insert(MonitorId(1), state);
+    });
+    let engine = h.start();
+    settle().await;
+    let results = h.store.results(1);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].started_at, ts(T0));
+    assert_eq!(
+        results[0].outcome,
+        Outcome::Down {
+            failure: Failure::HeartbeatOverdue
+        }
+    );
+    assert_eq!(h.store.incidents()[0].started_at, ts(T0));
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// Regression for #87, in a running engine: a monitor that becomes a
+/// heartbeat monitor right after an HTTP check failed starts its state
+/// over in memory too. The failure neither stands in for a missed
+/// deadline nor counts toward the heartbeat's threshold, and the engine's
+/// next write does not save it again.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_heartbeat_in_a_running_engine_does_not_postpone_its_deadline() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 2));
+    // Created a minute ago: as a heartbeat monitor, its first deadline was
+    // due at T0.
+    h.store.with(|s| {
+        s.monitors.get_mut(&MonitorId(1)).unwrap().created_at = ts(T0 - 60_000);
+    });
+    h.probe.set(1, down());
+    let engine = h.start();
+    let failed = h.first_slot(1, 60);
+    h.sleep_past(failed).await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.state(1).last_failure_at, Some(failed));
+
+    h.store.edit(1, |m| {
+        m.check = Check::Heartbeat(HeartbeatCheck {
+            grace: Duration::ZERO,
+        });
+    });
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    // The deadline at T0 is counted now, as the first miss of two.
+    let switched = h.clock.now();
+    let results = h.store.results(1);
+    assert_eq!(results.len(), 2);
+    assert!(results[1].started_at <= switched && results[1].started_at > failed);
+    let state = h.store.state(1);
+    assert_eq!(state.consecutive_failures, 1);
+    assert_eq!(state.last_failure_at, Some(results[1].started_at));
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+/// A switch between a heartbeat and an active check leaves an open
+/// incident open; the new check's first pass closes it, alerting once.
+#[tokio::test(start_paused = true)]
+async fn a_switch_keeps_an_open_incident_for_the_new_check_to_close() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    let engine = h.start();
+    let failed = h.first_slot(1, 60);
+    h.sleep_past(failed).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+
+    h.store.edit(1, |m| {
+        m.check = Check::Heartbeat(HeartbeatCheck {
+            grace: Duration::ZERO,
+        });
+    });
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    let state = h.store.state(1);
+    assert_eq!(state.status, Status::Pending);
+    assert_eq!(state.consecutive_failures, 0);
+    assert_eq!(state.outage_since, Some(failed));
+    assert!(h.store.incidents()[0].is_open());
+
+    engine.handle.heartbeat(MonitorId(1), h.clock.now());
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert_eq!(h.store.incidents().len(), 1);
+    assert!(!h.store.incidents()[0].is_open());
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    engine.stop().await;
+}
+
+/// An edit that keeps a heartbeat monitor a heartbeat keeps the miss it
+/// counted, in memory and across a restart, as in
+/// [`a_restart_does_not_count_a_counted_heartbeat_deadline_again`].
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_keeps_a_heartbeat_keeps_its_counted_miss() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    h.link(1, 10, "webhook", "hook");
+    let engine = h.start();
+    tokio::time::sleep(61 * SEC).await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    h.store.edit(1, |m| m.name = "renamed".to_owned());
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.results(1).len(), 1);
+    engine.stop().await;
+
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.state(1).consecutive_failures, 1);
+    assert_eq!(h.store.results(1).len(), 1);
+    // The next miss is due at 120 s, and is the second of two.
+    tokio::time::sleep(57 * SEC).await;
+    assert!(h.store.incidents().is_empty());
+    tokio::time::sleep(3 * SEC).await;
+    let incidents = h.store.incidents();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].started_at, ts(T0 + 120_000));
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_ping_before_a_legacy_outage_is_not_replayed() {
     let h = Harness::new();

@@ -18,7 +18,8 @@ use crate::time::Timestamp;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// No conclusive result yet, since creation or resuming.
+    /// No conclusive result yet, since creation, resuming, or a change
+    /// between a heartbeat and an active check.
     Pending,
     Up,
     Down,
@@ -147,6 +148,22 @@ impl MonitorState {
     /// Starts acting on results again, from Pending.
     pub fn resume(&mut self, at: Timestamp) {
         if self.status == Status::Paused {
+            self.set(Status::Pending, at);
+        }
+    }
+
+    /// Starts counting afresh, as for a new monitor, when the monitor
+    /// changes between a heartbeat and an active check: the failures
+    /// counted so far, and the time of the latest, were the old check's
+    /// and say nothing about the new one. An open outage stays open, as
+    /// across a pause, so the new check's first pass still closes its
+    /// incident, and failing alerts no second time. A paused monitor stays
+    /// paused; any other is Pending again.
+    pub fn start_over(&mut self, at: Timestamp) {
+        self.backfill_outage(at);
+        self.consecutive_failures = 0;
+        self.last_failure_at = None;
+        if self.status != Status::Paused {
             self.set(Status::Pending, at);
         }
     }
@@ -344,6 +361,77 @@ mod tests {
         s.observe(&UP, ts(6), n(3));
         s.observe(&DOWN, ts(7), n(3));
         assert_eq!(s.last_failure_at, Some(ts(7)));
+    }
+
+    #[test]
+    fn starting_over_forgets_the_failures_counted() {
+        let mut s = MonitorState::new();
+        s.observe(&UP, ts(1), n(3));
+        s.observe(&DOWN, ts(2), n(3));
+        s.observe(&DOWN, ts(3), n(3));
+        s.start_over(ts(4));
+        assert_eq!(
+            s,
+            MonitorState {
+                status: Status::Pending,
+                consecutive_failures: 0,
+                since: Some(ts(4)),
+                outage_since: None,
+                last_failure_at: None,
+            }
+        );
+        // The count starts again from the first failure after it.
+        assert_eq!(s.observe(&DOWN, ts(5), n(3)), None);
+        assert_eq!(s.observe(&DOWN, ts(6), n(3)), None);
+        assert_eq!(s.consecutive_failures, 2);
+        assert_eq!(s.last_failure_at, Some(ts(6)));
+    }
+
+    #[test]
+    fn starting_over_keeps_an_open_outage() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(1));
+        s.start_over(ts(2));
+        assert_eq!(s.status, Status::Pending);
+        assert_eq!(s.outage_since, Some(ts(1)));
+        assert_eq!(s.last_failure_at, None);
+        // Failing again alerts no second time; the first pass recovers it.
+        assert_eq!(s.observe(&DOWN, ts(3), n(1)), None);
+        assert_eq!(s.status, Status::Down);
+        assert_eq!(
+            s.observe(&UP, ts(4), n(1)),
+            Some(Transition::Recovered {
+                at: ts(4),
+                down_since: ts(1)
+            })
+        );
+
+        // A Down state saved before `outage_since` existed keeps its outage
+        // too, dated from `since`.
+        let legacy = r#"{"status":"down","consecutive_failures":4,"since":5}"#;
+        let mut s: MonitorState = serde_json::from_str(legacy).unwrap();
+        s.start_over(ts(6));
+        assert_eq!(s.outage_since, Some(ts(5)));
+        assert_eq!(
+            s.observe(&UP, ts(7), n(1)),
+            Some(Transition::Recovered {
+                at: ts(7),
+                down_since: ts(5)
+            })
+        );
+    }
+
+    #[test]
+    fn starting_over_while_paused_stays_paused() {
+        let mut s = MonitorState::new();
+        s.observe(&DOWN, ts(1), n(3));
+        s.pause(ts(2));
+        s.start_over(ts(3));
+        assert_eq!(s.status, Status::Paused);
+        assert_eq!(s.since, Some(ts(2)));
+        assert_eq!(s.last_failure_at, None);
+        s.resume(ts(4));
+        assert_eq!(s.status, Status::Pending);
     }
 
     #[test]
