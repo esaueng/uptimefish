@@ -1126,7 +1126,8 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] .button { font-weight: 400; min-height: 32px; padding: 0 var(--s3); }
 :root[data-look="plain"] .button.primary { background: var(--bevel); color: var(--bevel-text); font-weight: 700; border: 2px outset var(--bevel); box-shadow: 0 0 0 1px var(--bevel-text); }
 :root[data-look="plain"] .button.primary:hover { background: var(--bevel); color: var(--bevel-text); }
-:root[data-look="plain"] :is(.button.danger, .button.danger-outline) { color: var(--bevel-danger); font-weight: 700; }
+/* Element-qualified to outrank the shared bevel rule, whose :is() counts as its avatar summary. */
+:root[data-look="plain"] :is(a, button).button:is(.danger, .danger-outline) { color: var(--bevel-danger); font-weight: 700; }
 :root[data-look="plain"] :is(.button.danger, .button.danger-outline):hover { background: var(--bevel); color: var(--bevel-danger); border-color: var(--bevel); }
 :root[data-look="plain"] .button.small { min-height: 26px; }
 :root[data-look="plain"] .search-trigger kbd { background: none; border: 0; color: var(--bevel-text); font-family: var(--mono); }
@@ -1150,6 +1151,7 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] select { appearance: auto; background-image: none; padding-right: 4px; }
 :root[data-look="plain"] :is(input, select, textarea):hover { border-color: var(--text-2); }
 :root[data-look="plain"] :is(input, select, textarea):focus-visible { outline: 2px dotted var(--focus); outline-offset: 1px; border-color: var(--border-strong); }
+:root[data-look="plain"] .has-error :is(input, select, textarea), :root[data-look="plain"] .has-error :is(input, select, textarea):is(:hover, :focus-visible) { border-color: var(--down); }
 :root[data-look="plain"] .toolbar-search input { border-color: var(--border-strong); height: 32px; padding-left: 30px; }
 :root[data-look="plain"] input[type="checkbox"], :root[data-look="plain"] input[type="radio"] { accent-color: auto; }
 :root[data-look="plain"] :is(.dropdown > summary, .check-all, .toggle-button) { height: 32px; font-weight: 400; }
@@ -1166,7 +1168,7 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] :is(.menu-item, .notif-list a, .palette-list a):is(:hover, :focus-visible, [aria-selected="true"]) :is(.meta, svg.i) { color: inherit; }
 :root[data-look="plain"] .theme-switch .menu-item { border: 2px outset var(--bevel); background: var(--bevel); color: var(--bevel-text); }
 :root[data-look="plain"] .theme-switch .menu-item[aria-checked="true"] { border-style: inset; background: var(--bevel); color: var(--bevel-text); font-weight: 700; }
-:root[data-look="plain"] .theme-switch .menu-item:hover { background: var(--bevel); color: var(--bevel-text) !important; }
+:root[data-look="plain"] .theme-switch .menu-item:is(:hover, :focus-visible) { background: var(--bevel); color: var(--bevel-text) !important; }
 :root[data-look="plain"] dialog.palette::backdrop { background: rgba(0, 0, 0, 0.35); }
 
 /* Boxes and tables: thin rules, a gap between cells and grey headings. */
