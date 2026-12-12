@@ -22,6 +22,8 @@ suite!(
     results_survive_a_concurrent_monitor_delete,
     concurrent_agent_results_keep_one_per_slot,
     batches_over_several_agent_monitors_do_not_deadlock,
+    agent_writes_do_not_deadlock_with_bulk_pauses,
+    a_mixed_batch_does_not_deadlock_with_an_agent_write,
 );
 
 const ROUNDS: i64 = 20;
@@ -339,5 +341,100 @@ async fn batches_over_several_agent_monitors_do_not_deadlock(store: Arc<dyn Stor
             .await
             .unwrap();
         assert_eq!(stored.len(), (ROUNDS * 4) as usize);
+    }
+}
+
+/// Agent result batches over several monitors, written while a bulk pause
+/// of the same monitors updates their rows: every write commits.
+async fn agent_writes_do_not_deadlock_with_bulk_pauses(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let created = store
+            .create_monitor_at(acme.id, &monitor(name), None, Some(agent.id), now())
+            .await
+            .unwrap();
+        ids.push(created.monitor.id);
+    }
+    for round in 0..ROUNDS {
+        let mut tasks = Vec::new();
+        for i in 0..4_i64 {
+            let store = store.clone();
+            let ids = ids.clone();
+            let at = BASE + (round * 4 + i) * 3_600_000;
+            let agent = agent.id;
+            tasks.push(tokio::spawn(async move {
+                let mut batch: Vec<CheckResult> = ids
+                    .iter()
+                    .map(|&id| CheckResult {
+                        monitor: id,
+                        location: agent,
+                        started_at: ts(at),
+                        elapsed: Duration::from_millis(5),
+                        outcome: Outcome::Up { status: Some(200) },
+                        tls_days_remaining: None,
+                    })
+                    .collect();
+                if i % 2 == 1 {
+                    batch.reverse();
+                }
+                store.append_results(&batch).await.unwrap();
+            }));
+        }
+        for paused in [true, false] {
+            let store = store.clone();
+            let mut ids = ids.clone();
+            if paused {
+                ids.reverse();
+            }
+            let account = acme.id;
+            tasks.push(tokio::spawn(async move {
+                store
+                    .set_monitors_paused(account, &ids, paused, now())
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+}
+
+/// A batch with a node result and then an agent result for one monitor, in
+/// the same hour as a concurrent guarded agent write for it: both commit.
+async fn a_mixed_batch_does_not_deadlock_with_an_agent_write(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let result = |location: LocationId, at: i64| CheckResult {
+        monitor: id,
+        location,
+        started_at: ts(at),
+        elapsed: Duration::from_millis(5),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: None,
+    };
+    for round in 0..ROUNDS {
+        // Three slots in one hour: the node's, and two of the agent's.
+        let hour = BASE + round * 3_600_000;
+        let mixed = vec![result(LocationId(1), hour), result(agent.id, hour + 60_000)];
+        let single = result(agent.id, hour + 120_000);
+        let batch = {
+            let store = store.clone();
+            tokio::spawn(async move { store.append_results(&mixed).await.unwrap() })
+        };
+        let guarded = {
+            let store = store.clone();
+            tokio::spawn(async move { store.append_agent_result(&single, false).await.unwrap() })
+        };
+        batch.await.unwrap();
+        guarded.await.unwrap();
     }
 }

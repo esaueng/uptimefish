@@ -7,7 +7,9 @@ use sqlx::types::Json;
 use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
-use super::{Conn, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
+use super::{
+    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time,
+};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::results::{Totals, bucket_width, daily_window, uses_rollups};
@@ -48,9 +50,9 @@ pub(super) async fn lock_assigned(
 /// included, so a leaked agent token cannot pad the history. Node results
 /// are always added.
 ///
-/// The check reads before it inserts, so it first locks the monitor's row
-/// for update (as [`lock_assigned`] does), and every agent write for the
-/// monitor, from any process, waits for the one before it to commit.
+/// The check reads before it inserts, so every transaction that writes an
+/// agent's result takes [`lock_agent_results`] for its monitor first, and
+/// such writes for one monitor, from any process, run one at a time.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -127,17 +129,41 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     Ok(())
 }
 
+/// Fixed first key of [`lock_agent_results`]' advisory locks.
+const AGENT_RESULTS_LOCK_CLASS: i32 = 0x5546_0001;
+
+/// Takes the lock that serializes writes of agent results, on Postgres,
+/// for the monitor of each agent result in `results`, in id order. Call it
+/// first in the transaction, before any other lock: see
+/// `LOCK_AGENT_RESULTS`. A no-op on SQLite, whose write transactions run
+/// one at a time.
+pub(super) async fn lock_agent_results(conn: &mut Conn, results: &[CheckResult]) -> Result<()> {
+    let mut monitors: Vec<MonitorId> = results
+        .iter()
+        .filter(|result| result.location.is_agent())
+        .map(|result| result.monitor)
+        .collect();
+    monitors.sort_unstable();
+    monitors.dedup();
+    for monitor in monitors {
+        // Ids past 2^31 share a key with a smaller one, which only makes
+        // their writes wait for each other.
+        let key = (monitor.get() % (1 << 31)) as i32;
+        sqlx::query(LOCK_AGENT_RESULTS)
+            .bind(AGENT_RESULTS_LOCK_CLASS)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Whether the agent at `result.location` already has a result stored in
-/// the monitor's schedule slot that `result` started in. Locks the monitor
-/// until the transaction ends, so no other write fills the slot meanwhile.
+/// the monitor's schedule slot that `result` started in. The transaction
+/// holds [`lock_agent_results`] for the monitor, so no other write fills
+/// the slot meanwhile.
 async fn slot_taken(conn: &mut Conn, result: &CheckResult) -> Result<bool> {
     let monitor = sql_id(result.monitor.get());
-    // Taken by the agent's guarded writes already; the write that appends
-    // the result of a committed transition takes it here.
-    let _: Option<Option<i64>> = sqlx::query_scalar(LOCK_MONITOR_LOCATION)
-        .bind(monitor)
-        .fetch_optional(&mut *conn)
-        .await?;
     let secs: Option<i64> = sqlx::query_scalar("SELECT interval_secs FROM monitors WHERE id = $1")
         .bind(monitor)
         .fetch_optional(&mut *conn)

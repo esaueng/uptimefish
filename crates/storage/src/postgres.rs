@@ -39,6 +39,13 @@ const LOCK_MAINTENANCE: &str = "SELECT 1 FROM maintenance_windows WHERE id = $1 
 // Serializes token changes and deletion of one agent, so two new tokens
 // cannot both see room for one more.
 const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE";
+// Serializes writes of agent results for one monitor, so two cannot both
+// find a schedule slot empty (see `results::append`). An advisory lock, not
+// a row lock, taken first in the transaction, for every such monitor at
+// once in id order: it never waits while holding a row lock, so it cannot
+// join a deadlock with the row locks other writes take. The two-key form
+// keeps clear of the migrations' one-key lock; $1 is a fixed class.
+const LOCK_AGENT_RESULTS: &str = "SELECT pg_advisory_xact_lock($1, $2)";
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)): the time now, unlike `now()`, the
