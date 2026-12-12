@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use uptimefish_core::{LocationId, MonitorId};
+use uptimefish_core::schedule::first_due;
+use uptimefish_core::{Interval, LocationId, MonitorId, Timestamp};
 
 use crate::harness::{
     AgentReply, App, Auth, Recorded, Response, app, app_with, heartbeat_monitor, http_monitor,
@@ -952,6 +953,128 @@ async fn bodies_are_not_read_without_a_valid_token() {
         .send()
         .await
         .expect(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+/// A result at `slot` plus `offset` milliseconds, in the wire form.
+fn result_at(monitor: u64, slot: Timestamp, offset: i64, up: bool) -> Value {
+    let outcome = if up {
+        json!({ "state": "up", "status": 200 })
+    } else {
+        json!({ "state": "down", "failure": { "kind": "timeout" } })
+    };
+    json!({
+        "monitor": monitor,
+        "started_at": slot.as_unix_millis() + offset,
+        "elapsed": 120,
+        "outcome": outcome
+    })
+}
+
+#[tokio::test]
+async fn only_one_result_per_slot_is_handed_on() {
+    let app = enabled().await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    let printer = monitor_on(&app, &owner, "printer", nas).await;
+    app.events.take();
+
+    // A leaked token's flood: 200 results for one slot, a millisecond
+    // apart, alternating outcomes, and one for the next slot.
+    let minute = Interval::from_secs(60).unwrap();
+    let back = Timestamp::from_unix_millis(app.clock_now().as_unix_millis() - 600_000);
+    let slot = first_due(MonitorId(printer), minute, back);
+    let mut results: Vec<Value> = (0..200)
+        .map(|i| result_at(printer, slot, i, i % 2 == 0))
+        .collect();
+    results.push(result_at(printer, slot, 60_000, true));
+    let reply = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(batch("flood", results))
+        .send()
+        .await;
+    reply.expect(StatusCode::OK, "");
+    // All taken, as a repeat is, but only the first of each slot goes on.
+    assert_eq!(reply.body["accepted"], 201);
+    assert_eq!(reply.body["rejected"], json!([]));
+    let events = app.events.take();
+    let [Recorded::AgentResults(results)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    let times: Vec<i64> = results
+        .iter()
+        .map(|r| r.started_at.as_unix_millis())
+        .collect();
+    assert_eq!(
+        times,
+        [slot.as_unix_millis(), slot.as_unix_millis() + 60_000]
+    );
+}
+
+#[tokio::test]
+async fn each_agent_hands_on_a_limited_number_of_results() {
+    let app = enabled().await;
+    let owner = app.setup_owner().await;
+    let (nas, token) = agent(&app, &owner, "nas").await;
+    let (lab, lab_token) = agent(&app, &owner, "lab").await;
+    let minute = Interval::from_secs(60).unwrap();
+    // 50 slots in the last hour for each monitor, so 20 monitors fill a
+    // batch of 1000 with results in distinct slots.
+    let mut monitors = Vec::new();
+    for n in 0..20 {
+        monitors.push(monitor_on(&app, &owner, &format!("m{n}"), nas).await);
+    }
+    let lab_monitor = monitor_on(&app, &owner, "lab", lab).await;
+    let full = |monitors: &[u64]| -> Vec<Value> {
+        let back = Timestamp::from_unix_millis(app.clock_now().as_unix_millis() - 3_000_000);
+        monitors
+            .iter()
+            .flat_map(|&id| {
+                let first = first_due(MonitorId(id), minute, back);
+                (0..50).map(move |k| result_at(id, first, k * 60_000, true))
+            })
+            .collect()
+    };
+    app.events.take();
+
+    // 6,000 a minute: six full batches go through...
+    for n in 0..6 {
+        let reply = app
+            .post(RESULTS)
+            .auth(&token)
+            .json(batch(&format!("b-{n}"), full(&monitors)))
+            .send()
+            .await;
+        reply.expect(StatusCode::OK, "");
+        assert_eq!(reply.body["accepted"], 1000);
+    }
+    assert_eq!(handed_over(&app).len(), 6000);
+    // ...and the seventh waits, taking nothing.
+    let limited = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(batch("b-6", full(&monitors)))
+        .send()
+        .await;
+    limited.expect(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(limited.headers.contains_key("retry-after"));
+    assert!(handed_over(&app).is_empty());
+    // A batch with nothing to hand on still answers.
+    app.post(RESULTS)
+        .auth(&token)
+        .json(batch("empty", vec![]))
+        .send()
+        .await
+        .expect(StatusCode::OK, "");
+    // Another agent has its own allowance.
+    app.post(RESULTS)
+        .auth(&lab_token)
+        .client_ip("192.0.2.7")
+        .json(batch("lab", full(&[lab_monitor])))
+        .send()
+        .await
+        .expect(StatusCode::OK, "");
+    assert_eq!(handed_over(&app).len(), 50);
 }
 
 #[tokio::test]

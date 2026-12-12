@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
-use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome, Timestamp};
+use uptimefish_core::schedule::slot_start;
+use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
 use super::{Conn, LOCK_MONITOR_LOCATION, Pool, SHARE_MONITOR, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
@@ -40,9 +41,18 @@ pub(super) async fn lock_assigned(
 /// A `maintenance` result is flagged and counted only in the rollup's
 /// `maintenance_checks`, so uptime and latency leave it out.
 ///
-/// An agent's result that is already stored (same monitor, agent and start,
-/// as when the agent sends a batch again) is skipped, rollup included, so
-/// it counts once. Node results have no such key and are always added.
+/// An agent runs a monitor once per schedule slot, so storage keeps at most
+/// one of its results per slot of the monitor's current interval: one whose
+/// slot already holds a result of the same agent (the same result sent
+/// again, or another one no honest agent sends) is skipped, rollup
+/// included, so a leaked agent token cannot pad the history. Node results
+/// are always added.
+///
+/// The check reads before it inserts. An engine writes each monitor's
+/// results one at a time, and most agent writes also lock the monitor
+/// first ([`lock_assigned`]), so two writes for one slot racing (two
+/// engines taking one slot's results at the same instant) stores at most
+/// one extra result.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -51,6 +61,9 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
         .await?
         .is_some();
     if !live {
+        return Ok(());
+    }
+    if result.location.is_agent() && slot_taken(conn, result).await? {
         return Ok(());
     }
     let started_at = ms(result.started_at);
@@ -114,6 +127,36 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Whether the agent at `result.location` already has a result stored in
+/// the monitor's schedule slot that `result` started in.
+async fn slot_taken(conn: &mut Conn, result: &CheckResult) -> Result<bool> {
+    let monitor = sql_id(result.monitor.get());
+    let secs: Option<i64> = sqlx::query_scalar("SELECT interval_secs FROM monitors WHERE id = $1")
+        .bind(monitor)
+        .fetch_optional(&mut *conn)
+        .await?;
+    // An interval out of range cannot be stored; treat it as the shortest,
+    // the narrowest slot, which never hides a result an agent would send.
+    let interval = secs
+        .and_then(|secs| u32::try_from(secs).ok())
+        .and_then(|secs| Interval::from_secs(secs).ok())
+        .unwrap_or(Interval::MIN);
+    let start = slot_start(result.monitor, interval, result.started_at);
+    let end = start.saturating_add(interval.duration());
+    let taken = sqlx::query(
+        "SELECT 1 FROM check_results WHERE monitor_id = $1 AND location_id = $2 \
+         AND started_at >= $3 AND started_at < $4 LIMIT 1",
+    )
+    .bind(monitor)
+    .bind(sql_id(result.location.get()))
+    .bind(ms(start))
+    .bind(ms(end))
+    .fetch_optional(conn)
+    .await?
+    .is_some();
+    Ok(taken)
 }
 
 #[derive(FromRow)]

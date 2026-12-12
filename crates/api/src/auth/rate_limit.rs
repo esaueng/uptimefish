@@ -39,6 +39,13 @@ pub(crate) const AGENT_CALLS_PER_IP: (u32, Duration) = (600, Duration::from_secs
 /// Calls to the agent endpoints per agent. An agent fetching its
 /// configuration and sending results every few seconds stays far below it.
 pub(crate) const AGENT_CALLS_PER_AGENT: (u32, Duration) = (120, Duration::from_secs(60));
+/// Results an agent's batches may hand the engine, per agent. Each costs a
+/// database write, so the call limit alone, with up to
+/// [`MAX_BATCH_RESULTS`](uptimefish_core::agent::MAX_BATCH_RESULTS) in each
+/// call, would let one agent token keep the database busy. 2,000 monitors
+/// on the shortest interval send 6,000 a minute; an agent catching up on an
+/// hour's backlog is slowed to this rate, not refused.
+pub(crate) const AGENT_RESULTS_PER_AGENT: (u32, Duration) = (6_000, Duration::from_secs(60));
 /// Most buckets one limiter keeps.
 pub(crate) const MAX_KEYS: usize = 10_000;
 
@@ -54,6 +61,8 @@ pub(crate) struct Limiters {
     pub agent_ip: RateLimiter<IpAddr>,
     /// Keyed by the agent's location id.
     pub agent: RateLimiter<u64>,
+    /// Results, not calls, keyed by the agent's location id.
+    pub agent_results: RateLimiter<u64>,
 }
 
 impl Default for Limiters {
@@ -67,6 +76,7 @@ impl Default for Limiters {
             subscribe_page: RateLimiter::new(SUBSCRIBE_PER_PAGE, MAX_KEYS),
             agent_ip: RateLimiter::new(AGENT_CALLS_PER_IP, MAX_KEYS),
             agent: RateLimiter::new(AGENT_CALLS_PER_AGENT, MAX_KEYS),
+            agent_results: RateLimiter::new(AGENT_RESULTS_PER_AGENT, MAX_KEYS),
         }
     }
 }
@@ -100,6 +110,14 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
 
     /// Takes a token for `key`, or returns how long until one is available.
     pub(crate) fn take(&self, key: &K, now: Timestamp) -> Result<(), Duration> {
+        self.take_n(key, 1, now)
+    }
+
+    /// Takes `n` tokens for `key` at once, or none and returns how long
+    /// until `n` are available. `n` is capped at the capacity, so a request
+    /// for more is not refused for good.
+    pub(crate) fn take_n(&self, key: &K, n: u32, now: Timestamp) -> Result<(), Duration> {
+        let n = f64::from(n).min(self.capacity);
         let now = now.as_unix_millis();
         let mut buckets = self.lock();
         if !buckets.contains_key(key) && buckets.len() >= self.max_keys {
@@ -111,11 +129,11 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         });
         bucket.tokens = self.refilled(*bucket, now);
         bucket.updated = bucket.updated.max(now);
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        if bucket.tokens >= n {
+            bucket.tokens -= n;
             Ok(())
         } else {
-            let wait = ((1.0 - bucket.tokens) * self.refill_ms).ceil();
+            let wait = ((n - bucket.tokens) * self.refill_ms).ceil();
             Err(Duration::from_millis(wait as u64))
         }
     }
@@ -182,6 +200,25 @@ mod tests {
         assert_eq!(limiter.take(&"b", ts(0)), Ok(()), "keys are independent");
         assert_eq!(limiter.take(&"a", ts(1_000)), Ok(()));
         assert!(limiter.take(&"a", ts(1_000)).is_err());
+    }
+
+    #[test]
+    fn takes_several_at_once_or_none() {
+        let limiter = RateLimiter::new((10, Duration::from_secs(10)), 10);
+        assert_eq!(limiter.take_n(&"a", 6, ts(0)), Ok(()));
+        // Four left: six more are refused whole, and the four stay.
+        assert_eq!(
+            limiter.take_n(&"a", 6, ts(0)),
+            Err(Duration::from_millis(2_000))
+        );
+        assert_eq!(limiter.take_n(&"a", 4, ts(0)), Ok(()));
+        assert!(limiter.take(&"a", ts(0)).is_err());
+        // More than the capacity waits for a full bucket, not forever.
+        assert_eq!(
+            limiter.take_n(&"a", 50, ts(0)),
+            Err(Duration::from_millis(10_000))
+        );
+        assert_eq!(limiter.take_n(&"a", 50, ts(10_000)), Ok(()));
     }
 
     #[test]

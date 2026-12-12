@@ -92,7 +92,18 @@ pub fn first_due(monitor: MonitorId, interval: Interval, now: Timestamp) -> Time
     Timestamp::from_unix_millis(phase.saturating_add(k.saturating_mul(step)))
 }
 
-/// The slot to run after the one at `previous`: the first slot strictly after
+/// The start of the slot `at` falls in: the last slot at or before `at`. A
+/// check that waited for a permit starts a little after its slot, so this
+/// is how a result is matched to the slot it ran for.
+pub fn slot_start(monitor: MonitorId, interval: Interval, at: Timestamp) -> Timestamp {
+    let step = interval.millis();
+    let phase = phase(monitor, interval).as_millis() as i64;
+    let since_phase = at.as_unix_millis().saturating_sub(phase);
+    let k = since_phase.div_euclid(step);
+    Timestamp::from_unix_millis(phase.saturating_add(k.saturating_mul(step)))
+}
+
+/// The slot to run after the one at `previous`:the first slot strictly after
 /// `previous` and not before `now`. When the checker is on time this is
 /// `previous + interval`. When it has fallen behind, the missed slots are skipped.
 pub fn next_due(
@@ -202,6 +213,38 @@ mod tests {
 
         // Strictly after the previous slot even when called at that instant.
         assert!(next_due(id, MINUTE, start, start) > start);
+    }
+
+    #[test]
+    fn slot_start_is_the_last_slot_at_or_before() {
+        let id = MonitorId(7);
+        let p = phase(id, MINUTE).as_millis() as i64;
+        for now in [0, 1, p - 1, p, p + 1, 59_999, 60_000 + p, 1_700_000_000_123] {
+            let start = slot_start(id, MINUTE, ts(now)).as_unix_millis();
+            assert!(start <= now, "slot {start} after {now}");
+            assert!(now - start < 60_000, "slot {start} too far before {now}");
+            assert_eq!(
+                (start - p).rem_euclid(60_000),
+                0,
+                "slot {start} off the grid"
+            );
+        }
+        // A slot's own time and anything up to the next slot share it.
+        let slot = first_due(id, MINUTE, ts(1_700_000_000_000));
+        assert_eq!(slot_start(id, MINUTE, slot), slot);
+        assert_eq!(
+            slot_start(
+                id,
+                MINUTE,
+                slot.saturating_add(Duration::from_millis(59_999))
+            ),
+            slot
+        );
+        assert_eq!(
+            slot_start(id, MINUTE, slot.saturating_add(MINUTE.duration())),
+            slot.saturating_add(MINUTE.duration())
+        );
+        assert!(slot_start(id, MINUTE, ts(-1)) <= ts(-1));
     }
 
     #[test]
