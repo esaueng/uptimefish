@@ -92,10 +92,18 @@ async fn filters_search_and_sort() {
         names(&all),
         ["Bravo", "Echo", "Alpha API", "Charlie", "Delta"]
     );
-    assert!(all.contains("All <span class=\"n\">5</span>"));
-    assert!(all.contains("Down <span class=\"n\">1</span>"));
-    assert!(all.contains("Pending <span class=\"n\">1</span>"));
-    assert!(all.contains("Paused <span class=\"n\">1</span>"));
+    for (label, key, count) in [
+        ("All", "all", 5),
+        ("Up", "up", 2),
+        ("Down", "down", 1),
+        ("Pending", "pending", 1),
+        ("Paused", "paused", 1),
+        ("Maintenance", "maint", 0),
+    ] {
+        assert!(all.contains(&format!(
+            r#"{label} <span class="n" id="count-{key}">{count}</span>"#
+        )));
+    }
 
     assert_eq!(names(&get("/?status=down").await), ["Bravo"]);
     assert_eq!(

@@ -128,6 +128,20 @@ pub(crate) struct Counts {
     pub maintenance: usize,
 }
 
+impl Counts {
+    /// Dashboard shortcuts and their poll targets share the same keys.
+    fn chips(&self) -> [(Option<&'static str>, &'static str, usize); 6] {
+        [
+            (None, "All", self.all),
+            (Some("up"), "Up", self.up),
+            (Some("down"), "Down", self.down),
+            (Some("pending"), "Pending", self.pending),
+            (Some("paused"), "Paused", self.paused),
+            (Some("maint"), "Maintenance", self.maintenance),
+        ]
+    }
+}
+
 /// How the list is sorted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Sort {
@@ -337,6 +351,7 @@ impl Table {
 #[derive(Template)]
 #[template(path = "dashboard_poll.html")]
 struct TableFragment {
+    counts: Counts,
     table: Table,
 }
 
@@ -385,7 +400,7 @@ pub(crate) async fn home(
     })
 }
 
-/// `GET /fragments/monitors`: the table alone, for polling.
+/// `GET /fragments/monitors`: the table and live status indicators.
 pub(crate) async fn rows(
     State(state): State<WebState>,
     user: SignedIn,
@@ -393,8 +408,8 @@ pub(crate) async fn rows(
     RawQuery(query): RawQuery,
 ) -> Result<Response, WebError> {
     let filters = ListQuery::parse(query.as_deref());
-    let (table, _, _) = table(&state, &user, &filters, &headers).await?;
-    html(&TableFragment { table })
+    let (table, counts, _) = table(&state, &user, &filters, &headers).await?;
+    html(&TableFragment { table, counts })
 }
 
 /// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group or
@@ -727,7 +742,7 @@ fn row(
         status,
         alerts,
         tags: Vec::new(),
-        strip: strip::strip(&recent, status.class),
+        strip: strip::strip(&recent),
         day: Pct::of(day),
         month: Pct::of(month),
         avg: avg

@@ -1,9 +1,17 @@
-{#- A monitor's recent checks as one SVG; see src/strip.rs. -#}
-{% macro strip(strip) -%}
+{# One six-unit slot per check. A pattern keeps healthy runs compact. #}
+{% macro strip(strip, id) -%}
 {% if strip.empty %}<span class="strip-empty">No checks yet</span>{% else -%}
-<svg class="strip" viewBox="0 0 {{ strip.width }} 17" preserveAspectRatio="xMinYMid meet" role="img" aria-label="{{ strip.label }}"><title>{{ strip.label }}</title>
-{%- if !strip.dots.is_empty() %}<path class="s-dots" d="{{ strip.dots }}"/>{% endif %}
-{%- for mark in strip.marks %}<rect class="{{ mark.class }}" x="{{ mark.x }}" y="{{ mark.y }}" width="3" height="{{ mark.height }}" rx="1"><title>{{ mark.title }}</title></rect>{% endfor -%}
-<circle class="s-now-{{ strip.now }}" cx="{{ strip.now_x }}" cy="8.5" r="3.5"/></svg>
+<svg class="strip" viewBox="0 0 {{ strip.width }} 6" preserveAspectRatio="none" role="img" aria-label="{{ strip.label }}"><title>{{ strip.label }}</title>
+{%- if !strip.runs.is_empty() %}
+  <defs><pattern id="healthy-{{ id }}" width="6" height="6" patternUnits="userSpaceOnUse"><rect class="s-up" width="4.8" height="6" rx=".8"/></pattern></defs>
+  <path fill="url(#healthy-{{ id }})" d="{{ strip.runs }}"/>
+{%- endif %}
+{%- for mark in strip.marks %}
+  <g transform="translate({{ mark.x }} 0)">
+    <rect class="{{ mark.class }}" width="4.8" height="6" rx=".8"><title>{{ mark.title }}</title></rect>
+    <path class="check-symbol" d="{% if mark.class == "s-down" %}M1.3 3h2.2{% else if mark.class == "s-maint" %}M2.4 1.6v2.8{% else %}M2.4 3h0{% endif %}"/>
+  </g>
+{%- endfor -%}
+</svg>
 {%- endif %}
 {%- endmacro %}

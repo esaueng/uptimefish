@@ -33,3 +33,48 @@ document.addEventListener("click", (event) => {
   }
   save(keys);
 });
+
+// Keep row summaries open across the 30-second table refresh. A filter
+// replaces the entire list, so it starts with the summaries closed.
+function showChecks(button, open) {
+  const details = document.getElementById(button.getAttribute("aria-controls"));
+  if (details) {
+    button.setAttribute("aria-expanded", String(open));
+    details.hidden = !open;
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest(".row-toggle");
+  if (button) {
+    showChecks(button, button.getAttribute("aria-expanded") !== "true");
+  }
+});
+
+let expanded = new Set();
+let focusedCheck;
+document.addEventListener("htmx:beforeSwap", (event) => {
+  if (event.detail.target?.id === "monitor-table") {
+    const active = document.activeElement;
+    focusedCheck = event.detail.target.contains(active) && active.matches(".row-toggle, .check-summary a")
+      ? active.id : null;
+    const buttons = event.detail.target.querySelectorAll('.row-toggle[aria-expanded="true"]');
+    expanded = new Set(Array.from(buttons, (button) => button.getAttribute("aria-controls")));
+  }
+});
+
+document.addEventListener("htmx:afterSwap", (event) => {
+  if (event.detail.target?.id === "monitor-table") {
+    document.querySelectorAll("#monitor-table .row-toggle").forEach((button) => {
+      if (expanded.has(button.getAttribute("aria-controls"))) {
+        showChecks(button, true);
+      }
+    });
+    expanded.clear();
+    // htmx tries to restore focus before the summary link is visible.
+    if (focusedCheck && document.activeElement === document.body) {
+      document.getElementById(focusedCheck)?.focus({ preventScroll: true });
+    }
+    focusedCheck = null;
+  }
+});

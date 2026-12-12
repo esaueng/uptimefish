@@ -183,7 +183,8 @@ async fn every_page_renders_in_both_looks() {
         // Both looks' logos are on the page; CSS shows one.
         for page in [&fish, &plain] {
             assert!(
-                page.text.contains("class=\"doodle brand-mark bm-fish\""),
+                page.text.contains("class=\"masthead bm-fish\"")
+                    && page.text.contains(&assets::url("mackerel.webp")),
                 "{path}"
             );
             assert!(
@@ -268,7 +269,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     // The incident shows as a banner over the table, and the row's pill
     // says Down in words.
     assert!(down.text.contains(&format!(
-        "<p class=\"notice error incident-note\"><strong>Incident</strong> <a href=\"/monitors/{}\">Website</a> is down",
+        "<p class=\"notice error incident-note\"><a class=\"signal\" href=\"/incidents\" aria-label=\"View incidents, 1 down\">01</a> <a href=\"/monitors/{}\">Website</a> is down",
         id.get()
     )));
     assert!(
@@ -304,6 +305,21 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     assert!(rows.text.contains(
         "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
     ));
+    for (key, count) in [
+        ("all", 1),
+        ("up", 0),
+        ("down", 1),
+        ("pending", 0),
+        ("paused", 0),
+        ("maint", 0),
+    ] {
+        let target = format!(r#"id="count-{key}""#);
+        assert_eq!(filtered.text.matches(&target).count(), 1);
+        assert!(
+            rows.text
+                .contains(&format!(r#"{target} hx-swap-oob="true">{count}</span>"#))
+        );
+    }
     assert_eq!(rows.text.matches("id=\"incident-banner\"").count(), 1);
     assert!(rows.text.contains("data-down=\"true\""));
     let plain = app
@@ -524,6 +540,7 @@ async fn the_frame_menus_load_their_fragments() {
         "id=\"palette\"",
         "hx-get=\"/fragments/search\"",
         "aria-keyshortcuts",
+        "class=\"search-trigger\" aria-label=\"Quick search\"",
         "href=\"/maintenance\"",
         "href=\"/settings\"",
     ] {
@@ -600,6 +617,19 @@ async fn strips_describe_every_check_in_words() {
                 .contains("aria-label=\"Last 65 checks: 60 up, 5 down\""),
             "{path}"
         );
+        // The healthy pattern and the five exceptions share the same rounded block.
+        assert_eq!(
+            page.text
+                .matches(r#"width="4.8" height="6" rx=".8""#)
+                .count(),
+            6
+        );
+        assert_eq!(
+            page.text
+                .matches(r#"class="check-symbol" d="M1.3 3h2.2""#)
+                .count(),
+            5
+        );
         // Each failed check has its own tooltip; the monitor's page also
         // says why it failed.
         assert_eq!(page.text.matches(": down, ").count(), 5, "{path}");
@@ -619,6 +649,26 @@ async fn dashboard_scripts_find_their_elements() {
         .await;
     let page = app.get("/").cookie(&owner).send().await;
     page.ok();
+    // A bulk selection must not bubble a change to the filter form, which
+    // replaces the dashboard. Boosted links must leave the toolbar in view.
+    let filters = page.text.split_once(r#"<form id="filters""#).unwrap().1;
+    let (form, _) = filters.split_once("</form>").unwrap();
+    assert!(!form.contains(r#"id="select-all""#));
+    assert!(
+        page.text
+            .contains(r##"hx-target="#monitors" hx-swap="outerHTML show:none""##)
+    );
+    let poll = app.get("/fragments/monitors").cookie(&owner).send().await;
+    poll.ok();
+    for html in [&page.text, &poll.text] {
+        let controls = html.split_once(r#"aria-controls="checks-"#).unwrap().1;
+        let id = controls.split_once('"').unwrap().0;
+        assert!(html.contains(&format!(r#"id="checks-{id}" hidden"#)));
+        assert!(html.contains(&format!(r#"id="toggle-{id}""#)));
+        assert!(html.contains(&format!(r#"id="view-{id}""#)));
+        assert!(html.contains(r#"aria-label="Recent checks for API""#));
+        assert!(html.contains(r#"class="check-summary""#));
+    }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
     for script in [
         "bulk.js",

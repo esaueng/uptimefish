@@ -66,7 +66,7 @@
 
 <section class="card strip-card" aria-labelledby="strip-heading">
   <div class="card-head"><h2 id="strip-heading">Recent checks</h2><span class="meta">{{ strip.label }}</span></div>
-  {% call s::strip(strip) %}{% endcall %}
+  {% call s::strip(strip, id) %}{% endcall %}
   {% if !strip.empty %}<div class="strip-axis" aria-hidden="true"><span>older</span><span>now</span></div>{% endif %}
 </section>
 

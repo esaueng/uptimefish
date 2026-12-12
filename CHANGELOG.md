@@ -11,6 +11,17 @@ cut.
 
 ## Unreleased
 
+### Changed
+
+- The web dashboard and public status pages have an illustrated Fish look
+  and a compact Plain look. Switch looks and light or dark themes from
+  the dashboard header. Expand monitor rows for check summaries and
+  filter by status with counts that refresh alongside the table.
+
+### Fixed
+
+- Selecting all monitors no longer refreshes the list and clears the selection.
+
 ## 0.5.0 - 2026-12-11
 
 ### Added

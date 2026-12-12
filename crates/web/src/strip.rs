@@ -2,9 +2,9 @@
 //! page's row of hourly or daily squares.
 //!
 //! A strip is one small SVG per monitor, kept lean because the dashboard
-//! draws one per row: every run of good checks is a single dashed line
-//! (one dash per check), and only checks worth a closer look — slow,
-//! failed, or run during maintenance — are separate bars, each with a
+//! draws one per row: each run of good checks uses one patterned path
+//! (one rounded block per check), and only checks worth a closer look — slow,
+//! failed, or run during maintenance — are separate blocks, each with a
 //! `<title>` tooltip. The SVG's `aria-label` sums the strip up in words,
 //! so status never depends on colour.
 
@@ -19,8 +19,6 @@ use crate::format;
 pub(crate) const STRIP_CHECKS: usize = 70;
 /// Horizontal distance between checks, in SVG units.
 const PITCH: usize = 6;
-/// Width of a dot or bar.
-const MARK: usize = 3;
 
 /// How one check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,13 +39,11 @@ pub(crate) struct StripCheck {
     pub detail: Option<String>,
 }
 
-/// A bar that stands out from the dots.
+/// A check with its own colour and tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mark {
     pub class: &'static str,
     pub x: usize,
-    pub y: usize,
-    pub height: usize,
     pub title: String,
 }
 
@@ -56,13 +52,9 @@ pub(crate) struct Mark {
 pub(crate) struct Strip {
     /// The `viewBox` width.
     pub width: usize,
-    /// `d` of the dashed path that draws every good check.
-    pub dots: String,
+    /// Path covering the runs of good checks, filled by the SVG pattern.
+    pub runs: String,
     pub marks: Vec<Mark>,
-    /// The current status's class for the end dot, such as `up`.
-    pub now: &'static str,
-    /// Where the end dot sits.
-    pub now_x: usize,
     /// The strip in words.
     pub label: String,
     pub empty: bool,
@@ -85,21 +77,20 @@ fn slow_threshold(checks: &[StripCheck]) -> Option<Duration> {
 }
 
 /// Draws up to [`STRIP_CHECKS`] checks, oldest first, right-aligned so the
-/// newest is next to the status dot. `now` is the monitor's status class
-/// (`up`, `down`, `pending`, `paused` or `maint`).
-pub(crate) fn strip(checks: &[StripCheck], now: &'static str) -> Strip {
+/// newest is always at the same edge, even with a partial history.
+pub(crate) fn strip(checks: &[StripCheck]) -> Strip {
     let checks = &checks[checks.len().saturating_sub(STRIP_CHECKS)..];
     let offset = STRIP_CHECKS - checks.len();
     let slow = slow_threshold(checks);
-    let mut dots = String::new();
+    let mut runs = String::new();
     let mut marks = Vec::new();
     let mut run: Option<(usize, usize)> = None;
     let (mut up, mut slow_count, mut down, mut maint) = (0, 0, 0, 0);
-    let flush = |run: &mut Option<(usize, usize)>, dots: &mut String| {
+    let flush = |run: &mut Option<(usize, usize)>, runs: &mut String| {
         if let Some((first, last)) = run.take() {
             let x = first * PITCH;
-            let length = (last - first) * PITCH + MARK;
-            dots.push_str(&format!("M{x} 8.5h{length}"));
+            let length = (last - first + 1) * PITCH;
+            runs.push_str(&format!("M{x} 0h{length}v6H{x}Z"));
         }
     };
     for (i, check) in checks.iter().enumerate() {
@@ -112,46 +103,39 @@ pub(crate) fn strip(checks: &[StripCheck], now: &'static str) -> Strip {
                 Some((first, last)) if last + 1 == slot => Some((first, slot)),
                 other => {
                     let mut previous = other;
-                    flush(&mut previous, &mut dots);
+                    flush(&mut previous, &mut runs);
                     Some((slot, slot))
                 }
             };
             continue;
         }
-        flush(&mut run, &mut dots);
+        flush(&mut run, &mut runs);
         let when = format::time(check.at);
         let took = format::millis(check.latency);
-        let (class, y, height, title) = match check.kind {
+        let (class, title) = match check.kind {
             CheckKind::Up => {
                 slow_count += 1;
-                ("s-slow", 4, 9, format!("{when}: slow, {took}"))
+                ("s-slow", format!("{when}: slow, {took}"))
             }
             CheckKind::Down => {
                 down += 1;
                 let why = check.detail.as_deref().map_or_else(String::new, |detail| {
                     format!(", {}", detail.trim_end_matches('.'))
                 });
-                ("s-down", 1, 15, format!("{when}: down{why}, {took}"))
+                ("s-down", format!("{when}: down{why}, {took}"))
             }
             CheckKind::Maintenance => {
                 maint += 1;
-                (
-                    "s-maint",
-                    4,
-                    9,
-                    format!("{when}: during maintenance, {took}"),
-                )
+                ("s-maint", format!("{when}: during maintenance, {took}"))
             }
         };
         marks.push(Mark {
             class,
             x: slot * PITCH,
-            y,
-            height,
             title,
         });
     }
-    flush(&mut run, &mut dots);
+    flush(&mut run, &mut runs);
 
     let mut parts = vec![format!("{up} up")];
     if slow_count > 0 {
@@ -173,13 +157,10 @@ pub(crate) fn strip(checks: &[StripCheck], now: &'static str) -> Strip {
             parts.join(", ")
         )
     };
-    let now_x = STRIP_CHECKS * PITCH + 2;
     Strip {
-        width: now_x + 6,
-        dots,
+        width: STRIP_CHECKS * PITCH,
+        runs,
         marks,
-        now,
-        now_x: now_x + 2,
         label,
         empty: checks.is_empty(),
     }
@@ -236,12 +217,12 @@ mod tests {
     }
 
     #[test]
-    fn runs_of_good_checks_are_one_dashed_segment_each() {
+    fn runs_of_good_checks_are_one_patterned_segment_each() {
         let mut checks = vec![check(CheckKind::Up, 100); 10];
         checks[4] = check(CheckKind::Down, 30);
-        let strip = strip(&checks, "up");
+        let strip = strip(&checks);
         // Right-aligned: the first check is in slot 60.
-        assert_eq!(strip.dots, "M360 8.5h21M390 8.5h27");
+        assert_eq!(strip.runs, "M360 0h24v6H360ZM390 0h30v6H390Z");
         assert_eq!(strip.marks.len(), 1);
         assert_eq!(strip.marks[0].class, "s-down");
         assert_eq!(strip.marks[0].x, 64 * 6);
@@ -255,7 +236,7 @@ mod tests {
         let mut checks = vec![check(CheckKind::Up, 100); 80];
         checks[79] = check(CheckKind::Up, 2_000);
         checks[78] = check(CheckKind::Maintenance, 100);
-        let strip = strip(&checks, "maint");
+        let strip = strip(&checks);
         assert_eq!(strip.marks.len(), 2);
         assert_eq!(strip.marks[1].class, "s-slow");
         assert_eq!(strip.marks[1].x, 69 * 6);
@@ -267,9 +248,9 @@ mod tests {
 
     #[test]
     fn empty_strips() {
-        let strip = strip(&[], "pending");
+        let strip = strip(&[]);
         assert!(strip.empty);
-        assert_eq!(strip.dots, "");
+        assert_eq!(strip.runs, "");
         assert_eq!(strip.label, "No checks yet");
     }
 

@@ -11,6 +11,7 @@ async fn served_with_types_and_long_caching() {
     let expected = [
         ("app.css", "text/css; charset=utf-8"),
         ("uplot.min.css", "text/css; charset=utf-8"),
+        ("mackerel.webp", "image/webp"),
         ("favicon.svg", "image/svg+xml"),
         ("kalam-bold.woff2", "font/woff2"),
         ("favicon-down.svg", "image/svg+xml"),
