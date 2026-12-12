@@ -31,6 +31,7 @@ use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{CheckResult, Interval, LocationId, MonitorId};
 
 use crate::auth::CurrentAgent;
+use crate::auth::rate_limit::agent_results_scale;
 use crate::auth::token::hex;
 use crate::error::ApiError;
 use crate::state::ApiState;
@@ -96,7 +97,9 @@ fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
 /// takes nothing. Each result is checked on its own; refused ones are
 /// listed and the rest are taken. Of the results taken for one monitor's
 /// schedule slot, only the first is stored, since an agent runs each slot
-/// once. The results stored count against the agent's
+/// once. The results stored count against the agent's allowance,
+/// [`AGENT_CATCH_UP`](crate::auth::rate_limit::AGENT_CATCH_UP) times what
+/// its active monitors produce and at least
 /// [`AGENT_RESULTS_PER_AGENT`](crate::auth::rate_limit::AGENT_RESULTS_PER_AGENT);
 /// past it, the batch is refused with 429 and nothing in it is taken.
 /// The reply waits until the engine has
@@ -205,10 +208,17 @@ pub(super) async fn results(
     // batch again after the wait.
     let cost = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
     if cost > 0 {
+        // Scaled to what the agent's active monitors produce, so an agent
+        // with many can still catch up after an outage.
+        let per_minute: f64 = assigned
+            .values()
+            .filter(|monitor| !monitor.paused)
+            .map(|monitor| 60.0 / f64::from(monitor.interval.as_secs()))
+            .sum();
         state
             .limiters()
             .agent_results
-            .take_n(&agent.id.get(), cost, now)
+            .take_n_scaled(&agent.id.get(), cost, agent_results_scale(per_minute), now)
             .map_err(ApiError::rate_limited)?;
     }
     // Each monitor's results in time order; the sort is stable, so equal

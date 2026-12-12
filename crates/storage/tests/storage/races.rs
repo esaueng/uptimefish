@@ -20,6 +20,7 @@ suite!(
     open_and_resolve_race_keeps_state_and_incident_in_step,
     concurrent_link_replacements_do_not_merge,
     results_survive_a_concurrent_monitor_delete,
+    concurrent_agent_results_keep_one_per_slot,
 );
 
 const ROUNDS: i64 = 20;
@@ -239,4 +240,55 @@ async fn results_survive_a_concurrent_monitor_delete(store: Arc<dyn Storage>) {
             .unwrap();
         assert_eq!(kept_results.len(), 1, "round {round}");
     }
+}
+
+/// An agent's results for one slot, written at once through both paths
+/// that store them (the guarded write and the append after a committed
+/// transition), from separate connections: storage keeps one.
+async fn concurrent_agent_results_keep_one_per_slot(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = store
+        .create_monitor_at(acme.id, &monitor("printer"), None, Some(agent.id), now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let minute = uptimefish_core::Interval::from_secs(60).unwrap();
+    for round in 0..ROUNDS {
+        let slot = uptimefish_core::schedule::slot_start(id, minute, ts(BASE + round * 60_000))
+            .as_unix_millis();
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                let result = CheckResult {
+                    monitor: id,
+                    location: agent.id,
+                    started_at: ts(slot + i),
+                    elapsed: Duration::from_millis(5),
+                    outcome: Outcome::Up { status: Some(200) },
+                    tls_days_remaining: None,
+                };
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        store.append_agent_result(&result, false).await.unwrap();
+                    } else {
+                        store
+                            .append_results(std::slice::from_ref(&result))
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+    }
+    let all = TimeRange::new(ts(BASE - DAY), ts(BASE + DAY));
+    let stored = store
+        .results(acme.id, id, all, Page::first(1000))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), ROUNDS as usize, "one per slot");
 }

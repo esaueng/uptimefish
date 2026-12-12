@@ -48,11 +48,9 @@ pub(super) async fn lock_assigned(
 /// included, so a leaked agent token cannot pad the history. Node results
 /// are always added.
 ///
-/// The check reads before it inserts. An engine writes each monitor's
-/// results one at a time, and most agent writes also lock the monitor
-/// first ([`lock_assigned`]), so two writes for one slot racing (two
-/// engines taking one slot's results at the same instant) stores at most
-/// one extra result.
+/// The check reads before it inserts, so it first locks the monitor's row
+/// for update (as [`lock_assigned`] does), and every agent write for the
+/// monitor, from any process, waits for the one before it to commit.
 pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
@@ -130,9 +128,16 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
 }
 
 /// Whether the agent at `result.location` already has a result stored in
-/// the monitor's schedule slot that `result` started in.
+/// the monitor's schedule slot that `result` started in. Locks the monitor
+/// until the transaction ends, so no other write fills the slot meanwhile.
 async fn slot_taken(conn: &mut Conn, result: &CheckResult) -> Result<bool> {
     let monitor = sql_id(result.monitor.get());
+    // Taken by the agent's guarded writes already; the write that appends
+    // the result of a committed transition takes it here.
+    let _: Option<Option<i64>> = sqlx::query_scalar(LOCK_MONITOR_LOCATION)
+        .bind(monitor)
+        .fetch_optional(&mut *conn)
+        .await?;
     let secs: Option<i64> = sqlx::query_scalar("SELECT interval_secs FROM monitors WHERE id = $1")
         .bind(monitor)
         .fetch_optional(&mut *conn)

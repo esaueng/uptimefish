@@ -570,11 +570,13 @@ and answers 200:
   per schedule slot. A result in a slot no later than one already applied
   to the monitor is kept in its history, if its slot has none, but does
   not change its state, so a late batch cannot undo a newer one.
-- An agent's batches may hand the server at most 6,000 results a minute
-  (refused results, and a second result for a slot in the same batch,
-  do not count). A batch over that is answered 429 `rate_limited` with
-  `Retry-After` and nothing in it is taken; send it again after the
-  wait.
+- An agent's batches may hand the server four times as many results as
+  its active monitors produce (60 / `interval` a minute each), and at
+  least 1,000 a minute, so an agent back from an outage catches up three
+  times as fast as new results arrive. Refused results, and a second
+  result for a slot in the same batch, do not count. A batch over that is
+  answered 429 `rate_limited` with `Retry-After` and nothing in it is
+  taken; send it again after the wait.
 - **Send batches one at a time, in order.** Put results in batches oldest
   first, and do not send a new batch until the previous one has been
   answered 200, or refused with a 4xx other than 429. After a 429, a 5xx

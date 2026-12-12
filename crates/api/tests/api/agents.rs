@@ -1037,23 +1037,22 @@ async fn each_agent_hands_on_a_limited_number_of_results() {
     };
     app.events.take();
 
-    // 6,000 a minute: six full batches go through...
-    for n in 0..6 {
-        let reply = app
-            .post(RESULTS)
-            .auth(&token)
-            .json(batch(&format!("b-{n}"), full(&monitors)))
-            .send()
-            .await;
-        reply.expect(StatusCode::OK, "");
-        assert_eq!(reply.body["accepted"], 1000);
-    }
-    assert_eq!(handed_over(&app).len(), 6000);
-    // ...and the seventh waits, taking nothing.
+    // 20 monitors a minute each are under the floor of 1,000 a minute:
+    // one full batch goes through...
+    let reply = app
+        .post(RESULTS)
+        .auth(&token)
+        .json(batch("b-0", full(&monitors)))
+        .send()
+        .await;
+    reply.expect(StatusCode::OK, "");
+    assert_eq!(reply.body["accepted"], 1000);
+    assert_eq!(handed_over(&app).len(), 1000);
+    // ...and the next waits, taking nothing.
     let limited = app
         .post(RESULTS)
         .auth(&token)
-        .json(batch("b-6", full(&monitors)))
+        .json(batch("b-1", full(&monitors)))
         .send()
         .await;
     limited.expect(StatusCode::TOO_MANY_REQUESTS, "rate_limited");

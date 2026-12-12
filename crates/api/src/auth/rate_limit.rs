@@ -39,13 +39,27 @@ pub(crate) const AGENT_CALLS_PER_IP: (u32, Duration) = (600, Duration::from_secs
 /// Calls to the agent endpoints per agent. An agent fetching its
 /// configuration and sending results every few seconds stays far below it.
 pub(crate) const AGENT_CALLS_PER_AGENT: (u32, Duration) = (120, Duration::from_secs(60));
-/// Results an agent's batches may hand the engine, per agent. Each costs a
-/// database write, so the call limit alone, with up to
-/// [`MAX_BATCH_RESULTS`](uptimefish_core::agent::MAX_BATCH_RESULTS) in each
-/// call, would let one agent token keep the database busy. 2,000 monitors
-/// on the shortest interval send 6,000 a minute; an agent catching up on an
-/// hour's backlog is slowed to this rate, not refused.
-pub(crate) const AGENT_RESULTS_PER_AGENT: (u32, Duration) = (6_000, Duration::from_secs(60));
+/// Results an agent's batches may hand the engine, per agent, before
+/// scaling. Each costs a database write, so the call limit alone, with up
+/// to [`MAX_BATCH_RESULTS`](uptimefish_core::agent::MAX_BATCH_RESULTS) in
+/// each call, would let one agent token keep the database busy. The
+/// allowance grows with the agent's own monitors: see
+/// [`agent_results_scale`].
+pub(crate) const AGENT_RESULTS_PER_AGENT: (u32, Duration) = (1_000, Duration::from_secs(60));
+/// How many times its monitors' own rate an agent may send, so one coming
+/// back after an outage catches up on its backlog three times as fast as
+/// new results arrive.
+pub(crate) const AGENT_CATCH_UP: f64 = 4.0;
+
+/// How far to scale [`AGENT_RESULTS_PER_AGENT`] for an agent whose active
+/// monitors produce `per_minute` results a minute: to [`AGENT_CATCH_UP`]
+/// times that, and never below the base.
+pub(crate) fn agent_results_scale(per_minute: f64) -> f64 {
+    let base =
+        f64::from(AGENT_RESULTS_PER_AGENT.0) * 60.0 / AGENT_RESULTS_PER_AGENT.1.as_secs_f64();
+    (AGENT_CATCH_UP * per_minute / base).max(1.0)
+}
+
 /// Most buckets one limiter keeps.
 pub(crate) const MAX_KEYS: usize = 10_000;
 
@@ -117,23 +131,46 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     /// until `n` are available. `n` is capped at the capacity, so a request
     /// for more is not refused for good.
     pub(crate) fn take_n(&self, key: &K, n: u32, now: Timestamp) -> Result<(), Duration> {
-        let n = f64::from(n).min(self.capacity);
+        self.take_n_scaled(key, n, 1.0, now)
+    }
+
+    /// [`take_n`](Self::take_n) with the capacity and refill rate both
+    /// multiplied by `scale` (at least 1) for this call, for a key whose
+    /// allowance depends on more than the limiter knows. Eviction still
+    /// judges buckets at the unscaled rate, which only makes a scaled
+    /// bucket look emptier, so it is kept longer.
+    pub(crate) fn take_n_scaled(
+        &self,
+        key: &K,
+        n: u32,
+        scale: f64,
+        now: Timestamp,
+    ) -> Result<(), Duration> {
+        let scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        let capacity = self.capacity * scale;
+        let refill_ms = self.refill_ms / scale;
+        let n = f64::from(n).min(capacity);
         let now = now.as_unix_millis();
         let mut buckets = self.lock();
         if !buckets.contains_key(key) && buckets.len() >= self.max_keys {
             self.evict(&mut buckets, now);
         }
         let bucket = buckets.entry(key.clone()).or_insert(Bucket {
-            tokens: self.capacity,
+            tokens: capacity,
             updated: now,
         });
-        bucket.tokens = self.refilled(*bucket, now);
+        let elapsed = now.saturating_sub(bucket.updated).max(0) as f64;
+        bucket.tokens = (bucket.tokens + elapsed / refill_ms).min(capacity);
         bucket.updated = bucket.updated.max(now);
         if bucket.tokens >= n {
             bucket.tokens -= n;
             Ok(())
         } else {
-            let wait = ((n - bucket.tokens) * self.refill_ms).ceil();
+            let wait = ((n - bucket.tokens) * refill_ms).ceil();
             Err(Duration::from_millis(wait as u64))
         }
     }
@@ -219,6 +256,36 @@ mod tests {
             Err(Duration::from_millis(10_000))
         );
         assert_eq!(limiter.take_n(&"a", 50, ts(10_000)), Ok(()));
+    }
+
+    #[test]
+    fn scaled_takes_grow_capacity_and_refill() {
+        let limiter = RateLimiter::new((10, Duration::from_secs(10)), 10);
+        // Three times the capacity, refilled three times as fast.
+        assert_eq!(limiter.take_n_scaled(&"a", 30, 3.0, ts(0)), Ok(()));
+        assert_eq!(
+            limiter.take_n_scaled(&"a", 3, 3.0, ts(0)),
+            Err(Duration::from_millis(1_000))
+        );
+        assert_eq!(limiter.take_n_scaled(&"a", 3, 3.0, ts(1_000)), Ok(()));
+        // Never below the base, whatever the scale.
+        for (key, scale) in [
+            ("b", 0.0),
+            ("c", -1.0),
+            ("d", f64::NAN),
+            ("e", f64::INFINITY),
+        ] {
+            assert_eq!(limiter.take_n_scaled(&key, 10, scale, ts(0)), Ok(()));
+            assert!(limiter.take_n_scaled(&key, 1, scale, ts(0)).is_err());
+        }
+    }
+
+    #[test]
+    fn agents_may_send_four_times_their_own_rate() {
+        assert_eq!(agent_results_scale(0.0), 1.0);
+        assert_eq!(agent_results_scale(250.0), 1.0);
+        // 2,000 monitors every 20 s: 6,000 a minute, allowed 24,000.
+        assert_eq!(agent_results_scale(6_000.0), 24.0);
     }
 
     #[test]
