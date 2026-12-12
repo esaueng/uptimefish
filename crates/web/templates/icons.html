@@ -41,8 +41,8 @@
 {%- else if name == "clock" %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {%- endif %}</svg>{% endmacro %}
 
-{#- The doodle fish: the logo in the fish look, the aquarium's swimmer and
-    the fish in quiet places. app.css colours it from the look's tokens.
+{#- The doodle fish: the logo in the fish look and the fish resting under
+    the aquarium's boat. app.css colours it from the look's tokens.
     Its mood parts (worried brows and a sweat drop, sleeping eyes) stay
     hidden until the aquarium shows them. Each page also carries the plain
     look's monochrome mark (favicon-plain.svg) and CSS shows one, so the
@@ -96,20 +96,13 @@
 
 {% macro aquarium(fish, sea) %}<div class="aquarium fish-aquarium" id="aquarium" aria-hidden="true">
 {% call shoreline() %}{% endcall %}
-{%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}<div class="bubbles"><span class="b1"></span><span class="b2"></span><span class="b3"></span><span class="b4"></span><span class="b5"></span></div>
+{%- if fish %}{% if sea == "unknown" %}{% call fish_mood(sea, "load, every 30s, refresh-mood", false) %}{% endcall %}{% else %}{% call fish_mood(sea, "", false) %}{% endcall %}{% endif %}
 <div class="fish-track"><div class="fish-cover">{% call doodle("swimmer") %}{% endcall %}</div></div>{% endif -%}
 </div>{% endmacro %}
 
-{#- An empty state's picture: an empty fishbowl in the fish look, or the
-    plain look's round icon. -#}
-{% macro empty_art(name) %}<svg class="fish-art fish-only" viewBox="0 0 120 84" aria-hidden="true" focusable="false"><path class="fa-bowl" d="M44 8h32M47 9C28 17 20 31 20 46c0 19 17 32 40 32s40-13 40-32c0-15-8-29-27-37"/><path class="fa-water" d="M24 40c6 3 12 3 18 0s12-3 18 0 12 3 18 0 12-3 18 0"/><circle class="fa-bubble" cx="54" cy="60" r="3"/><circle class="fa-bubble" cx="62" cy="52" r="2"/><path class="fa-weed" d="M30 74c4-6 8-6 10 0M78 74c3-8 6-8 9 0"/></svg><span class="empty-icon plain-only">{% call icon(name) %}{% endcall %}</span>{% endmacro %}
+{#- An empty state's picture: a round icon, in either look. -#}
+{% macro empty_art(name) %}<span class="empty-icon">{% call icon(name) %}{% endcall %}</span>{% endmacro %}
 
-{#- The fish peeking over the login and setup cards. -#}
-{% macro peek_fish() %}<span class="peek-fish" aria-hidden="true">{% call doodle("") %}{% endcall %}</span>{% endmacro %}
-
-{#- The 404 page's puzzled fish: the doodle with a question mark. -#}
-{% macro lost_fish() %}<span class="lost-fish" aria-hidden="true">{% call doodle("") %}{% endcall %}</span>{% endmacro %}
-
-{#- Three bubbles rising while something loads; still dots in plain. The
-    text next to it says what is loading. -#}
+{#- Three still dots while something loads. The text next to it says
+    what is loading. -#}
 {% macro loader() %}<span class="loader" aria-hidden="true"><span></span><span></span><span></span></span>{% endmacro %}

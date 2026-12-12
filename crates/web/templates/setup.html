@@ -1,10 +1,7 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
-{% import "icons.html" as i %}
 {% block content %}
 <div class="auth-wrap">
-<div class="auth-stack">
-{% call i::peek_fish() %}{% endcall %}
 <section class="card auth-card">
   <h1>Welcome</h1>
   <p class="meta">Create the owner account to get started. You can add more users later.</p>
@@ -15,6 +12,5 @@
     <button type="submit" class="button primary">Create owner</button>
   </form>
 </section>
-</div>
 </div>
 {% endblock %}

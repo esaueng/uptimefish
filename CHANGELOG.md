@@ -23,11 +23,18 @@ cut.
   equal-width digits instead of Georgia's old-style ones.
 - Cards side by side on a monitor's page keep their own height, and its
   latest results show compact times on phones.
-- Pages grow with wide windows, from 1200px up to 1600px, instead of
-  stopping at 1200px.
+- Pages use the full width of the window, inside a margin that grows with
+  it, instead of stopping at 1200px. The sea along the bottom spans the
+  window too.
 - The fish at the foot of signed-in pages no longer swims: it rests under
   the boat, still showing its mood, while the boat rocks on the swell and
   the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The fish look's older decorations are gone: the fish peeking over the
+  login and setup cards, the 404 page's lost fish, the empty fishbowls,
+  rising bubbles (while loading and in maintenance), the water filling
+  uptime cards and the bubbles on a recovered row. Empty states and the
+  404 page show the same plain icon in both looks, and loading shows three
+  still dots.
 - The Plain look is now a hand-written page from the early web: Times and
   Courier, blue underlined links that turn purple once visited, grey
   bevelled buttons, sunken fields, ruled tables and square corners, on a
@@ -44,6 +51,13 @@ cut.
   middle, and maintenance shows as a frame.
 - The dashboard's group toggle used the link colour in every state, so on
   and off looked alike.
+- Postgres: deleting several monitors at once no longer deadlocks with
+  incoming check results or with tagging those monitors, and rollup pruning
+  no longer deadlocks with incoming check results. Postgres used to abort
+  one side, so the bulk action failed or a batch of results was retried.
+  Bulk monitor changes now lock their monitors in id order, the order
+  result batches use, and pruning skips rollups being written, leaving them
+  to its next run.
 
 ## 0.6.1 - 2026-12-11
 

@@ -5,9 +5,8 @@
 // The fish's mood needs no script: the server renders the account's sea on
 // #fish-mood ("down", "maint" or "calm"), htmx polls it, and CSS reads it.
 //
-// Also: a bubble burst on a dashboard row that recovers, and the palette's
-// "Feed the fish" command. The fish rests under the boat; only the boat and
-// the gulls move.
+// Also: the palette's "Feed the fish" command. The fish rests under the
+// boat; only the boat and the gulls move.
 
 import { current as look } from "./look.js";
 
@@ -21,43 +20,6 @@ function tank() {
 function mood() {
   return document.getElementById("fish-mood")?.dataset.sea || "unknown";
 }
-
-/** Statuses of the dashboard's rows, by monitor link. */
-function statuses() {
-  const found = new Map();
-  document.querySelectorAll("#monitor-table .mon-row").forEach((row) => {
-    const link = row.querySelector(".row-link");
-    const dot = row.querySelector(".dot");
-    if (link && dot) {
-      found.set(link.getAttribute("href"), dot.classList.contains("dot-down") ? "down" : "other");
-    }
-  });
-  return found;
-}
-
-let before = new Map();
-
-document.body.addEventListener("htmx:beforeSwap", (event) => {
-  if (event.detail.target && event.detail.target.id === "monitor-table") {
-    before = statuses();
-  }
-});
-
-document.body.addEventListener("htmx:afterSettle", () => {
-  if (!before.size) {
-    return;
-  }
-  document.querySelectorAll("#monitor-table .mon-row").forEach((row) => {
-    const link = row.querySelector(".row-link");
-    const dot = row.querySelector(".dot-up");
-    const cell = row.querySelector(".cell");
-    if (link && dot && cell && before.get(link.getAttribute("href")) === "down") {
-      cell.classList.add("recovered");
-      cell.addEventListener("animationend", () => cell.classList.remove("recovered"), { once: true });
-    }
-  });
-  before = new Map();
-});
 
 // The mood polls only feed the fish: in plain, a page fetches the mood once
 // (for the favicon) and skips the polls after; switching to fish fetches it
@@ -94,9 +56,10 @@ function feed() {
   const at = fish.getBoundingClientRect();
   const pellet = document.createElement("span");
   pellet.className = "pellet";
-  // The doodle faces right, its mouth near the right edge, halfway down.
-  pellet.style.left = Math.round(at.right - box.left - at.width * 0.1) + "px";
-  pellet.style.setProperty("--sink", Math.max(0, Math.round(at.top - box.top + at.height * 0.45 - 12)) + "px");
+  // The doodle (120 by 84) faces right, its mouth at about (104, 46). The
+  // pellet is 6px wide and starts 12px from the top.
+  pellet.style.left = Math.round(at.left - box.left + at.width * (104 / 120) - 3) + "px";
+  pellet.style.setProperty("--sink", Math.max(0, Math.round(at.top - box.top + at.height * (46 / 84) - 15)) + "px");
   aquarium.appendChild(pellet);
   const eaten = () => pellet.remove();
   pellet.addEventListener("animationend", eaten, { once: true });

@@ -52,6 +52,23 @@ const LOCK_AGENT: &str = "SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE";
 // join a deadlock with the row locks other writes take. The two-key form
 // keeps clear of the migrations' one-key lock; $1 is a fixed class.
 const LOCK_AGENT_RESULTS: &str = "SELECT pg_advisory_xact_lock($1, $2)";
+// Appended to a query that selects several monitors `ORDER BY id`, to lock
+// them in id order before a bulk change writes them. A lone `UPDATE` or
+// `DELETE ... WHERE id IN (...)` locks rows in the order it finds them,
+// which is not id order, and so could deadlock with a result batch, which
+// takes its monitors in id order (see `in_lock_order`). Postgres locks the
+// rows after sorting them. Deleting takes the strong lock that conflicts
+// with a result's shared one; other changes take the one that does not.
+const LOCK_TO_DELETE: &str = " FOR UPDATE";
+const LOCK_TO_UPDATE: &str = " FOR NO KEY UPDATE";
+const LOCK_TO_SHARE: &str = " FOR KEY SHARE";
+// Deletes old hourly rollups, skipping any row another transaction holds,
+// such as a result batch adding to it, so pruning never waits for a lock
+// and cannot deadlock. A skipped row goes in a later run.
+const PRUNE_ROLLUPS: &str = "WITH old AS (SELECT monitor_id, hour_start FROM check_rollups \
+     WHERE hour_start < $1 FOR UPDATE SKIP LOCKED) \
+     DELETE FROM check_rollups r USING old \
+     WHERE r.monitor_id = old.monitor_id AND r.hour_start = old.hour_start";
 // Reads a monitor's saved state and keeps it from changing until the
 // transaction ends, so a change worked out from it cannot overwrite a
 // state the engine saved meanwhile, such as one that opened an incident.

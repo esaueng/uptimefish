@@ -56,7 +56,7 @@
 
 <section class="stats" aria-label="Figures">
   {% for figure in uptimes %}
-  <div class="stat">{% if let Some(level) = figure.water %}<span class="water lvl-{{ level }}" aria-hidden="true"></span>{% endif %}<span class="micro">Uptime {{ figure.label }}</span><span class="v">{{ figure.value }}</span></div>
+  <div class="stat"><span class="micro">Uptime {{ figure.label }}</span><span class="v">{{ figure.value }}</span></div>
   {% endfor %}
   {% if let Some(avg) = avg %}<div class="stat"><span class="micro">Avg response</span><span class="v">{{ avg }}</span></div>{% endif %}
   {% if let Some(days) = tls_days %}

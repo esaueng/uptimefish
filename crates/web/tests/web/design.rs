@@ -1038,8 +1038,8 @@ async fn the_aquarium_follows_the_monitors() {
     for rule in [
         ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
         ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
-        ".shoreline .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
-        "  .aquarium *, .shoreline *, .peek-fish,",
+        ".aquarium .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
+        "  .aquarium * { animation: none !important; }",
     ] {
         assert!(css.contains(rule), "{rule}");
     }
@@ -1081,16 +1081,12 @@ async fn the_aquarium_follows_the_monitors() {
         .send()
         .await;
     assert!(plain.text.contains("id=\"aquarium\""));
-    // Signed-out pages get the sea without the fish under the boat, and a
-    // fish peeking over the card instead.
+    // Signed-out pages get the sea without the fish under the boat, and no
+    // other fish.
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));
     assert!(!login.text.contains("class=\"fish-track\""));
-    assert!(
-        login
-            .text
-            .contains("<span class=\"peek-fish\" aria-hidden=\"true\"><svg class=\"doodle \"")
-    );
+    assert!(!login.text.contains("class=\"doodle"));
 }
 
 /// The aquarium fish's mood on a page: its sea and its poll trigger, if it
@@ -1283,26 +1279,18 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
             "<h1 class=\"plain-only\">Not found</h1>",
         ),
     ];
+    // Both looks show the same plain icon: the old doodles are gone.
     for (path, fish, plain) in cases {
         for look in [false, true] {
             let page = get(path, look).await;
             assert!(page.text.contains(fish), "{path}");
             assert!(page.text.contains(plain), "{path}");
-            let art = if path == "/no-such-page" {
-                "class=\"lost-fish\""
-            } else {
-                "class=\"fish-art fish-only\""
-            };
-            assert!(page.text.contains(art), "{path}");
+            assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
         }
     }
     for path in ["/channels", "/status-pages", "/maintenance"] {
         let page = get(path, true).await;
-        assert!(page.text.contains("class=\"fish-art fish-only\""), "{path}");
-        assert!(
-            page.text.contains("class=\"empty-icon plain-only\""),
-            "{path}"
-        );
+        assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
     }
     // The palette's easter egg is a fish-look command, hidden in plain (and
     // skipped by the palette's arrow keys there).
@@ -1320,9 +1308,9 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
     )
     .unwrap();
     assert!(css.contains(
-        ":root[data-look=\"plain\"] :is(.fish-only, .lost-fish), :root:not([data-look=\"plain\"]) .plain-only { display: none !important; }"
+        ":root[data-look=\"plain\"] .fish-only, :root:not([data-look=\"plain\"]) .plain-only { display: none !important; }"
     ));
-    // Loading says so in words as well as bubbles.
+    // Loading says so in words as well as dots.
     let page = get("/", false).await;
     assert!(
         page.text
@@ -1339,32 +1327,68 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
     assert!(!forbidden.text.contains("swam"));
 }
 
-/// Uptime cards carry a water level for the fish look; the figure stays
-/// the content.
+/// The fish look's older decorations are gone: the fish peeking over the
+/// login card, the 404's lost fish, empty fishbowls, bubbles, the water in
+/// uptime cards and the bursts on recovered rows. The fish under the boat
+/// and the boat itself are what remain.
 #[tokio::test]
-async fn uptime_cards_fill_with_water() {
-    let app = app().await;
-    let owner = app.setup().await;
-    let account = app.account_of(OWNER).await;
-    let id = app
-        .http_monitor(account, "Website", "https://example.com/")
-        .await;
-    app.results(id, 97, true).await;
-    app.results(id, 3, false).await;
-    let page = app
-        .get(&format!("/monitors/{id}"))
-        .cookie(&owner)
-        .send()
-        .await;
-    page.ok();
-    assert!(page.text.contains("<span class=\"water lvl-7\" aria-hidden=\"true\"></span><span class=\"micro\">Uptime 24h</span><span class=\"v\">97.00%</span>"), "{}", page.text);
-    let fresh = app
-        .http_monitor(account, "New", "https://example.org/")
-        .await;
-    let empty = app
-        .get(&format!("/monitors/{fresh}"))
-        .cookie(&owner)
-        .send()
-        .await;
-    assert!(!empty.text.contains("class=\"water"), "no checks, no water");
+async fn the_old_fish_decorations_are_gone() {
+    let (app, owner, paths) = seeded().await;
+    let css = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "app.css")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let js = std::str::from_utf8(
+        assets::ASSETS
+            .iter()
+            .find(|a| a.name == "fish.js")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let gone = [
+        "peek-fish",
+        "lost-fish",
+        "fish-art",
+        "bubbles",
+        "recovered",
+        "class=\"water",
+        "auth-stack",
+    ];
+    for old in gone {
+        assert!(!css.contains(old), "app.css {old}");
+        assert!(!js.contains(old), "fish.js {old}");
+    }
+    assert!(!css.contains("loader-rise"));
+    for path in &paths {
+        let page = app.get(path).cookie(&owner).send().await;
+        for old in gone {
+            assert!(!page.text.contains(old), "{path} {old}");
+        }
+    }
+    // The uptime cards keep their figures without the water.
+    let monitor = paths
+        .iter()
+        .find(|path| {
+            path.starts_with("/monitors/") && !path.ends_with("/edit") && *path != "/monitors/new"
+        })
+        .unwrap();
+    let page = app.get(monitor).cookie(&owner).send().await;
+    let card = "<div class=\"stat\"><span class=\"micro\">Uptime 24h</span><span class=\"v\">";
+    let at = page.text.find(card).expect("uptime card") + card.len();
+    assert!(page.text[at..].split('<').next().unwrap().ends_with('%'));
+    // The signed-out forms: login, and first-run setup on a new install.
+    let fresh = crate::harness::app().await;
+    for (on, path) in [(&app, "/login"), (&fresh, "/setup")] {
+        let page = on.get(path).send().await;
+        page.ok();
+        for old in gone {
+            assert!(!page.text.contains(old), "{path} {old}");
+        }
+        assert!(!page.text.contains("class=\"doodle"), "{path}");
+    }
 }
