@@ -524,6 +524,7 @@ async fn the_frame_menus_load_their_fragments() {
         "id=\"palette\"",
         "hx-get=\"/fragments/search\"",
         "aria-keyshortcuts",
+        "class=\"search-trigger\" aria-label=\"Quick search\"",
         "href=\"/maintenance\"",
         "href=\"/settings\"",
     ] {
@@ -619,6 +620,15 @@ async fn dashboard_scripts_find_their_elements() {
         .await;
     let page = app.get("/").cookie(&owner).send().await;
     page.ok();
+    // A bulk selection must not bubble a change to the filter form, which
+    // replaces the dashboard. Boosted links must leave the toolbar in view.
+    let filters = page.text.split_once(r#"<form id="filters""#).unwrap().1;
+    let (form, _) = filters.split_once("</form>").unwrap();
+    assert!(!form.contains(r#"id="select-all""#));
+    assert!(
+        page.text
+            .contains(r##"hx-target="#monitors" hx-swap="outerHTML show:none""##)
+    );
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
     for script in [
         "bulk.js",

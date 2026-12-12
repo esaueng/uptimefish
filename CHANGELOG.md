@@ -26,7 +26,15 @@ cut.
   refuses to start until a server that migrates has made it. Default true. SQLite refuses `false`.
   `uptimefish migrate` migrates either way.
 
+### Changed
+
+- The web dashboard puts incidents first, separates monitor filters from
+  quick search and keeps navigation and status counts visible on small
+  screens. Forms and public status pages have clearer section headings.
+
 ### Fixed
+
+- Selecting all monitors no longer refreshes the list and clears the selection.
 
 - Push agents: one agent token can no longer flood the server with results.
   The server keeps and applies at most one result per monitor per schedule

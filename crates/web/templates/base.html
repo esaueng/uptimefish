@@ -31,16 +31,15 @@
     <a class="brand" href="/">{% call i::doodle("brand-mark bm-fish") %}{% endcall %}<img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="24" height="24"><span class="brand-name wordmark">Uptime Fish</span></a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
-      <a href="/" aria-current="{{ layout.current("monitors") }}">Monitors</a>
-      <a href="/incidents" aria-current="{{ layout.current("incidents") }}">Incidents</a>
-      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">Status Pages</a>
-      <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">Maintenance</a>
-      <a href="/settings" aria-current="{{ layout.current("settings") }}">Settings</a>
+      <a href="/" aria-current="{{ layout.current("monitors") }}">{% call i::icon("activity") %}{% endcall %}Monitors</a>
+      <a href="/incidents" aria-current="{{ layout.current("incidents") }}">{% call i::icon("incident") %}{% endcall %}Incidents</a>
+      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status Pages</a>
+      <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">{% call i::icon("calendar") %}{% endcall %}Maintenance</a>
+      <a href="/settings" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
     </nav>
     <div class="topbar-tools">
-      <button type="button" class="search-trigger" data-palette-open aria-haspopup="dialog" aria-controls="palette" aria-keyshortcuts="Control+K Meta+K">
-        {% call i::icon("search") %}{% endcall %}<span>Search monitors, pages…</span><kbd data-shortcut>Ctrl K</kbd>
-        <span class="visually-hidden">Search</span>
+      <button type="button" class="search-trigger" aria-label="Quick search" data-palette-open aria-haspopup="dialog" aria-controls="palette" aria-keyshortcuts="Control+K Meta+K">
+        {% call i::icon("search") %}{% endcall %}<span>Quick search</span><kbd data-shortcut>Ctrl K</kbd>
       </button>
       <details class="menu notif-menu" hx-get="/fragments/notifications" hx-trigger="load delay:200ms, toggle" hx-target="find .notif-body" hx-swap="innerHTML">
         <summary class="icon-button" aria-label="Recent incidents">{% call i::icon("bell") %}{% endcall %}<span id="notif-indicator" hidden></span></summary>
@@ -51,7 +50,6 @@
           <a class="menu-item" href="/incidents">All incidents</a>
         </div>
       </details>
-      <a class="icon-button settings-link" href="/settings" aria-label="Settings">{% call i::icon("settings") %}{% endcall %}</a>
       <details class="menu">
         <summary class="avatar-button" aria-label="Account menu"><span class="avatar" aria-hidden="true">{{ user.initial() }}</span>{% call i::icon("chevron-down") %}{% endcall %}</summary>
         <div class="menu-panel">
