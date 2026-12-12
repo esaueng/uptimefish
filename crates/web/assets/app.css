@@ -1031,15 +1031,13 @@ ul.sp-card { list-style: none; margin: 0; }
 /* The doodle fish, coloured by the look. */
 .doodle { overflow: visible; fill: none; stroke: var(--fish-ink); stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
 .doodle .df-body { fill: var(--fish); }
-.doodle .df-tail { fill: var(--fish-2); transform-box: view-box; transform-origin: 23px 44px; }
+.doodle .df-tail { fill: var(--fish-2); }
 .doodle .df-fin { fill: var(--fish-belly); stroke-width: 2.4; }
 .doodle .df-thin { stroke-width: 2.4; }
 .doodle .df-white { fill: var(--fish-eye); }
 .doodle .df-pupil { fill: var(--fish-pupil); stroke: none; }
 .doodle .df-shine { fill: var(--fish-eye); stroke: none; }
 .doodle .df-blush { fill: var(--blush); stroke: none; opacity: 0.8; }
-.doodle .df-sweat { fill: var(--fish-belly); stroke-width: 2; }
-.doodle .df-asleep, .doodle .df-brow, .doodle .df-sweat { display: none; }
 
 /* Watch log. Keep the engraving and serif headings out of Plain. */
 :root:not([data-look="plain"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }
@@ -1225,23 +1223,20 @@ ul.sp-card { list-style: none; margin: 0; }
 :root[data-look="plain"] .subscribe { border-top: 2px groove var(--bevel); }
 :root[data-look="plain"] .sp-foot { border-top: 2px groove var(--bevel); margin-top: var(--s4); }
 
-/* The boat rocks on the swell and the gulls drift above it; the fish rests
-   under the boat, showing its mood. The boat's keyframes repeat its
-   transform attribute in user units, which reduced motion falls back to. */
-:root { --sea-band: 190px; }
+/* The boat rocks on the swell and the gulls drift above it. The boat's
+   keyframes repeat its transform attribute in user units, which reduced
+   motion falls back to. The shoreline is never drawn narrower than 600px,
+   so the band is 76px tall at least. */
+:root { --sea-band: 76px; }
 .shoreline { display: block; width: 100%; margin: 0 auto; }
 .aquarium {
   position: relative; flex: none; pointer-events: none; overflow: hidden;
-  /* Tall enough for the full-width shoreline, which keeps its shape. */
+  /* As tall as the full-width shoreline, which keeps its shape. */
   height: max(var(--sea-band), calc(11.4vw + 8px)); container-type: inline-size;
-  --fish-width: clamp(72px, 18cqw, 108px); --fish-bottom: 10px;
-  /* The shoreline's drawn width, see .aquarium .shoreline. */
-  --shore: max(600px, 100cqw);
 }
 .aquarium .shoreline { position: absolute; min-width: 600px; left: 50%; transform: translateX(-50%); }
 @media (max-width: 600px) {
   .aquarium .shoreline { left: 70%; transform: translateX(-70%); }
-  .aquarium .fish-track { left: calc(70% + 9px - var(--fish-width) / 2); }
 }
 /* Only the signed-in sea moves, which fish.js pauses in a hidden tab; a
    status page's shoreline stays still. */
@@ -1262,28 +1257,16 @@ ul.sp-card { list-style: none; margin: 0; }
 body:has(> .aquarium) { display: flex; flex-direction: column; }
 body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 
-.fish-track { position: absolute; left: calc(50% + 0.215 * var(--shore) - var(--fish-width) / 2); bottom: var(--fish-bottom); width: var(--fish-width); }
-.fish-cover .doodle { display: block; width: 100%; height: auto; }
-.fish-mood[data-sea="down"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }
-.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-eye { display: none; }
-.fish-mood[data-sea="maint"] ~ .fish-track .swimmer .df-asleep { display: inline; }
-
-/* The pellet for "Feed the fish". */
-.pellet { position: absolute; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--line); animation: sink 1.4s ease-in forwards; }
-/* fish.js sets --sink to the fish's mouth. */
 /* Paused while the tab is hidden (fish.js). */
 .aquarium.is-paused, .aquarium.is-paused * { animation-play-state: paused !important; }
-@keyframes sink { from { transform: translateY(0); } to { transform: translateY(var(--sink, 64px)); } }
 
 /* Loading: three still dots, with the words beside them. */
 .loader { display: inline-flex; gap: 4px; align-items: center; vertical-align: middle; margin-right: var(--s2); }
 .loader span { width: 5px; height: 5px; border-radius: 1px; background: var(--muted); }
 
-/* Reduced motion: the boat and gulls stand still and the fish keeps its
-   mood; nothing moves. */
+/* Reduced motion: the boat and gulls stand still. */
 @media (prefers-reduced-motion: reduce) {
   .aquarium * { animation: none !important; }
-  .pellet { display: none !important; }
 }
 
 /* ---------- Responsive ---------- */
@@ -1315,7 +1298,7 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
 }
 
 @media (max-width: 720px) {
-  :root { --sea-band: 136px; --topbar: 54px; }
+  :root { --topbar: 54px; }
   .masthead { width: clamp(120px, 34vw, 154px); }
   .look-switch > * { padding: 6px; font-size: 11px; }
   .topbar-tools { gap: 0; }

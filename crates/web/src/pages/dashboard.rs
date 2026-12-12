@@ -567,7 +567,7 @@ fn status_view(
     }
 }
 
-/// The account's sea for the aquarium fish's mood and the favicon, see
+/// The account's sea for the favicon, see
 /// [`crate::layout::sea`]: counted over every monitor as the dashboard
 /// counts them, from three storage reads whatever the number of monitors.
 pub(crate) async fn account_sea(

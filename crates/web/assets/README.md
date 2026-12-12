@@ -21,7 +21,7 @@ There is no npm, Vite or other front-end build step.
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
 | `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
 | `js/look.js` | Look toggle and menu choice (fish or plain), saved in the `uf_look` cookie. |
-| `js/fish.js` | The aquarium's extras: the favicon's down badge as data refreshes, pausing the rocking boat in a hidden tab, and "Feed the fish". |
+| `js/fish.js` | The aquarium's extras: keeping the favicon's down badge current and pausing the rocking boat in a hidden tab. |
 | `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
 | `js/time.js` | Keeps `<time data-relative>` text such as "5 minutes ago" current. |
 | `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |

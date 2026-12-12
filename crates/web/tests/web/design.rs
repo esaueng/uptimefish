@@ -1025,8 +1025,6 @@ async fn mark_down(app: &App, id: uptimefish_core::MonitorId) {
 #[tokio::test]
 async fn the_aquarium_follows_the_monitors() {
     let (app, owner, paths) = seeded().await;
-    // Error pages draw the sea without the fish, which is off looking for
-    // the page.
     for path in paths.iter().filter(|path| *path != "/no-such-page") {
         let page = app.get(path).cookie(&owner).send().await;
         assert_eq!(page.text.matches("id=\"aquarium\"").count(), 1, "{path}");
@@ -1036,27 +1034,14 @@ async fn the_aquarium_follows_the_monitors() {
             ),
             "{path}"
         );
-        // The doodle fish under the boat, which carries every mood's parts
-        // for CSS to show, and the boat and gulls that move.
-        assert!(
-            page.text.contains(
-                "<div class=\"fish-track\"><div class=\"fish-cover\"><svg class=\"doodle swimmer\""
-            ),
-            "{path}"
-        );
+        // The boat and gulls that move, and no fish under them.
         assert!(
             page.text
                 .contains("<g class=\"boat\" transform=\"translate(735 64) rotate(-5)\"")
                 && page.text.contains("<path class=\"gulls\""),
             "{path}"
         );
-        for part in ["df-tail", "df-brow", "df-sweat", "df-asleep", "df-eye"] {
-            assert!(
-                page.text.contains(&format!("class=\"{part}"))
-                    || page.text.contains(&format!(" {part}\"")),
-                "{path} {part}"
-            );
-        }
+        assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
     // `seeded` has one monitor down. The dashboard counts it as it renders,
     // so its mood is known, with no timer of its own: the table's poll
@@ -1073,7 +1058,7 @@ async fn the_aquarium_follows_the_monitors() {
     assert!(rows.text.contains(
         "<span id=\"fish-mood\" class=\"fish-mood\" data-sea=\"down\" hx-swap-oob=\"true\" hidden>"
     ));
-    // A filter that hides the down monitor does not calm the fish.
+    // A filter that hides the down monitor does not calm the sea.
     let filtered = app.get("/?status=up").cookie(&owner).send().await;
     assert_eq!(mood(&filtered.text), Some(("down", None)));
     // Other pages fetch the account's mood once loaded, then poll it; the
@@ -1099,24 +1084,23 @@ async fn the_aquarium_follows_the_monitors() {
     )
     .unwrap();
     for rule in [
-        ".fish-mood[data-sea=\"down\"] ~ .fish-track .swimmer :is(.df-brow, .df-sweat) { display: inline; }",
-        ".fish-mood[data-sea=\"maint\"] ~ .fish-track .swimmer .df-asleep { display: inline; }",
         ".aquarium .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
         "  .aquarium * { animation: none !important; }",
     ] {
         assert!(css.contains(rule), "{rule}");
     }
-    // The fish rests: it neither swims nor wiggles, and moods show only on
-    // its face.
-    for still in ["fish-travel", "fish-drift", "tail-wiggle", "is-feeding"] {
-        assert!(!css.contains(still), "{still}");
-    }
-    for (at, _) in css.match_indices(".fish-mood[") {
-        let body = &css[at..at + css[at..].find('}').unwrap()];
-        let body = &body[body.find('{').unwrap()..];
-        for timing in ["animation", "transition"] {
-            assert!(!body.contains(timing), "a mood changes {timing}: {body}");
-        }
+    // No fish swims, wiggles or rests in the sea, and the sea's state
+    // draws nothing: it only badges the favicon.
+    for gone in [
+        "fish-travel",
+        "fish-drift",
+        "tail-wiggle",
+        "is-feeding",
+        "fish-track",
+        "swimmer",
+        ".fish-mood[",
+    ] {
+        assert!(!css.contains(gone), "{gone}");
     }
     // The boat's keyframes start where its transform attribute puts it, so
     // reduced motion, which drops the animation, shows the same boat.
@@ -1132,7 +1116,7 @@ async fn the_aquarium_follows_the_monitors() {
     assert!(
         dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
     );
-    // The fish never turns.
+    // Nothing turns.
     for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
         assert!(!css.contains(turn), "{turn}");
     }
@@ -1144,15 +1128,15 @@ async fn the_aquarium_follows_the_monitors() {
         .send()
         .await;
     assert!(plain.text.contains("id=\"aquarium\""));
-    // Signed-out pages get the sea without the fish under the boat, and no
-    // other fish.
+    // Signed-out pages get the sea without the account's state, and no
+    // fish.
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));
-    assert!(!login.text.contains("class=\"fish-track\""));
+    assert!(!login.text.contains("id=\"fish-mood\""));
     assert!(!login.text.contains("class=\"doodle"));
 }
 
-/// The aquarium fish's mood on a page: its sea and its poll trigger, if it
+/// The account's sea on a page: its state and its poll trigger, if it
 /// polls.
 fn mood(page: &str) -> Option<(&str, Option<&str>)> {
     let at = page.find("id=\"fish-mood\"")?;
@@ -1355,13 +1339,6 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
         let page = get(path, true).await;
         assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
     }
-    // The palette's easter egg is a fish-look command, hidden in plain (and
-    // skipped by the palette's arrow keys there).
-    for look in [false, true] {
-        assert!(get("/", look).await.text.contains(
-            "<li class=\"fish-only\"><a id=\"pc-feed\" role=\"option\" href=\"#\" data-feed-fish>"
-        ));
-    }
     let css = std::str::from_utf8(
         assets::ASSETS
             .iter()
@@ -1421,6 +1398,11 @@ async fn the_old_fish_decorations_are_gone() {
         "recovered",
         "class=\"water",
         "auth-stack",
+        "fish-track",
+        "swimmer",
+        "pellet",
+        "data-feed-fish",
+        "Feed the fish",
     ];
     for old in gone {
         assert!(!css.contains(old), "app.css {old}");

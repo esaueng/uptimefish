@@ -26,9 +26,9 @@ cut.
 - Pages use the full width of the window, inside a margin that grows with
   it, instead of stopping at 1200px. The sea along the bottom spans the
   window too.
-- The fish at the foot of signed-in pages no longer swims: it rests under
-  the boat, still showing its mood, while the boat rocks on the swell and
-  the gulls drift. "Feed the fish" drops a pellet to it where it rests.
+- The fish at the foot of signed-in pages is gone, and "Feed the fish"
+  with it: the sea now shows only the boat rocking on the swell and the
+  gulls drifting, in a band no taller than the drawing.
 - The fish look's older decorations are gone: the fish peeking over the
   login and setup cards, the 404 page's lost fish, the empty fishbowls,
   rising bubbles (while loading and in maintenance), the water filling
