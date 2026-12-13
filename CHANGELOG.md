@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-13
+
 ### Breaking
 
 - `ApiState::new` and `Engine::new` take any
