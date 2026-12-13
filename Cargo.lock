@@ -3280,6 +3280,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "uptimefish-spool"
+version = "0.8.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uptimefish-core",
+]
+
+[[package]]
 name = "uptimefish-storage"
 version = "0.8.0"
 dependencies = [

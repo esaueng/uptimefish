@@ -1,0 +1,943 @@
+//! Tests of the spool as a whole: writing, reading back, repair and limits.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use uptimefish_core::{
+    CheckResult, Failure, LocationId, MonitorId, MonitorState, Outcome, Status, Timestamp,
+};
+
+use crate::session::{SESSIONS, TRANSITIONS, segment_name};
+use crate::writer::Event;
+use crate::{frame, record, *};
+
+fn at(millis: i64) -> Timestamp {
+    Timestamp::from_unix_millis(millis)
+}
+
+/// Limits for tests: no timer-driven syncs, so only appends, flushes and
+/// closes sync, and plenty of free space is not required.
+fn limits() -> Limits {
+    Limits {
+        sync_interval: Duration::from_secs(3600),
+        min_free_bytes: 0,
+        min_free_percent: 0,
+        ..Limits::default()
+    }
+}
+
+/// Free space the test sets.
+#[derive(Clone)]
+struct FakeDisk(Arc<Mutex<io::Result<Space>>>);
+
+impl FakeDisk {
+    fn new(available: u64, total: u64) -> Self {
+        Self(Arc::new(Mutex::new(Ok(Space { available, total }))))
+    }
+
+    fn set(&self, space: io::Result<Space>) {
+        *self.0.lock().unwrap() = space;
+    }
+}
+
+impl DiskSpace for FakeDisk {
+    fn space(&self, _path: &Path) -> io::Result<Space> {
+        match &*self.0.lock().unwrap() {
+            Ok(space) => Ok(*space),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        }
+    }
+}
+
+fn plenty() -> FakeDisk {
+    FakeDisk::new(1 << 40, 1 << 41)
+}
+
+fn header(started_at: i64) -> Header {
+    let mut header = Header::new(
+        "b",
+        Some(7),
+        at(started_at),
+        "0.9.0",
+        "00112233445566778899aabbccddeeff",
+        Standby {
+            replay_lsn: "0/5A3F2C8".into(),
+            replay_at: at(started_at - 500),
+        },
+    )
+    .unwrap();
+    header.base_states.insert(MonitorId(1), MonitorState::new());
+    header.base_states.insert(
+        MonitorId(22),
+        MonitorState {
+            status: Status::Down,
+            consecutive_failures: 3,
+            since: Some(at(10)),
+            outage_since: Some(at(10)),
+            last_failure_at: Some(at(30)),
+        },
+    );
+    header.suspended = vec![MonitorId(5), MonitorId(6)];
+    header
+}
+
+fn key(n: u8) -> Key {
+    Key::from_bytes([n; 16])
+}
+
+fn down_state() -> MonitorState {
+    MonitorState {
+        status: Status::Down,
+        consecutive_failures: 2,
+        since: Some(at(1_000)),
+        outage_since: Some(at(1_000)),
+        last_failure_at: Some(at(1_000)),
+    }
+}
+
+/// One of every record type.
+fn every_body() -> Vec<Body> {
+    vec![
+        Body::IncidentOpen {
+            key: key(1),
+            monitor: MonitorId(1),
+            started_at: at(1_000),
+            cause: Failure::Timeout,
+            local_id: (1 << 62) | 1,
+            state: down_state(),
+        },
+        Body::State {
+            monitor: MonitorId(2),
+            state: MonitorState {
+                consecutive_failures: 1,
+                ..MonitorState::new()
+            },
+        },
+        Body::Alert {
+            key: key(2),
+            monitor: MonitorId(1),
+            event: "down".into(),
+            incident: Some(Ref::Journal(key(1))),
+            outbox: Ref::Journal(key(2)),
+            account: 9,
+            name: "API \"prod\"\twith tab".into(),
+            target: "https://example.com/health".into(),
+            started_at: at(1_000),
+            resolved_at: None,
+            cause: Some(Failure::Timeout),
+        },
+        Body::Delivery {
+            key: key(3),
+            alert: Ref::Journal(key(2)),
+            channel: Some(4),
+            subscriber: None,
+            kind: "webhook".into(),
+            event: "down".into(),
+            ok: false,
+            error_code: Some("http_503".into()),
+            epoch: Some(7),
+        },
+        Body::AlertDone { alert: key(2) },
+        Body::OutboxSent { outbox_id: 77 },
+        Body::IncidentResolve {
+            key: key(4),
+            monitor: MonitorId(1),
+            resolved_at: at(2_000),
+            target: Ref::Db(123),
+            state: MonitorState {
+                status: Status::Up,
+                since: Some(at(2_000)),
+                ..MonitorState::new()
+            },
+        },
+        Body::ResultsDropped {
+            from: at(1_000),
+            to: at(1_500),
+            count: 12,
+        },
+        Body::Gap {
+            reason: "disk full".into(),
+        },
+    ]
+}
+
+fn result(n: i64) -> CheckResult {
+    CheckResult {
+        monitor: MonitorId(1),
+        location: LocationId(2),
+        started_at: at(n),
+        elapsed: Duration::from_millis(120),
+        outcome: if n % 2 == 0 {
+            Outcome::Up { status: Some(200) }
+        } else {
+            Outcome::Down {
+                failure: Failure::Connect,
+            }
+        },
+        tls_days_remaining: (n % 3 == 0).then_some(30),
+    }
+}
+
+/// The length of a framed result line.
+fn result_len(n: i64) -> u64 {
+    frame::encode(&record::ResultLineRef::Result(&result(n)))
+        .unwrap()
+        .len() as u64
+}
+
+fn records(session: &Session) -> Vec<Record> {
+    session
+        .transitions()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn results(session: &Session) -> Vec<ResultEntry> {
+    session
+        .results()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Appends a record and waits for it, flushing so a batched record does
+/// not wait for the sync interval.
+fn append_now(writer: &Writer, at: Timestamp, body: Body) -> Result<u64, AppendError> {
+    let pending = writer.append(at, body);
+    let _ = writer.flush().wait();
+    pending.wait()
+}
+
+fn append_raw(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn every_record_type_and_results_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_765_500_000_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    let mut seqs = Vec::new();
+    for (i, body) in every_body().into_iter().enumerate() {
+        seqs.push(writer.append(at(1_000 + i as i64), body));
+    }
+    for n in 0..5 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    writer.flush().wait().unwrap();
+    let seqs: Vec<u64> = seqs.into_iter().map(|p| p.wait().unwrap()).collect();
+    assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
+    writer.seal().wait().unwrap();
+
+    let id = header.session.clone();
+    assert_eq!(spool.pending().unwrap(), vec![id.clone()]);
+    let session = spool.read(&id).unwrap();
+    assert!(session.is_sealed());
+    assert_eq!(session.header(), &header);
+    let read = records(&session);
+    let expected: Vec<Record> = every_body()
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| Record {
+            seq: i as u64 + 1,
+            at: at(1_000 + i as i64),
+            body,
+        })
+        .collect();
+    assert_eq!(read, expected);
+
+    let read = results(&session);
+    assert_eq!(read.len(), 5);
+    let mut offset = 0;
+    for (n, entry) in read.iter().enumerate() {
+        assert_eq!(entry.segment, 1);
+        assert_eq!(entry.offset, offset);
+        assert_eq!(entry.result, result(n as i64));
+        offset += result_len(n as i64);
+    }
+}
+
+#[test]
+fn records_have_the_designed_json_shape() {
+    let record = Record {
+        seq: 3,
+        at: at(5),
+        body: Body::IncidentResolve {
+            key: key(0xab),
+            monitor: MonitorId(1),
+            resolved_at: at(4),
+            target: Ref::Db(12),
+            state: MonitorState::new(),
+        },
+    };
+    let json: serde_json::Value = serde_json::to_value(&record).unwrap();
+    assert_eq!(json["t"], "incident_resolve");
+    assert_eq!(json["seq"], 3);
+    assert_eq!(json["at"], 5);
+    assert_eq!(json["key"], "abababababababababababababababab");
+    assert_eq!(json["target"], serde_json::json!({"db": 12}));
+
+    let journal = serde_json::to_value(Ref::Journal(key(1))).unwrap();
+    assert_eq!(
+        journal,
+        serde_json::json!({"journal": "01010101010101010101010101010101"})
+    );
+
+    let line = frame::encode(&record::ResultLineRef::Result(&result(2))).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(frame::decode(&line[..line.len() - 1]).unwrap()).unwrap();
+    assert_eq!(json["t"], "result");
+    assert_eq!(json["monitor"], 1);
+    assert_eq!(json["elapsed"], 120);
+
+    let header = serde_json::to_value(header(1_000)).unwrap();
+    assert_eq!(header["v"], 1);
+    assert_eq!(header["session"], "b-7-1000");
+    assert_eq!(header["base_states"]["22"]["consecutive_failures"], 3);
+    assert_eq!(header["suspended"], serde_json::json!([5, 6]));
+}
+
+#[test]
+fn keys() {
+    let key = Key::random().unwrap();
+    assert_eq!(key.to_string().parse::<Key>().unwrap(), key);
+    assert_ne!(Key::random().unwrap(), key);
+    for bad in [
+        "",
+        "ab",
+        &"A".repeat(32),
+        &"0".repeat(31),
+        &"0".repeat(33),
+        &"g".repeat(32),
+    ] {
+        assert!(bad.parse::<Key>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_synced_record_is_on_disk_before_its_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    let [open, state, alert, ..] = <[Body; 9]>::try_from(every_body()).unwrap();
+    assert!(open.is_synced() && alert.is_synced() && !state.is_synced());
+
+    assert_eq!(writer.append(at(1), open.clone()).wait().unwrap(), 1);
+    assert_eq!(
+        writer.events(),
+        [Event::Write(1), Event::SyncTransitions, Event::Ack(1)]
+    );
+    // Durable: another reader sees it while the writer still runs.
+    let session = spool.read(&header.session).unwrap();
+    assert_eq!(records(&session).len(), 1);
+
+    // A batched record waits for the next synced one, and is acknowledged
+    // with it, after the sync.
+    let batched = writer.append(at(2), state);
+    assert_eq!(writer.append(at(3), alert).wait().unwrap(), 3);
+    assert_eq!(batched.wait().unwrap(), 2);
+    assert_eq!(
+        writer.events()[3..],
+        [
+            Event::Write(2),
+            Event::Write(3),
+            Event::SyncTransitions,
+            Event::Ack(2),
+            Event::Ack(3),
+        ]
+    );
+    writer.close().wait().unwrap();
+}
+
+#[test]
+fn a_flush_or_close_syncs_batched_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    let state = every_body().swap_remove(1);
+    let pending = writer.append(at(1), state.clone());
+    writer.flush().wait().unwrap();
+    assert_eq!(pending.wait().unwrap(), 1);
+    assert_eq!(
+        writer.events(),
+        [Event::Write(1), Event::SyncTransitions, Event::Ack(1)]
+    );
+
+    // Unawaited, then closed: still written.
+    drop(writer.append(at(2), state));
+    writer.append_result(&result(1)).unwrap();
+    writer.close().wait().unwrap();
+    let session = spool.read(&header.session).unwrap();
+    assert!(!session.is_sealed());
+    assert_eq!(records(&session).len(), 2);
+    assert_eq!(results(&session).len(), 1);
+}
+
+#[test]
+fn the_sync_interval_syncs_batched_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let limits = Limits {
+        sync_interval: Duration::from_millis(20),
+        ..limits()
+    };
+    let writer = spool.create(&header(1_000), limits, plenty()).unwrap();
+    let state = every_body().swap_remove(1);
+    assert_eq!(writer.append(at(1), state).wait().unwrap(), 1);
+    writer.append_result(&result(1)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !writer.events().contains(&Event::SyncResults) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    writer.close().wait().unwrap();
+}
+
+#[tokio::test]
+async fn acknowledgements_can_be_awaited() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let writer = spool.create(&header(1_000), limits(), plenty()).unwrap();
+    let open = every_body().swap_remove(0);
+    assert_eq!(writer.append(at(1), open).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    writer.seal().await.unwrap();
+}
+
+#[test]
+fn a_torn_tail_is_ignored_and_cut_off_on_reopen() {
+    for tail in [
+        &b"{\"seq\":4,\"at\":1,\"t\":\"gap\",\"rea"[..],
+        b"{\"seq\":4,\"at\":1,\"t\":\"gap\",\"reason\":\"x\"}\t00000000\n",
+        b"\0\0\0\0\0\0",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let header = header(1_000);
+        let id = header.session.clone();
+        let writer = spool.create(&header, limits(), plenty()).unwrap();
+        for body in every_body().into_iter().take(3) {
+            append_now(&writer, at(1), body).unwrap();
+        }
+        writer.append_result(&result(1)).unwrap();
+        writer.append_result(&result(2)).unwrap();
+        writer.close().wait().unwrap();
+
+        let path = spool.session_dir(&id).join(TRANSITIONS);
+        let good = fs::metadata(&path).unwrap().len();
+        append_raw(&path, tail);
+        let segment = spool.session_dir(&id).join(segment_name(1));
+        let good_results = fs::metadata(&segment).unwrap().len();
+        append_raw(&segment, b"{\"t\":\"result\",");
+
+        let session = spool.read(&id).unwrap();
+        let mut transitions = session.transitions().unwrap();
+        assert_eq!(transitions.by_ref().map(Result::unwrap).count(), 3);
+        assert_eq!(transitions.torn_tail(), Some(good));
+        let mut read = session.results().unwrap();
+        assert_eq!(read.by_ref().map(Result::unwrap).count(), 2);
+        assert_eq!(read.torn_tail(), Some((1, good_results)));
+
+        let writer = spool.reopen(&id, limits(), plenty()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), good);
+        assert_eq!(fs::metadata(&segment).unwrap().len(), good_results);
+        let gap = Body::Gap {
+            reason: "restart".into(),
+        };
+        assert_eq!(append_now(&writer, at(9), gap.clone()).unwrap(), 4);
+        writer.append_result(&result(3)).unwrap();
+        writer.seal().wait().unwrap();
+
+        let session = spool.read(&id).unwrap();
+        let read = records(&session);
+        assert_eq!(read.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(read[3].body, gap);
+        let read = results(&session);
+        assert_eq!(read.len(), 3);
+        assert_eq!(read[2].offset, good_results);
+        assert_eq!(read[2].result, result(3));
+    }
+}
+
+#[test]
+fn corruption_before_the_tail_is_reported_and_can_be_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    for body in every_body().into_iter().take(3) {
+        append_now(&writer, at(1), body).unwrap();
+    }
+    writer.close().wait().unwrap();
+
+    // Change one byte of the second line.
+    let path = spool.session_dir(&id).join(TRANSITIONS);
+    let mut bytes = fs::read(&path).unwrap();
+    let second = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    bytes[second + 5] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+
+    let session = spool.read(&id).unwrap();
+    let read: Vec<_> = session.transitions().unwrap().collect();
+    assert_eq!(read.len(), 3);
+    assert_eq!(read[0].as_ref().unwrap().seq, 1);
+    match &read[1] {
+        Err(ReadError::Corrupt { line, offset, .. }) => {
+            assert_eq!((*line, *offset), (2, second as u64));
+        }
+        other => panic!("expected corruption, got {other:?}"),
+    }
+    // Skipping it reads on.
+    assert_eq!(read[2].as_ref().unwrap().seq, 3);
+
+    // A writer does not append after damage it cannot repair.
+    match spool.reopen(&id, limits(), plenty()) {
+        Err(SpoolError::Read(ReadError::Corrupt { line: 2, .. })) => {}
+        other => panic!("expected corruption, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_well_formed_unknown_record_is_a_decode_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .close()
+        .wait()
+        .unwrap();
+    let path = spool.session_dir(&id).join(TRANSITIONS);
+    let line = frame::encode(&serde_json::json!({"seq":1,"at":1,"t":"from_the_future"})).unwrap();
+    append_raw(&path, &line);
+    let line = frame::encode(&Record {
+        seq: 2,
+        at: at(1),
+        body: Body::OutboxSent { outbox_id: 1 },
+    })
+    .unwrap();
+    append_raw(&path, &line);
+
+    let read: Vec<_> = spool.read(&id).unwrap().transitions().unwrap().collect();
+    assert!(matches!(read[0], Err(ReadError::Decode { line: 1, .. })));
+    assert_eq!(read[1].as_ref().unwrap().seq, 2);
+    assert!(matches!(
+        spool.reopen(&id, limits(), plenty()),
+        Err(SpoolError::Read(ReadError::Decode { .. }))
+    ));
+}
+
+#[test]
+fn result_segments_rotate_at_the_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    // Room for three results a segment, all close to the same length.
+    let limits = Limits {
+        segment_bytes: result_len(0) * 3 + 2,
+        ..limits()
+    };
+    let writer = spool.create(&header, limits.clone(), plenty()).unwrap();
+    for n in 0..10 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    writer.close().wait().unwrap();
+
+    let dir = spool.session_dir(&id);
+    let mut sizes = Vec::new();
+    for n in 1..=4 {
+        sizes.push(fs::metadata(dir.join(segment_name(n))).unwrap().len());
+    }
+    assert!(!dir.join(segment_name(5)).exists());
+    assert!(sizes.iter().all(|&size| size <= limits.segment_bytes));
+
+    let read = results(&spool.read(&id).unwrap());
+    assert_eq!(
+        read.iter().map(|e| e.segment).collect::<Vec<_>>(),
+        [1, 1, 1, 2, 2, 2, 3, 3, 3, 4]
+    );
+    assert_eq!(
+        read.iter().map(|e| e.result.clone()).collect::<Vec<_>>(),
+        (0..10).map(result).collect::<Vec<_>>()
+    );
+    assert_eq!(read[3].offset, 0);
+
+    // A torn tail in a segment that is not the last is corruption.
+    append_raw(&dir.join(segment_name(2)), b"{\"t\":");
+    let read: Vec<_> = spool.read(&id).unwrap().results().unwrap().collect();
+    assert!(read.iter().any(|entry| matches!(
+        entry,
+        Err(ReadError::Corrupt { file, .. }) if file.ends_with(segment_name(2))
+    )));
+}
+
+#[test]
+fn a_reopened_writer_keeps_filling_the_last_segment_then_rotates() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    let limits = Limits {
+        segment_bytes: result_len(0) * 3 + 2,
+        ..limits()
+    };
+    let writer = spool.create(&header, limits.clone(), plenty()).unwrap();
+    for n in 0..2 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    writer.close().wait().unwrap();
+    let writer = spool.reopen(&id, limits, plenty()).unwrap();
+    for n in 2..5 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    writer.close().wait().unwrap();
+    let read = results(&spool.read(&id).unwrap());
+    assert_eq!(
+        read.iter().map(|e| e.segment).collect::<Vec<_>>(),
+        [1, 1, 1, 2, 2]
+    );
+}
+
+#[test]
+fn the_result_cap_drops_results_and_reports_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let first = header(1_000);
+    let limits = Limits {
+        max_result_bytes: result_len(0) * 3 + 2,
+        ..limits()
+    };
+    let writer = spool.create(&first, limits.clone(), plenty()).unwrap();
+    for n in 0..3 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    for n in [10, 12, 11] {
+        assert_eq!(writer.append_result(&result(n)), Err(DropReason::ResultCap));
+    }
+    assert_eq!(writer.stats().results_dropped, 3);
+    writer.flush().wait().unwrap();
+    writer.close().wait().unwrap();
+
+    let read = records(&spool.read(&first.session).unwrap());
+    assert_eq!(
+        read.last().unwrap().body,
+        Body::ResultsDropped {
+            from: at(10),
+            to: at(12),
+            count: 3,
+        }
+    );
+
+    // The cap covers every pending session.
+    let second = header(2_000);
+    let writer = spool.create(&second, limits, plenty()).unwrap();
+    assert_eq!(writer.append_result(&result(0)), Err(DropReason::ResultCap));
+    writer.close().wait().unwrap();
+    let read = records(&spool.read(&second.session).unwrap());
+    assert!(matches!(
+        read[0].body,
+        Body::ResultsDropped { count: 1, .. }
+    ));
+}
+
+#[test]
+fn no_result_journal_at_a_zero_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let limits = Limits {
+        max_result_bytes: 0,
+        ..limits()
+    };
+    let header = header(1_000);
+    let writer = spool.create(&header, limits, plenty()).unwrap();
+    assert_eq!(writer.append_result(&result(1)), Err(DropReason::ResultCap));
+    writer.seal().wait().unwrap();
+    let session = spool.read(&header.session).unwrap();
+    assert!(results(&session).is_empty());
+    assert!(matches!(
+        records(&session)[0].body,
+        Body::ResultsDropped { count: 1, .. }
+    ));
+}
+
+#[test]
+fn the_free_space_floor_stops_results_until_space_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let limits = Limits {
+        min_free_bytes: 1_000,
+        min_free_percent: 10,
+        ..limits()
+    };
+    let disk = FakeDisk::new(999, 1_000_000);
+    let header = header(1_000);
+    let writer = spool.create(&header, limits, disk.clone()).unwrap();
+    assert_eq!(writer.append_result(&result(1)), Err(DropReason::FreeSpace));
+
+    // Over the byte floor, under 10 %.
+    disk.set(Ok(Space {
+        available: 5_000,
+        total: 100_000,
+    }));
+    writer.flush().wait().unwrap();
+    assert_eq!(writer.append_result(&result(2)), Err(DropReason::FreeSpace));
+
+    disk.set(Err(io::Error::other("statvfs failed")));
+    writer.flush().wait().unwrap();
+    assert_eq!(
+        writer.append_result(&result(3)),
+        Err(DropReason::FreeSpaceUnknown)
+    );
+
+    disk.set(Ok(Space {
+        available: 50_000,
+        total: 100_000,
+    }));
+    writer.flush().wait().unwrap();
+    writer.append_result(&result(4)).unwrap();
+    writer.seal().wait().unwrap();
+
+    let session = spool.read(&header.session).unwrap();
+    let dropped: Vec<_> = records(&session)
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Body::ResultsDropped { from, to, count } => Some((from, to, count)),
+            _ => None,
+        })
+        .collect();
+    // Each flush reports what it has seen.
+    assert_eq!(
+        dropped,
+        [(at(1), at(1), 1), (at(2), at(2), 1), (at(3), at(3), 1)]
+    );
+    let read = results(&session);
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].result, result(4));
+}
+
+#[test]
+fn a_full_transition_journal_keeps_transitions_and_alerts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let limits = Limits {
+        transitions_warn_bytes: 300,
+        transitions_max_bytes: 600,
+        ..limits()
+    };
+    let header = header(1_000);
+    let writer = spool.create(&header, limits, plenty()).unwrap();
+    let bodies = every_body();
+    let state = bodies[1].clone();
+    let delivery = bodies[3].clone();
+    append_now(&writer, at(1), state.clone()).unwrap();
+    assert!(!writer.stats().transitions_warning);
+    while !writer.stats().transitions_full {
+        writer.append(at(1), bodies[0].clone()).wait().unwrap();
+    }
+    assert!(writer.stats().transitions_warning);
+    assert!(matches!(
+        writer.append(at(2), state).wait(),
+        Err(AppendError::TransitionsFull)
+    ));
+    assert!(matches!(
+        writer.append(at(2), delivery).wait(),
+        Err(AppendError::TransitionsFull)
+    ));
+    assert_eq!(writer.stats().records_dropped, 2);
+    for body in [&bodies[2], &bodies[4], &bodies[5], &bodies[6], &bodies[8]] {
+        append_now(&writer, at(3), body.clone()).unwrap();
+    }
+    writer.seal().wait().unwrap();
+
+    let read = records(&spool.read(&header.session).unwrap());
+    // Sequence numbers have no holes: dropped records never got one.
+    for (i, record) in read.iter().enumerate() {
+        assert_eq!(record.seq, i as u64 + 1);
+    }
+    assert_eq!(
+        read.iter()
+            .filter(|r| matches!(r.body, Body::State { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_lock_refuses_a_second_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    assert!(matches!(
+        Spool::open(dir.path()),
+        Err(SpoolError::Locked { .. })
+    ));
+    // A writer keeps the lock after the spool is dropped.
+    let header = header(1_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    drop(spool);
+    assert!(matches!(
+        Spool::open(dir.path()),
+        Err(SpoolError::Locked { .. })
+    ));
+    writer.close().wait().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    assert_eq!(spool.pending().unwrap(), vec![header.session]);
+}
+
+#[test]
+fn one_writer_per_session_and_none_once_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    assert!(matches!(
+        spool.create(&header, limits(), plenty()),
+        Err(SpoolError::SessionBusy(_))
+    ));
+    assert!(matches!(
+        spool.reopen(&id, limits(), plenty()),
+        Err(SpoolError::SessionBusy(_))
+    ));
+    assert!(matches!(
+        spool.finish(&id, Finish::Replayed),
+        Err(SpoolError::SessionBusy(_))
+    ));
+    writer.close().wait().unwrap();
+    assert!(matches!(
+        spool.create(&header, limits(), plenty()),
+        Err(SpoolError::SessionExists(_))
+    ));
+
+    let writer = spool.reopen(&id, limits(), plenty()).unwrap();
+    writer.seal().wait().unwrap();
+    assert!(matches!(
+        spool.reopen(&id, limits(), plenty()),
+        Err(SpoolError::Sealed(_))
+    ));
+}
+
+#[test]
+fn sessions_are_listed_oldest_first_and_moved_when_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let mut ids = Vec::new();
+    // 900 sorts after 10_000 as text; the list goes by start time.
+    for started_at in [10_000, 900, 5_000] {
+        let header = header(started_at);
+        ids.push(header.session.clone());
+        spool
+            .create(&header, limits(), plenty())
+            .unwrap()
+            .seal()
+            .wait()
+            .unwrap();
+    }
+    // A session half created by a crash is not listed, and a new create
+    // of it starts over.
+    let stale = dir.path().join(SESSIONS).join(".b-7-1.tmp");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("header.json"), b"{").unwrap();
+    assert_eq!(
+        spool.pending().unwrap(),
+        [ids[1].clone(), ids[2].clone(), ids[0].clone()]
+    );
+    spool
+        .create(&header(1), limits(), plenty())
+        .unwrap()
+        .close()
+        .wait()
+        .unwrap();
+    assert!(!stale.exists());
+
+    spool.finish(&ids[1], Finish::Replayed).unwrap();
+    spool.finish(&ids[2], Finish::Discarded).unwrap();
+    assert_eq!(
+        spool.pending().unwrap(),
+        [header(1).session, ids[0].clone()]
+    );
+    let replayed = dir.path().join("replayed").join(ids[1].as_str());
+    assert!(Session::open(&replayed).unwrap().is_sealed());
+    assert!(dir.path().join("discarded").join(ids[2].as_str()).is_dir());
+}
+
+#[test]
+fn a_header_must_match_its_directory_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let mut header = header(1_000);
+    header.v = 2;
+    assert!(matches!(
+        spool.create(&header, limits(), plenty()),
+        Err(SpoolError::UnsupportedVersion(2))
+    ));
+
+    header.v = 1;
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .close()
+        .wait()
+        .unwrap();
+    let path = spool.session_dir(&header.session).join("header.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["v"] = 2.into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(matches!(
+        spool.read(&header.session),
+        Err(SpoolError::UnsupportedVersion(2))
+    ));
+
+    json["v"] = 1.into();
+    json["session"] = "b-7-2".into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(matches!(
+        spool.read(&header.session),
+        Err(SpoolError::HeaderMismatch { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_spool_directory_is_not_world_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let spool = Spool::open(&root).unwrap();
+    let header = header(1_000);
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .close()
+        .wait()
+        .unwrap();
+    for path in [root.clone(), spool.session_dir(&header.session)] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o007, 0, "{}", path.display());
+    }
+}
+
+#[test]
+fn handles_can_be_shared_across_threads_and_tasks() {
+    fn shared<T: Send + Sync>() {}
+    fn sent<T: Send>() {}
+    shared::<Spool>();
+    shared::<Writer>();
+    sent::<Pending<u64>>();
+    sent::<SpoolError>();
+}
