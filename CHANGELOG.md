@@ -39,6 +39,9 @@ cut.
 - On Postgres, a server waiting to migrate polls for the migration lock
   instead of waiting for it inside a query, which a concurrent index build
   would wait for in turn. It is the same lock earlier releases take. A
+  concurrent index build runs outside that lock, one at a time under a lock
+  of its own, so an earlier release's migrator that starts during the build
+  and waits for the migration lock inside a query never deadlocks with it. A
   concurrent index build that failed partway is dropped and built again the
   next time the server migrates.
 
