@@ -1342,3 +1342,226 @@ async fn postgres_migrating_polls_for_the_migration_lock() {
     assert_eq!(recorded(&url, &schema).await, Some((1..=NEWEST).collect()));
     drop_schema(&url, &schema).await;
 }
+
+/// A database of its own, for a test with a session that waits for the
+/// migration lock inside a query, as sqlx's own migrator does. The lock's
+/// key comes from the database's name, and an index build waits only for
+/// snapshots in its own database, so the other tests' migrations neither
+/// wait for this test's sessions nor make them wait. Returns the
+/// database's connection options and its name, for [`drop_database`].
+async fn fresh_database(url: &str) -> (PgConnectOptions, String) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let name = format!("uwlock_{}_{nanos}", std::process::id());
+    let mut admin = PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+    let options = PgConnectOptions::from_str(url).unwrap().database(&name);
+    (options, name)
+}
+
+/// Drops a database made by [`fresh_database`].
+async fn drop_database(url: &str, name: &str) {
+    let mut admin = PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.unwrap();
+}
+
+/// What a 0.8.0 server does when it starts with `database.migrate = true`:
+/// sqlx's own migrator over 0001 to 0005, which waits for the migration
+/// lock inside a query (`SELECT pg_advisory_lock`). On a pool of its own,
+/// closed after, as a server that fails to migrate exits.
+async fn previous_release_migrates(
+    options: &PgConnectOptions,
+) -> Result<(), sqlx::migrate::MigrateError> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut previous = migrator_through("postgres", BEFORE_OUTBOX, dir.path()).await;
+    previous.set_locking(true);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let result = previous.run(&pool).await;
+    pool.close().await;
+    result
+}
+
+/// Polls `sql`, a query for one boolean, for up to a minute, and returns
+/// whether it came true.
+async fn comes_true(pool: &sqlx::PgPool, sql: String) -> bool {
+    for _ in 0..3000 {
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if found {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A 0.8.0 server starts with migrations on while 0007 builds the outbox
+/// index, and waits for the migration lock inside a query, holding a
+/// snapshot the build must wait out at its end. It waits longer than
+/// `deadlock_timeout` before the build gets there, as during a long build.
+async fn previous_migrator_during_the_index_build(url: &str) -> PreviousDuringBuild {
+    let (options, database) = fresh_database(url).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    migrator_through("postgres", BEFORE_OUTBOX_INDEX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO accounts (name, created_at) VALUES ('Acme', 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // An open delivery write holds the build at its start, until the
+    // previous release's migrator is waiting.
+    let mut writer = PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut writer).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO deliveries (account_id, channel_kind, event, at, ok) \
+         VALUES (1, 'email', 'down', 1, TRUE)",
+    )
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut writer)
+        .await
+        .unwrap();
+
+    let migrating = {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        tokio::spawn(PostgresStore::from_pool(pool))
+    };
+    assert!(
+        comes_true(
+            &pool,
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+                 WHERE {writer_pid} = ANY (pg_blocking_pids(pid)))"
+            ),
+        )
+        .await,
+        "the index build did not begin"
+    );
+
+    let previous = previous_release_migrates(&options);
+    let meanwhile = async {
+        let waiting = comes_true(
+            &pool,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND wait_event = 'advisory')"
+                .to_owned(),
+        )
+        .await;
+        // Past the default deadlock_timeout of a second.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+        waiting
+    };
+    let (previous, waited) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(previous, meanwhile)
+    })
+    .await
+    .expect("the previous release's migrator hung");
+    let migrated = tokio::time::timeout(std::time::Duration::from_secs(60), migrating)
+        .await
+        .expect("the migration hung")
+        .unwrap();
+    writer.close().await.unwrap();
+    let migrated = match migrated {
+        Ok(store) => {
+            store.close().await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    PreviousDuringBuild {
+        options,
+        database,
+        pool,
+        previous,
+        waited,
+        migrated,
+    }
+}
+
+struct PreviousDuringBuild {
+    options: PgConnectOptions,
+    database: String,
+    pool: sqlx::PgPool,
+    previous: Result<(), sqlx::migrate::MigrateError>,
+    waited: bool,
+    migrated: Result<(), StorageError>,
+}
+
+/// The current design, checked on Postgres: the build's wait for the
+/// previous migrator's snapshot closes a cycle with that migrator's wait
+/// for the lock the build's session holds. Postgres's deadlock detector
+/// cancels the build, which checks last, and the previous migrator then
+/// fails as it always does once 0006 is applied. A restart converges.
+#[tokio::test]
+async fn postgres_a_previous_migrator_during_the_index_build() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let run = previous_migrator_during_the_index_build(&url).await;
+    eprintln!(
+        "waited: {}, previous: {:?}, migrated: {:?}",
+        run.waited, run.previous, run.migrated
+    );
+    assert!(run.waited, "the previous migrator did not wait");
+    let error = run.migrated.as_ref().expect_err("the build went through");
+    assert!(error.to_string().contains("deadlock detected"), "{error}");
+    refused_as_unknown(run.previous.unwrap_err());
+    assert!(matches!(outbox_index(&run.pool).await, Some((false, _))));
+
+    // Both restart.
+    let store = PostgresStore::from_pool(
+        PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(run.options.clone())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    store.close().await;
+    refused_as_unknown(previous_release_migrates(&run.options).await.unwrap_err());
+    assert!(matches!(outbox_index(&run.pool).await, Some((true, _))));
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&run.pool)
+            .await
+            .unwrap();
+    assert_eq!(versions, (1..=NEWEST).collect::<Vec<_>>());
+    run.pool.close().await;
+    drop_database(&url, &run.database).await;
+}
