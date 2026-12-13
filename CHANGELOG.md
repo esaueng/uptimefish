@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-12
+
 ### Added
 
 - `uptimefish demo` serves a read-only public demo: about 30 made-up
