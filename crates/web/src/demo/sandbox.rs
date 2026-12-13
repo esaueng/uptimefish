@@ -47,14 +47,13 @@ pub struct DemoSettings {
     /// may make in an hour, which with the body limit bounds how much of
     /// the database one sandbox can fill. Signing out is never refused.
     pub writes_per_hour: usize,
-    /// Most status-page subscription requests, from anyone, signed out,
+    /// Most status-page subscriptions taken, from anyone, signed out,
     /// across the whole demo in an hour. Each can add a row to a sandbox
-    /// that its visitor's budget does not count.
+    /// that its visitor's budget does not count. Only those taken count,
+    /// after the API's limits per client address and per page, so no one
+    /// client can use them up. (Heartbeat pings need none: a monitor keeps
+    /// at most one result a minute however often it is pinged.)
     pub subscriptions_per_hour: usize,
-    /// Most heartbeat pings, from anyone, across the whole demo in an hour,
-    /// for the same reason: enough for every sandbox's cron jobs to report
-    /// every minute.
-    pub pings_per_hour: usize,
     /// What each sandbox may use: [`DemoSettings::default`] allows ten
     /// monitors of the visitor's own besides the made-up ones, checked
     /// every minute at most.
@@ -73,7 +72,6 @@ impl Default for DemoSettings {
             starts_per_hour: 5,
             writes_per_hour: 120,
             subscriptions_per_hour: 600,
-            pings_per_hour: 30_000,
             limits: Limits {
                 max_monitors: Some(40),
                 min_interval: Interval::from_secs(60).expect("a valid interval"),
@@ -153,35 +151,19 @@ struct State {
     starts: HashMap<IpAddr, VecDeque<Timestamp>>,
     simulated: HashMap<MonitorId, Simulated>,
     inboxes: HashMap<AccountId, VecDeque<Message>>,
-    open_writes: OpenWrites,
+    subscriptions: Subscriptions,
 }
 
-/// Signed-out writes this hour: when it began, and how many of each.
+/// Status-page subscriptions taken this hour: when it began, and how many.
 #[derive(Default)]
-struct OpenWrites {
+struct Subscriptions {
     began: Option<Timestamp>,
-    subscriptions: usize,
-    pings: usize,
+    taken: usize,
 }
 
-/// A write anyone may make, signed out, into some sandbox.
-#[derive(Clone, Copy)]
-enum OpenWrite {
-    Subscription,
-    Ping,
-}
-
-impl OpenWrite {
-    fn of(method: &Method, path: &str) -> Option<Self> {
-        if path.starts_with("/ping/") {
-            // Any method: a GET pings as well as a POST.
-            Some(Self::Ping)
-        } else if *method == Method::POST && path.ends_with("/subscribe") {
-            Some(Self::Subscription)
-        } else {
-            None
-        }
-    }
+/// Whether `request` asks to subscribe to a status page, signed out.
+fn is_subscription(request: &Request) -> bool {
+    *request.method() == Method::POST && request.uri().path().ends_with("/subscribe")
 }
 
 /// Where a session ends, which is never refused or made to wait.
@@ -280,11 +262,15 @@ impl Demo {
     }
 
     async fn guard(&self, api: &ApiState, request: Request, next: Next) -> Response {
-        if let Some(kind) = OpenWrite::of(request.method(), request.uri().path()) {
-            if !self.take_open_write(kind) {
-                return ApiError::rate_limited(Duration::from_secs(5 * 60)).into_response();
+        if is_subscription(&request) {
+            if let Some(retry_after) = self.subscriptions_full() {
+                return ApiError::rate_limited(retry_after).into_response();
             }
-            return next.run(request).await;
+            let response = next.run(request).await;
+            if response.status().is_success() || response.status().is_redirection() {
+                self.state().subscriptions.taken += 1;
+            }
+            return response;
         }
         if matches!(
             *request.method(),
@@ -337,31 +323,29 @@ impl Demo {
         }
     }
 
-    /// Counts a signed-out write of `kind` against this hour's, unless
-    /// they are used up.
-    fn take_open_write(&self, kind: OpenWrite) -> bool {
-        let now = self.inner.clock.now();
-        let settings = &self.inner.settings;
+    /// How long until subscriptions are taken again, if this hour's are
+    /// used up.
+    fn subscriptions_full(&self) -> Option<Duration> {
+        let now = self.inner.clock.now().as_unix_millis();
         let mut state = self.state();
-        let writes = &mut state.open_writes;
-        if writes
-            .began
-            .is_none_or(|began| now.as_unix_millis() - began.as_unix_millis() >= 60 * MINUTE)
-        {
-            *writes = OpenWrites {
-                began: Some(now),
-                ..OpenWrites::default()
-            };
-        }
-        let (count, budget) = match kind {
-            OpenWrite::Subscription => (&mut writes.subscriptions, settings.subscriptions_per_hour),
-            OpenWrite::Ping => (&mut writes.pings, settings.pings_per_hour),
+        let subscriptions = &mut state.subscriptions;
+        let began = match subscriptions.began {
+            Some(began) if now - began.as_unix_millis() < 60 * MINUTE => began.as_unix_millis(),
+            _ => {
+                *subscriptions = Subscriptions {
+                    began: Some(Timestamp::from_unix_millis(now)),
+                    taken: 0,
+                };
+                now
+            }
         };
-        if *count >= budget {
-            return false;
-        }
-        *count += 1;
-        true
+        (subscriptions.taken >= self.inner.settings.subscriptions_per_hour).then(|| {
+            Duration::from_millis(
+                u64::try_from(began + 60 * MINUTE - now)
+                    .unwrap_or(0)
+                    .max(1000),
+            )
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

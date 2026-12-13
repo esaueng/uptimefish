@@ -661,52 +661,51 @@ async fn signing_out_is_never_refused() {
     );
 }
 
-/// Anyone may subscribe to a sandbox's status page or ping its cron jobs,
-/// signed out, so those writes have a budget across the whole demo.
+/// Anyone may subscribe to a sandbox's status page, signed out, so the
+/// subscriptions taken have a budget across the whole demo; those refused
+/// for other reasons do not use it up, and heartbeat pings have none.
 #[tokio::test]
-async fn signed_out_writes_have_a_budget_across_the_demo() {
+async fn signed_out_subscriptions_have_a_budget_across_the_demo() {
     let app = demo_app_with(DemoSettings {
         subscriptions_per_hour: 1,
-        pings_per_hour: 1,
         ..DemoSettings::default()
     })
     .await;
     let session = sign_in(&app).await;
     let account = account_of_session(&app, &session).await;
     let slug = slug(&app, account).await;
-    let subscribe = |ip: &'static str, email: &'static str| {
-        app.post(&format!("/status/{slug}/subscribe"))
-            .plain()
-            .header("cf-connecting-ip", ip)
-            .form(&[("email", email)])
-            .send()
+    let subscribe = |page: String, ip: &'static str, email: &'static str| {
+        let app = &app;
+        async move {
+            app.post(&format!("/status/{page}/subscribe"))
+                .plain()
+                .header("cf-connecting-ip", ip)
+                .form(&[("email", email)])
+                .send()
+                .await
+                .status
+        }
     };
-    assert_ne!(
-        subscribe("198.51.100.20", "a@example.net").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        subscribe("198.51.100.21", "b@example.net").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-
-    let ping = |ip: &'static str| {
-        app.get("/ping/not-a-token")
-            .header("cf-connecting-ip", ip)
-            .send()
-    };
-    assert_ne!(
-        ping("198.51.100.20").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        ping("198.51.100.21").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    for _ in 0..3 {
+        let refused = subscribe("no-such-page".into(), "198.51.100.30", "x@example.net").await;
+        assert_eq!(refused, StatusCode::NOT_FOUND);
+        let ping = app.get("/ping/not-a-token").send().await;
+        assert_ne!(ping.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let first = subscribe(slug.clone(), "198.51.100.20", "a@example.net").await;
+    assert!(first.is_success() || first.is_redirection(), "{first}");
+    let second = app
+        .post(&format!("/status/{slug}/subscribe"))
+        .plain()
+        .header("cf-connecting-ip", "198.51.100.21")
+        .form(&[("email", "b@example.net")])
+        .send()
+        .await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = second.header("retry-after").unwrap().parse().unwrap();
+    assert!(retry > 50 * 60, "{retry}");
 
     app.clock.advance(Duration::from_secs(61 * 60));
-    assert_ne!(
-        subscribe("198.51.100.22", "c@example.net").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let later = subscribe(slug, "198.51.100.22", "c@example.net").await;
+    assert_ne!(later, StatusCode::TOO_MANY_REQUESTS);
 }
