@@ -40,11 +40,12 @@ cut.
   notice, the subscriber.
 - Engines take over the alerts other server processes left unsent. As it
   starts, before it schedules any check, an engine claims the outbox rows
-  under an hour old that another process left unsent, and queues each in
-  its monitor's lane before any alert its own checks raise for that
-  monitor. Rows skipped because another transaction held them, and rows
-  from a claim that failed at startup, are claimed later from the
-  background (every 5 s, or every 30 s after a failure). The order of
+  under an hour old that another process left unsent, and queues them
+  ahead of any alert its own checks raise for the same monitor (a full
+  lane leaves the rest unsent, as for any alert). Rows skipped because
+  another transaction held them, and rows from a claim that failed at
+  startup, may be claimed later from the background (every 5 s, or every
+  30 s after a failure). The order of
   replayed alerts is best-effort beyond that: across monitors sharing a
   channel, across claims, and across engines, including a hand-over
   within one process, a replayed alert can reach a channel after a newer

@@ -171,9 +171,11 @@
 //! # Notifications
 //!
 //! Each enabled channel linked to the monitor gets its own task, so a slow or
-//! failing channel never holds up checks or other channels. A channel gets a
-//! monitor's alerts in order, so "recovered" never overtakes a "down" that is
-//! still being retried. Retryable errors
+//! failing channel never holds up checks or other channels. Within one
+//! engine, a channel gets a monitor's alerts in order, so "recovered" never
+//! overtakes a "down" that engine is still retrying; alerts of different
+//! engines, as across a hand-over, have no such order (see Takeover).
+//! Retryable errors
 //! are retried with jittered exponential backoff, honouring `Retry-After`
 //! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
 //! channels count against [`Limits::monthly_alert_emails`](uptimefish_core::Limits::monthly_alert_emails);
@@ -192,12 +194,14 @@
 //! # Takeover
 //!
 //! Each engine, as it starts, claims the outbox rows that other server
-//! processes left unsent, up to an hour old, and queues each in its
-//! monitor's lane before it schedules any monitor, so within a monitor the
-//! alerts claimed then go ahead of those this engine's checks raise. Rows
-//! a claim skipped because another transaction held them, or rows of a
-//! claim that failed at startup, are claimed from the background once the
-//! checks run. Beyond that the order of replayed alerts is best-effort:
+//! processes left unsent, up to an hour old, and queues them before it
+//! schedules any monitor, so within a monitor the alerts claimed then go
+//! ahead of those this engine's checks raise. A lane holds a bounded
+//! number of alerts; one a full lane refuses is left unsent, as any alert
+//! a full lane refuses is. Rows a claim skipped because another
+//! transaction held them, or rows of a claim that failed at startup, may
+//! be claimed before the checks run, while pages come back full, or else
+//! from the background once they run. Beyond that the order of replayed alerts is best-effort:
 //! across monitors sharing a channel, across claims, and across engines,
 //! including a hand-over within one process, a replayed alert can reach a
 //! channel after a newer one, and a "down" after its "recovered". A claim

@@ -6,8 +6,10 @@
 //! [`OUTBOX_REPLAY_WINDOW`](uptimefish_storage::OUTBOX_REPLAY_WINDOW)
 //! ([`Store::claim_outbox`](crate::store::Store::claim_outbox)), and hands
 //! each to the alert sender as if it had raised it, in row order. So an
-//! alert claimed at startup enters its monitor's lane before any alert a
-//! check of this engine raises for that monitor. Nothing more is promised
+//! alert claimed at startup enters its monitor's lane, if the lane has
+//! room, before any alert a check of this engine raises for that monitor;
+//! one a full lane refuses is left unsent, as any alert a full lane refuses
+//! is. Nothing more is promised
 //! about order: rows claimed later, from the background (see below), and
 //! rows of different claims, monitors or engines, a hand-over within the
 //! process included, can go out after newer alerts, and a "down" after its

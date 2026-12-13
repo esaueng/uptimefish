@@ -367,10 +367,11 @@ prunes old data only while it is active:
   no second alert for it, but its engine takes over, as it starts, every
   alert under an hour old that this node left unsent (they are kept in
   the database's alert outbox), and this node's retries of those stop at
-  their next attempt. It claims only as it starts, so an alert this node
-  commits after that, from a check still in flight, waits for the next
-  engine start on the other node (or this node's own next restart), and
-  is lost if that comes more than an hour later. The node becomes active
+  their next attempt. It claims as it starts, and from the background
+  only until those claims are done, so an alert this node commits after
+  that, from a check still in flight, may wait for the next engine start
+  on the other node (or this node's own next restart), and is lost if
+  that comes more than an hour later. The node becomes active
   again only once its checks in flight have finished, or after 2 minutes,
   when a check still stuck, as on a database lock, is aborted and its
   monitor logged; a write stuck that long that commits later leaves its
