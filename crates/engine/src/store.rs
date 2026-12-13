@@ -165,10 +165,16 @@ impl Store for StorageStore {
         state: &MonitorState,
         on: Option<LocationId>,
     ) -> Result<IncidentRecord> {
-        match on {
-            Some(agent) => self.0.open_agent_incident(agent, incident, state).await,
-            None => self.0.open_incident(incident, state).await,
-        }
+        // The outbox is not written yet: alerts still go out from memory.
+        let opened = match on {
+            Some(agent) => {
+                self.0
+                    .open_agent_incident(agent, incident, state, None)
+                    .await
+            }
+            None => self.0.open_incident(incident, state, None).await,
+        };
+        opened.map(|(record, _)| record)
     }
 
     async fn resolve_incident(
@@ -178,10 +184,15 @@ impl Store for StorageStore {
         state: &MonitorState,
         on: Option<LocationId>,
     ) -> Result<Option<IncidentRecord>> {
-        match on {
-            Some(agent) => self.0.resolve_agent_incident(agent, id, at, state).await,
-            None => self.0.resolve_incident(id, at, state).await,
-        }
+        let resolved = match on {
+            Some(agent) => {
+                self.0
+                    .resolve_agent_incident(agent, id, at, state, None)
+                    .await
+            }
+            None => self.0.resolve_incident(id, at, state, None).await,
+        };
+        resolved.map(|(record, _)| record)
     }
 
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>> {

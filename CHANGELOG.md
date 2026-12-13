@@ -25,6 +25,26 @@ cut.
 
 ### Added
 
+- Migrations `0006` and `0007` add the alert outbox: `alert_outbox` and
+  `alert_outbox_claims` tables, and nullable `outbox_id`, `lease_epoch` and
+  `subscriber_id` columns on `deliveries`. Storage can write an outbox row
+  in the same transaction as each incident it opens or resolves, and claim,
+  fence, mark sent and prune those rows. Each claim has its own token, which
+  the fence and marking sent check, so a job from an earlier claim stops
+  even when the row returns to its process; a claim retried with its token
+  by the same process and lease epoch gets its rows back, and any other use
+  of the token is refused; a claim says when rows it skipped are still
+  pending; and a row reported expired is never marked sent. The engine does
+  not use any of it yet, and still sends alerts from memory.
+- The migrations only add, so a 0.8.x node that shares the database keeps
+  running once they are applied, and nothing it writes fails. On Postgres,
+  `0006` changes only the catalog under its locks, reading no existing
+  table, and `0007` builds the index on `deliveries.outbox_id` with `CREATE
+  INDEX CONCURRENTLY`, so a running server's delivery log reads and writes
+  never wait for it. A 0.8.x node cannot start again, though: with
+  `database.migrate = false` it refuses the unknown migrations, and with
+  `true` sqlx refuses to migrate. Upgrade every node, and see
+  [deploy/README.md](deploy/README.md#upgrades) to roll back.
 - `Limits::max_subscribers` caps the confirmed email subscribers across all
   of an account's status pages (default: no limit). At the cap, subscribing
   and confirming are refused with 403 `subscriptions_full`, and the public
@@ -57,6 +77,17 @@ cut.
 
 - The demo's `/demo` page and its `read_only_demo` API error, with
   `uptimefish_web::demo::read_only`.
+
+### Changed
+
+- On Postgres, a server waiting to migrate polls for the migration lock
+  instead of waiting for it inside a query, which a concurrent index build
+  would wait for in turn. It is the same lock earlier releases take. A
+  concurrent index build runs outside that lock, one at a time under a lock
+  of its own, so an earlier release's migrator that starts during the build
+  and waits for the migration lock inside a query never deadlocks with it. A
+  concurrent index build that failed partway is dropped and built again the
+  next time the server migrates.
 
 ## 0.8.1 - 2026-12-12
 

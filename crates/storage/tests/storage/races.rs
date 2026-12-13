@@ -68,7 +68,7 @@ async fn open_and_resolve_race_keeps_state_and_incident_in_step(store: Arc<dyn S
                     cause: Failure::Timeout,
                 };
                 store
-                    .open_incident(&incident, &state(Status::Down, at))
+                    .open_incident(&incident, &state(Status::Down, at), None)
                     .await
                     .unwrap();
             })
@@ -77,7 +77,7 @@ async fn open_and_resolve_race_keeps_state_and_incident_in_step(store: Arc<dyn S
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .resolve_incident(id, ts(at + 1), &state(Status::Up, at + 1))
+                    .resolve_incident(id, ts(at + 1), &state(Status::Up, at + 1), None)
                     .await
                     .unwrap();
             })
@@ -94,7 +94,7 @@ async fn open_and_resolve_race_keeps_state_and_incident_in_step(store: Arc<dyn S
             "round {round}: state {saved:?}, open incident {open:?}"
         );
         store
-            .resolve_incident(id, ts(at + 2), &state(Status::Up, at + 2))
+            .resolve_incident(id, ts(at + 2), &state(Status::Up, at + 2), None)
             .await
             .unwrap();
     }
@@ -604,7 +604,7 @@ async fn a_change_of_check_kind_keeps_an_outage_opened_meanwhile(store: Arc<dyn 
                     cause: Failure::Timeout,
                 };
                 store
-                    .open_incident(&incident, &state(Status::Down, at + 1))
+                    .open_incident(&incident, &state(Status::Down, at + 1), None)
                     .await
                     .unwrap();
             })

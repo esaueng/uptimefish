@@ -458,7 +458,11 @@ async fn an_unreported_ping_does_not_outlast_a_later_pruned_miss() {
         resolved_at: None,
         cause: Failure::HeartbeatOverdue,
     };
-    setup.store.open_incident(&incident, &down).await.unwrap();
+    setup
+        .store
+        .open_incident(&incident, &down, None)
+        .await
+        .unwrap();
     let last_failure = || async {
         let states = setup.store.states().await.unwrap();
         states
@@ -643,6 +647,7 @@ async fn a_ping_from_before_a_change_of_kind_recovers_nothing() {
                 cause: Failure::HeartbeatOverdue,
             },
             &state,
+            None,
         )
         .await
         .unwrap();

@@ -14,6 +14,7 @@ mod maintenance;
 mod migrations;
 mod monitors;
 mod observations;
+mod outbox;
 mod pages;
 mod races;
 mod results;

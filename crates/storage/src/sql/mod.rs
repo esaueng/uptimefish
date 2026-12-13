@@ -18,6 +18,7 @@ mod groups;
 mod incidents;
 mod maintenance;
 mod monitors;
+mod outbox;
 mod pages;
 mod results;
 mod settings;
@@ -40,7 +41,10 @@ use super::{
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
     AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
-    NoteId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
+    NoteId, OutboxId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
+};
+use crate::outbox::{
+    ClaimToken, NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId,
 };
 use crate::{
     Account, Agent, AgentLiveness, AgentMark, AgentToken, ApiToken, Bucket, Channel, ChannelInput,
@@ -628,12 +632,12 @@ impl Storage for Store {
         &self,
         incident: &Incident,
         state: &MonitorState,
-    ) -> Result<IncidentRecord> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
-        let record = incidents::open(&mut tx, incident).await?;
-        incidents::save_state(&mut tx, incident.monitor, state).await?;
+        let opened = open_with_outbox(&mut tx, incident, state, outbox).await?;
         tx.commit().await?;
-        Ok(record)
+        Ok(opened)
     }
 
     async fn resolve_incident(
@@ -641,12 +645,12 @@ impl Storage for Store {
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,
-    ) -> Result<Option<IncidentRecord>> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
-        let record = incidents::resolve(&mut tx, monitor, at).await?;
-        incidents::save_state(&mut tx, monitor, state).await?;
+        let resolved = resolve_with_outbox(&mut tx, monitor, at, state, outbox).await?;
         tx.commit().await?;
-        Ok(record)
+        Ok(resolved)
     }
 
     async fn append_agent_result(&self, result: &CheckResult, maintenance: bool) -> Result<()> {
@@ -680,15 +684,15 @@ impl Storage for Store {
         agent: LocationId,
         incident: &Incident,
         state: &MonitorState,
-    ) -> Result<IncidentRecord> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
         if !results::lock_assigned(&mut tx, incident.monitor, agent).await? {
             return Err(StorageError::NotFound);
         }
-        let record = incidents::open(&mut tx, incident).await?;
-        incidents::save_state(&mut tx, incident.monitor, state).await?;
+        let opened = open_with_outbox(&mut tx, incident, state, outbox).await?;
         tx.commit().await?;
-        Ok(record)
+        Ok(opened)
     }
 
     async fn resolve_agent_incident(
@@ -697,15 +701,15 @@ impl Storage for Store {
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,
-    ) -> Result<Option<IncidentRecord>> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
         if !results::lock_assigned(&mut tx, monitor, agent).await? {
             return Err(StorageError::NotFound);
         }
-        let record = incidents::resolve(&mut tx, monitor, at).await?;
-        incidents::save_state(&mut tx, monitor, state).await?;
+        let resolved = resolve_with_outbox(&mut tx, monitor, at, state, outbox).await?;
         tx.commit().await?;
-        Ok(record)
+        Ok(resolved)
     }
 
     async fn open_incident_for(
@@ -757,6 +761,55 @@ impl Storage for Store {
 
     async fn delete_incident_note(&self, account: AccountId, id: NoteId) -> Result<()> {
         incidents::delete_note(&self.pool, account, id).await
+    }
+
+    async fn claim_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim> {
+        let mut tx = self.begin_write().await?;
+        let claim = outbox::claim(&mut tx, owner, epoch, token, now, limit).await?;
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        outbox::fence(&self.pool, id, owner, token, now).await
+    }
+
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        outbox::sent(&self.pool, id, owner, token, now).await
+    }
+
+    async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {
+        outbox::progress(&self.pool, id).await
+    }
+
+    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
+        outbox::for_monitor(&self.pool, monitor, page).await
+    }
+
+    async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned> {
+        let mut tx = self.begin_write().await?;
+        let pruned = outbox::prune(&mut tx, before).await?;
+        tx.commit().await?;
+        Ok(pruned)
     }
 
     async fn create_channel(
@@ -1326,6 +1379,43 @@ impl Storage for Store {
     async fn delete_setting(&self, account: AccountId, key: &str) -> Result<bool> {
         settings::delete(&self.pool, account, key).await
     }
+}
+
+/// Opens the incident, writes its outbox row if there is a draft, and saves
+/// the state, in the caller's transaction.
+async fn open_with_outbox(
+    conn: &mut Conn,
+    incident: &Incident,
+    state: &MonitorState,
+    outbox: Option<&NewOutbox>,
+) -> Result<(IncidentRecord, Option<OutboxId>)> {
+    let record = incidents::open(&mut *conn, incident).await?;
+    let id = match outbox {
+        Some(draft) => Some(outbox::insert_opened(&mut *conn, &record, draft).await?),
+        None => None,
+    };
+    incidents::save_state(conn, incident.monitor, state).await?;
+    Ok((record, id))
+}
+
+/// Resolves the open incident, writes the recovery's outbox row if there is
+/// a draft, and saves the state, in the caller's transaction.
+async fn resolve_with_outbox(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    at: Timestamp,
+    state: &MonitorState,
+    outbox: Option<&NewOutbox>,
+) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
+    let record = incidents::resolve(&mut *conn, monitor, at).await?;
+    let id = match outbox {
+        Some(draft) => {
+            Some(outbox::insert_resolved(&mut *conn, monitor, at, record.as_ref(), draft).await?)
+        }
+        None => None,
+    };
+    incidents::save_state(conn, monitor, state).await?;
+    Ok((record, id))
 }
 
 /// Fails, so the caller's transaction rolls back, if the account had

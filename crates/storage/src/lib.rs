@@ -43,6 +43,10 @@
 //! Push agents (see [`Agent`]) are an account's own check locations. A
 //! monitor assigned to one, [`MonitorRecord::location`], runs only there.
 //!
+//! Opening or resolving an incident can also write a row of the alert
+//! outbox, so an alert is owed exactly when its transition committed (see
+//! [`OutboxEntry`]).
+//!
 //! Monitors can be organised in groups and tagged (see [`MonitorGroup`] and
 //! [`Tag`]), and status pages list them in sections and take email
 //! subscribers (see [`Subscriber`]).
@@ -61,6 +65,7 @@ mod id;
 mod incident;
 pub mod maintenance;
 mod monitor;
+mod outbox;
 pub mod postgres;
 pub mod results;
 pub mod schema;
@@ -90,11 +95,16 @@ pub use error::{ConflictKind, Result, StorageError};
 pub use group::{MAX_LABELS, MonitorGroup, Tag};
 pub use id::{
     AccountId, AgentTokenId, ApiTokenId, ChannelId, DeliveryId, IncidentId, MaintenanceId,
-    MonitorGroupId, NoteId, SectionId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
+    MonitorGroupId, NoteId, OutboxId, SectionId, SessionId, StatusPageId, SubscriberId, TagId,
+    UserId,
 };
 pub use incident::{IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
 pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
+pub use outbox::{
+    ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxClaim,
+    OutboxEntry, OutboxEvent, OutboxProgress, OutboxPruned, SenderId,
+};
 pub use postgres::PostgresStore;
 pub use results::{Bucket, DayUptime, Page, TimeRange, Uptime};
 pub use schema::{MigrationName, SchemaMismatch};

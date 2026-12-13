@@ -1,7 +1,8 @@
 //! Opening a database again reruns migrations without harm, later
 //! migrations keep existing data, the in-memory SQLite store works, and a
 //! Postgres store opened without migrating checks the applied migrations
-//! with reads alone.
+//! with reads alone. The previous release (0.8.0) keeps working against a
+//! database with the alert outbox applied.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -10,14 +11,16 @@ use sqlx::Connection;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use uptimefish_core::{Failure, Incident, MonitorState};
 use uptimefish_storage::{
-    AccountId, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, Page, PageLook, PostgresStore,
-    SchemaMismatch, SqliteStore, StatusPageInput, Storage, StorageError,
+    AccountId, ClaimToken, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, NewOutbox, Page,
+    PageLook, PostgresStore, SchemaMismatch, SenderId, SqliteStore, StatusPageInput, Storage,
+    StorageError, SubscriberId,
 };
 
 use crate::harness::{
-    BASE, Backend, account, drop_schema, fresh_schema, monitor, now, postgres_pool, postgres_url,
-    ts,
+    BASE, Backend, DAY, account, drop_schema, fresh_schema, monitor, now, postgres_pool,
+    postgres_url, ts,
 };
 
 async fn reopen(backend: Backend) {
@@ -62,7 +65,10 @@ async fn sqlite_in_memory() {
 const BEFORE_DELIVERY_KEYS: i64 = 2;
 
 /// A migrator for `backend`'s migrations up to and including `through`,
-/// copied into `dir`.
+/// copied into `dir`. It takes no migration lock: each test has a schema
+/// of its own, and sqlx would wait for the lock inside a query, which a
+/// concurrent index build in another test's migration would wait for in
+/// turn (see `migrate` in src/postgres.rs).
 async fn migrator_through(backend: &str, through: i64, dir: &Path) -> Migrator {
     let source: PathBuf = [env!("CARGO_MANIFEST_DIR"), "migrations", backend]
         .iter()
@@ -75,7 +81,9 @@ async fn migrator_through(backend: &str, through: i64, dir: &Path) -> Migrator {
             std::fs::copy(&path, dir.join(name)).unwrap();
         }
     }
-    Migrator::new(dir).await.unwrap()
+    let mut migrator = Migrator::new(dir).await.unwrap();
+    migrator.set_locking(false);
+    migrator
 }
 
 /// Entries logged before delivery keys, written as that schema had them:
@@ -107,6 +115,9 @@ async fn old_deliveries_survive_the_key_migration(store: &dyn Storage) {
         ok: true,
         error_code: None,
         key: Some(DeliveryKey::from_bytes([9; 16])),
+        outbox: None,
+        lease_epoch: None,
+        subscriber: None,
     };
     let first = store.record_delivery(&sent).await.unwrap();
     assert_eq!(store.record_delivery(&sent).await.unwrap(), first);
@@ -269,7 +280,7 @@ async fn postgres_page_looks_migrate_existing_pages() {
 }
 
 /// The newest migration, which every check below expects to be applied.
-const NEWEST: i64 = 5;
+const NEWEST: i64 = 7;
 
 /// Why opening `schema` without migrating failed.
 async fn mismatch(pool: sqlx::PgPool) -> SchemaMismatch {
@@ -429,11 +440,13 @@ async fn postgres_verified_open_refuses_a_missing_migration() {
             error,
             SchemaMismatch::Missing(vec![MigrationName {
                 version: NEWEST,
-                description: "agents".into(),
+                description: "deliveries outbox index".into(),
             }])
         );
         assert!(
-            error.to_string().contains("lacks migration 0005 agents"),
+            error
+                .to_string()
+                .contains("lacks migration 0007 deliveries outbox index"),
             "{error}"
         );
     }
@@ -557,6 +570,46 @@ fn the_migration_lock_id_follows_sqlx() {
     assert_eq!(migration_lock_id(""), 0);
 }
 
+/// Takes the migration lock on a connection of its own, as a migrating
+/// server would, and returns the connection and the lock's key. Polls for
+/// it, as the store does, rather than wait inside a query, which another
+/// test's index build would wait for while its migration holds the lock.
+async fn hold_migration_lock(url: &str) -> (PgConnection, i64) {
+    hold_migration_lock_on(&PgConnectOptions::from_str(url).unwrap()).await
+}
+
+/// [`hold_migration_lock`] on the database `options` name.
+async fn hold_migration_lock_on(options: &PgConnectOptions) -> (PgConnection, i64) {
+    let mut holder = PgConnection::connect_with(options).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    let lock = migration_lock_id(&database);
+    for _ in 0..3000 {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(lock)
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        if taken {
+            return (holder, lock);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the migration lock stayed taken for a minute");
+}
+
+/// Lets go of a lock taken by [`hold_migration_lock`].
+async fn release_migration_lock(mut holder: PgConnection, lock: i64) {
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(lock)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    holder.close().await.unwrap();
+}
+
 /// A verified open never takes the migration lock: it finishes while
 /// another session holds it, as during a migration on the primary.
 #[tokio::test]
@@ -567,29 +620,14 @@ async fn postgres_verified_open_ignores_the_migration_lock() {
     let schema = fresh_schema(&url).await;
     migrated_then(&url, &schema, "SELECT 1").await;
 
-    let mut holder = PgConnection::connect(&url).await.unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&mut holder)
-        .await
-        .unwrap();
-    let lock = migration_lock_id(&database);
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(lock)
-        .execute(&mut holder)
-        .await
-        .unwrap();
+    let (holder, lock) = hold_migration_lock(&url).await;
     // Every test migrating this database waits meanwhile, so keep it short.
     let opened = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         PostgresStore::from_pool_verified(read_only_pool(&url, &schema).await),
     )
     .await;
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock)
-        .execute(&mut holder)
-        .await
-        .unwrap();
-    holder.close().await.unwrap();
+    release_migration_lock(holder, lock).await;
     let store = opened
         .expect("the verified open waited for the migration lock")
         .unwrap();
@@ -627,4 +665,985 @@ async fn postgres_default_account_only_reads() {
     assert_eq!(store.ensure_default_account(now()).await.unwrap(), first);
     store.close().await;
     drop_schema(&url, &schema).await;
+}
+
+/// The last migration before the alert outbox: what 0.8.0 runs.
+const BEFORE_OUTBOX: i64 = 5;
+
+/// A monitor, an open incident and a delivery for it, written as 0.8.0's
+/// schema had them.
+fn old_outage() -> String {
+    let check = serde_json::to_string(&monitor("api").check).unwrap();
+    format!(
+        "INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
+        INSERT INTO monitors (account_id, name, check_config, interval_secs, timeout_ms,
+            failure_threshold, paused, created_at, updated_at)
+            VALUES (1, 'api', '{check}', 60, 10000, 2, FALSE, 0, 0);
+        INSERT INTO incidents (monitor_id, started_at, resolved_at, cause)
+            VALUES (1, {BASE}, NULL, '{{\"kind\":\"timeout\"}}');
+        INSERT INTO deliveries (account_id, channel_kind, event, at, ok, error_code,
+            incident_id, delivery_key)
+            VALUES (1, 'email', 'down', {BASE}, TRUE, NULL, 1,
+            '0909090909090909090909090909090a');"
+    )
+}
+
+/// After the outbox migration, 0.8.0's delivery reads back with no outbox,
+/// epoch or subscriber, and its open incident, which has no outbox row,
+/// resolves with one.
+async fn an_old_outage_survives_the_outbox_migration(store: &dyn Storage) {
+    let acme = AccountId(1);
+    let log = store.deliveries(acme, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].outbox, log[0].lease_epoch, log[0].subscriber),
+        (None, None, None)
+    );
+    assert!(log[0].key.is_some());
+    let id = uptimefish_core::MonitorId(1);
+    let open = store.open_incident_for(acme, id).await.unwrap().unwrap();
+    assert!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let owner = SenderId::new("a:1").unwrap();
+    let draft = NewOutbox {
+        monitor_name: "api".into(),
+        monitor_target: "https://example.com/health".into(),
+        down_since: ts(BASE + 1),
+        created_at: ts(BASE + 2),
+        raised_epoch: Some(9),
+        owner: owner.clone(),
+        claim: ClaimToken::new("c:1").unwrap(),
+    };
+    let (resolved, outbox) = store
+        .resolve_incident(id, ts(BASE + 2), &MonitorState::new(), Some(&draft))
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, open.id);
+    let rows = store.monitor_outbox(id, Page::first(10)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(Some(rows[0].id), outbox);
+    assert_eq!(rows[0].incident, Some(open.id));
+    assert_eq!(rows[0].started_at, ts(BASE));
+}
+
+#[tokio::test]
+async fn sqlite_the_outbox_migration_keeps_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimefish.db");
+    let pool = sqlite_pool(&file).await;
+    migrator_through("sqlite", BEFORE_OUTBOX, &migrations)
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(old_outage()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = SqliteStore::open(&file).await.unwrap();
+    an_old_outage_survives_the_outbox_migration(&store).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_the_outbox_migration_keeps_old_rows() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_OUTBOX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(old_outage()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    an_old_outage_survives_the_outbox_migration(&store).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+async fn sqlite_pool(file: &Path) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+/// Seeds what the outbox's foreign keys point at, with this release's
+/// store: a monitor with an open incident and its outbox row, a channel,
+/// and a delivery logged against the row. Returns the monitor.
+async fn outbox_in_use(store: &dyn Storage) -> uptimefish_core::MonitorId {
+    let acme = account(store, "Acme").await;
+    let id = store
+        .create_monitor(acme.id, &monitor("api"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let draft = NewOutbox {
+        monitor_name: "api".into(),
+        monitor_target: "https://example.com/health".into(),
+        down_since: ts(BASE),
+        created_at: ts(BASE),
+        raised_epoch: Some(3),
+        owner: SenderId::new("a:1").unwrap(),
+        claim: ClaimToken::new("c:1").unwrap(),
+    };
+    let (incident, outbox) = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: ts(BASE),
+                resolved_at: None,
+                cause: Failure::Timeout,
+            },
+            &MonitorState::new(),
+            Some(&draft),
+        )
+        .await
+        .unwrap();
+    store
+        .record_delivery(&NewDelivery {
+            account: acme.id,
+            channel: None,
+            incident: Some(incident.id),
+            channel_kind: EMAIL_KIND.into(),
+            event: "down".into(),
+            at: ts(BASE),
+            ok: true,
+            error_code: None,
+            key: Some(DeliveryKey::from_bytes([1; 16])),
+            outbox,
+            lease_epoch: Some(3),
+            subscriber: Some(SubscriberId(5)),
+        })
+        .await
+        .unwrap();
+    id
+}
+
+/// The previous release's own SQL, copied verbatim from 0.8.0's (and
+/// 0.7.0's, which is the same) `sql/channels.rs`,
+/// `sql/incidents.rs` and `sql/monitors.rs`, run in one transaction on
+/// `$tx`. `$lock` is its backend's `LOCK_MONITOR`. Each statement must
+/// still succeed with the outbox applied: the new columns are nullable and
+/// 0.8.0's inserts name their columns.
+macro_rules! previous_writes {
+    ($tx:expr, $lock:expr) => {{
+        let tx = $tx;
+        let monitor = 1_i64;
+        // Resolving the incident this release opened.
+        sqlx::query($lock)
+            .bind(monitor)
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        let (resolved,): (i64,) = sqlx::query_as(
+            "UPDATE incidents \
+             SET resolved_at = CASE WHEN $1 < started_at THEN started_at ELSE $1 END \
+             WHERE monitor_id = $2 AND resolved_at IS NULL RETURNING id",
+        )
+        .bind(BASE + 10)
+        .bind(monitor)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitor_states (monitor_id, state) \
+             SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM monitors WHERE id = $1) \
+             ON CONFLICT (monitor_id) DO UPDATE SET state = excluded.state",
+        )
+        .bind(monitor)
+        .bind(sqlx::types::Json(MonitorState::new()))
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        // Opening another.
+        sqlx::query($lock)
+            .bind(monitor)
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        let (opened,): (i64,) = sqlx::query_as(
+            "INSERT INTO incidents (monitor_id, started_at, resolved_at, cause) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(monitor)
+        .bind(BASE + 20)
+        .bind(None::<i64>)
+        .bind(sqlx::types::Json(Failure::Timeout))
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        // Logging its delivery, and reading the log.
+        let logged: Option<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "INSERT INTO deliveries \
+             (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+             delivery_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING RETURNING \
+             id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+             delivery_key",
+        )
+        .bind(1_i64)
+        .bind(None::<i64>)
+        .bind(Some(opened))
+        .bind(EMAIL_KIND)
+        .bind("down")
+        .bind(BASE + 20)
+        .bind(true)
+        .bind(None::<String>)
+        .bind(Some("02020202020202020202020202020202"))
+        .fetch_optional(&mut **tx)
+        .await
+        .unwrap();
+        assert!(logged.is_some());
+        let log: Vec<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT id, account_id, channel_id, incident_id, channel_kind, event, at, ok, \
+             error_code, delivery_key FROM deliveries WHERE account_id = $1 \
+             ORDER BY at DESC, id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(1_i64)
+        .bind(10_i64)
+        .bind(0_i64)
+        .fetch_all(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(log.len(), 2);
+        let (sent,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM deliveries WHERE account_id = $1 AND channel_kind = $2 \
+             AND ok = TRUE AND at >= $3 AND at < $4",
+        )
+        .bind(1_i64)
+        .bind(EMAIL_KIND)
+        .bind(BASE)
+        .bind(BASE + DAY)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(sent, 2);
+        (resolved, opened)
+    }};
+}
+
+/// 0.8.0's pruning and deletes, which reach the outbox through its
+/// foreign keys.
+macro_rules! previous_deletes {
+    ($pool:expr) => {{
+        let pool = $pool;
+        // Prunes the delivery logged against the outbox row.
+        let pruned = sqlx::query("DELETE FROM deliveries WHERE at < $1")
+            .bind(BASE + 20)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(pruned.rows_affected(), 1);
+        // Deletes the monitor, and with it its outbox row.
+        let deleted = sqlx::query("DELETE FROM monitors WHERE id = $1 AND account_id = $2")
+            .bind(1_i64)
+            .bind(1_i64)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+    }};
+}
+
+/// What 0.8.0 wrote reads back through this release, without outbox
+/// fields, and its deletes took the outbox rows with them.
+async fn previous_writes_read_back(store: &dyn Storage, opened: i64) {
+    let acme = AccountId(1);
+    let log = store.deliveries(acme, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].incident, None, "its incident went with the monitor");
+    assert_eq!(
+        (log[0].outbox, log[0].lease_epoch, log[0].subscriber),
+        (None, None, None)
+    );
+    assert!(opened > 0);
+    let monitor = uptimefish_core::MonitorId(1);
+    assert!(
+        store
+            .monitor_outbox(monitor, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_previous_keeps_working_after_the_outbox_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("uptimefish.db");
+    let store = SqliteStore::open(&file).await.unwrap();
+    let id = outbox_in_use(&store).await;
+    assert_eq!(id.get(), 1);
+
+    let pool = sqlite_pool(&file).await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (_, opened) = previous_writes!(&mut tx, "SELECT 1 FROM monitors WHERE id = $1");
+    tx.commit().await.unwrap();
+    // The outbox row from this release is still there, unchanged.
+    assert_eq!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    previous_deletes!(&pool);
+    pool.close().await;
+
+    previous_writes_read_back(&store, opened).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_previous_keeps_working_after_the_outbox_migration() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    let id = outbox_in_use(&store).await;
+    assert_eq!(id.get(), 1);
+
+    let pool = postgres_pool(&url, &schema).await;
+    let mut tx = pool.begin().await.unwrap();
+    let (_, opened) = previous_writes!(
+        &mut tx,
+        "SELECT 1 FROM monitors WHERE id = $1 FOR NO KEY UPDATE"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    previous_deletes!(&pool);
+    pool.close().await;
+
+    previous_writes_read_back(&store, opened).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// Rolling back to 0.8.0 with `migrate = true` fails once the outbox is
+/// applied: sqlx refuses a database with a migration it does not know, so
+/// a rollback needs a manual down script.
+fn refused_as_unknown(error: sqlx::migrate::MigrateError) {
+    assert!(
+        matches!(error, sqlx::migrate::MigrateError::VersionMissing(6)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_previous_cannot_migrate_after_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimefish.db");
+    SqliteStore::open(&file).await.unwrap().close().await;
+    let pool = sqlite_pool(&file).await;
+    let previous = migrator_through("sqlite", BEFORE_OUTBOX, &migrations).await;
+    refused_as_unknown(previous.run(&pool).await.unwrap_err());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_previous_cannot_migrate_after_the_outbox() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(&url, &schema, "SELECT 1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    let previous = migrator_through("postgres", BEFORE_OUTBOX, dir.path()).await;
+    refused_as_unknown(previous.run(&pool).await.unwrap_err());
+    pool.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// The last migration before the delivery log's outbox index.
+const BEFORE_OUTBOX_INDEX: i64 = 6;
+
+/// Whether the delivery log's outbox index is valid, and its definition,
+/// or `None` without one.
+async fn outbox_index(pool: &sqlx::PgPool) -> Option<(bool, String)> {
+    sqlx::query_as(
+        "SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index \
+         WHERE indexrelid = to_regclass('deliveries_outbox')",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A connection to `schema`, outside any pool.
+async fn postgres_connection(url: &str, schema: &str) -> PgConnection {
+    let options = PgConnectOptions::from_str(url)
+        .unwrap()
+        .options([("search_path", schema)]);
+    PgConnection::connect_with(&options).await.unwrap()
+}
+
+/// A concurrent build of the outbox index that fails partway leaves an
+/// invalid index of its name, and 0007 unrecorded. The next migration drops
+/// it and builds the index whole, rather than keep it through `IF NOT
+/// EXISTS`.
+#[tokio::test]
+async fn postgres_an_interrupted_index_build_is_built_again() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_OUTBOX_INDEX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
+        INSERT INTO deliveries (account_id, channel_kind, event, at, ok)
+            VALUES (1, 'email', 'down', 1, TRUE), (1, 'email', 'down', 2, TRUE);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A build under the index's name that fails after it began: the two
+    // rows break its uniqueness.
+    let failed = sqlx::raw_sql(
+        "CREATE UNIQUE INDEX CONCURRENTLY deliveries_outbox ON deliveries (account_id)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(failed.is_err());
+    assert!(matches!(outbox_index(&pool).await, Some((false, _))));
+    pool.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    store.close().await;
+    let pool = postgres_pool(&url, &schema).await;
+    let (valid, definition) = outbox_index(&pool).await.unwrap();
+    assert!(valid, "{definition}");
+    assert!(
+        definition.contains("(outbox_id) WHERE (outbox_id IS NOT NULL)")
+            && !definition.contains("UNIQUE"),
+        "{definition}"
+    );
+    pool.close().await;
+    assert_eq!(recorded(&url, &schema).await, Some((1..=NEWEST).collect()));
+    drop_schema(&url, &schema).await;
+}
+
+/// While 0007 builds the outbox index, a server on the previous release
+/// still writes and reads deliveries: the build takes no lock that blocks
+/// them. Here the build waits for one such write's open transaction, as it
+/// waits for every transaction that could write the table, and meanwhile
+/// another write and a read go through. 0006 added the foreign key NOT
+/// VALID, so without reading the table, and it still holds for new rows.
+#[tokio::test]
+async fn postgres_the_index_build_blocks_no_delivery_writes() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_OUTBOX_INDEX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO accounts (name, created_at) VALUES ('Acme', 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let insert = |at: i64| {
+        format!(
+            "INSERT INTO deliveries (account_id, channel_kind, event, at, ok) \
+             VALUES (1, 'email', 'down', {at}, TRUE)"
+        )
+    };
+
+    // The previous release, in the middle of logging a delivery.
+    let mut writer = postgres_connection(&url, &schema).await;
+    sqlx::query("BEGIN").execute(&mut writer).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(insert(1)))
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut writer)
+        .await
+        .unwrap();
+
+    let migrating = {
+        let pool = postgres_pool(&url, &schema).await;
+        tokio::spawn(PostgresStore::from_pool(pool))
+    };
+    // Wait until the migration holds a lock on deliveries stronger than a
+    // reader's or writer's: the build has begun.
+    let mut building = false;
+    for _ in 0..500 {
+        building = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = to_regclass('deliveries') \
+             AND pid <> $1 AND mode NOT IN ('AccessShareLock', 'RowExclusiveLock'))",
+        )
+        .bind(writer_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if building {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(building, "the index build did not begin");
+
+    let meanwhile = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(insert(2)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("a delivery write or read waited for the index build");
+    assert_eq!(meanwhile, 1, "the open write is not visible yet");
+    assert!(
+        !migrating.is_finished(),
+        "the build did not wait for the open write"
+    );
+
+    sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+    writer.close().await.unwrap();
+    let store = tokio::time::timeout(std::time::Duration::from_secs(60), migrating)
+        .await
+        .expect("the migration did not finish")
+        .unwrap()
+        .unwrap();
+    store.close().await;
+
+    assert!(matches!(outbox_index(&pool).await, Some((true, _))));
+    let validated: bool = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint \
+         WHERE conrelid = to_regclass('deliveries') AND conname = 'deliveries_outbox_id_fkey'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!validated, "0006 checked the existing rows");
+    let dangling = sqlx::raw_sql(
+        "INSERT INTO deliveries (account_id, channel_kind, event, at, ok, outbox_id) \
+         VALUES (1, 'email', 'down', 3, TRUE, 999)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(dangling.is_err(), "a link to no outbox row was taken");
+    pool.close().await;
+    assert_eq!(recorded(&url, &schema).await, Some((1..=NEWEST).collect()));
+    drop_schema(&url, &schema).await;
+}
+
+/// Migrating takes the advisory lock sqlx's migrator takes, which every
+/// earlier release uses, so they never migrate at once. It polls for the
+/// lock rather than wait inside a query: a waiting query would hold a
+/// snapshot that another migrator's concurrent index build waits for,
+/// while that migrator holds the lock it waits for.
+#[tokio::test]
+async fn postgres_migrating_polls_for_the_migration_lock() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let (mut holder, lock) = hold_migration_lock(&url).await;
+    let migrating = {
+        let pool = postgres_pool(&url, &schema).await;
+        tokio::spawn(PostgresStore::from_pool(pool))
+    };
+    // Every test migrating this database waits meanwhile, so keep it short.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let finished = migrating.is_finished();
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' \
+         AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+    )
+    .fetch_one(&mut holder)
+    .await
+    .unwrap();
+    release_migration_lock(holder, lock).await;
+    assert!(!finished, "the migration did not wait for the lock");
+    assert!(!waiting, "a session waited for the lock inside a query");
+    let store = tokio::time::timeout(std::time::Duration::from_secs(60), migrating)
+        .await
+        .expect("the migration did not finish")
+        .unwrap()
+        .unwrap();
+    store.close().await;
+    assert_eq!(recorded(&url, &schema).await, Some((1..=NEWEST).collect()));
+    drop_schema(&url, &schema).await;
+}
+
+/// A database of its own, for a test with a session that waits for the
+/// migration lock inside a query, as sqlx's own migrator does. The lock's
+/// key comes from the database's name, and an index build waits only for
+/// snapshots in its own database, so the other tests' migrations neither
+/// wait for this test's sessions nor make them wait. Returns the
+/// database's connection options and its name, for [`drop_database`].
+async fn fresh_database(url: &str) -> (PgConnectOptions, String) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("uwlock_{}_{next}_{nanos}", std::process::id());
+    let mut admin = PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+    let options = PgConnectOptions::from_str(url).unwrap().database(&name);
+    (options, name)
+}
+
+/// Drops a database made by [`fresh_database`].
+async fn drop_database(url: &str, name: &str) {
+    let mut admin = PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.unwrap();
+}
+
+/// What a 0.8.0 server does when it starts with `database.migrate = true`:
+/// sqlx's own migrator over 0001 to 0005, which waits for the migration
+/// lock inside a query (`SELECT pg_advisory_lock`). On a pool of its own,
+/// closed after, as a server that fails to migrate exits.
+async fn previous_release_migrates(
+    options: &PgConnectOptions,
+) -> Result<(), sqlx::migrate::MigrateError> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut previous = migrator_through("postgres", BEFORE_OUTBOX, dir.path()).await;
+    previous.set_locking(true);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let result = previous.run(&pool).await;
+    pool.close().await;
+    result
+}
+
+/// Polls `sql`, a query for one boolean, for up to a minute, and returns
+/// whether it came true.
+async fn comes_true(pool: &sqlx::PgPool, sql: String) -> bool {
+    for _ in 0..3000 {
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if found {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A database migrated through 0006, with an account, and a connection in
+/// the middle of logging a delivery, which holds a build of the outbox
+/// index at its start until it commits, with its backend's pid.
+async fn before_the_index_build(
+    url: &str,
+) -> (PgConnectOptions, String, sqlx::PgPool, PgConnection, i32) {
+    let (options, database) = fresh_database(url).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    migrator_through("postgres", BEFORE_OUTBOX_INDEX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO accounts (name, created_at) VALUES ('Acme', 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut writer = PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut writer).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO deliveries (account_id, channel_kind, event, at, ok) \
+         VALUES (1, 'email', 'down', 1, TRUE)",
+    )
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut writer)
+        .await
+        .unwrap();
+    (options, database, pool, writer, writer_pid)
+}
+
+/// Starts this release's migration of the database `options` name, as a
+/// server would.
+fn spawn_migration(
+    options: &PgConnectOptions,
+) -> tokio::task::JoinHandle<Result<PostgresStore, StorageError>> {
+    let options = options.clone();
+    tokio::spawn(async move {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        PostgresStore::from_pool(pool).await
+    })
+}
+
+/// Waits until a build of an index is held up by `writer_pid`'s open
+/// transaction.
+async fn build_waits_for(pool: &sqlx::PgPool, writer_pid: i32) {
+    assert!(
+        comes_true(
+            pool,
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+                 WHERE {writer_pid} = ANY (pg_blocking_pids(pid)))"
+            ),
+        )
+        .await,
+        "the index build did not begin"
+    );
+}
+
+/// Waits for a migration to end, for at most a minute.
+async fn migration_ends(
+    migrating: tokio::task::JoinHandle<Result<PostgresStore, StorageError>>,
+) -> Result<(), StorageError> {
+    let store = tokio::time::timeout(std::time::Duration::from_secs(60), migrating)
+        .await
+        .expect("the migration hung")
+        .unwrap()?;
+    store.close().await;
+    Ok(())
+}
+
+/// The outbox index is whole, and every migration is recorded: 0.8.0's
+/// 0001 to 0005 and this release's.
+async fn fully_migrated(pool: &sqlx::PgPool) {
+    let (valid, definition) = outbox_index(pool).await.expect("no outbox index");
+    assert!(valid, "{definition}");
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(versions, (1..=NEWEST).collect::<Vec<_>>());
+}
+
+/// A 0.8.0 server starts with migrations on while 0007 builds the outbox
+/// index, and the build goes on. The build does not hold the migration
+/// lock, so the old migrator takes it at once rather than wait inside a
+/// query whose snapshot the build would wait for, and fails, as it always
+/// does once 0006 is applied. The migration finishes on its first try.
+#[tokio::test]
+async fn postgres_a_previous_migrator_during_the_index_build_fails_alone() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let (options, database, pool, mut writer, writer_pid) = before_the_index_build(&url).await;
+    let migrating = spawn_migration(&options);
+    build_waits_for(&pool, writer_pid).await;
+
+    let previous = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        previous_release_migrates(&options),
+    )
+    .await
+    .expect("the previous release's migrator waited for the build");
+    refused_as_unknown(previous.unwrap_err());
+    assert!(!migrating.is_finished(), "the build did not wait");
+
+    sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+    writer.close().await.unwrap();
+    migration_ends(migrating).await.unwrap();
+    fully_migrated(&pool).await;
+    // Restarted, it fails the same way.
+    refused_as_unknown(previous_release_migrates(&options).await.unwrap_err());
+    pool.close().await;
+    drop_database(&url, &database).await;
+}
+
+/// The same, while another session holds the migration lock: the 0.8.0
+/// migrator waits for it inside a query, and the build, at its end, waits
+/// out that query's snapshot. That wait is no cycle, as the build's
+/// session does not hold the migration lock: past `deadlock_timeout`
+/// neither is cancelled. Once the lock is let go, the old migrator fails
+/// as before, the build finishes, and the migration records it.
+#[tokio::test]
+async fn postgres_the_index_build_waits_out_a_previous_migrator() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let (options, database, pool, mut writer, writer_pid) = before_the_index_build(&url).await;
+    let migrating = spawn_migration(&options);
+    build_waits_for(&pool, writer_pid).await;
+    let (holder, lock) = hold_migration_lock_on(&options).await;
+
+    let previous = previous_release_migrates(&options);
+    let meanwhile = async {
+        let waiting = comes_true(
+            &pool,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND wait_event = 'advisory')"
+                .to_owned(),
+        )
+        .await;
+        assert!(waiting, "the previous migrator did not wait for the lock");
+        sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+        // The build gets to its wait for older snapshots, and stays there
+        // past the default deadlock_timeout of a second.
+        let build_waits = comes_true(
+            &pool,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+             WHERE datname = current_database() \
+             AND phase = 'waiting for old snapshots')"
+                .to_owned(),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let still_waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+             WHERE datname = current_database() \
+             AND phase = 'waiting for old snapshots')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let finished = migrating.is_finished();
+        release_migration_lock(holder, lock).await;
+        (build_waits, still_waits, finished)
+    };
+    let (previous, (build_waits, still_waits, finished)) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(previous, meanwhile)
+        })
+        .await
+        .expect("the previous release's migrator hung");
+    assert!(build_waits, "the build did not wait for the old migrator");
+    assert!(still_waits && !finished, "the build did not keep waiting");
+    refused_as_unknown(previous.unwrap_err());
+    writer.close().await.unwrap();
+    migration_ends(migrating).await.unwrap();
+    fully_migrated(&pool).await;
+    pool.close().await;
+    drop_database(&url, &database).await;
+}
+
+/// Two servers of this release migrate at once while the outbox index is
+/// built. The second waits for the first's build rather than take its
+/// unfinished index for one left by a failed build and drop it, and both
+/// finish.
+#[tokio::test]
+async fn postgres_concurrent_migrations_build_the_index_once() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let (options, database, pool, mut writer, writer_pid) = before_the_index_build(&url).await;
+    let first = spawn_migration(&options);
+    build_waits_for(&pool, writer_pid).await;
+    let second = spawn_migration(&options);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let builds: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_stat_progress_create_index \
+         WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(builds, 1, "the second migration dropped or built the index");
+    assert!(!second.is_finished(), "the second migration did not wait");
+
+    sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+    writer.close().await.unwrap();
+    migration_ends(first).await.unwrap();
+    migration_ends(second).await.unwrap();
+    fully_migrated(&pool).await;
+    pool.close().await;
+    drop_database(&url, &database).await;
 }

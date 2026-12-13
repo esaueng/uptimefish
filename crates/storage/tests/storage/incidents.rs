@@ -49,9 +49,10 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
         .id;
 
     let opened = store
-        .open_incident(&incident(a, 1_000), &state(Status::Down, 1_000))
+        .open_incident(&incident(a, 1_000), &state(Status::Down, 1_000), None)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(opened.account, acme.id);
     assert_eq!(opened.incident, incident(a, 1_000));
     assert_eq!(
@@ -62,7 +63,7 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
     // A second open incident is refused, and its state is not saved.
     assert!(matches!(
         store
-            .open_incident(&incident(a, 2_000), &state(Status::Down, 2_000))
+            .open_incident(&incident(a, 2_000), &state(Status::Down, 2_000), None)
             .await,
         Err(StorageError::Conflict(ConflictKind::OpenIncident))
     ));
@@ -72,12 +73,12 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
     );
     // Another monitor may have its own.
     store
-        .open_incident(&incident(b, 2_000), &state(Status::Down, 2_000))
+        .open_incident(&incident(b, 2_000), &state(Status::Down, 2_000), None)
         .await
         .unwrap();
     assert!(matches!(
         store
-            .open_incident(&incident(MonitorId(999_999), 1), &MonitorState::new())
+            .open_incident(&incident(MonitorId(999_999), 1), &MonitorState::new(), None)
             .await,
         Err(StorageError::NotFound)
     ));
@@ -87,9 +88,10 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
         Some(opened)
     );
     let resolved = store
-        .resolve_incident(a, ts(5_000), &state(Status::Up, 5_000))
+        .resolve_incident(a, ts(5_000), &state(Status::Up, 5_000), None)
         .await
         .unwrap()
+        .0
         .unwrap();
     assert_eq!(resolved.id, opened.id);
     assert_eq!(resolved.incident.resolved_at, Some(ts(5_000)));
@@ -98,9 +100,10 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
     // Nothing open: the state is still saved.
     assert_eq!(
         store
-            .resolve_incident(a, ts(6_000), &state(Status::Up, 6_000))
+            .resolve_incident(a, ts(6_000), &state(Status::Up, 6_000), None)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         None
     );
     assert_eq!(
@@ -109,16 +112,17 @@ async fn one_open_incident_per_monitor(store: Arc<dyn Storage>) {
     );
 
     // After resolving, a new outage opens a new incident.
-    let again = store
-        .open_incident(&incident(a, 7_000), &state(Status::Down, 7_000))
+    let (again, _) = store
+        .open_incident(&incident(a, 7_000), &state(Status::Down, 7_000), None)
         .await
         .unwrap();
     assert_ne!(again.id, opened.id);
     // Clock skew: a resolution before the start is moved up to the start.
     let skewed = store
-        .resolve_incident(a, ts(6_500), &state(Status::Up, 6_500))
+        .resolve_incident(a, ts(6_500), &state(Status::Up, 6_500), None)
         .await
         .unwrap()
+        .0
         .unwrap();
     assert_eq!(skewed.incident.resolved_at, Some(ts(7_000)));
 }
@@ -136,7 +140,11 @@ async fn racing_opens_leave_one_incident(store: Arc<dyn Storage>) {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .open_incident(&incident(id, 1_000 + n), &state(Status::Down, 1_000 + n))
+                    .open_incident(
+                        &incident(id, 1_000 + n),
+                        &state(Status::Down, 1_000 + n),
+                        None,
+                    )
                     .await
             })
         })
@@ -177,11 +185,12 @@ async fn incidents_are_listed_newest_first(store: Arc<dyn Storage>) {
     let mut ids = Vec::new();
     for (monitor, start) in [(a, 1_000), (b, 2_000), (a, 3_000)] {
         let record = store
-            .open_incident(&incident(monitor, start), &MonitorState::new())
+            .open_incident(&incident(monitor, start), &MonitorState::new(), None)
             .await
-            .unwrap();
+            .unwrap()
+            .0;
         store
-            .resolve_incident(monitor, ts(start + 500), &MonitorState::new())
+            .resolve_incident(monitor, ts(start + 500), &MonitorState::new(), None)
             .await
             .unwrap();
         ids.push(record.id);
@@ -215,9 +224,10 @@ async fn notes(store: Arc<dyn Storage>) {
         .monitor
         .id;
     let record = store
-        .open_incident(&incident(a, 1_000), &MonitorState::new())
+        .open_incident(&incident(a, 1_000), &MonitorState::new(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     let second = store
         .add_incident_note(acme.id, record.id, ts(3_000), "Fixed, monitoring.")
         .await

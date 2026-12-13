@@ -69,7 +69,7 @@ async fn other_accounts_objects_are_not_found() {
         )
         .await
         .unwrap();
-    let incident = app
+    let (incident, _) = app
         .store
         .open_incident(
             &Incident {
@@ -85,6 +85,7 @@ async fn other_accounts_objects_are_not_found() {
                 outage_since: Some(now),
                 last_failure_at: Some(now),
             },
+            None,
         )
         .await
         .unwrap();

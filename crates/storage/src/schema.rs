@@ -17,7 +17,7 @@ use thiserror::Error;
 /// sqlx's table of applied migrations, which [`Migrator::run`] creates.
 pub(crate) const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 
-/// One migration, as `0005 agents`.
+/// One migration, as `0006 alert outbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationName {
     pub version: i64,
@@ -204,6 +204,45 @@ mod tests {
     fn the_same_migrations_match() {
         let migrator = migrator();
         assert_eq!(compare(&migrator, &applied(&migrator)), Ok(()));
+    }
+
+    /// A build from before the alert outbox (0.8.0, through `0005 agents`)
+    /// finds `0006 alert outbox` and `0007 deliveries outbox index` applied
+    /// by a newer one: it keeps running if it checked at its own start, but
+    /// refuses to start again.
+    #[test]
+    fn a_build_before_the_outbox_sees_it_as_extra() {
+        let outbox = || {
+            vec![
+                MigrationName {
+                    version: 6,
+                    description: "alert outbox".into(),
+                },
+                MigrationName {
+                    version: 7,
+                    description: "deliveries outbox index".into(),
+                },
+            ]
+        };
+        for full in [
+            sqlx::migrate!("./migrations/postgres"),
+            sqlx::migrate!("./migrations/sqlite"),
+        ] {
+            let before = Migrator::with_migrations(
+                full.iter().filter(|m| m.version <= 5).cloned().collect(),
+            );
+            let applied = applied(&full);
+            assert_eq!(compare(&full, &applied), Ok(()));
+            assert_eq!(
+                compare(&before, &applied),
+                Err(SchemaMismatch::Extra(outbox()))
+            );
+            // And the newer build refuses a database still on 0005.
+            assert_eq!(
+                compare(&full, &applied[..5]),
+                Err(SchemaMismatch::Missing(outbox()))
+            );
+        }
     }
 
     #[test]

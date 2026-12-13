@@ -45,6 +45,13 @@ macro_rules! clock_ms {
     };
 }
 
+/// Nothing: `BEGIN IMMEDIATE` already makes claims run one at a time.
+macro_rules! skip_locked {
+    () => {
+        ""
+    };
+}
+
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]
 #[path = "sql/mod.rs"]
