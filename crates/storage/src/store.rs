@@ -589,9 +589,14 @@ pub trait Storage: Send + Sync + 'static {
     ///
     /// `token` must be new for each claim, and is reused only to retry the
     /// same claim after an error that left its outcome unknown, such as a
-    /// connection lost during the commit. A claim whose token already holds
-    /// rows changes nothing and returns those rows again, with the expiries
-    /// it reported, so a claim that committed is never lost to a retry.
+    /// connection lost during the commit. A claim retried with its token by
+    /// the same `owner` and `epoch` changes nothing and returns the rows it
+    /// still holds again, with the expiries it reported, so a claim that
+    /// committed is never lost to a retry. A token used before by another
+    /// owner or epoch, or an engine's ([`NewOutbox::claim`]), is refused
+    /// with [`ConflictKind::ClaimToken`](crate::ConflictKind::ClaimToken)
+    /// and changes nothing: a job under a new epoch never shares a token
+    /// with one under the old, and no caller gets another's claim.
     async fn claim_outbox(
         &self,
         owner: &SenderId,

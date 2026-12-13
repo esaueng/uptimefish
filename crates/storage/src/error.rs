@@ -59,6 +59,10 @@ pub enum ConflictKind {
     TooManyTokens,
     /// The monitor no longer runs from the agent whose result this is.
     NotAssigned,
+    /// The alert outbox claim token was used by another process or lease
+    /// epoch, or is an engine's: only the same caller may retry a claim
+    /// with its token.
+    ClaimToken,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -76,6 +80,7 @@ impl fmt::Display for ConflictKind {
             ConflictKind::InUse => "the item is still in use",
             ConflictKind::TooManyTokens => "the agent already has two active tokens",
             ConflictKind::NotAssigned => "the monitor no longer runs from that agent",
+            ConflictKind::ClaimToken => "the claim token belongs to another claim",
             ConflictKind::Other => "the change conflicts with existing data",
         })
     }

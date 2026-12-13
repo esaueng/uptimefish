@@ -30,6 +30,7 @@ suite!(
     only_the_owner_passes_the_fence_and_marks_sent,
     a_hand_back_stops_the_jobs_of_an_earlier_claim,
     a_claim_whose_outcome_was_lost_is_found_again,
+    a_claim_token_is_refused_to_another_claimant,
     progress_comes_from_successful_deliveries,
     deliveries_carry_the_outbox_fields,
     pruning_keeps_the_delivery_log,
@@ -808,6 +809,118 @@ async fn a_claim_whose_outcome_was_lost_is_found_again(store: Arc<dyn Storage>) 
     assert_eq!(ids(&retry.claimed), [up]);
     assert_eq!(expired(&retry), [old_down, old_up]);
     assert!(!retry.more_pending, "c's row is c's, under a higher epoch");
+}
+
+/// Whether `result` is the refusal of a claim token used by another
+/// claimant.
+fn refused(result: Result<uptimefish_storage::OutboxClaim, StorageError>) {
+    assert!(
+        matches!(
+            result,
+            Err(StorageError::Conflict(ConflictKind::ClaimToken))
+        ),
+        "{result:?}"
+    );
+}
+
+/// A claim's token replays its claim only for the process and epoch that
+/// made it. The same process under a new epoch, another process, or a
+/// claim given an engine's token is refused, changing nothing: it neither
+/// gets that claim's rows and expiries nor makes a claim of its own under
+/// the token.
+async fn a_claim_token_is_refused_to_another_claimant(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let c = sender("c:1");
+    let one = new_monitor(&*store, acme.id, "one").await;
+    let two = new_monitor(&*store, acme.id, "two").await;
+    let three = new_monitor(&*store, acme.id, "three").await;
+    // Old enough to expire at `now`.
+    let (old_down, _) = outage(&*store, one, &a, Some(1), BASE).await;
+    let now = BASE + HOUR + MINUTE;
+    let (down, up) = outage(&*store, two, &a, Some(1), now - MINUTE).await;
+
+    let token = fresh();
+    let first = store
+        .claim_outbox(&b, Some(2), &token, ts(now), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&first.claimed), [down, up]);
+    assert_eq!(first.expired.len(), 2);
+    assert_eq!(first.expired[0].id, old_down);
+    let before = (rows(&*store, one).await, rows(&*store, two).await);
+
+    // b again after its lease epoch changed, c under b's epoch, c with
+    // none: none of them may reuse the token. A row due to a later claim
+    // stays due.
+    outage(&*store, three, &a, Some(1), now).await;
+    refused(
+        store
+            .claim_outbox(&b, Some(3), &token, ts(now + 1), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    refused(
+        store
+            .claim_outbox(&b, None, &token, ts(now + 1), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    refused(
+        store
+            .claim_outbox(&c, Some(2), &token, ts(now + 1), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    refused(
+        store
+            .claim_outbox(&c, None, &token, ts(now + 1), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    assert_eq!(
+        (rows(&*store, one).await, rows(&*store, two).await),
+        before,
+        "a refused claim changed rows"
+    );
+    let still = rows(&*store, three).await;
+    assert!(still.iter().all(|e| e.owner == a && e.claim == raised(&a)));
+
+    // b's own retry still gets its claim back.
+    let retry = store
+        .claim_outbox(&b, Some(2), &token, ts(now + 2), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(retry.claimed, first.claimed);
+    assert_eq!(retry.expired, first.expired);
+
+    // A claim that took nothing still owns its token.
+    let empty = fresh();
+    let nothing = store
+        .claim_outbox(&c, Some(9), &empty, ts(now + 3), 0)
+        .await
+        .unwrap();
+    assert!(nothing.claimed.is_empty() && nothing.expired.is_empty());
+    refused(
+        store
+            .claim_outbox(&b, Some(9), &empty, ts(now + 4), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    assert!(
+        store
+            .claim_outbox(&c, Some(9), &empty, ts(now + 4), OUTBOX_CLAIM_PAGE)
+            .await
+            .unwrap()
+            .claimed
+            .is_empty(),
+        "the retry of a claim that took nothing took something"
+    );
+
+    // The engine's token of the rows it raised on three, as a claim token,
+    // even by its own process and epoch.
+    refused(
+        store
+            .claim_outbox(&a, Some(1), &raised(&a), ts(now + 5), OUTBOX_CLAIM_PAGE)
+            .await,
+    );
+    assert_eq!(rows(&*store, three).await, still);
 }
 
 /// A row reported expired is never also sent: its holder, waiting out a

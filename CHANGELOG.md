@@ -13,16 +13,17 @@ cut.
 
 ### Added
 
-- Migrations `0006` and `0007` add the alert outbox: an `alert_outbox`
-  table, and nullable `outbox_id`, `lease_epoch` and `subscriber_id`
-  columns on `deliveries`. Storage can write an outbox row in the same
-  transaction as each incident it opens or resolves, and claim, fence, mark
-  sent and prune those rows. Each claim has its own token, which the fence
-  and marking sent check, so a job from an earlier claim stops even when the
-  row returns to its process; a claim retried with its token gets its rows
-  back; a claim says when rows it skipped are still pending; and a row
-  reported expired is never marked sent. The engine does not use any of it
-  yet, and still sends alerts from memory.
+- Migrations `0006` and `0007` add the alert outbox: `alert_outbox` and
+  `alert_outbox_claims` tables, and nullable `outbox_id`, `lease_epoch` and
+  `subscriber_id` columns on `deliveries`. Storage can write an outbox row
+  in the same transaction as each incident it opens or resolves, and claim,
+  fence, mark sent and prune those rows. Each claim has its own token, which
+  the fence and marking sent check, so a job from an earlier claim stops
+  even when the row returns to its process; a claim retried with its token
+  by the same process and lease epoch gets its rows back, and any other use
+  of the token is refused; a claim says when rows it skipped are still
+  pending; and a row reported expired is never marked sent. The engine does
+  not use any of it yet, and still sends alerts from memory.
 - The migrations only add, so a 0.8.x node that shares the database keeps
   running once they are applied, and nothing it writes fails. On Postgres,
   `0006` changes only the catalog under its locks, reading no existing

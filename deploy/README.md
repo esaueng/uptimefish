@@ -1272,6 +1272,7 @@ every server first:
 BEGIN;
 ALTER TABLE deliveries DROP COLUMN outbox_id, DROP COLUMN lease_epoch,
     DROP COLUMN subscriber_id;
+DROP TABLE alert_outbox_claims;
 DROP TABLE alert_outbox;
 DELETE FROM _sqlx_migrations WHERE version IN (6, 7);
 COMMIT;

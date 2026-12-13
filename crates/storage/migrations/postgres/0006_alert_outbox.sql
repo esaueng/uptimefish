@@ -5,8 +5,8 @@
 -- marks it sent once every channel and subscriber has a final outcome. A
 -- new engine sends unsent rows under an hour old: at least once.
 --
--- Everything here is additive: a new table, and nullable columns without a
--- default on deliveries. The previous release never reads the table, and
+-- Everything here is additive: new tables, and nullable columns without a
+-- default on deliveries. The previous release never reads the tables, and
 -- its deliveries insert names its columns, so it keeps working against a
 -- database with this migration applied.
 --
@@ -71,6 +71,18 @@ CREATE INDEX alert_outbox_claim ON alert_outbox (claim_token)
 -- One alert per incident and event: a backstop under dual sending.
 CREATE UNIQUE INDEX alert_outbox_once ON alert_outbox (incident_id, event)
     WHERE incident_id IS NOT NULL;
+
+-- Every claim made, by its token: the process and epoch that made it. A
+-- claim retried with its token is replayed only for them; the token under
+-- any other process or epoch is refused, so it never hands one claim's
+-- rows to another, nor gives two claims one token. Pruned with the outbox.
+CREATE TABLE alert_outbox_claims (
+    token TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    owner_epoch BIGINT,
+    claimed_at BIGINT NOT NULL
+);
+CREATE INDEX alert_outbox_claims_claimed ON alert_outbox_claims (claimed_at);
 
 -- The delivery log learns which outbox row, lease and subscriber an
 -- attempt belongs to. All nullable, so the previous release's inserts,

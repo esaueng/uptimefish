@@ -7,7 +7,7 @@ use sqlx::types::Json;
 use uptimefish_core::{Failure, MonitorId, Timestamp};
 
 use super::{Conn, Pool, id_from, ms, sql_id, time};
-use crate::error::{Result, StorageError};
+use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{AccountId, ChannelId, IncidentId, OutboxId, SubscriberId};
 use crate::outbox::{
     ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim, OutboxEntry,
@@ -195,9 +195,13 @@ fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<
 /// skipped rather than waited for, so concurrent claims take disjoint sets
 /// and never deadlock; `more_pending` then tells the caller to come back.
 ///
-/// If rows already carry `token`, an earlier call with it committed, and
-/// its outcome was lost on the way back: those rows are returned again and
-/// nothing changes.
+/// Every claim records its token with the owner and epoch that made it.
+/// If `token` is already recorded under the same owner and epoch, an
+/// earlier call with it committed, and its outcome was lost on the way
+/// back: the rows it still holds are returned again and nothing changes.
+/// A token recorded under another owner or epoch, or still held by an
+/// engine's rows, is refused, so a reused token never hands one claim's
+/// rows to another caller, nor gives two holds one token.
 pub(super) async fn claim(
     conn: &mut Conn,
     owner: &SenderId,
@@ -210,32 +214,47 @@ pub(super) async fn claim(
     let cutoff =
         ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
 
-    let held: Vec<OutboxRow> = sqlx::query_as(concat!(
-        "SELECT ",
-        columns!(),
-        " FROM alert_outbox WHERE claim_token = $1 AND sent_at IS NULL ORDER BY id"
-    ))
-    .bind(token.as_str())
-    .fetch_all(&mut *conn)
-    .await?;
-    let (claimed, expired) = if held.is_empty() {
-        take(conn, owner, epoch, token, now, cutoff, limit).await?
-    } else {
-        let mut claimed = Vec::new();
-        let mut expired = Vec::new();
-        for row in held {
-            if row.expired_at.is_some() {
-                expired.push(expired_alert(
-                    row.id,
-                    row.monitor_id,
-                    &row.event,
-                    row.created_at,
-                )?);
-            } else if row.owner == owner.as_str() {
-                claimed.push(OutboxEntry::try_from(row)?);
+    let made_by: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT owner, owner_epoch FROM alert_outbox_claims WHERE token = $1")
+            .bind(token.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let (claimed, expired) = match made_by {
+        Some((made_owner, made_epoch)) => {
+            if made_owner != owner.as_str() || made_epoch != epoch {
+                return Err(token_taken());
             }
+            replay(conn, owner, token).await?
         }
-        (claimed, expired)
+        None => {
+            // An engine's token, which no claim records (see
+            // `NewOutbox::claim`).
+            let engines: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM alert_outbox \
+                 WHERE claim_token = $1 AND sent_at IS NULL)",
+            )
+            .bind(token.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+            if engines {
+                return Err(token_taken());
+            }
+            // Nothing when a concurrent claim recorded the token first.
+            let recorded: Option<String> = sqlx::query_scalar(
+                "INSERT INTO alert_outbox_claims (token, owner, owner_epoch, claimed_at) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (token) DO NOTHING RETURNING token",
+            )
+            .bind(token.as_str())
+            .bind(owner.as_str())
+            .bind(epoch)
+            .bind(ms(now))
+            .fetch_optional(&mut *conn)
+            .await?;
+            if recorded.is_none() {
+                return Err(token_taken());
+            }
+            take(conn, owner, epoch, token, now, cutoff, limit).await?
+        }
     };
 
     // Without locks, so rows held elsewhere count too. What this claim
@@ -255,6 +274,43 @@ pub(super) async fn claim(
         expired,
         more_pending,
     })
+}
+
+/// A claim token another claim, process, epoch or engine holds.
+fn token_taken() -> StorageError {
+    StorageError::Conflict(ConflictKind::ClaimToken)
+}
+
+/// What the claim `token`, recorded as `owner`'s, still holds: the unsent
+/// rows it took, and those it expired.
+async fn replay(
+    conn: &mut Conn,
+    owner: &SenderId,
+    token: &ClaimToken,
+) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+    let held: Vec<OutboxRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM alert_outbox WHERE claim_token = $1 AND sent_at IS NULL ORDER BY id"
+    ))
+    .bind(token.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut claimed = Vec::new();
+    let mut expired = Vec::new();
+    for row in held {
+        if row.expired_at.is_some() {
+            expired.push(expired_alert(
+                row.id,
+                row.monitor_id,
+                &row.event,
+                row.created_at,
+            )?);
+        } else if row.owner == owner.as_str() {
+            claimed.push(OutboxEntry::try_from(row)?);
+        }
+    }
+    Ok((claimed, expired))
 }
 
 /// The writes of a claim not made before: the expiry, then the takeover.
@@ -422,6 +478,12 @@ pub(super) async fn prune(conn: &mut Conn, before: Timestamp) -> Result<OutboxPr
     .fetch_one(&mut *conn)
     .await?;
     let done = sqlx::query("DELETE FROM alert_outbox WHERE created_at < $1")
+        .bind(ms(before))
+        .execute(&mut *conn)
+        .await?;
+    // A claim made before `before` took and expired only rows created
+    // before it, which went above, so no row still holds its token.
+    sqlx::query("DELETE FROM alert_outbox_claims WHERE claimed_at < $1")
         .bind(ms(before))
         .execute(&mut *conn)
         .await?;

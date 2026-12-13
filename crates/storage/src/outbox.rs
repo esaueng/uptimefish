@@ -110,7 +110,8 @@ impl fmt::Display for SenderId {
 /// once the row is claimed again, even by the same process.
 ///
 /// Make a fresh one with [`random`](Self::random) for each engine and for
-/// each claim, and reuse a claim's token only to retry that same claim.
+/// each claim, and reuse a claim's token only to retry that same claim,
+/// from the same process under the same epoch: any other use is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClaimToken(String);
 
