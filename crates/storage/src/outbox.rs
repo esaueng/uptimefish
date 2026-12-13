@@ -170,9 +170,8 @@ pub struct NewOutbox {
     pub monitor_name: String,
     /// What the monitor checks, without query strings or fragments.
     pub monitor_target: String,
-    /// When the outage began, as the engine saw it. A recovery that finds
-    /// no open incident to resolve gives this as the row's start; otherwise
-    /// the incident's own start is used.
+    /// When the outage began, as the engine saw it. Each row starts when
+    /// its incident did, so storage does not read this.
     pub down_since: Timestamp,
     pub created_at: Timestamp,
     /// The alert-lease epoch the raising engine runs under, `None` without
@@ -192,8 +191,7 @@ pub struct OutboxEntry {
     pub id: OutboxId,
     pub account: AccountId,
     pub monitor: MonitorId,
-    /// `None` for a recovery that found no open incident, or once the
-    /// incident is deleted.
+    /// `None` once the incident is deleted.
     pub incident: Option<IncidentId>,
     pub event: OutboxEvent,
     pub monitor_name: String,

@@ -31,6 +31,7 @@ use uptimefish_checker::Cidr;
 use uptimefish_core::{AGENT_LOCATION_MIN, Limits, LocationId};
 use uptimefish_engine::{EngineConfig, Retention};
 use uptimefish_notify::{Network, SmtpConfig, SmtpCredentials, SmtpTls};
+use uptimefish_storage::SenderId;
 use url::Url;
 
 pub use database::{DATA_DIR, DatabaseUrl, LOCAL_DATABASE, SERVICE_DATABASE};
@@ -631,9 +632,15 @@ impl Config {
         config
     }
 
-    /// Settings for the engine.
+    /// Settings for the engine. Each call has a new
+    /// [`sender`](EngineConfig::sender), named for the witness's `node`
+    /// (`a:` or `b:`) when there is one, so call it once per process and
+    /// give each engine a clone.
     pub fn engine_config(&self) -> EngineConfig {
         let mut config = EngineConfig::new(self.checks.location_id);
+        if let Some(node) = self.witness.as_ref().and_then(|w| w.node) {
+            config.sender = SenderId::random(node.as_str());
+        }
         config.max_concurrent_checks = self.checks.max_concurrent;
         config.retention = self.retention;
         config.notification_timeout = NOTIFICATION_TIMEOUT;

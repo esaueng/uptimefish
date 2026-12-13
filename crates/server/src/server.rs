@@ -197,6 +197,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .witness
         .as_ref()
         .map(|_| watch::channel(WitnessState::START));
+    // Once: every engine this process builds shares its alerts' sender.
     let engine_config = config.engine_config();
     // Built here either way, so bad settings stop the start. With a
     // witness the supervisor builds the engines it runs, and this one,

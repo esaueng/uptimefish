@@ -24,6 +24,8 @@ struct Log {
     running: usize,
     graceful: usize,
     handed_over: usize,
+    /// The epoch each engine started under, in order.
+    epochs: Vec<Option<u64>>,
 }
 
 /// Engines that check until told to stop, then take a while to stop: as
@@ -60,9 +62,15 @@ impl Fake {
 }
 
 impl Engines for Fake {
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started {
         {
             let mut log = self.log.lock().unwrap();
+            log.epochs.push(epoch);
             log.starts += 1;
             log.checking += 1;
             log.running += 1;
@@ -377,6 +385,8 @@ async fn a_grant_under_a_new_epoch_restarts_the_engine() {
     h.set(granted(2, 55 * SEC));
     settle().await;
     assert_eq!(h.log().starts, 2);
+    // Each engine was started under the epoch of its grant.
+    assert_eq!(h.log().epochs, [Some(1), Some(2)]);
     h.shut_down().await;
 }
 
@@ -548,8 +558,45 @@ async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
             (2, 0, 2),
             "{log:?}"
         );
+        // Rule 5's engine ran without an epoch; the grant's, under it.
+        assert_eq!(log.epochs, [None, Some(4)], "{before:?}");
         h.shut_down().await;
     }
+}
+
+/// Rule 5 after a grant lapsed: the lease's deadline passed while the
+/// witness counted as reachable, which hands the engine over, and then the
+/// witness became unreachable. The node still remembers the lapsed grant,
+/// but the engine rule 5 starts runs without a lease, so under no epoch,
+/// and the next grant starts another under its own.
+#[tokio::test(start_paused = true)]
+async fn an_engine_started_by_rule_5_runs_under_no_epoch_after_a_grant_lapsed() {
+    let h = Harness::start(Fake::new());
+    let grant = granted(1, 55 * SEC);
+    h.set(grant);
+    settle().await;
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.role(), Role::Passive);
+    assert!(!h.checking());
+
+    h.set(unreachable(grant, Duration::ZERO));
+    settle().await;
+    assert_eq!(h.role(), Role::ActiveWithoutLease);
+    assert!(h.checking());
+    tokio::time::sleep(300 * SEC).await;
+    let log = h.log();
+    assert_eq!((log.starts, log.handed_over), (2, 1), "{log:?}");
+
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    let log = h.log();
+    assert_eq!(
+        (log.starts, log.checking, log.handed_over),
+        (3, 1, 2),
+        "{log:?}"
+    );
+    assert_eq!(log.epochs, [Some(1), None, Some(2)]);
+    h.shut_down().await;
 }
 
 #[tokio::test(start_paused = true)]

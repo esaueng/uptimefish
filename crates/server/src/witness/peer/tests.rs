@@ -762,7 +762,12 @@ struct SimEngines {
 }
 
 impl Engines for SimEngines {
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        _epoch: Option<u64>,
+    ) -> Started {
         let checking = Checking::new(self.log.clone(), self.both.clone());
         let stopped = CancellationToken::new();
         let checks_stopped = stopped.clone();

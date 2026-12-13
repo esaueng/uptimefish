@@ -152,22 +152,21 @@ pub(super) async fn insert_opened(
     .await
 }
 
-/// The row for a recovery at `at`: it starts when the resolved incident
-/// did, or at the draft's `down_since` if none was open.
+/// The row for the recovery at `at` that resolved `resolved`: it starts
+/// when the incident did.
 pub(super) async fn insert_resolved(
     conn: &mut Conn,
     monitor: MonitorId,
     at: Timestamp,
-    resolved: Option<&IncidentRecord>,
+    resolved: &IncidentRecord,
     draft: &NewOutbox,
 ) -> Result<OutboxId> {
-    let started_at = resolved.map_or(draft.down_since, |r| r.incident.started_at);
     insert(
         conn,
         monitor,
-        resolved.map(|r| r.id),
+        Some(resolved.id),
         OutboxEvent::Recovered { resolved_at: at },
-        started_at,
+        resolved.incident.started_at,
         draft,
     )
     .await

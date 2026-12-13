@@ -13,6 +13,27 @@
 //! [`record_delivery_with_retries`]). Other processes keep their own books,
 //! so across processes the limit is approximate.
 //!
+//! # The outbox
+//!
+//! An alert raised by a transition is sent from its row in the alert outbox
+//! (see [`crate::outbox`]). Before every attempt, to a channel or a
+//! subscriber, the first included, the engine checks that it still holds
+//! the row ([`Store::fence_outbox`]). If it does not, because another
+//! engine took the row over or the monitor was deleted, that delivery
+//! stops: no attempt, no failure counted, and an email reservation is given
+//! back. If the check itself fails or takes longer than
+//! [`EngineConfig::notification_timeout`], this attempt is not made, since
+//! another engine may hold the row and be sending it: the check is tried
+//! again after the usual retry backoff, as an attempt that failed, but no
+//! failure is logged or counted. Once the attempts run out, the delivery
+//! stops as if the row had been taken over, and the row stays unsent for
+//! an engine that takes it over. Once every channel and subscriber has a
+//! final outcome (delivered, given up, or skipped for settings that do not
+//! parse or the monthly email limit), the row is marked sent. "Sent" so
+//! means handled; the delivery log keeps what happened to each. Every
+//! attempt is logged with its outbox row, the engine's lease epoch and, for
+//! a notice, its subscriber.
+//!
 //! # Subscriber notices
 //!
 //! Down and recovery alerts also go to the confirmed email subscribers of
@@ -39,8 +60,9 @@ use uptimefish_notify::{
     Notice, OutgoingEmail, SUBSCRIBER_LINK_SECRET, notice_email, one_click_url, unsubscribe_url,
 };
 use uptimefish_storage::{
-    AccountId, Channel, ChannelId, DeliveryKey, EMAIL_KIND, EmailBook, IncidentId, MaintenanceId,
-    MaintenanceWindow, MonitorRecord, NewDelivery, SubscriberTarget, record_delivery_with_retries,
+    AccountId, Channel, ChannelId, DELIVERY_LOG_RETRIES, DeliveryKey, EMAIL_KIND, EmailBook,
+    IncidentId, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, OutboxId,
+    StorageError, SubscriberId, SubscriberTarget, record_delivery_with_retries,
 };
 use url::Url;
 
@@ -49,6 +71,7 @@ use crate::config::EngineConfig;
 use crate::engine::Grace;
 use crate::handle::Counters;
 use crate::lanes::Lanes;
+use crate::outbox::{OutboxHold, Pending};
 use crate::retry::{RetryPolicy, jitter};
 use crate::store::Store;
 use uptimefish_notify::Notifier;
@@ -76,6 +99,9 @@ pub(crate) struct Alert {
     pub monitor: MonitorDetails,
     pub incident: Option<IncidentId>,
     pub kind: AlertKind,
+    /// The outbox row it is sent from, if it has one. `None` only when the
+    /// engine writes no outbox (see [`EngineConfig::sender`]).
+    pub outbox: Option<OutboxHold>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +127,12 @@ impl AlertKind {
 }
 
 impl Alert {
-    pub fn new(record: &MonitorRecord, incident: Option<IncidentId>, kind: AlertKind) -> Self {
+    pub fn new(
+        record: &MonitorRecord,
+        incident: Option<IncidentId>,
+        kind: AlertKind,
+        outbox: Option<OutboxHold>,
+    ) -> Self {
         let monitor = &record.monitor;
         Self {
             account: record.account,
@@ -112,13 +143,42 @@ impl Alert {
             },
             incident,
             kind,
+            outbox,
+        }
+    }
+
+    /// The alert a row of the outbox announces, sent under `hold`, as for
+    /// a row claimed from another engine.
+    #[cfg(test)]
+    pub fn from_outbox(entry: &uptimefish_storage::OutboxEntry, hold: OutboxHold) -> Self {
+        use uptimefish_storage::OutboxEvent;
+        let kind = match entry.event {
+            OutboxEvent::Down { cause } => AlertKind::Down {
+                cause,
+                started_at: entry.started_at,
+            },
+            OutboxEvent::Recovered { resolved_at } => AlertKind::Recovered {
+                started_at: entry.started_at,
+                resolved_at,
+            },
+        };
+        Self {
+            account: entry.account,
+            monitor: MonitorDetails {
+                id: entry.monitor,
+                name: entry.monitor_name.clone(),
+                target: entry.monitor_target.clone(),
+            },
+            incident: entry.incident,
+            kind,
+            outbox: Some(hold),
         }
     }
 }
 
 /// What the alert says about where the monitor points. Query strings and
 /// fragments are left out of URLs, since they often hold tokens.
-fn target(check: &Check) -> String {
+pub(crate) fn target(check: &Check) -> String {
     fn endpoint(host: &str, port: u16) -> String {
         if host.contains(':') {
             format!("[{host}]:{port}")
@@ -197,18 +257,27 @@ impl Alerts {
         }
     }
 
-    /// Sends `alert` in the background.
+    /// Sends `alert` in the background, and marks its outbox row sent once
+    /// every channel and subscriber has a final outcome.
     pub fn dispatch(self: &Arc<Self>, alert: Alert) {
         let span = tracing::info_span!(
             "alert",
             monitor = %alert.monitor.id,
             incident = ?alert.incident.map(|id| id.get()),
             event = alert.kind.name(),
+            outbox = ?alert.outbox.as_ref().map(|hold| hold.id.get()),
         );
+        // Two parts to start with: the channels' fan-out and the notices.
+        let pending = alert
+            .outbox
+            .clone()
+            .map(|hold| Arc::new(Pending::new(hold, 2)));
         let this = self.clone();
         let monitor = alert.monitor.id;
         let notice = alert.clone();
-        let job = Box::pin(async move { this.fan_out(alert).await }.instrument(span.clone()));
+        let fan_out = pending.clone();
+        let job =
+            Box::pin(async move { this.fan_out(alert, fan_out).await }.instrument(span.clone()));
         if self
             .monitor_lanes
             .push(monitor, job, &self.tasks, &self.abandon)
@@ -218,7 +287,8 @@ impl Alerts {
         }
         let this = self.clone();
         let job = Box::pin(
-            async move { this.notify_subscribers(&notice).await }.instrument(span.clone()),
+            async move { this.notify_subscribers(&notice, pending.as_deref()).await }
+                .instrument(span.clone()),
         );
         if self
             .notice_lanes
@@ -285,33 +355,134 @@ impl Alerts {
 
     /// Looks up the monitor's channels and queues a delivery to each. Runs
     /// in the monitor's lane, so deliveries are queued in alert order.
-    async fn fan_out(self: &Arc<Self>, alert: Alert) {
+    /// Channels that could not be looked up leave the outbox row unsent.
+    async fn fan_out(self: &Arc<Self>, alert: Alert, pending: Option<Arc<Pending>>) {
         let Some(channels) = self.channels(&alert).await else {
             self.counters.failed(false, self.clock.now());
             return;
         };
+        let channels: Vec<Channel> = channels.into_iter().filter(|c| c.enabled).collect();
+        if let Some(pending) = &pending {
+            pending.add(channels.len());
+        }
         let event = Arc::new(self.event(&alert));
         let alert = Arc::new(alert);
-        for channel in channels.into_iter().filter(|c| c.enabled) {
+        for channel in channels {
             let span = tracing::info_span!("delivery", channel = %channel.id, kind = %channel.kind);
             let key = (alert.monitor.id, channel.id);
-            let (this, alert, event) = (self.clone(), alert.clone(), event.clone());
+            let (this, alert, event, pending) =
+                (self.clone(), alert.clone(), event.clone(), pending.clone());
             let job = Box::pin(
-                async move { this.deliver(&channel, &alert, &event).await }
-                    .instrument(span.clone()),
+                async move {
+                    this.deliver(&channel, &alert, &event, pending.as_deref())
+                        .await;
+                }
+                .instrument(span.clone()),
             );
             if self
                 .channel_lanes
                 .push(key, job, &self.tasks, &self.abandon)
                 .is_err()
             {
+                // Its part never finishes: the row stays unsent.
                 self.lane_full(&span, "delivery");
+            }
+        }
+        self.finish(pending.as_deref()).await;
+    }
+
+    /// Checks before attempt number `attempt` (counting from 1) that this
+    /// engine still holds the alert's outbox row, if it has one. Another
+    /// engine may have taken it over, or it may have been sent, expired or
+    /// deleted with its monitor: then the delivery stops. A check that
+    /// fails, or takes longer than the notification timeout, so that a
+    /// row lock held elsewhere never holds up the lane, says nothing about
+    /// who holds the row, so this attempt is not made either: it waits for
+    /// the next, as a failed attempt would, or stops once none is left.
+    async fn fence(&self, pending: Option<&Pending>, attempt: u32) -> Fence {
+        let Some(pending) = pending else {
+            return Fence::Send;
+        };
+        let hold = &pending.hold;
+        let now = self.clock.now();
+        let checked = tokio::time::timeout(
+            self.config.notification_timeout,
+            self.store
+                .fence_outbox(hold.id, &hold.owner, &hold.token, now),
+        )
+        .await;
+        let error = match checked {
+            Ok(Ok(true)) => return Fence::Send,
+            Ok(Ok(false)) => {
+                tracing::info!(
+                    outbox = %hold.id,
+                    "this engine no longer holds the alert's outbox row; not sending"
+                );
+                return Fence::Stop;
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "timed out".to_owned(),
+        };
+        let retry = self.config.retry;
+        if attempt < retry.max_attempts {
+            let delay = retry.backoff(attempt, jitter());
+            tracing::warn!(%error, outbox = %hold.id, attempt, ?delay, "could not check the alert's outbox row; not sending this attempt, will retry");
+            Fence::Wait(delay)
+        } else {
+            tracing::warn!(%error, outbox = %hold.id, attempt, "could not check the alert's outbox row; giving up, and leaving it unsent for an engine that takes it over");
+            Fence::Stop
+        }
+    }
+
+    /// One part of the alert has a final outcome. The last one marks the
+    /// outbox row sent.
+    async fn finish(&self, pending: Option<&Pending>) {
+        if let Some(pending) = pending
+            && pending.finish()
+        {
+            self.mark_sent(&pending.hold).await;
+        }
+    }
+
+    /// Marks the row sent, retrying a backend error briefly. A row left
+    /// unsent may be sent again by an engine that takes it over.
+    async fn mark_sent(&self, hold: &OutboxHold) {
+        let mut waits = DELIVERY_LOG_RETRIES.into_iter();
+        loop {
+            let now = self.clock.now();
+            let error = match self
+                .store
+                .outbox_sent(hold.id, &hold.owner, &hold.token, now)
+                .await
+            {
+                Ok(true) => {
+                    tracing::debug!(outbox = %hold.id, "alert handled; outbox row marked sent");
+                    return;
+                }
+                Ok(false) => {
+                    tracing::info!(
+                        outbox = %hold.id,
+                        "alert handled, but its outbox row was already sent, taken over, expired or deleted"
+                    );
+                    return;
+                }
+                Err(error) => error,
+            };
+            match waits.next() {
+                Some(wait) if matches!(error, StorageError::Backend(_)) => {
+                    tokio::time::sleep(wait).await;
+                }
+                _ => {
+                    tracing::warn!(%error, outbox = %hold.id, "could not mark the alert's outbox row sent");
+                    return;
+                }
             }
         }
     }
 
     /// The monitor's channels, retrying a storage failure as a delivery
-    /// would be retried, since the alert exists only in memory.
+    /// would be retried, since otherwise only an engine that takes the
+    /// alert's outbox row over sends it.
     async fn channels(&self, alert: &Alert) -> Option<Vec<Channel>> {
         let mut attempt = 1;
         loop {
@@ -360,8 +531,15 @@ impl Alerts {
         }
     }
 
-    /// Delivers to one channel, retrying as the policy allows.
-    async fn deliver(&self, channel: &Channel, alert: &Alert, event: &Event) {
+    /// Delivers to one channel, retrying as the policy allows, and finishes
+    /// its part of the alert with a final outcome.
+    async fn deliver(
+        &self,
+        channel: &Channel,
+        alert: &Alert,
+        event: &Event,
+        pending: Option<&Pending>,
+    ) {
         let config = match serde_json::from_value::<ChannelConfig>(channel.config.expose().clone())
         {
             Ok(config) => config,
@@ -378,6 +556,7 @@ impl Alerts {
                 )
                 .await;
                 self.counters.failed(channel.kind == "email", at);
+                self.finish(pending).await;
                 return;
             }
         };
@@ -391,6 +570,7 @@ impl Alerts {
                     self.log(channel, alert, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                         .await;
                     self.counters.failed(true, at);
+                    self.finish(pending).await;
                     return;
                 }
             }
@@ -400,6 +580,18 @@ impl Alerts {
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
+            match self.fence(pending, attempt).await {
+                Fence::Send => {}
+                Fence::Wait(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                Fence::Stop => {
+                    self.release_email(alert.account, reserved).await;
+                    return;
+                }
+            }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
                 self.notifier.send(alert.account.get(), &config, event),
@@ -443,6 +635,7 @@ impl Alerts {
                 }
             }
         }
+        self.finish(pending).await;
     }
 
     /// Takes one of `account`'s monthly emails, or `None` at the limit.
@@ -521,14 +714,26 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
             key: DeliveryKey::random(),
-            outbox: None,
-            lease_epoch: None,
+            outbox: alert.outbox.as_ref().map(|hold| hold.id),
+            lease_epoch: self.config.lease_epoch,
             subscriber: None,
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the delivery");
         }
     }
+}
+
+/// What [`Alerts::fence`] allows before an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Make the attempt: no outbox row, or this engine still holds it.
+    Send,
+    /// The check failed: skip this attempt and try again after the delay.
+    Wait(std::time::Duration),
+    /// Stop the delivery, unsent: the row is not this engine's, or it could
+    /// not be checked before the attempts ran out.
+    Stop,
 }
 
 /// What [`Alerts::reserve_email`] took.
@@ -547,12 +752,24 @@ struct NoticeRun<'a> {
     event: &'static str,
     notice: Notice,
     targets: &'a [SubscriberTarget],
+    /// The alert's outbox row, held while the notices go out.
+    pending: Option<&'a Pending>,
+}
+
+impl NoticeRun<'_> {
+    fn outbox(&self) -> Option<OutboxId> {
+        self.pending.map(|pending| pending.hold.id)
+    }
 }
 
 impl Alerts {
-    /// Emails a monitor's alert to its status pages' subscribers.
-    async fn notify_subscribers(&self, alert: &Alert) {
+    /// Emails a monitor's alert to its status pages' subscribers, and
+    /// finishes the notices' part of the alert once each has a final
+    /// outcome. Subscribers that could not be loaded, or a link secret that
+    /// could not be, leave the outbox row unsent.
+    async fn notify_subscribers(&self, alert: &Alert, pending: Option<&Pending>) {
         if !self.can_email_subscribers() {
+            self.finish(pending).await;
             return;
         }
         let targets = match self.store.monitor_subscribers(alert.monitor.id).await {
@@ -563,6 +780,7 @@ impl Alerts {
             }
         };
         if targets.is_empty() {
+            self.finish(pending).await;
             return;
         }
         let (event, notice) = match alert.kind {
@@ -579,14 +797,19 @@ impl Alerts {
                 },
             ),
         };
-        self.send_notices(NoticeRun {
-            account: alert.account,
-            incident: alert.incident,
-            event,
-            notice,
-            targets: &targets,
-        })
-        .await;
+        let handled = self
+            .send_notices(NoticeRun {
+                account: alert.account,
+                incident: alert.incident,
+                event,
+                notice,
+                targets: &targets,
+                pending,
+            })
+            .await;
+        if handled {
+            self.finish(pending).await;
+        }
     }
 
     /// Emails a started window to its status pages' subscribers.
@@ -611,6 +834,7 @@ impl Alerts {
                 ends_at: window.ends_at,
             },
             targets: &targets,
+            pending: None,
         })
         .await;
     }
@@ -650,13 +874,16 @@ impl Alerts {
         }
     }
 
-    /// Sends one notice to each target, in turn.
-    async fn send_notices(&self, run: NoticeRun<'_>) {
+    /// Sends one notice to each target, in turn. `true` once each has a
+    /// final outcome; `false` if the link secret could not be loaded, or
+    /// this engine no longer holds the alert's outbox row or could not
+    /// check that it does.
+    async fn send_notices(&self, run: NoticeRun<'_>) -> bool {
         let Some(base) = self.config.public_base_url.clone() else {
-            return;
+            return true;
         };
         let Some(signer) = self.signer().await else {
-            return;
+            return false;
         };
         for target in run.targets {
             let subscriber = &target.subscriber;
@@ -689,24 +916,46 @@ impl Alerts {
                 &unsubscribe,
                 &one_click,
             );
-            self.send_notice(&run, &email).await;
+            if !self.send_notice(&run, subscriber.id, &email).await {
+                return false;
+            }
         }
+        true
     }
 
     /// Sends one notice within the account's email limit, retrying as the
-    /// policy allows, and logs each attempt.
-    async fn send_notice(&self, run: &NoticeRun<'_>, email: &OutgoingEmail) {
+    /// policy allows, and logs each attempt. `false` only if this engine no
+    /// longer holds the alert's outbox row, or could not check that it
+    /// does, and then nothing was sent.
+    async fn send_notice(
+        &self,
+        run: &NoticeRun<'_>,
+        subscriber: SubscriberId,
+        email: &OutgoingEmail,
+    ) -> bool {
         let Some(reserved) = self.reserve_email(run.account).await else {
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
             let at = self.clock.now();
-            self.log_notice(run, false, Some(EMAIL_LIMIT), Reserved::Nothing)
+            self.log_notice(run, subscriber, false, Some(EMAIL_LIMIT), Reserved::Nothing)
                 .await;
             self.counters.failed(true, at);
-            return;
+            return true;
         };
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
+            match self.fence(run.pending, attempt).await {
+                Fence::Send => {}
+                Fence::Wait(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                Fence::Stop => {
+                    self.release_email(run.account, reserved).await;
+                    return false;
+                }
+            }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
                 self.notifier.send_email(run.account.get(), email),
@@ -717,6 +966,7 @@ impl Alerts {
             let at = self.clock.now();
             self.log_notice(
                 run,
+                subscriber,
                 result.is_ok(),
                 result.err().map(|e| e.code()),
                 reserved,
@@ -746,11 +996,13 @@ impl Alerts {
                 }
             }
         }
+        true
     }
 
     async fn log_notice(
         &self,
         run: &NoticeRun<'_>,
+        subscriber: SubscriberId,
         ok: bool,
         code: Option<&str>,
         reserved: Reserved,
@@ -765,9 +1017,9 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
             key: DeliveryKey::random(),
-            outbox: None,
-            lease_epoch: None,
-            subscriber: None,
+            outbox: run.outbox(),
+            lease_epoch: self.config.lease_epoch,
+            subscriber: Some(subscriber),
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the subscriber notice");

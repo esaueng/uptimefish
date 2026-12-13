@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use thiserror::Error;
 use uptimefish_core::{Limits, LocationId};
-use uptimefish_storage::AccountId;
+use uptimefish_storage::{AccountId, SenderId};
 use url::Url;
 
 use crate::retry::RetryPolicy;
@@ -34,7 +34,8 @@ pub struct EngineConfig {
     pub maintenance_interval: Duration,
     /// Retries for failed notifications.
     pub retry: RetryPolicy,
-    /// Longest one delivery attempt to one channel may take.
+    /// Longest one delivery attempt to one channel may take. The check of
+    /// the alert's outbox row before each attempt has as long again.
     pub notification_timeout: Duration,
     /// Root of the web UI, for dashboard links in alerts. `None` sends no links.
     pub public_base_url: Option<Url>,
@@ -57,6 +58,19 @@ pub struct EngineConfig {
     /// are online. Monitors assigned to an agent are never checked here,
     /// whatever this says.
     pub agents_enabled: bool,
+    /// This server process, as the owner of the alerts its engines write
+    /// to the alert outbox. Make one per process and give every engine the
+    /// process builds the same one: an engine never takes over what an
+    /// older engine of its own process is still sending.
+    /// [`EngineConfig::new`] makes a fresh one prefixed `n:`; a server that
+    /// shares its database with another node uses its node's name, `a:` or
+    /// `b:`. `None` only when the system had no randomness to give: the
+    /// engine then writes no outbox rows and sends its alerts from memory.
+    pub sender: Option<SenderId>,
+    /// The alert lease's epoch this engine runs under, `None` without one
+    /// (no witness, or running without a grant). Recorded on the outbox
+    /// rows it raises and on every delivery it logs.
+    pub lease_epoch: Option<u64>,
 }
 
 impl EngineConfig {
@@ -75,6 +89,8 @@ impl EngineConfig {
             maintenance_refresh: Duration::from_secs(60),
             monitor_resync: MONITOR_RESYNC,
             agents_enabled: false,
+            sender: SenderId::random("n"),
+            lease_epoch: None,
         }
     }
 
@@ -135,6 +151,8 @@ impl fmt::Debug for EngineConfig {
             .field("maintenance_refresh", &self.maintenance_refresh)
             .field("monitor_resync", &self.monitor_resync)
             .field("agents_enabled", &self.agents_enabled)
+            .field("sender", &self.sender)
+            .field("lease_epoch", &self.lease_epoch)
             .finish_non_exhaustive()
     }
 }
@@ -215,6 +233,17 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert_eq!(config().validate(), Ok(()));
+    }
+
+    #[test]
+    fn each_new_config_has_a_sender_of_its_own() {
+        let (one, two) = (config(), config());
+        let sender = one.sender.clone().unwrap();
+        assert!(sender.as_str().starts_with("n:"), "{sender}");
+        assert_ne!(one.sender, two.sender);
+        assert_eq!(one.lease_epoch, None);
+        // A clone, as each engine of a process gets, keeps it.
+        assert_eq!(one.clone().sender, one.sender);
     }
 
     #[test]

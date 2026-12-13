@@ -1399,7 +1399,8 @@ async fn open_with_outbox(
 }
 
 /// Resolves the open incident, writes the recovery's outbox row if there is
-/// a draft, and saves the state, in the caller's transaction.
+/// a draft and an incident was resolved, and saves the state, in the
+/// caller's transaction.
 async fn resolve_with_outbox(
     conn: &mut Conn,
     monitor: MonitorId,
@@ -1408,11 +1409,11 @@ async fn resolve_with_outbox(
     outbox: Option<&NewOutbox>,
 ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
     let record = incidents::resolve(&mut *conn, monitor, at).await?;
-    let id = match outbox {
-        Some(draft) => {
-            Some(outbox::insert_resolved(&mut *conn, monitor, at, record.as_ref(), draft).await?)
+    let id = match (outbox, &record) {
+        (Some(draft), Some(resolved)) => {
+            Some(outbox::insert_resolved(&mut *conn, monitor, at, resolved, draft).await?)
         }
-        None => None,
+        _ => None,
     };
     incidents::save_state(conn, monitor, state).await?;
     Ok((record, id))

@@ -14,7 +14,10 @@
 //!   the role allows sending, after a grant or by rule 5, it builds a new
 //!   engine, which loads every monitor and its saved state as it does when
 //!   the server starts, and goes to running. A grant at startup starts the
-//!   engine as soon as its reply arrives.
+//!   engine as soon as its reply arrives. An engine runs under the epoch
+//!   of the lease this node holds as it starts, and one started by rule 5
+//!   under none, even when the node still remembers a grant whose deadline
+//!   has passed.
 //! - **Running** one engine. When the role no longer allows sending, on a
 //!   `409` or another definite refusal, or once the lease's deadline passes
 //!   while the witness counts as reachable, it hands the engine over
@@ -95,7 +98,7 @@ use uptimefish_notify::Dispatcher;
 use uptimefish_storage::Storage;
 
 use crate::events::CurrentEngine;
-use crate::witness::WitnessState;
+use crate::witness::{Role, WitnessState};
 
 /// An engine's run, until it stops.
 pub(crate) type Run = Pin<Box<dyn Future<Output = Result<(), EngineError>> + Send>>;
@@ -112,12 +115,21 @@ pub(crate) struct Started {
 pub(crate) trait Engines: Send + 'static {
     /// A new engine, which loads every monitor and its saved state as it
     /// starts, and runs until `shutdown` is cancelled, or is handed over
-    /// once `hand_over` is.
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started;
+    /// once `hand_over` is. It runs under the lease `epoch`, `None` when
+    /// it runs without a grant, which it records on the alerts it raises
+    /// and the deliveries it logs.
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started;
 }
 
 /// Builds the server's engines over its storage, checker and dispatcher.
 pub(crate) struct Builder {
+    /// Every engine's settings, the process's one
+    /// [`sender`](EngineConfig::sender) included, apart from the epoch.
     pub config: EngineConfig,
     pub storage: Arc<dyn Storage>,
     pub checker: Checker,
@@ -127,9 +139,16 @@ pub(crate) struct Builder {
 }
 
 impl Engines for Builder {
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started {
+        let mut config = self.config.clone();
+        config.lease_epoch = epoch;
         let engine = Engine::new(
-            self.config.clone(),
+            config,
             self.storage.clone(),
             self.checker.clone(),
             self.dispatcher.clone(),
@@ -173,7 +192,7 @@ pub(crate) async fn supervise(
                 let state = *witness.borrow_and_update();
                 let role = state.role(Instant::now());
                 if role.may_send() {
-                    break (role, state.held_epoch());
+                    break (role, current_epoch(role, &state));
                 }
                 checking.send_replace(false);
                 continue;
@@ -209,7 +228,7 @@ pub(crate) async fn supervise(
         let Started {
             mut run,
             mut checks_stopped,
-        } = engines.start(shutdown.clone(), hand_over.clone());
+        } = engines.start(shutdown.clone(), hand_over.clone(), epoch);
         let ended = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();
@@ -221,7 +240,9 @@ pub(crate) async fn supervise(
                         "this node may no longer send alerts; handing the engine over"
                     );
                     hand_over.cancel();
-                } else if let Some(granted) = state.held_epoch().filter(|&e| Some(e) != epoch) {
+                } else if let Some(granted) =
+                    current_epoch(role, &state).filter(|&e| Some(e) != epoch)
+                {
                     // A grant this engine did not start under. Updates can
                     // coalesce, so a refusal in between may never have
                     // been seen; and before it, another node may have been
@@ -269,6 +290,19 @@ pub(crate) async fn supervise(
         }
         tracing::info!("engine stopped checking; waiting until this node may send alerts again");
         waited = true;
+    }
+}
+
+/// The epoch of the lease this node holds now, by `role`: `None` unless it
+/// is [`Role::Active`]. A node active by rule 5 may still remember the
+/// grant whose deadline passed, but runs without a current lease, so an
+/// engine started then runs under none, and that stale epoch never counts
+/// as a grant the engine did not start under.
+fn current_epoch(role: Role, state: &WitnessState) -> Option<u64> {
+    if role == Role::Active {
+        state.held_epoch()
+    } else {
+        None
     }
 }
 

@@ -8,8 +8,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, AgentLiveness, AgentMark, Channel, EMAIL_KIND, IncidentRecord, MaintenanceId,
-    MaintenanceWindow, MonitorRecord, NewDelivery, Result, Storage, StorageError, SubscriberTarget,
+    AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, EMAIL_KIND, IncidentRecord,
+    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OutboxId, Result,
+    SenderId, Storage, StorageError, SubscriberTarget,
 };
 
 /// Writes that go with an agent's result (its `location` is an agent) are
@@ -46,22 +47,44 @@ pub(crate) trait Store: Send + Sync + 'static {
     /// neither.
     async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()>;
     /// Opens an incident and saves the state together, for a result of
-    /// the agent `on`, if any.
+    /// the agent `on`, if any. With `outbox`, writes the down alert to the
+    /// alert outbox in the same transaction and returns its row.
     async fn open_incident(
         &self,
         incident: &Incident,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<IncidentRecord>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)>;
     /// Resolves the open incident, if any, and saves the state together,
-    /// for a result of the agent `on`, if any.
+    /// for a result of the agent `on`, if any. With `outbox`, writes the
+    /// recovery alert to the alert outbox in the same transaction, even
+    /// when no incident was open, and returns its row.
     async fn resolve_incident(
         &self,
         id: MonitorId,
         at: Timestamp,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<Option<IncidentRecord>>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)>;
+    /// Whether `owner` still holds the outbox row under `token`, unsent and
+    /// unexpired, noting the time: checked before each delivery attempt.
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool>;
+    /// Marks the outbox row sent, if `owner` still holds it under `token`.
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool>;
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>>;
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<()>;
     /// Email alerts delivered this calendar month.
@@ -164,17 +187,16 @@ impl Store for StorageStore {
         incident: &Incident,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<IncidentRecord> {
-        // The outbox is not written yet: alerts still go out from memory.
-        let opened = match on {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)> {
+        match on {
             Some(agent) => {
                 self.0
-                    .open_agent_incident(agent, incident, state, None)
+                    .open_agent_incident(agent, incident, state, outbox)
                     .await
             }
-            None => self.0.open_incident(incident, state, None).await,
-        };
-        opened.map(|(record, _)| record)
+            None => self.0.open_incident(incident, state, outbox).await,
+        }
     }
 
     async fn resolve_incident(
@@ -183,16 +205,36 @@ impl Store for StorageStore {
         at: Timestamp,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<Option<IncidentRecord>> {
-        let resolved = match on {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
+        match on {
             Some(agent) => {
                 self.0
-                    .resolve_agent_incident(agent, id, at, state, None)
+                    .resolve_agent_incident(agent, id, at, state, outbox)
                     .await
             }
-            None => self.0.resolve_incident(id, at, state, None).await,
-        };
-        resolved.map(|(record, _)| record)
+            None => self.0.resolve_incident(id, at, state, outbox).await,
+        }
+    }
+
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.0.fence_outbox(id, owner, token, now).await
+    }
+
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.0.outbox_sent(id, owner, token, now).await
     }
 
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>> {
