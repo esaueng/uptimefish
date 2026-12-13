@@ -15,7 +15,8 @@
 //! one connection, and if the pool ever dropped it, for a request cut off
 //! while the connection was being checked, its replacement would be empty.
 
-use std::future::Future;
+use std::convert::Infallible;
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,12 +48,27 @@ pub struct DemoOptions {
 }
 
 /// Seeds the demo and serves it until `shutdown` resolves.
+///
+/// The address is bound before anything else, so a demo that cannot listen
+/// starts nothing. The session pruner runs inside the serving future rather
+/// than as a task of its own, so it stops when serving does, and the
+/// database is closed before its directory is removed.
 pub async fn run(
     options: DemoOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(options.listen)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
     let dir = TempDir::create()?;
-    let result = serve(options, &dir.0, shutdown).await;
+    let result = match SqliteStore::open(dir.0.join("demo.db")).await {
+        Ok(sqlite) => {
+            let result = serve(options, listener, sqlite.clone(), shutdown).await;
+            sqlite.close().await;
+            result
+        }
+        Err(e) => Err(format!("cannot open the demo database: {e}")),
+    };
     drop(dir);
     result
 }
@@ -62,33 +78,26 @@ const PRUNE_EVERY: Duration = Duration::from_secs(600);
 
 async fn serve(
     options: DemoOptions,
-    dir: &std::path::Path,
+    listener: tokio::net::TcpListener,
+    sqlite: SqliteStore,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let now = unix_millis()?;
-    let store: Arc<dyn Storage> = Arc::new(
-        SqliteStore::open(dir.join("demo.db"))
-            .await
-            .map_err(|e| format!("cannot open the demo database: {e}"))?,
-    );
+    let store: Arc<dyn Storage> = Arc::new(sqlite);
     uptimefish_web::demo::seed(&store, now)
         .await
         .map_err(|e| format!("cannot seed the demo: {e}"))?;
 
-    let pruner = tokio::spawn(prune_sessions(store.clone()));
     let mut config = ApiConfig::new(options.base_url);
     uptimefish_web::demo::configure(&mut config);
     config.client_ip_header = options.client_ip_header;
     let dispatcher = Dispatcher::new(Network::Public, Duration::from_secs(5), None)
         .map_err(|e| format!("cannot build the dispatcher: {e}"))?;
-    let api = ApiState::new(store, Arc::new(dispatcher), config);
+    let api = ApiState::new(store.clone(), Arc::new(dispatcher), config);
     let web = uptimefish_web::router(WebState::new(api.clone()));
     let demo = uptimefish_web::demo::read_only(uptimefish_api::router(api).merge(web));
     let router = app::with_middleware(demo);
 
-    let listener = tokio::net::TcpListener::bind(options.listen)
-        .await
-        .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
     tracing::info!(
         listen = %options.listen,
         email = uptimefish_web::demo::EMAIL,
@@ -99,14 +108,16 @@ async fn serve(
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
-    .await
-    .map_err(|e| format!("the demo server failed: {e}"));
-    pruner.abort();
-    served
+    .into_future();
+    tokio::select! {
+        served = served => served.map_err(|e| format!("the demo server failed: {e}")),
+        never = prune_sessions(store) => match never {},
+    }
 }
 
-/// Deletes expired sessions every [`PRUNE_EVERY`], until aborted.
-async fn prune_sessions(store: Arc<dyn Storage>) {
+/// Deletes expired sessions every [`PRUNE_EVERY`], for as long as it is
+/// polled.
+async fn prune_sessions(store: Arc<dyn Storage>) -> Infallible {
     let mut tick = tokio::time::interval(PRUNE_EVERY);
     loop {
         tick.tick().await;
@@ -161,5 +172,65 @@ impl Drop for TempDir {
         if let Err(error) = std::fs::remove_dir_all(&self.0) {
             tracing::warn!(%error, path = %self.0.display(), "could not remove the demo database");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both tests look at this process's demo directories and its runtime's
+    /// tasks, so they take turns.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn options(listen: SocketAddr) -> DemoOptions {
+        DemoOptions {
+            listen,
+            base_url: Url::parse("http://localhost:8081/").unwrap(),
+            client_ip_header: None,
+        }
+    }
+
+    fn demo_dirs() -> Vec<PathBuf> {
+        let prefix = format!("uptimefish-demo-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// Lets tasks that were aborted or told to stop finish, then counts the
+    /// ones still alive.
+    async fn tasks_left() -> usize {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    #[tokio::test]
+    async fn a_demo_that_cannot_listen_leaves_nothing_behind() {
+        let _turn = TURN.lock().await;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = run(options(taken.local_addr().unwrap()), async {})
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("cannot listen on"), "{error}");
+        assert_eq!(tasks_left().await, 0, "a task outlived the demo");
+        assert_eq!(demo_dirs(), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn a_demo_that_stops_leaves_nothing_behind() {
+        let _turn = TURN.lock().await;
+        run(options("127.0.0.1:0".parse().unwrap()), async {})
+            .await
+            .unwrap();
+        assert_eq!(tasks_left().await, 0, "a task outlived the demo");
+        assert_eq!(demo_dirs(), Vec::<PathBuf>::new());
     }
 }
