@@ -373,11 +373,11 @@ impl Demo {
     fn give_back_subscription(&self, client: IpAddr) {
         let mut state = self.state();
         let subscriptions = &mut state.subscriptions;
-        if let Some(by_client) = subscriptions.by_client.get_mut(&client) {
-            if *by_client > 0 {
-                *by_client -= 1;
-                subscriptions.taken = subscriptions.taken.saturating_sub(1);
-            }
+        if let Some(by_client) = subscriptions.by_client.get_mut(&client)
+            && *by_client > 0
+        {
+            *by_client -= 1;
+            subscriptions.taken = subscriptions.taken.saturating_sub(1);
         }
     }
 
