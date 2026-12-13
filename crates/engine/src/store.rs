@@ -4,6 +4,7 @@
 //! in-memory fake and inject failures.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
@@ -87,13 +88,16 @@ pub(crate) trait Store: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<bool>;
     /// Takes over unsent outbox rows other processes left, as the claim
-    /// `token` (see [`Storage::claim_outbox`]).
+    /// `token` (see [`Storage::claim_outbox`]); with `idle`, only rows no
+    /// holder has touched for that long (see
+    /// [`Storage::claim_idle_outbox`]).
     async fn claim_outbox(
         &self,
         owner: &SenderId,
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
+        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim>;
     /// The channels and subscribers already sent the row's alert.
@@ -259,9 +263,17 @@ impl Store for StorageStore {
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
+        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
-        self.0.claim_outbox(owner, epoch, token, now, limit).await
+        match idle {
+            Some(idle) => {
+                self.0
+                    .claim_idle_outbox(owner, epoch, token, now, idle, limit)
+                    .await
+            }
+            None => self.0.claim_outbox(owner, epoch, token, now, limit).await,
+        }
     }
 
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {

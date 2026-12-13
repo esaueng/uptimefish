@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{self, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use uptimefish_checker::Checker;
 use uptimefish_core::MonitorId;
@@ -45,8 +46,9 @@ use crate::windows::{self, Windows};
 /// transaction the database completes anyway, never has its alert sent by
 /// this engine. The next engine loads that state and adopts the transition
 /// without alerting; the alert's outbox row, owned by this process, is left
-/// to the next engine of another process, which takes it over if it starts
-/// within the hour.
+/// to an engine of another process, which takes it over within the hour if
+/// one runs: as it starts, or with its periodic claims once the row has
+/// been idle for a few minutes.
 pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
 
 /// The engine could not run.
@@ -289,10 +291,10 @@ impl Engine {
         if started.is_some()
             && let Some(mut claimer) = Claimer::new(&shared)
         {
-            claims = match claimer.at_startup(&stop, &hand_over).await {
-                Next::Done => None,
-                Next::After(wait) => Some((claimer, wait)),
-            };
+            claims = claimer
+                .at_startup(&stop, &hand_over)
+                .await
+                .map(|next| (claimer, next));
         }
         let started = started.filter(|_| !stop.is_cancelled() && !hand_over.is_cancelled());
         match started {
@@ -369,8 +371,10 @@ struct Background {
     maintenance: JoinHandle<()>,
     windows: JoinHandle<()>,
     agents: Option<JoinHandle<()>>,
-    /// Claims of unsent alerts still to make after startup.
-    claims: Option<JoinHandle<()>>,
+    /// The claims of unsent alerts after startup, for the engine's
+    /// lifetime. Aborted if dropped, as when [`Engine::run`] is, so they
+    /// never outlive the engine.
+    claims: Option<AbortOnDropHandle<()>>,
 }
 
 impl Background {
@@ -378,11 +382,13 @@ impl Background {
         shared: &Arc<Shared>,
         stop: &CancellationToken,
         loaded: Option<Vec<MaintenanceWindow>>,
-        claims: Option<(Claimer, Duration)>,
+        claims: Option<(Claimer, Next)>,
     ) -> Self {
         Self {
-            claims: claims.map(|(claimer, wait)| {
-                tokio::spawn(claimer.run(wait, stop.clone()).in_current_span())
+            claims: claims.map(|(claimer, next)| {
+                AbortOnDropHandle::new(tokio::spawn(
+                    claimer.run(next, stop.clone()).in_current_span(),
+                ))
             }),
             maintenance: tokio::spawn(
                 maintenance::run(shared.clone(), stop.clone()).in_current_span(),
@@ -412,15 +418,24 @@ impl Background {
     /// `limit` expires. A claim under way finishes, and its alerts are
     /// queued, unless the limit cuts it short.
     async fn finish_windows_and_claims(mut self, limit: &DrainLimit<'_>) {
-        for task in std::iter::once(&mut self.windows).chain(self.claims.as_mut()) {
+        let finished = tokio::select! {
+            biased;
+            _ = &mut self.windows => true,
+            () = limit.expired() => false,
+        };
+        if !finished {
+            self.windows.abort();
+            let _ = self.windows.await;
+        }
+        if let Some(mut claims) = self.claims {
             let finished = tokio::select! {
                 biased;
-                _ = &mut *task => true,
+                _ = &mut claims => true,
                 () = limit.expired() => false,
             };
             if !finished {
-                task.abort();
-                let _ = task.await;
+                claims.abort();
+                let _ = claims.await;
             }
         }
     }

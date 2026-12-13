@@ -28,6 +28,7 @@ suite!(
     claims_take_only_what_is_due,
     claims_follow_the_epochs,
     claims_come_in_pages_by_id,
+    idle_claims_take_only_rows_nobody_touched,
     unsent_rows_past_the_window_expire_once,
     an_expired_row_is_never_sent,
     only_the_owner_passes_the_fence_and_marks_sent,
@@ -743,6 +744,68 @@ async fn unsent_rows_past_the_window_expire_once(store: Arc<dyn Storage>) {
     assert_eq!(row(old_down).owner, a, "an expired row keeps its owner");
     assert_eq!(row(sent).expired_at, None);
     assert_eq!(row(edge).expired_at, None);
+}
+
+/// A claim of idle rows takes only those whose claim time, set as they
+/// are written, claimed and checked by a fence, is more than the idle span
+/// before now, and counts only those as pending. Its retry replays it like
+/// any claim's.
+async fn idle_claims_take_only_rows_nobody_touched(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let idle = Duration::from_secs(5 * 60);
+    let (fenced, idle_up) = outage(&*store, id, &a, Some(1), BASE).await;
+    let (late_down, late_up) = outage(&*store, id, &a, Some(1), BASE + 10 * MINUTE).await;
+    // The holder is still sending the first down.
+    assert!(
+        store
+            .fence_outbox(fenced, &a, &raised(&a), ts(BASE + 9 * MINUTE))
+            .await
+            .unwrap()
+    );
+
+    let now = BASE + 10 * MINUTE + 30_000;
+    let token = fresh();
+    let claim = store
+        .claim_idle_outbox(&b, Some(2), &token, ts(now), idle, OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&claim.claimed), [idle_up]);
+    assert_eq!(claim.claimed[0].claimed_at, ts(now));
+    assert!(!claim.more_pending, "the rows still being sent are not due");
+    // A plain claim would take them.
+    let plain = store
+        .claim_outbox(&sender("c:1"), Some(2), &fresh(), ts(now), 0)
+        .await
+        .unwrap();
+    assert!(plain.more_pending);
+
+    // A retry, through either call, replays the claim.
+    let again = store
+        .claim_outbox(&b, Some(2), &token, ts(now + 5), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&again.claimed), [idle_up]);
+    assert_eq!(again.claimed[0].claims, 2, "claimed once");
+
+    // Once nobody has touched them for the span, the rest are taken; the
+    // row this process just claimed is its own.
+    let later = BASE + 20 * MINUTE;
+    let claim = store
+        .claim_idle_outbox(&b, Some(2), &fresh(), ts(later), idle, OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&claim.claimed), [fenced, late_down, late_up]);
+    assert!(!claim.more_pending);
+    assert!(
+        !store
+            .fence_outbox(fenced, &a, &raised(&a), ts(later))
+            .await
+            .unwrap(),
+        "the old holder stops"
+    );
 }
 
 async fn only_the_owner_passes_the_fence_and_marks_sent(store: Arc<dyn Storage>) {

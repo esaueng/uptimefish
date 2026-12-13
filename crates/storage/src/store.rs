@@ -627,6 +627,24 @@ pub trait Storage: Send + Sync + 'static {
         limit: u32,
     ) -> Result<OutboxClaim>;
 
+    /// As [`claim_outbox`](Self::claim_outbox), taking only rows no holder
+    /// has touched for `idle`: neither written, claimed, nor checked by a
+    /// fence ([`fence_outbox`](Self::fence_outbox)) since `now - idle`, so
+    /// a holder still sending them is left alone.
+    /// [`OutboxClaim::more_pending`] counts only such rows, and those past
+    /// the window, which are expired as by `claim_outbox`. A retry with the
+    /// same token replays the claim as `claim_outbox` does, whichever of
+    /// the two made it.
+    async fn claim_idle_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        idle: Duration,
+        limit: u32,
+    ) -> Result<OutboxClaim>;
+
     /// Checks before a delivery attempt that the row is still held under
     /// `token` by `owner`, and is neither sent nor expired, and notes the
     /// time. `false` when it is not: a later claim took it over (even one

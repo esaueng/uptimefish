@@ -41,7 +41,8 @@ pub(crate) const PING_READ_TIMEOUT: Duration =
     ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// How long a transition whose write failed is looked for in the outbox
-/// (see [`MonitorTask::send_unconfirmed`]).
+/// once a lookup finds no row for it (see
+/// [`MonitorTask::settle_unconfirmed`]).
 const UNCONFIRMED_LOOKUP: Duration = Duration::from_secs(60);
 /// How many of a monitor's newest outbox rows that lookup reads. The row
 /// is among the newest: the monitor raises no other until its
@@ -113,8 +114,8 @@ pub(crate) struct MonitorTask {
     /// then.
     newest_result: Option<Option<Timestamp>>,
     /// Transitions whose write failed with an outbox row, which may have
-    /// committed, and when each failed: looked up after each observation
-    /// whose write succeeds (see [`MonitorTask::send_unconfirmed`]).
+    /// committed, and when each failed: looked up before the next
+    /// observation is applied (see [`MonitorTask::settle_unconfirmed`]).
     unconfirmed: Vec<(Unconfirmed, Instant)>,
 }
 
@@ -847,6 +848,14 @@ impl MonitorTask {
                 refused,
             };
         }
+        if !self.settle_unconfirmed(record).await {
+            // Held back, as by a failed write: the next result retries.
+            return Processed {
+                applied: true,
+                stored: false,
+                refused: false,
+            };
+        }
         let store = &*shared.store;
         let state = &mut self.state;
         let raise = shared.raiser.as_ref().map(|raiser| pipeline::Raise {
@@ -864,8 +873,6 @@ impl MonitorTask {
                 self.unconfirmed.remove(0);
             }
             self.unconfirmed.push((unconfirmed, Instant::now()));
-        } else if !applied.failed && !self.unconfirmed.is_empty() {
-            self.send_unconfirmed().await;
         }
         if applied.append_result && pipeline::append(store, result).await {
             stored = true;
@@ -880,37 +887,90 @@ impl MonitorTask {
         }
     }
 
-    /// Looks up the rows the transitions in `unconfirmed` may have
-    /// committed, once a later write shows storage answering again, and
-    /// sends each this engine still holds and that is within the replay
-    /// window. Each was raised by this engine, whose write failed or lost
-    /// its reply, so it was never sent: sending it now repeats nothing.
-    /// No claim would take it, as claims leave their own process's rows
-    /// alone.
+    /// Settles the transitions in `unconfirmed` before the next
+    /// observation of `record` is applied, and says whether it may be.
     ///
-    /// A transition whose row is found, held elsewhere, sent or expired, is
-    /// settled. One whose row is not found is looked for again after later
-    /// writes, until [`UNCONFIRMED_LOOKUP`] after its write failed, in case
-    /// its commit was still under way; then it is taken as rolled back. If
-    /// it committed after all, the row is left to a claim by another
-    /// process, as it is when this engine stops first.
-    async fn send_unconfirmed(&mut self) {
+    /// Each transition was raised by this engine, whose write failed or
+    /// lost its reply, so its alert was never sent, and no claim of this
+    /// process would take its row. The lookup reads the monitor's newest
+    /// outbox rows:
+    ///
+    /// - A row found means the write committed. The task's state is the
+    ///   one from before it, so the saved state, with the transition and
+    ///   anything after it, is loaded in its place, and the row is sent if
+    ///   this engine still holds it and it is within the replay window;
+    ///   held elsewhere, sent or expired, it is not. Then the observation
+    ///   is applied to the state storage holds, so a passing check after a
+    ///   lost "down" resolves the incident and raises the "recovered".
+    /// - A row not found means the write most likely rolled back, and the
+    ///   observation is applied, retrying the transition. In case its
+    ///   commit was still under way, the transition is looked for again
+    ///   before later observations, until [`UNCONFIRMED_LOOKUP`] after its
+    ///   write failed; if it committed after that, its row is left to a
+    ///   claim by another process, as it is when this engine stops first.
+    /// - A lookup that fails holds the observation back, as a failed write
+    ///   does, so no newer alert of the monitor is raised, let alone sent,
+    ///   ahead of one still owed. The next observation tries again. After
+    ///   the replay window, when the row could no longer be sent, the
+    ///   transitions are given up and the observation applied.
+    async fn settle_unconfirmed(&mut self, record: &MonitorRecord) -> bool {
+        if self.unconfirmed.is_empty() {
+            return true;
+        }
         let Some(raiser) = self.shared.raiser.as_ref() else {
             self.unconfirmed.clear();
-            return;
+            return true;
         };
-        let rows = match self
-            .shared
-            .store
+        let store = &self.shared.store;
+        let looked_up = match store
             .monitor_outbox(self.id, Page::first(UNCONFIRMED_ROWS))
             .await
         {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                let committed = self
+                    .unconfirmed
+                    .iter()
+                    .any(|(unconfirmed, _)| rows.iter().any(|row| unconfirmed.matches(row)));
+                if committed {
+                    store
+                        .state(record.account, self.id)
+                        .await
+                        .map(|state| (rows, Some(state.unwrap_or_default())))
+                } else {
+                    Ok((rows, None))
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let (rows, saved) = match looked_up {
+            Ok(found) => found,
             Err(error) => {
-                tracing::warn!(%error, "could not look up an alert whose write may have committed; will retry");
-                return;
+                let oldest = self.unconfirmed.first().map(|(_, failed_at)| *failed_at);
+                if oldest.is_some_and(|at| at.elapsed() >= OUTBOX_REPLAY_WINDOW) {
+                    tracing::error!(
+                        %error,
+                        "could not look up an alert whose write may have committed for an hour; \
+                         giving up on it"
+                    );
+                    self.unconfirmed.clear();
+                    return true;
+                }
+                tracing::warn!(
+                    %error,
+                    "could not look up an alert whose write may have committed; holding back this \
+                     result until it is"
+                );
+                return false;
             }
         };
+        if let Some(saved) = saved {
+            if saved != self.state {
+                // As at a reload: the saved state stands in for the miss
+                // this task counted.
+                self.missed_at = None;
+            }
+            self.state = saved;
+        }
         let now = self.shared.clock.now();
         let window = i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX);
         let oldest = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(window));
@@ -929,6 +989,7 @@ impl MonitorTask {
             }
             false
         });
+        true
     }
 
     async fn save_state(&self) {

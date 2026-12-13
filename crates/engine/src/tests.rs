@@ -170,6 +170,8 @@ struct StoreInner {
     claims: HashMap<ClaimToken, (SenderId, Option<u64>)>,
     /// The token of every `claim_outbox` call, in order.
     claim_calls: Vec<ClaimToken>,
+    /// How idle a row had to be for each of those calls to take it.
+    claim_idles: Vec<Option<Duration>>,
     /// Upcoming `claim_outbox` calls to fail with a backend error, writing
     /// nothing.
     fail_claims: u32,
@@ -187,6 +189,8 @@ struct StoreInner {
     fail_progress: u32,
     /// `monitor_outbox` reads so far.
     outbox_reads: u32,
+    /// Upcoming `monitor_outbox` reads to fail with a backend error.
+    fail_outbox_reads: u32,
     /// How long the next `claim_outbox` call takes.
     slow_outbox_claim: Duration,
 }
@@ -207,6 +211,8 @@ struct OutboxRow {
     epoch: Option<u64>,
     token: ClaimToken,
     claims: u32,
+    /// When it was written, last claimed, or last checked by a fence.
+    claimed_at: Timestamp,
     sent_at: Option<Timestamp>,
     expired_at: Option<Timestamp>,
 }
@@ -228,7 +234,7 @@ impl OutboxRow {
             owner: self.owner.clone(),
             owner_epoch: self.epoch,
             claim: self.token.clone(),
-            claimed_at: self.draft.created_at,
+            claimed_at: self.claimed_at,
             claims: self.claims,
             sent_at: self.sent_at,
             expired_at: self.expired_at,
@@ -270,29 +276,38 @@ impl StoreInner {
             epoch: draft.raised_epoch,
             token,
             claims: 1,
+            claimed_at: draft.created_at,
             sent_at: None,
             expired_at: None,
         });
         Some(id)
     }
 
-    /// A claim, as storage makes it (see `Storage::claim_outbox`), without
-    /// its locks: rows in `locked_rows` are skipped and left pending.
+    /// A claim, as storage makes it (see `Storage::claim_outbox`, and
+    /// `Storage::claim_idle_outbox` with `idle`), without its locks: rows
+    /// in `locked_rows` are skipped and left pending.
     fn claim(
         &mut self,
         owner: &SenderId,
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
+        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
-        let window = OUTBOX_REPLAY_WINDOW.as_millis() as i64;
-        let cutoff = Timestamp::from_unix_millis(now.as_unix_millis() - window);
+        let before = |span: Duration| {
+            Timestamp::from_unix_millis(now.as_unix_millis() - span.as_millis() as i64)
+        };
+        let cutoff = before(OUTBOX_REPLAY_WINDOW);
+        let idle_before = idle.map(before);
         let ours = |row: &OutboxRow| &row.owner == owner;
         let open = |row: &OutboxRow| row.sent_at.is_none() && row.expired_at.is_none();
-        let may_take = |row: &OutboxRow| match (epoch, row.epoch) {
-            (Some(mine), Some(theirs)) => theirs < mine,
-            _ => true,
+        let may_take = |row: &OutboxRow| {
+            let epoch_allows = match (epoch, row.epoch) {
+                (Some(mine), Some(theirs)) => theirs < mine,
+                _ => true,
+            };
+            epoch_allows && idle_before.is_none_or(|before| row.claimed_at < before)
         };
         if let Some(made) = self.claims.get(token) {
             if made != &(owner.clone(), epoch) {
@@ -349,6 +364,7 @@ impl StoreInner {
                 row.epoch = epoch;
                 row.token = token.clone();
                 row.claims += 1;
+                row.claimed_at = now;
                 claim.claimed.push(row.entry());
             }
         }
@@ -711,7 +727,7 @@ impl Store for FakeStore {
         id: OutboxId,
         owner: &SenderId,
         token: &ClaimToken,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<bool> {
         let hang = self.with(|s| {
             s.fences += 1;
@@ -727,7 +743,13 @@ impl Store for FakeStore {
                 s.fail_fences -= 1;
                 return Err(backend());
             }
-            Ok(s.held(id, owner, token).is_some())
+            Ok(match s.held(id, owner, token) {
+                Some(row) => {
+                    row.claimed_at = now;
+                    true
+                }
+                None => false,
+            })
         })
     }
 
@@ -760,17 +782,19 @@ impl Store for FakeStore {
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
+        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
         let slow = self.with(|s| std::mem::take(&mut s.slow_outbox_claim));
         tokio::time::sleep(slow).await;
         self.with(|s| {
             s.claim_calls.push(token.clone());
+            s.claim_idles.push(idle);
             if s.fail_claims > 0 {
                 s.fail_claims -= 1;
                 return Err(backend());
             }
-            let claim = s.claim(owner, epoch, token, now, limit)?;
+            let claim = s.claim(owner, epoch, token, now, idle, limit)?;
             if s.lose_claim_replies > 0 {
                 s.lose_claim_replies -= 1;
                 return Err(backend());
@@ -798,6 +822,10 @@ impl Store for FakeStore {
     async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
         self.with(|s| {
             s.outbox_reads += 1;
+            if s.fail_outbox_reads > 0 {
+                s.fail_outbox_reads -= 1;
+                return Err(backend());
+            }
             Ok(s.outbox
                 .iter()
                 .rev()

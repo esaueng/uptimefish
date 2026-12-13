@@ -1,6 +1,7 @@
 //! The alert outbox (see [`crate::outbox`]).
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -189,7 +190,9 @@ fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<
 
 /// One claim, in a transaction: marks rows other processes left unsent
 /// past the window expired, then takes over up to `limit` rows that are
-/// due, oldest first, all under `token`. On Postgres, rows another
+/// due, oldest first, all under `token`. With `idle`, a row is due only if
+/// its claim time, which its write, each claim and each fence set, is more
+/// than `idle` before `now`. On Postgres, rows another
 /// transaction holds, such as a concurrent claim's or a fence's, are
 /// skipped rather than waited for, so concurrent claims take disjoint sets
 /// and never deadlock; `more_pending` then tells the caller to come back.
@@ -207,11 +210,15 @@ pub(super) async fn claim(
     epoch: Option<u64>,
     token: &ClaimToken,
     now: Timestamp,
+    idle: Option<Duration>,
     limit: u32,
 ) -> Result<OutboxClaim> {
     let epoch = sql_epoch(epoch)?;
-    let cutoff =
-        ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
+    let before = |span: Duration| {
+        ms(now).saturating_sub(i64::try_from(span.as_millis()).unwrap_or(i64::MAX))
+    };
+    let cutoff = before(OUTBOX_REPLAY_WINDOW);
+    let idle_before = idle.map(before);
 
     let (claimed, expired) = match made_by(conn, token).await? {
         Some(made) => replay_own(conn, owner, epoch, token, made).await?,
@@ -240,7 +247,7 @@ pub(super) async fn claim(
             .fetch_optional(&mut *conn)
             .await?;
             if recorded.is_some() {
-                take(conn, owner, epoch, token, now, cutoff, limit).await?
+                take(conn, owner, epoch, token, now, cutoff, idle_before, limit).await?
             } else {
                 // Another attempt recorded the token after the lookup above.
                 // On Postgres the insert waited for it to commit, so its
@@ -257,11 +264,13 @@ pub(super) async fn claim(
     let more_pending: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM alert_outbox \
          WHERE sent_at IS NULL AND expired_at IS NULL AND owner <> $1 \
-         AND (created_at < $3 OR $2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2))",
+         AND (created_at < $3 OR (($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) \
+         AND ($4 IS NULL OR claimed_at < $4))))",
     )
     .bind(owner.as_str())
     .bind(epoch)
     .bind(cutoff)
+    .bind(idle_before)
     .fetch_one(&mut *conn)
     .await?;
     Ok(OutboxClaim {
@@ -333,7 +342,9 @@ async fn replay(
     Ok((claimed, expired))
 }
 
-/// The writes of a claim not made before: the expiry, then the takeover.
+/// The writes of a claim not made before: the expiry, then the takeover,
+/// of rows whose claim time is before `idle_before`, if given.
+#[allow(clippy::too_many_arguments)]
 async fn take(
     conn: &mut Conn,
     owner: &SenderId,
@@ -341,6 +352,7 @@ async fn take(
     token: &ClaimToken,
     now: Timestamp,
     cutoff: i64,
+    idle_before: Option<i64>,
     limit: u32,
 ) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
     // The expiring claim's token replaces the holder's, so the holder's
@@ -375,6 +387,7 @@ async fn take(
         "WITH due AS (SELECT id AS due_id FROM alert_outbox \
          WHERE sent_at IS NULL AND expired_at IS NULL AND created_at >= $4 AND owner <> $1 \
          AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) \
+         AND ($7 IS NULL OR claimed_at < $7) \
          ORDER BY id LIMIT $5",
         skip_locked!(),
         ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
@@ -388,6 +401,7 @@ async fn take(
     .bind(cutoff)
     .bind(i64::from(limit))
     .bind(token.as_str())
+    .bind(idle_before)
     .fetch_all(&mut *conn)
     .await?;
     let mut claimed = rows

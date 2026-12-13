@@ -25,8 +25,12 @@ cut.
   out the delivery stops the same way and the row stays unsent, for the
   next engine of another process to take over (see below). A transition
   whose write committed but whose reply was lost writes no second row and
-  sends no second alert when the next result retries it; the engine looks
-  the first row up once storage answers again, and sends it. One limit
+  sends no second alert: before the monitor's next result is applied, the
+  engine looks the first row up, takes on the state saved with it, and
+  sends it, so a passing check right after a lost "down" still resolves
+  the incident and sends the "recovered", after the "down". While that
+  lookup fails, the monitor's results are held back, as after a failed
+  write, so no newer alert of the monitor goes out ahead of it. One limit
   remains at the upgrade: an engine of an earlier release, or one with no
   sender,
   writes no outbox row with a recovery. So on the first upgrade to an
@@ -54,6 +58,16 @@ cut.
   shows it already reached. A claim that fails is retried 3 times, a
   second apart; then the engine starts anyway and keeps trying every 30 s,
   and alerts it takes over then may go out after newer ones.
+- Engines keep claiming every minute for as long as they run, so an alert
+  another process commits after the claims at startup, such as from a
+  check still in flight as its lease lapsed, is still taken over. These
+  claims take only rows that nobody has written, claimed or checked
+  before an attempt for 5 minutes, so a node still sending its own alerts
+  is not robbed of them. New storage call: `Storage::claim_idle_outbox`.
+- A claim whose outcome is unknown outlives its engine: the next engine
+  of the same process retries it first, with its token and the epoch it
+  was made under, and sends what it took. So a claim that committed just
+  before a hand-over, its reply lost, is no longer stranded.
 - Alerts nobody sent within the hour are never sent. The claim that finds
   each logs it once, and counts it in the new `alerts_expired_unsent`
   engine stat, also shown in `/readyz`.
@@ -75,8 +89,9 @@ cut.
   is no longer read.
 - Each delivery attempt makes one more database round trip, to check the
   outbox row, and each alert one more, to mark it sent. Each engine start
-  makes one more transaction, to claim unsent alerts, and each alert taken
-  over one more read, of who already has it.
+  makes one more transaction, to claim unsent alerts, and then one more
+  each minute; each alert taken over makes one more read, of who already
+  has it.
 - Delivery is at least once. A duplicate is possible for the attempt
   already on its way when another engine takes the row over, and a
   channel or subscriber that gave up, or was skipped, before a takeover is
@@ -86,7 +101,9 @@ cut.
   at the shutdown grace or after a database outage that outlasted every
   attempt, is sent only at the server's next start, as an engine never
   takes over its own process's rows, and not at all if that start is more
-  than an hour later; it is then counted in `alerts_expired_unsent`.
+  than an hour later; it is then counted in `alerts_expired_unsent`. On
+  two nodes, the other node's engine takes it over within about 6
+  minutes.
 
 ## 0.9.0 - 2026-12-13
 

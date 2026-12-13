@@ -772,7 +772,22 @@ impl Storage for Store {
         limit: u32,
     ) -> Result<OutboxClaim> {
         let mut tx = self.begin_write().await?;
-        let claim = outbox::claim(&mut tx, owner, epoch, token, now, limit).await?;
+        let claim = outbox::claim(&mut tx, owner, epoch, token, now, None, limit).await?;
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    async fn claim_idle_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        idle: Duration,
+        limit: u32,
+    ) -> Result<OutboxClaim> {
+        let mut tx = self.begin_write().await?;
+        let claim = outbox::claim(&mut tx, owner, epoch, token, now, Some(idle), limit).await?;
         tx.commit().await?;
         Ok(claim)
     }

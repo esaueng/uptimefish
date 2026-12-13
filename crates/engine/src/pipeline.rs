@@ -25,9 +25,12 @@
 //! writes a second outbox row or sends a second alert. The row the first
 //! write committed is still owed, and no claim takes it, as claims leave a
 //! process's own rows alone, so the failed write is reported to the
-//! monitor's task as [`Unconfirmed`]: the task looks the row up once
-//! storage answers again, and sends it if this engine still holds it (see
-//! `MonitorTask::send_unconfirmed`). A recovery committed without the outbox, as by an
+//! monitor's task as [`Unconfirmed`]: before it applies its next result,
+//! the task looks the row up, and if the write committed takes on the
+//! state storage saved with it and sends the row if this engine still
+//! holds it (see `MonitorTask::settle_unconfirmed`). Until a lookup
+//! answers, the task applies no newer result, so no newer alert goes out
+//! ahead of it. A recovery committed without the outbox, as by an
 //! engine of an earlier release, left no row, and nothing here can tell it
 //! from one already sent, so it is not sent either: the one alert the
 //! upgrade can miss (see the crate docs).
@@ -58,8 +61,6 @@ pub(crate) struct Applied {
     /// longer runs from that agent. Nothing was written and the state is
     /// as it was; the result is dropped, as sending it again cannot help.
     pub refused: bool,
-    /// Whether the write failed, so storage may not be answering.
-    pub failed: bool,
     /// A transition whose write failed with an outbox draft, and so may
     /// have committed a row this engine never got the id of.
     pub unconfirmed: Option<Unconfirmed>,
@@ -71,7 +72,6 @@ impl Applied {
         append_result: false,
         stored: false,
         refused: false,
-        failed: false,
         unconfirmed: None,
     };
 
@@ -79,7 +79,6 @@ impl Applied {
     fn failed(error: &StorageError) -> Self {
         Self {
             refused: is_refusal(error),
-            failed: true,
             ..Self::NOTHING
         }
     }

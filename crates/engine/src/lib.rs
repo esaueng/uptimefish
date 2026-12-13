@@ -71,10 +71,16 @@
 //! A transition whose write committed but whose reply was lost is retried
 //! by the next result, which finds its work done and writes no second row.
 //! The engine that raised it still holds the first row, which no claim of
-//! its own process takes, so its monitor's task looks the row up once a
-//! later write goes through and sends it. A write that never committed
-//! leaves nothing to find, and the lookup gives up a minute after the
-//! failure; if that write did commit later still, its row waits for
+//! its own process takes, so before its monitor's task applies the next
+//! result it looks the row up. Found, the task takes on the state saved
+//! with the transition, sends the row, and only then applies the result,
+//! so a passing check right after a lost "down" still resolves the
+//! incident and sends the "recovered", after the "down". While the lookup
+//! fails, results are held back, as after a failed write, so nothing newer
+//! goes out ahead of it; after an hour of failed lookups the row could no
+//! longer be sent, and the task gives up on it. A write that never
+//! committed leaves nothing to find, and the lookup gives up a minute after
+//! the failure; if that write did commit later still, its row waits for
 //! another process, as above.
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
@@ -218,12 +224,29 @@
 //! Maintenance prunes outbox rows with the delivery log's retention, and
 //! logs those pruned that were never sent.
 //!
+//! A claim whose outcome is not known outlives its engine. It stays in its
+//! process's book of unresolved claims until a try at it returns, and each
+//! claim of any engine of the process first retries those, with their own
+//! token and the epoch they were made under, and sends what they took. So
+//! when a claim commits but loses its reply and a new lease grant hands
+//! the engine over before it retries, the next engine of the same process,
+//! which takes none of its own process's rows, still sends them. Those
+//! tries run one at a time, so a claim's rows are sent by one engine only.
+//!
+//! Once nothing more is pending, an engine claims again every minute for
+//! as long as it runs, so a row another process commits after its claims
+//! at startup, as from a check still in flight when that process's lease
+//! lapsed, is taken over too. These claims take only rows that nobody has
+//! written, claimed, or checked with a fence for 5 minutes, longer than a
+//! holder still sending leaves between two attempts under the default
+//! retry policy, so a peer sending its own alerts beside this engine, as
+//! two engines without a lease do, is not robbed of them.
+//!
 //! What is left: rows stay unsent while only their own process runs, as
 //! when a node's only engine stops its deliveries at the shutdown grace and
 //! the node then runs on without a restart; a single node's alerts wait
-//! for its next start, and a two-node pair's for the other node's next
-//! engine. A row whose engine lost the claim's reply and stopped before it
-//! retried waits the same way.
+//! for its next start, and a two-node pair's for the other node's engine,
+//! which takes them over once they have been idle for 5 minutes.
 //!
 //! # Maintenance windows
 //!

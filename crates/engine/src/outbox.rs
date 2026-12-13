@@ -7,7 +7,7 @@
 //! delivery attempt it checks it still holds the row, and once every
 //! channel and subscriber has a final outcome it marks the row sent
 //! ([`Pending`]). A row left unsent, because the engine stopped first or
-//! could not look up where to send it, stays in the outbox, where a later
+//! could not look up where to send it, stays in the outbox, where an
 //! engine of another process takes it over (see [`crate::takeover`]).
 //!
 //! A row this engine raised but never learned the id of, because the
@@ -114,8 +114,9 @@ pub(crate) struct OutboxHold {
 
 /// A transition whose write failed with its outbox draft, so it may have
 /// committed with a row whose id this engine never learned. Its monitor's
-/// task looks the row up once storage answers again, and sends it if this
-/// engine still holds it.
+/// task looks the row up before it applies its next result, takes on the
+/// state saved with it if it committed, and sends it if this engine still
+/// holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unconfirmed {
     /// `down` or `recovered`.
