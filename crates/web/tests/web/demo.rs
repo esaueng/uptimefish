@@ -497,3 +497,139 @@ async fn outside_a_demo_there_is_no_inbox_or_notice() {
     assert!(!login.text.contains(PASSWORD));
     assert!(!login.text.contains(EMAIL));
 }
+
+/// A visitor's status page, which they may share, gives nobody their
+/// login: a sandbox's owner has an address apart from its page and a
+/// password of their own, so the published one signs nobody in to it.
+#[tokio::test]
+async fn nobody_signs_in_to_a_sandbox_but_its_visitor() {
+    let app = demo_app().await;
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let page = slug(&app, account).await;
+    let owner = app.store.users(account).await.unwrap().remove(0);
+    let tag = page.trim_start_matches("acme-");
+    assert!(!owner.email.contains(tag), "{} and {page}", owner.email);
+    let login = app
+        .post("/login")
+        .header("cf-connecting-ip", "198.51.100.9")
+        .form(&[
+            ("email", &owner.email),
+            ("password", PASSWORD),
+            ("next", "/"),
+        ])
+        .send()
+        .await;
+    assert!(login.session().is_none(), "{}", login.status);
+    assert_eq!(login.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// One IPv6 client usually holds a whole /64, so its addresses share one
+/// allowance of new sandboxes.
+#[tokio::test]
+async fn ipv6_visitors_count_by_their_64() {
+    let app = demo_app_with(DemoSettings {
+        starts_per_hour: 1,
+        ..DemoSettings::default()
+    })
+    .await;
+    sign_in_from(&app, "2001:db8:1:2::1").await;
+    let again = app
+        .post("/login")
+        .header("cf-connecting-ip", "2001:db8:1:2:ffff:ffff:ffff:ffff")
+        .form(&[("email", EMAIL), ("password", PASSWORD), ("next", "/")])
+        .send()
+        .await;
+    assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS);
+    sign_in_from(&app, "2001:db8:1:3::1").await;
+}
+
+fn new_monitor(name: &str) -> [(&str, &str); 8] {
+    [
+        ("name", name),
+        ("type", "http"),
+        ("url", "https://example.com"),
+        ("interval", "60"),
+        ("timeout", "10"),
+        ("failure_threshold", "1"),
+        ("method", "GET"),
+        ("accepted_status", "200-299"),
+    ]
+}
+
+/// A sandbox's writes are made one at a time, so many at once cannot
+/// slip past its monitor limit together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_at_once_never_pass_the_monitor_limit() {
+    let app = std::sync::Arc::new(demo_app().await);
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let limit = DemoSettings::default().limits.max_monitors.unwrap() as usize;
+    let room = limit - app.store.monitors(account).await.unwrap().len();
+    let mut writes = tokio::task::JoinSet::new();
+    for n in 0..room + 6 {
+        let (app, session) = (app.clone(), session.clone());
+        writes.spawn(async move {
+            app.post("/monitors")
+                .cookie(&session)
+                .form(&new_monitor(&format!("Mine {n}")))
+                .send()
+                .await
+                .status
+        });
+    }
+    let statuses = writes.join_all().await;
+    assert_eq!(
+        app.store.monitors(account).await.unwrap().len(),
+        limit,
+        "{statuses:?}"
+    );
+}
+
+/// A sandbox's visitor may make a few writes an hour, so no sandbox can
+/// fill the database; and none may be large.
+#[tokio::test]
+async fn a_sandbox_writes_a_limited_amount() {
+    let app = demo_app_with(DemoSettings {
+        writes_per_hour: 2,
+        ..DemoSettings::default()
+    })
+    .await;
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let id = running_monitor(&app, account).await;
+    for _ in 0..2 {
+        let pause = app
+            .post(&format!("/monitors/{id}/pause"))
+            .cookie(&session)
+            .send()
+            .await;
+        assert!(
+            pause.status.is_success() || pause.status.is_redirection(),
+            "{}",
+            pause.status
+        );
+    }
+    let third = app
+        .post(&format!("/monitors/{id}/resume"))
+        .cookie(&session)
+        .send()
+        .await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
+    app.clock.advance(Duration::from_secs(61 * 60));
+    let later = app
+        .post(&format!("/monitors/{id}/resume"))
+        .cookie(&session)
+        .send()
+        .await;
+    assert_ne!(later.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let big = "x".repeat(uptimefish_web::demo::WRITE_BODY_BYTES + 1);
+    let large = app
+        .post("/monitors")
+        .cookie(&session)
+        .form(&new_monitor(&big))
+        .send()
+        .await;
+    assert_eq!(large.status, StatusCode::PAYLOAD_TOO_LARGE);
+}

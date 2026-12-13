@@ -16,7 +16,7 @@
 //! while the connection was being checked, its replacement would be empty.
 
 use std::future::{Future, IntoFuture};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -89,6 +89,9 @@ const LOCATION: LocationId = LocationId(1);
 /// shares.
 const MAX_CONCURRENT_CHECKS: usize = 32;
 
+/// The resolver the demo's DNS monitors ask: Cloudflare's, public.
+const DNS_UPSTREAM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+
 async fn serve(
     options: DemoOptions,
     listener: tokio::net::TcpListener,
@@ -107,8 +110,11 @@ async fn serve(
     let mut config = ApiConfig::new(options.base_url.clone());
     uptimefish_web::demo::configure(&mut config, demo.settings());
     config.client_ip_header = options.client_ip_header;
-    let checker = Checker::new(uptimefish_checker::Config::new(LOCATION, Network::Public))
-        .map_err(|e| format!("cannot build the checker: {e}"))?;
+    let mut checks = uptimefish_checker::Config::new(LOCATION, Network::Public);
+    // DNS monitors ask a public resolver, never the host's, which may
+    // answer for private zones.
+    checks.dns_upstream = Some(DNS_UPSTREAM);
+    let checker = Checker::new(checks).map_err(|e| format!("cannot build the checker: {e}"))?;
     let mut engine_config = EngineConfig::new(LOCATION);
     engine_config.max_concurrent_checks = MAX_CONCURRENT_CHECKS;
     engine_config.public_base_url = Some(options.base_url);
@@ -130,7 +136,8 @@ async fn serve(
     current.set(engine.handle());
     let api = ApiState::new(store, notifier, config).with_events(Arc::new(current.clone()));
     let web = uptimefish_web::router(WebState::new(api.clone()));
-    let router = app::with_middleware(demo.layer(uptimefish_api::router(api).merge(web)));
+    let router =
+        app::with_middleware(demo.layer(uptimefish_api::router(api.clone()).merge(web), api));
 
     tracing::info!(
         listen = %options.listen,

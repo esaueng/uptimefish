@@ -122,7 +122,9 @@ pub async fn demo_app_with(settings: DemoSettings) -> App {
     let state =
         ApiState::new(store.clone(), Arc::new(demo.clone()), config).with_clock(clock.clone());
     let router = demo.layer(
-        uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state))),
+        uptimefish_api::router(state.clone())
+            .merge(uptimefish_web::router(WebState::new(state.clone()))),
+        state,
     );
     App {
         router,

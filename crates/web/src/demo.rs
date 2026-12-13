@@ -58,6 +58,9 @@ pub fn configure(config: &mut ApiConfig, settings: &DemoSettings) {
     config.allow_signup = false;
     config.agents_enabled = false;
     config.limit_logins_per_account = false;
+    // A sandbox's forms are small; a cap well below the default keeps any
+    // one write, and so a sandbox's share of the database, small.
+    config.max_body_bytes = WRITE_BODY_BYTES;
 }
 
 /// Fills an empty store with the demo: one account with an owner signed in
@@ -69,9 +72,16 @@ pub async fn seed(store: &Arc<dyn Storage>, now: i64) -> Result<(), SeedError> {
         .ensure_default_account(Timestamp::from_unix_millis(now))
         .await?
         .id;
-    seed_account(store, account, EMAIL, "acme", now, Detail::Full)
-        .await
-        .map(drop)
+    seed_account(
+        store,
+        account,
+        (EMAIL, PASSWORD.into()),
+        "acme",
+        now,
+        Detail::Full,
+    )
+    .await
+    .map(drop)
 }
 
 /// What [`seed_account`] made.
@@ -103,16 +113,17 @@ pub(crate) enum Detail {
 }
 
 /// Fills `account` with the demo, its owner signing in as `email` with
-/// [`PASSWORD`] and its status page at `/status/{slug}`; see [`seed`].
+/// `password` and its status page at `/status/{slug}`; see [`seed`].
 pub(crate) async fn seed_account(
     store: &Arc<dyn Storage>,
     account: AccountId,
-    email: &str,
+    login: (&str, String),
     slug: &str,
     now: i64,
     detail: Detail,
 ) -> Result<Seeded, SeedError> {
-    let hash = uptimefish_api::auth::hash_password(PASSWORD.into()).await?;
+    let (email, password) = login;
+    let hash = uptimefish_api::auth::hash_password(password).await?;
     let owner = store
         .create_user(
             account,
@@ -274,6 +285,8 @@ const ONCALL: &str = "oncall@acme.test";
 
 /// The demo's sign-in, shown on its login page.
 pub const EMAIL: &str = "demo@acme.test";
+/// The largest request body a demo accepts.
+pub const WRITE_BODY_BYTES: usize = 16 * 1024;
 pub const PASSWORD: &str = "demo-password";
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;

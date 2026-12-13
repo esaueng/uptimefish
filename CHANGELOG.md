@@ -11,6 +11,16 @@ cut.
 
 ## Unreleased
 
+### Breaking
+
+- `ApiState::new` and `Engine::new` take any
+  `uptimefish_notify::Notifier`, which a `Dispatcher` is; its methods name
+  the account a notification is for. `Engine::with_probe` takes any
+  `Probe` in place of a `Checker`.
+- `uptimefish demo` runs an engine and checks the monitors its visitors
+  add, so it now needs outbound network access. Fence it in to public
+  addresses where it runs.
+
 ### Added
 
 - `Limits::max_subscribers` caps the confirmed email subscribers across all
@@ -25,18 +35,15 @@ cut.
 - `uptimefish demo` is no longer read-only. Everyone who signs in with the
   published login gets a copy of the demo of their own, deleted after two
   hours, to change as they like: at most 40 monitors, checked every minute
-  at most, 50 copies at once and 5 an hour from one address. The made-up
-  monitors keep making up results, and their story goes on (the Orders API
-  recovers 12 minutes in); monitors visitors add are checked for real, at
-  public addresses only. Nothing is ever sent: alerts, test notifications
-  and status-page emails land in the copy's new Inbox page, with working
-  links, so subscribing to its status page works end to end. The demo
-  runs an engine, so it now needs outbound network access.
-- `ApiState::new` and `Engine::new` take any
-  `uptimefish_notify::Notifier`, which a `Dispatcher` is; its methods name
-  the account a notification is for. `Engine::with_probe` takes any
-  `Probe` in place of a `Checker`.
-
+  at most, 30 copies at once and 5 an hour from one address (an IPv6 /64
+  counts as one), 120 changes an hour, and request bodies of 16 KiB. The
+  made-up monitors keep making up results, and their story goes on (the
+  Orders API recovers 12 minutes in); monitors visitors add are checked for
+  real, at public addresses only, DNS monitors through 1.1.1.1. Nothing is
+  ever sent: alerts, test notifications and status-page emails land in the
+  copy's new Inbox page, with working links, so subscribing to its status
+  page works end to end. The demo runs an engine, so it now needs outbound
+  network access.
 - Dashboard, status and subscription pages ask proxies not to hide email
   addresses (`<!--email_off-->`): Cloudflare's Email Obfuscation showed
   them as "[email protected]", because the Content-Security-Policy blocks

@@ -2,14 +2,17 @@
 //! who signs in with the published login, deleted after a while.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{OptionalFromRequestParts, Request};
+use axum::http::Method;
 use axum::middleware::Next;
-use uptimefish_api::{Clock, MonitorEvents};
+use axum::response::{IntoResponse, Response};
+use uptimefish_api::auth::CurrentUser;
+use uptimefish_api::{ApiError, ApiState, Clock, MonitorEvents};
 use uptimefish_core::{Check, CheckResult, Interval, Limits, Monitor, MonitorId, Timestamp};
 use uptimefish_notify::{
     ChannelConfig, DeliveryError, Event, Network, Notifier, OutgoingEmail, Preview,
@@ -37,8 +40,13 @@ pub struct DemoSettings {
     pub lifetime: Duration,
     /// Most sandboxes at once. Visitors past it are asked to come back.
     pub max_sandboxes: usize,
-    /// Most sandboxes one client address may start in an hour.
+    /// Most sandboxes one client address may start in an hour. IPv6
+    /// addresses count by their /64, which one client usually holds whole.
     pub starts_per_hour: usize,
+    /// Most writes (anything but GET, HEAD and OPTIONS) a sandbox's visitor
+    /// may make in an hour, which with the body limit bounds how much of
+    /// the database one sandbox can fill.
+    pub writes_per_hour: usize,
     /// What each sandbox may use: [`DemoSettings::default`] allows ten
     /// monitors of the visitor's own besides the made-up ones, checked
     /// every minute at most.
@@ -55,6 +63,7 @@ impl Default for DemoSettings {
             lifetime: Duration::from_secs(2 * 3600),
             max_sandboxes: 30,
             starts_per_hour: 5,
+            writes_per_hour: 120,
             limits: Limits {
                 max_monitors: Some(40),
                 min_interval: Interval::from_secs(60).expect("a valid interval"),
@@ -140,6 +149,22 @@ struct Sandbox {
     expires_at: Timestamp,
     /// The made-up cron jobs that report every minute.
     heartbeats: Vec<MonitorId>,
+    /// When its visitor's recent writes were made, for
+    /// [`DemoSettings::writes_per_hour`].
+    writes: VecDeque<Timestamp>,
+    /// Held through each of its writes, one at a time, so two at once
+    /// cannot both pass a limit that only one fits under.
+    writing: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What [`Demo::guard`] does with a request.
+enum Gate {
+    /// Not a sandbox's write: served as it is.
+    Pass,
+    /// A sandbox's write, served while holding its lock.
+    Write(Arc<tokio::sync::Mutex<()>>),
+    /// A sandbox's write past its hourly budget.
+    Refuse,
 }
 
 /// A made-up monitor whose results are made up, while its check is the
@@ -195,14 +220,70 @@ impl Demo {
 
     /// Serves `app` as the demo: its pages say so, the login page starts
     /// sandboxes, and the inbox page shows their messages.
-    pub fn layer(&self, app: Router) -> Router {
+    ///
+    /// A sandbox's writes, as `api` authenticates them, are made one at a
+    /// time and limited to [`DemoSettings::writes_per_hour`].
+    pub fn layer(&self, app: Router, api: ApiState) -> Router {
         let demo = self.clone();
         app.layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {
                 let demo = demo.clone();
-                async move { DEMO.scope(demo, next.run(request)).await }
+                let api = api.clone();
+                async move {
+                    DEMO.scope(demo.clone(), demo.guard(&api, request, next))
+                        .await
+                }
             },
         ))
+    }
+
+    async fn guard(&self, api: &ApiState, request: Request, next: Next) -> Response {
+        if matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        ) {
+            return next.run(request).await;
+        }
+        // Cached in the request, so the handler does not authenticate again.
+        let (mut parts, body) = request.into_parts();
+        let user = <CurrentUser as OptionalFromRequestParts<ApiState>>::from_request_parts(
+            &mut parts, api,
+        )
+        .await;
+        let request = Request::from_parts(parts, body);
+        let account = match user {
+            Ok(Some(user)) => user.account(),
+            // Signed out, or a failure the handler reports in its own way.
+            _ => return next.run(request).await,
+        };
+        let gate = {
+            let now = self.inner.clock.now();
+            let hour_ago = Timestamp::from_unix_millis(now.as_unix_millis() - 60 * MINUTE);
+            let budget = self.inner.settings.writes_per_hour;
+            let mut state = self.state();
+            match state.sandboxes.get_mut(&account) {
+                None => Gate::Pass,
+                Some(sandbox) => {
+                    while sandbox.writes.front().is_some_and(|at| *at <= hour_ago) {
+                        sandbox.writes.pop_front();
+                    }
+                    if sandbox.writes.len() >= budget {
+                        Gate::Refuse
+                    } else {
+                        sandbox.writes.push_back(now);
+                        Gate::Write(sandbox.writing.clone())
+                    }
+                }
+            }
+        };
+        match gate {
+            Gate::Pass => next.run(request).await,
+            Gate::Refuse => ApiError::rate_limited(Duration::from_secs(5 * 60)).into_response(),
+            Gate::Write(writing) => {
+                let _one_at_a_time = writing.lock().await;
+                next.run(request).await
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -224,6 +305,7 @@ impl Demo {
                 starts.retain(|at| *at > hour_ago);
                 !starts.is_empty()
             });
+            let client = client_key(client);
             let starts = state.starts.get(&client).map_or(0, VecDeque::len);
             if starts >= settings.starts_per_hour {
                 return Err(StartError::TooMany);
@@ -259,15 +341,19 @@ impl Demo {
             .map_err(|_| StartError::Failed)?;
         let store = &self.inner.store;
         // Unguessable, so no visitor can take a future sandbox's login or
-        // status page address and stop it from being made.
-        let tag = random_hex::<5>()?;
+        // status page address and stop it from being made. Apart, so the
+        // status page, which a visitor may share, says nothing of the login.
+        // Its password is the sandbox's own and never shown: a visitor
+        // signs in by starting a sandbox, so nobody can sign in to one
+        // that is not theirs.
+        let email = format!("demo-{}@acme.test", random_hex::<8>()?);
+        let slug = format!("acme-{}", random_hex::<5>()?);
+        let password = random_hex::<16>()?;
         let account = store.create_account("Acme", now).await?.id;
-        let email = format!("demo-{tag}@acme.test");
-        let slug = format!("acme-{tag}");
         let seeded = match seed_account(
             store,
             account,
-            &email,
+            (&email, password),
             &slug,
             now.as_unix_millis(),
             Detail::Light,
@@ -310,6 +396,8 @@ impl Demo {
             Sandbox {
                 expires_at,
                 heartbeats,
+                writes: VecDeque::new(),
+                writing: Arc::default(),
             },
         );
         tracing::info!(
@@ -471,6 +559,18 @@ impl Simulated {
             Pattern::Steady | Pattern::Paused | Pattern::New => true,
         };
         made_up_result(id, &self.seeded.check, at.as_unix_millis(), up, ms)
+    }
+}
+
+/// Whom `ip` counts as for [`DemoSettings::starts_per_hour`]: an IPv4
+/// address itself, an IPv6 address by its /64.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        },
     }
 }
 
