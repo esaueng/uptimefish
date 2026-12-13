@@ -11,6 +11,14 @@ cut.
 
 ## Unreleased
 
+### Changed
+
+- `uptimefish demo`'s login page fills in the demo's login, so a visitor
+  only selects Log in, and fills it in again on every load, including after
+  a login typed over it fails. The address is no longer written in the
+  page's text, where proxies that hide email addresses, such as
+  Cloudflare's Email Obfuscation, replaced it.
+
 ## 0.8.0 - 2026-12-12
 
 ### Added
