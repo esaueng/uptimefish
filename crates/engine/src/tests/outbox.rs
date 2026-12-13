@@ -378,20 +378,24 @@ async fn a_fence_check_that_keeps_failing_leaves_the_row_unsent() {
     engine.stop().await;
 }
 
-/// A fence check stuck on a row lock is bounded by the notification
-/// timeout, counts as a failed check, and never holds up the channel's
-/// lane past it.
+/// A fence check stuck on a row lock is bounded by the configured
+/// notification timeout, counts as a failed check, and never holds up the
+/// channel's lane past it. With a three-second timeout, the retry goes out
+/// within five seconds, long before a fixed thirty would let it.
 #[tokio::test(start_paused = true)]
 async fn a_fence_check_that_hangs_times_out_and_is_retried() {
-    let h = Harness::new();
+    let mut h = Harness::new();
+    h.config.notification_timeout = 3 * SEC;
+    h.config.retry.initial_backoff = SEC;
     down_with_a_hook(&h);
     h.store.with(|s| s.hang_fences = 1);
     let engine = h.start();
     h.sleep_past(h.first_slot(1, 60)).await;
-    tokio::time::sleep(h.config.notification_timeout - SEC).await;
+    tokio::time::sleep(2 * SEC).await;
     assert!(h.notifier.events("hook").is_empty());
-    // The timeout, then a backoff of at most ten seconds.
-    tokio::time::sleep(12 * SEC).await;
+    assert_eq!(h.store.outbox_calls(), (1, 0), "still waiting on the fence");
+    // The timeout, then a backoff of at most a second.
+    tokio::time::sleep(3 * SEC).await;
     assert_eq!(h.notifier.events("hook"), ["down"]);
     assert!(h.store.rows()[0].sent_at.is_some());
     assert_eq!(h.store.outbox_calls(), (2, 1));
@@ -470,6 +474,92 @@ async fn without_a_sender_a_recovery_whose_reply_was_lost_is_sent_once() {
     h.probe.set(1, up());
     tokio::time::sleep(120 * SEC).await;
     assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    engine.stop().await;
+}
+
+/// Regression: an engine with no sender, as of the release before the
+/// outbox, commits a recovery and loses the reply, so it sends nothing.
+/// Still counting the monitor down, it saves the outage again at the next
+/// failing check, with no incident. After the upgrade, the first passing
+/// check finds no incident open, and the last one, resolved during this
+/// outage, has no recovery row: storage writes that row with this
+/// recovery, and it is sent, once. Before, the recovery was dropped as the
+/// engine's own lost reply, and no row was left for a takeover to send.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_lost_without_the_outbox_is_sent_after_the_upgrade() {
+    let mut h = Harness::new();
+    let sender = h.config.sender.take();
+    down_with_a_hook(&h);
+    let legacy = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    let incident = h.store.with(|s| s.incidents[0]);
+
+    // The recovery commits, with no row, and its reply is lost.
+    h.store.with(|s| s.lose_resolve_replies = 1);
+    h.probe.set(1, up());
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.store.with(|s| !s.incidents[0].incident.is_open()));
+    // The next check fails, and the outage is saved again, with no
+    // incident open.
+    h.probe.set(1, down());
+    tokio::time::sleep(60 * SEC).await;
+    legacy.stop().await;
+    let saved = h.store.state(1);
+    assert_eq!(saved.status, Status::Down);
+    assert_eq!(saved.outage_since, Some(incident.incident.started_at));
+    assert_eq!(h.store.with(|s| s.incidents.len()), 1);
+    assert!(h.store.rows().is_empty());
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+
+    // The upgrade, with a sender, and the monitor passes.
+    h.config.sender = sender;
+    h.probe.set(1, up());
+    let upgraded = h.start();
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+    let rows = h.store.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].incident, rows[0].event),
+        (Some(incident.id), "recovered")
+    );
+    assert!(rows[0].sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    // Nothing more at the next checks.
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.store.rows().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    upgraded.stop().await;
+}
+
+/// With no incident at all, nothing is owed: no down alert went out for
+/// the outage, so its recovery is not announced either.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_with_no_incident_at_all_is_not_sent() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.store.with(|s| {
+        s.states.insert(
+            MonitorId(1),
+            MonitorState {
+                status: Status::Down,
+                consecutive_failures: 1,
+                since: Some(ts(T0)),
+                outage_since: Some(ts(T0)),
+                last_failure_at: Some(ts(T0)),
+            },
+        );
+    });
+    h.probe.set(1, up());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+    assert!(h.store.rows().is_empty());
+    assert!(h.notifier.events("hook").is_empty());
     engine.stop().await;
 }
 
@@ -577,15 +667,9 @@ fn sqlite_engine(
     .unwrap()
 }
 
-/// The engine stops between committing a down transition and sending its
-/// alert. The row it wrote with the transition is still owed: a restarted
-/// server, a process of its own, takes it over (by the claim an engine
-/// makes as it starts) and sends it once per channel, and marks it sent.
-/// The stopped engine's hold no longer passes the fence, and no later
-/// claim finds the row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_alert_cut_off_after_its_commit_is_sent_once_from_its_row() {
-    let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+/// A monitor checked every minute, with one webhook, in the default
+/// account.
+async fn sqlite_monitor_with_a_hook(store: &SqliteStore) -> (AccountId, MonitorId) {
     let account = store
         .ensure_default_account(SystemClock.now())
         .await
@@ -617,6 +701,115 @@ async fn an_alert_cut_off_after_its_commit_is_sent_once_from_its_row() {
         .set_monitor_channels(account, id, &[channel.id])
         .await
         .unwrap();
+    (account, id)
+}
+
+/// Regression, against SQLite: what an engine of the release before
+/// leaves when the reply to its recovery is lost (the incident resolved,
+/// with no row, and the outage saved again, as it still counts the
+/// monitor down) gets its recovery from the first engine with a sender:
+/// one row, for that incident, sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_lost_before_the_upgrade_is_sent_from_a_row_of_its_own() {
+    let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    let (account, id) = sqlite_monitor_with_a_hook(&store).await;
+    let start = SystemClock.now().as_unix_millis() - 10 * 60_000;
+    let (opened, _) = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: ts(start),
+                resolved_at: None,
+                cause: Failure::Status { code: 503 },
+            },
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 1,
+                since: Some(ts(start)),
+                outage_since: Some(ts(start)),
+                last_failure_at: Some(ts(start)),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let resolved = start + 5 * 60_000;
+    store
+        .resolve_incident(
+            id,
+            ts(resolved),
+            &MonitorState {
+                status: Status::Up,
+                consecutive_failures: 0,
+                since: Some(ts(resolved)),
+                outage_since: None,
+                last_failure_at: Some(ts(start)),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .save_state(
+            id,
+            &MonitorState {
+                status: Status::Down,
+                consecutive_failures: 2,
+                since: Some(ts(start)),
+                outage_since: Some(ts(start)),
+                last_failure_at: Some(ts(resolved + 60_000)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let probe = Arc::new(FakeProbe::default());
+    probe.set(id.get(), up());
+    let slot = first_due(id, interval(60), SystemClock.now());
+    let clock = MonotonicClock::starting_at(ts(slot.as_unix_millis() - 200));
+    let notifier = Arc::new(FakeNotifier::default());
+    let sender = SenderId::random("a").unwrap();
+    let engine = sqlite_engine(&store, &probe, &notifier, &sender, 1, clock);
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(engine.run(shutdown.clone()));
+    let rows = || async { store.monitor_outbox(id, Page::first(10)).await.unwrap() };
+    eventually("the recovery sent", || async {
+        rows()
+            .await
+            .first()
+            .is_some_and(|row| row.sent_at.is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shutdown.cancel();
+    run.await.unwrap().unwrap();
+
+    let rows = rows().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].incident, Some(opened.id));
+    assert_eq!(rows[0].started_at, ts(start));
+    assert!(matches!(rows[0].event, OutboxEvent::Recovered { .. }));
+    assert_eq!(notifier.events("hook"), ["recovered"]);
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].outbox, log[0].incident),
+        (Some(rows[0].id), Some(opened.id))
+    );
+    let states = store.account_states(account).await.unwrap();
+    assert_eq!(states[0].1.status, Status::Up);
+}
+
+/// The engine stops between committing a down transition and sending its
+/// alert. The row it wrote with the transition is still owed: a restarted
+/// server, a process of its own, takes it over (by the claim an engine
+/// makes as it starts) and sends it once per channel, and marks it sent.
+/// The stopped engine's hold no longer passes the fence, and no later
+/// claim finds the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_cut_off_after_its_commit_is_sent_once_from_its_row() {
+    let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    let (account, id) = sqlite_monitor_with_a_hook(&store).await;
     let probe = Arc::new(FakeProbe::default());
     probe.set(id.get(), down());
     let slot = first_due(id, interval(60), SystemClock.now());

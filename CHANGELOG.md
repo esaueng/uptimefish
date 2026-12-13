@@ -22,9 +22,15 @@ cut.
   than the notification timeout, that attempt is not made, as another
   engine may hold the row: the check is tried again on the usual retry
   backoff, with no failure logged or counted, and once the attempts run
-  out the delivery stops the same way and the row stays unsent. A
-  transition whose write committed but whose reply was lost writes no
-  second row and sends no second alert when the next result retries it.
+  out the delivery stops the same way and the row stays unsent. On a
+  single node this is a change: a database outage that outlasts every
+  attempt now leaves the alert unsent, and restarting the server does not
+  send it either, until engines take over unsent rows. A transition whose
+  write committed but whose reply was lost writes no second row and sends
+  no second alert when the next result retries it. A recovery that an
+  engine of the previous release, or one with no sender, committed and
+  lost the reply to was never sent; the first recovery written with the
+  outbox after it writes and sends that alert.
   The row is marked sent once every channel and subscriber has a
   final outcome: delivered, given up, or skipped. Delivery log entries now
   record their outbox row, the engine's alert-lease epoch and, for a
@@ -42,9 +48,13 @@ cut.
 - Deleting a monitor stops the retries of its alerts still under way, as
   its outbox rows go with it.
 - `Storage::resolve_incident` and `resolve_agent_incident` write a
-  recovery's outbox row only when they resolve an open incident; with
-  none open they save the state and return no row. `NewOutbox::down_since`
-  is no longer read.
+  recovery's outbox row when they resolve an open incident. With none
+  open they save the state and, as a rule, return no row: the write that
+  resolved the incident wrote its row. The exception is a monitor whose
+  latest incident was resolved at or after `NewOutbox::down_since`, during
+  this outage, and has no recovery row, as when a write without the outbox
+  lost its reply: they write that incident's row and return the incident.
+  An incident resolved before the outage, or none at all, gets no row.
 - Each delivery attempt makes one more database round trip, to check the
   outbox row, and each alert one more, to mark it sent.
 

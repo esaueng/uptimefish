@@ -1399,8 +1399,10 @@ async fn open_with_outbox(
 }
 
 /// Resolves the open incident, writes the recovery's outbox row if there is
-/// a draft and an incident was resolved, and saves the state, in the
-/// caller's transaction.
+/// a draft, and saves the state, in the caller's transaction.
+///
+/// With none open, the row is written only for a recovery another write
+/// owes and never wrote: see [`owed_recovery`].
 async fn resolve_with_outbox(
     conn: &mut Conn,
     monitor: MonitorId,
@@ -1408,15 +1410,60 @@ async fn resolve_with_outbox(
     state: &MonitorState,
     outbox: Option<&NewOutbox>,
 ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
-    let record = incidents::resolve(&mut *conn, monitor, at).await?;
-    let id = match (outbox, &record) {
-        (Some(draft), Some(resolved)) => {
-            Some(outbox::insert_resolved(&mut *conn, monitor, at, resolved, draft).await?)
+    let mut record = incidents::resolve(&mut *conn, monitor, at).await?;
+    let id = match outbox {
+        Some(draft) => {
+            if record.is_none() {
+                record = owed_recovery(&mut *conn, monitor, draft).await?;
+            }
+            match &record {
+                Some(closed) => {
+                    Some(outbox::insert_resolved(&mut *conn, monitor, at, closed, draft).await?)
+                }
+                None => None,
+            }
         }
-        _ => None,
+        None => None,
     };
     incidents::save_state(conn, monitor, state).await?;
     Ok((record, id))
+}
+
+/// With no incident open, the incident whose recovery `draft` still owes,
+/// if any: the monitor's latest, if it was resolved during this outage
+/// (at or after the draft's `down_since`) and has no recovery row.
+///
+/// That is a recovery written without the outbox, by an engine with no
+/// sender, such as one of the release before, whose reply was lost: it
+/// sent nothing, and its engine, still counting the monitor down, saved
+/// the outage again without an incident. Its recovery is still owed, and
+/// this row is the only one it gets. If the incident already has its row,
+/// the write that resolved it (most likely this engine's own, whose reply
+/// was lost) owes the alert, and a second row would announce it twice.
+/// An incident resolved before this outage began closed an earlier one,
+/// and with no incident at all no down alert went out, so neither owes a
+/// recovery. A row pruned since counts as never written: pruning waits far
+/// longer than any recovery's delivery, and the monitor has counted as
+/// down ever since without a down alert, so the recovery is news again.
+/// The caller holds the monitor's lock, taken by the resolve,
+/// so no transition comes between this read and the row; the unique
+/// index on the incident and event backs that up.
+async fn owed_recovery(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    draft: &NewOutbox,
+) -> Result<Option<IncidentRecord>> {
+    let Some(latest) = incidents::latest(&mut *conn, monitor).await? else {
+        return Ok(None);
+    };
+    let in_outage = latest
+        .incident
+        .resolved_at
+        .is_some_and(|resolved| resolved >= draft.down_since);
+    if !in_outage || outbox::has_recovery(&mut *conn, latest.id).await? {
+        return Ok(None);
+    }
+    Ok(Some(latest))
 }
 
 /// Fails, so the caller's transaction rolls back, if the account had

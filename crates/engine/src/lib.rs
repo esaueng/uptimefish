@@ -60,9 +60,11 @@
 //!
 //! An alert goes out after the write commits, from the outbox row written
 //! with it. An alert cut off before it is handled, by a crash, the shutdown
-//! deadline or a failed lookup of its channels, leaves its row unsent: the
-//! alert owed is recorded, though no engine takes over another's unsent rows
-//! yet, so it is not sent. A crash between a transition's commit and
+//! deadline, a failed lookup of its channels, or a database outage that
+//! outlasts every check of its row before an attempt, leaves its row
+//! unsent: the alert owed is recorded, though no engine takes over
+//! another's unsent rows yet, so it is not sent, even on a single node and
+//! even after a restart. A crash between a transition's commit and
 //! appending its result loses that result from the history, never the
 //! state that counts it.
 //!

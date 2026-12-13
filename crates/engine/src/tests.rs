@@ -214,6 +214,26 @@ impl StoreInner {
         Some(id)
     }
 
+    /// Like storage: with no incident open, the monitor's latest incident,
+    /// if it was resolved at or after the draft's `down_since` and has no
+    /// recovery row.
+    fn owed_recovery(&self, monitor: MonitorId, draft: &NewOutbox) -> Option<IncidentRecord> {
+        let latest = self
+            .incidents
+            .iter()
+            .filter(|r| r.incident.monitor == monitor)
+            .max_by_key(|r| r.id.get())?;
+        let in_outage = latest
+            .incident
+            .resolved_at
+            .is_some_and(|at| at >= draft.down_since);
+        let has_row = self
+            .outbox
+            .iter()
+            .any(|row| row.incident == Some(latest.id) && row.event == "recovered");
+        (in_outage && !has_row).then_some(*latest)
+    }
+
     /// The row, if `owner` holds it under `token` and it is unsent.
     fn held(
         &mut self,
@@ -533,7 +553,13 @@ impl Store for FakeStore {
                     open.incident.resolve(at.max(started_at));
                     *open
                 });
-            // Like storage, a recovery row only with an incident resolved.
+            // Like storage, a recovery row with an incident resolved, or,
+            // with none open, for the latest incident if it was resolved
+            // during this outage and has no recovery row yet.
+            let resolved = match (resolved, outbox) {
+                (None, Some(draft)) => s.owed_recovery(id, draft),
+                (resolved, _) => resolved,
+            };
             let row = match resolved {
                 Some(r) => s.write_outbox(id, Some(r.id), "recovered", outbox),
                 None => None,

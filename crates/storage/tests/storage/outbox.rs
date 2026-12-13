@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Status};
+use uptimefish_core::{Failure, Incident, LocationId, MonitorId, MonitorState, Status, Timestamp};
 use uptimefish_storage::{
     AccountId, ChannelConfig, ChannelId, ChannelInput, ClaimToken, ConflictKind, DeliveryKey,
     EMAIL_KIND, NewDelivery, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxEntry,
@@ -22,6 +22,10 @@ suite!(
     a_row_commits_with_its_incident,
     a_recovery_row_starts_with_its_incident,
     a_recovery_with_nothing_open_writes_no_row,
+    an_agent_recovery_with_nothing_open_writes_no_row,
+    a_recovery_written_without_the_outbox_gets_its_row_once,
+    an_agent_recovery_written_without_the_outbox_gets_its_row_once,
+    only_the_latest_incident_of_this_outage_owes_a_recovery,
     a_refused_transition_writes_no_row,
     claims_take_only_what_is_due,
     claims_follow_the_epochs,
@@ -259,7 +263,11 @@ async fn a_recovery_with_nothing_open_writes_no_row(store: Arc<dyn Storage>) {
         .open_incident(&incident(id, BASE), &state(Status::Down, BASE), None)
         .await
         .unwrap();
-    let recovery = draft(&owner, Some(3), BASE + 10 * MINUTE);
+    // Raised during the outage that began at `BASE`.
+    let recovery = NewOutbox {
+        down_since: ts(BASE),
+        ..draft(&owner, Some(3), BASE + 10 * MINUTE)
+    };
     let resolve = |minutes| {
         let store = store.clone();
         let recovery = recovery.clone();
@@ -294,6 +302,303 @@ async fn a_recovery_with_nothing_open_writes_no_row(store: Arc<dyn Storage>) {
         .unwrap();
     assert_eq!((none, row), (None, None));
     assert!(rows(&*store, other).await.is_empty());
+}
+
+/// Regression: the same for an agent's monitor. The retry finds the
+/// incident resolved, with its row, and writes none of its own.
+async fn an_agent_recovery_with_nothing_open_writes_no_row(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let owner = sender("b:1");
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = agent_monitor(&*store, acme.id, agent.id).await;
+    store
+        .open_agent_incident(
+            agent.id,
+            &incident(id, BASE),
+            &state(Status::Down, BASE),
+            None,
+        )
+        .await
+        .unwrap();
+    let recovery = NewOutbox {
+        down_since: ts(BASE),
+        ..draft(&owner, Some(3), BASE + 10 * MINUTE)
+    };
+    let resolve = |minutes| {
+        let store = store.clone();
+        let recovery = recovery.clone();
+        async move {
+            let at = BASE + minutes * MINUTE;
+            store
+                .resolve_agent_incident(
+                    agent.id,
+                    id,
+                    ts(at),
+                    &state(Status::Up, at),
+                    Some(&recovery),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (resolved, first) = resolve(9).await;
+    let resolved = resolved.unwrap();
+    let (none, second) = resolve(11).await;
+    assert_eq!((none, second), (None, None));
+
+    let found = rows(&*store, id).await;
+    assert_eq!(ids(&found), [first.unwrap()]);
+    assert_eq!(found[0].incident, Some(resolved.id));
+    assert_eq!(
+        store.account_states(acme.id).await.unwrap(),
+        [(id, state(Status::Up, BASE + 11 * MINUTE))]
+    );
+}
+
+/// A monitor that runs from `agent`.
+async fn agent_monitor(store: &dyn Storage, account: AccountId, agent: LocationId) -> MonitorId {
+    store
+        .create_monitor_at(account, &monitor("printer"), None, Some(agent), now())
+        .await
+        .unwrap()
+        .monitor
+        .id
+}
+
+/// The outage an engine with no sender, such as one of the release before,
+/// leaves behind when the reply to its recovery is lost: its incident
+/// resolved at `BASE + 5 min`, with no row, and the state saved down
+/// again, as that engine still counts the outage. `resolve` stands for
+/// [`Storage::resolve_incident`] or its agent form.
+async fn legacy_lost_recovery<R, F>(store: &dyn Storage, id: MonitorId, resolve: R)
+where
+    R: FnOnce(Timestamp, MonitorState) -> F,
+    F: std::future::Future<Output = (Option<uptimefish_storage::IncidentRecord>, Option<OutboxId>)>,
+{
+    let (resolved, row) =
+        resolve(ts(BASE + 5 * MINUTE), state(Status::Up, BASE + 5 * MINUTE)).await;
+    assert!(resolved.is_some());
+    assert_eq!(row, None);
+    store
+        .save_state(
+            id,
+            &MonitorState {
+                since: Some(ts(BASE)),
+                outage_since: Some(ts(BASE)),
+                ..state(Status::Down, BASE + 6 * MINUTE)
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Regression: an engine with no sender, such as one of the release before,
+/// resolved the incident and lost the reply, so it sent nothing, and saved
+/// the outage again without an incident. The first recovery written with
+/// the outbox finds none open; the latest incident was resolved during
+/// this outage and has no recovery row, so it writes that row now, in the
+/// same transaction, and returns the incident. A retry finds the row and
+/// writes no second one.
+async fn a_recovery_written_without_the_outbox_gets_its_row_once(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let owner = sender("b:1");
+    let (opened, _) = store
+        .open_incident(&incident(id, BASE), &state(Status::Down, BASE), None)
+        .await
+        .unwrap();
+    legacy_lost_recovery(&*store, id, |at, up| {
+        let store = store.clone();
+        async move { store.resolve_incident(id, at, &up, None).await.unwrap() }
+    })
+    .await;
+
+    let recovery = NewOutbox {
+        down_since: ts(BASE),
+        ..draft(&owner, Some(3), BASE + 10 * MINUTE)
+    };
+    let at = BASE + 10 * MINUTE;
+    let (closed, row) = store
+        .resolve_incident(id, ts(at), &state(Status::Up, at), Some(&recovery))
+        .await
+        .unwrap();
+    let closed = closed.expect("the incident whose recovery is owed");
+    assert_eq!(closed.id, opened.id);
+    // Resolved when the engine before resolved it; not again.
+    assert_eq!(closed.incident.resolved_at, Some(ts(BASE + 5 * MINUTE)));
+    let found = rows(&*store, id).await;
+    assert_eq!(ids(&found), [row.expect("its row")]);
+    assert_eq!(found[0].incident, Some(opened.id));
+    assert_eq!(found[0].started_at, ts(BASE));
+    assert_eq!(
+        found[0].event,
+        OutboxEvent::Recovered {
+            resolved_at: ts(at)
+        }
+    );
+    assert_eq!(
+        store.account_states(acme.id).await.unwrap(),
+        [(id, state(Status::Up, at))]
+    );
+
+    // Its retry finds the row, and writes none.
+    let (none, again) = store
+        .resolve_incident(id, ts(at + 1), &state(Status::Up, at + 1), Some(&recovery))
+        .await
+        .unwrap();
+    assert_eq!((none, again), (None, None));
+    assert_eq!(rows(&*store, id).await.len(), 1);
+    // The incident still reads as resolved then.
+    assert_eq!(
+        store
+            .incident(acme.id, opened.id)
+            .await
+            .unwrap()
+            .incident
+            .resolved_at,
+        Some(ts(BASE + 5 * MINUTE))
+    );
+}
+
+/// The same for an agent's monitor, through `resolve_agent_incident`.
+async fn an_agent_recovery_written_without_the_outbox_gets_its_row_once(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let owner = sender("b:1");
+    let agent = store.create_agent(acme.id, "NAS", now()).await.unwrap();
+    let id = agent_monitor(&*store, acme.id, agent.id).await;
+    let (opened, _) = store
+        .open_agent_incident(
+            agent.id,
+            &incident(id, BASE),
+            &state(Status::Down, BASE),
+            None,
+        )
+        .await
+        .unwrap();
+    legacy_lost_recovery(&*store, id, |at, up| {
+        let store = store.clone();
+        async move {
+            store
+                .resolve_agent_incident(agent.id, id, at, &up, None)
+                .await
+                .unwrap()
+        }
+    })
+    .await;
+
+    let recovery = NewOutbox {
+        down_since: ts(BASE),
+        ..draft(&owner, Some(3), BASE + 10 * MINUTE)
+    };
+    let resolve = |at: i64| {
+        let store = store.clone();
+        let recovery = recovery.clone();
+        async move {
+            store
+                .resolve_agent_incident(
+                    agent.id,
+                    id,
+                    ts(at),
+                    &state(Status::Up, at),
+                    Some(&recovery),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (closed, row) = resolve(BASE + 10 * MINUTE).await;
+    assert_eq!(closed.map(|c| c.id), Some(opened.id));
+    let found = rows(&*store, id).await;
+    assert_eq!(ids(&found), [row.expect("its row")]);
+    assert_eq!(found[0].incident, Some(opened.id));
+    assert_eq!((resolve(BASE + 11 * MINUTE).await), (None, None));
+    assert_eq!(rows(&*store, id).await.len(), 1);
+}
+
+/// Only the monitor's latest incident, resolved during this outage, can
+/// owe a recovery: one resolved before the outage began closed an earlier
+/// one, an older incident with no row is not this outage's, and with no
+/// incident at all no down alert went out. A row pruned since counts as
+/// never written, as the monitor has counted as down without a down alert
+/// ever since.
+async fn only_the_latest_incident_of_this_outage_owes_a_recovery(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let owner = sender("b:1");
+    let recovery = |down_since: i64, at: i64| NewOutbox {
+        down_since: ts(down_since),
+        ..draft(&owner, Some(3), at)
+    };
+    let resolve = |id: MonitorId, at: i64, draft: NewOutbox| {
+        let store = store.clone();
+        async move {
+            store
+                .resolve_incident(id, ts(at), &state(Status::Up, at), Some(&draft))
+                .await
+                .unwrap()
+        }
+    };
+
+    // Resolved without the outbox before this outage began.
+    let earlier = new_monitor(&*store, acme.id, "earlier").await;
+    store
+        .open_incident(&incident(earlier, BASE), &state(Status::Down, BASE), None)
+        .await
+        .unwrap();
+    store
+        .resolve_incident(
+            earlier,
+            ts(BASE + MINUTE),
+            &state(Status::Up, BASE + MINUTE),
+            None,
+        )
+        .await
+        .unwrap();
+    let at = BASE + 10 * MINUTE;
+    let (none, row) = resolve(earlier, at, recovery(BASE + 2 * MINUTE, at)).await;
+    assert_eq!((none, row), (None, None));
+    assert!(rows(&*store, earlier).await.is_empty());
+
+    // An older incident with no recovery row, then a later one with its
+    // rows: the later one's recovery was written, and the older one is
+    // not this outage's.
+    let older = new_monitor(&*store, acme.id, "older").await;
+    store
+        .open_incident(&incident(older, BASE), &state(Status::Down, BASE), None)
+        .await
+        .unwrap();
+    store
+        .resolve_incident(
+            older,
+            ts(BASE + MINUTE),
+            &state(Status::Up, BASE + MINUTE),
+            None,
+        )
+        .await
+        .unwrap();
+    outage(&*store, older, &owner, Some(3), BASE + 2 * MINUTE).await;
+    let before = rows(&*store, older).await;
+    let (none, row) = resolve(older, at, recovery(BASE, at)).await;
+    assert_eq!((none, row), (None, None));
+    assert_eq!(ids(&rows(&*store, older).await), ids(&before));
+
+    // No incident at all.
+    let never = new_monitor(&*store, acme.id, "never").await;
+    let (none, row) = resolve(never, at, recovery(BASE, at)).await;
+    assert_eq!((none, row), (None, None));
+    assert!(rows(&*store, never).await.is_empty());
+
+    // An incident whose rows were pruned.
+    let pruned = new_monitor(&*store, acme.id, "pruned").await;
+    outage(&*store, pruned, &owner, Some(3), BASE).await;
+    let incident_id = rows(&*store, pruned).await[0].incident;
+    store.prune_outbox(ts(BASE + MINUTE)).await.unwrap();
+    assert!(rows(&*store, pruned).await.is_empty());
+    let later = BASE + 2 * HOUR;
+    let (closed, row) = resolve(pruned, later, recovery(BASE, later)).await;
+    assert_eq!(closed.map(|c| c.id), incident_id);
+    let found = rows(&*store, pruned).await;
+    assert_eq!(ids(&found), [row.unwrap()]);
+    assert_eq!(found[0].incident, incident_id);
 }
 
 async fn a_refused_transition_writes_no_row(store: Arc<dyn Storage>) {

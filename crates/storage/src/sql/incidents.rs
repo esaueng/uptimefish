@@ -138,6 +138,21 @@ pub(super) async fn resolve(
     }
 }
 
+/// The monitor's latest incident, open or not: incidents open one at a
+/// time, so the one with the highest id. Read under the monitor's lock,
+/// such as after [`resolve`], so no transition changes it meanwhile.
+pub(super) async fn latest(conn: &mut Conn, monitor: MonitorId) -> Result<Option<IncidentRecord>> {
+    let row: Option<IncidentRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " WHERE i.monitor_id = $1 ORDER BY i.id DESC LIMIT 1"
+    ))
+    .bind(sql_id(monitor.get()))
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(IncidentRecord::from))
+}
+
 pub(super) async fn open_for(
     pool: &Pool,
     account: AccountId,

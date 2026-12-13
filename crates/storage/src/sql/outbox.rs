@@ -152,7 +152,17 @@ pub(super) async fn insert_opened(
     .await
 }
 
-/// The row for the recovery at `at` that resolved `resolved`: it starts
+/// Whether the incident's recovery has a row.
+pub(super) async fn has_recovery(conn: &mut Conn, incident: IncidentId) -> Result<bool> {
+    let found =
+        sqlx::query("SELECT 1 FROM alert_outbox WHERE incident_id = $1 AND event = 'recovered'")
+            .bind(sql_id(incident.get()))
+            .fetch_optional(conn)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// The row for the recovery at `at` that closed `resolved`: it starts
 /// when the incident did.
 pub(super) async fn insert_resolved(
     conn: &mut Conn,
