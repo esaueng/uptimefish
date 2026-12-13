@@ -299,10 +299,10 @@ async fn a_recovery_with_nothing_open_writes_no_row(store: Arc<dyn Storage>) {
 }
 
 /// Regression: an incident that an engine without the outbox resolved has no
-/// recovery row, since that engine sent its alert from memory. An outbox
-/// engine that still holds the monitor down must not write one for it: it
-/// cannot tell that recovery from one already sent, and sending it would
-/// announce it twice.
+/// recovery row, as that engine sends from memory, if it sends at all. An
+/// outbox engine that still holds the monitor down must not write one for
+/// it: it cannot tell whether that recovery was sent, and writing a row
+/// could announce it twice.
 async fn a_recovery_after_a_legacy_resolve_writes_no_row(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let id = new_monitor(&*store, acme.id, "api").await;
