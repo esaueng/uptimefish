@@ -1,7 +1,6 @@
 //! The alert outbox (see [`crate::outbox`]).
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -20,7 +19,7 @@ macro_rules! columns {
     () => {
         "id, account_id, monitor_id, incident_id, event, monitor_name, monitor_target, \
          started_at, resolved_at, cause, created_at, raised_epoch, owner, owner_epoch, \
-         claim_token, claimed_at, claims, sent_at, expired_at, busy_until, superseded_at"
+         claim_token, claimed_at, claims, sent_at, expired_at, superseded_at"
     };
 }
 
@@ -45,7 +44,6 @@ struct OutboxRow {
     claims: i32,
     sent_at: Option<i64>,
     expired_at: Option<i64>,
-    busy_until: Option<i64>,
     superseded_at: Option<i64>,
 }
 
@@ -90,15 +88,13 @@ impl TryFrom<OutboxRow> for OutboxEntry {
             claims: u32::try_from(row.claims).map_err(|_| corrupt("an outbox claim count"))?,
             sent_at: row.sent_at.map(time),
             expired_at: row.expired_at.map(time),
-            busy_until: row.busy_until.map(time),
             superseded_at: row.superseded_at.map(time),
         })
     }
 }
 
 /// Writes the row a transition owes, in the transition's transaction, and
-/// returns its id. The account is the monitor's. Its claim time is the
-/// database's clock, as every claim time is (see [`claim`]).
+/// returns its id. The account is the monitor's.
 async fn insert(
     conn: &mut Conn,
     monitor: MonitorId,
@@ -112,14 +108,13 @@ async fn insert(
         OutboxEvent::Down { cause } => (Some(Json(cause)), None),
         OutboxEvent::Recovered { resolved_at } => (None, Some(ms(resolved_at))),
     };
-    let (id,): (i64,) = sqlx::query_as(concat!(
+    let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO alert_outbox (account_id, monitor_id, incident_id, event, monitor_name, \
          monitor_target, started_at, resolved_at, cause, created_at, raised_epoch, owner, \
          owner_epoch, claim_token, claimed_at) \
-         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $12, ",
-        clock_ms!(),
-        " FROM monitors WHERE id = $1 RETURNING id"
-    ))
+         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $12, $9 \
+         FROM monitors WHERE id = $1 RETURNING id",
+    )
     .bind(sql_id(monitor.get()))
     .bind(incident.map(|id| sql_id(id.get())))
     .bind(event.name())
@@ -194,49 +189,20 @@ fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<
     })
 }
 
-/// Whether a row has gone untouched for `$N` milliseconds, by the
-/// database's clock, or `$N` is NULL: its claim time, which its write, each
-/// claim and each fence set, and any time its holder said it is busy until,
-/// are both more than that long ago. `$n` is the parameter's number.
-macro_rules! idle {
-    ($n:literal) => {
-        concat!(
-            "($",
-            $n,
-            " IS NULL OR (claimed_at < ",
-            clock_ms!(),
-            " - $",
-            $n,
-            " AND (busy_until IS NULL OR busy_until < ",
-            clock_ms!(),
-            " - $",
-            $n,
-            ")))"
-        )
-    };
-}
-
 /// The rows a claim of `owner` under `epoch` may take: unsent, unexpired,
-/// within the window (`created_at >= cutoff`), of another process, of no
-/// higher epoch, and idle as `idle!` says. `$1` is the owner, `$2` the
-/// epoch, `$3` the cutoff and `$4` the idle span.
+/// within the window (`created_at >= cutoff`), of another process, and of
+/// no higher epoch. `$1` is the owner, `$2` the epoch and `$3` the cutoff.
 macro_rules! due {
     () => {
-        concat!(
-            "sent_at IS NULL AND expired_at IS NULL AND created_at >= $3 AND owner <> $1 \
-             AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) AND ",
-            idle!("4")
-        )
+        "sent_at IS NULL AND expired_at IS NULL AND created_at >= $3 AND owner <> $1 \
+         AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2)"
     };
 }
 
 /// One claim, in a transaction: marks rows other processes left unsent
 /// past the window expired, marks the due down alerts whose recovery was
-/// sent, or is `owner`'s, superseded, then takes over up to `limit` rows
-/// that are due, oldest first, all under `token`. With `idle`, a row is
-/// due only if nobody touched it for `idle` (see `idle!`), by the
-/// database's clock, never `now`: a caller whose clock runs ahead must not
-/// find a row idle that its holder just touched. On Postgres, rows another
+/// sent superseded, then takes over up to `limit` rows that are due,
+/// oldest first, all under `token`. On Postgres, rows another
 /// transaction holds, such as a concurrent claim's or a fence's, are
 /// skipped rather than waited for, so concurrent claims take disjoint sets
 /// and never deadlock; `more_pending` then tells the caller to come back.
@@ -254,13 +220,11 @@ pub(super) async fn claim(
     epoch: Option<u64>,
     token: &ClaimToken,
     now: Timestamp,
-    idle: Option<Duration>,
     limit: u32,
 ) -> Result<OutboxClaim> {
     let epoch = sql_epoch(epoch)?;
-    let span = |span: Duration| i64::try_from(span.as_millis()).unwrap_or(i64::MAX);
-    let cutoff = ms(now).saturating_sub(span(OUTBOX_REPLAY_WINDOW));
-    let idle = idle.map(span);
+    let cutoff =
+        ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
 
     let taken = match made_by(conn, token).await? {
         Some(made) => replay_own(conn, owner, epoch, token, made).await?,
@@ -289,7 +253,7 @@ pub(super) async fn claim(
             .fetch_optional(&mut *conn)
             .await?;
             if recorded.is_some() {
-                take(conn, owner, epoch, token, now, cutoff, idle, limit).await?
+                take(conn, owner, epoch, token, now, cutoff, limit).await?
             } else {
                 // Another attempt recorded the token after the lookup above.
                 // On Postgres the insert waited for it to commit, so its
@@ -303,18 +267,14 @@ pub(super) async fn claim(
 
     // Without locks, so rows held elsewhere count too. What this claim
     // took is the caller's now, so not counted.
-    let more_pending: bool = sqlx::query_scalar(concat!(
+    let more_pending: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM alert_outbox \
          WHERE sent_at IS NULL AND expired_at IS NULL AND owner <> $1 \
-         AND (created_at < $3 OR (($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) \
-         AND ",
-        idle!("4"),
-        ")))"
-    ))
+         AND (created_at < $3 OR $2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2))",
+    )
     .bind(owner.as_str())
     .bind(epoch)
     .bind(cutoff)
-    .bind(idle)
     .fetch_one(&mut *conn)
     .await?;
     Ok(OutboxClaim {
@@ -417,7 +377,6 @@ fn superseded_alert(
 
 /// The writes of a claim not made before: the expiry, then the superseding
 /// and takeover of rows due (see `due!`).
-#[allow(clippy::too_many_arguments)]
 async fn take(
     conn: &mut Conn,
     owner: &SenderId,
@@ -425,7 +384,6 @@ async fn take(
     token: &ClaimToken,
     now: Timestamp,
     cutoff: i64,
-    idle: Option<i64>,
     limit: u32,
 ) -> Result<Taken> {
     // The expiring claim's token replaces the holder's, so the holder's
@@ -452,11 +410,12 @@ async fn take(
         .collect::<Result<Vec<_>>>()?;
     expired.sort_by_key(|alert| alert.id);
 
-    // A down due whose incident is resolved, and whose recovery was sent or
-    // is this process's to send, would only follow its recovery out: it is
-    // marked handled instead, under this claim's token, so its holder stops
-    // and a retry of this claim finds it. A recovery this claim is about to
-    // take does not count: it goes out after its down, in row order. An
+    // A down due whose incident is resolved and whose recovery was sent
+    // would only follow its recovery out: it is marked handled instead,
+    // under this claim's token, so its holder stops and a retry of this
+    // claim finds it. A recovery not sent yet does not count, whoever holds
+    // it, this claim included: the down is taken over and sent, as a down
+    // that may arrive after its recovery is better than one never sent. An
     // incident is never reopened, so no recovery is superseded.
     let superseded: Vec<(i64, i64, Option<i64>, i64)> = sqlx::query_as(concat!(
         "WITH old AS (SELECT id AS old_id FROM alert_outbox held \
@@ -466,18 +425,16 @@ async fn take(
          WHERE incidents.id = held.incident_id AND incidents.resolved_at IS NOT NULL) \
          AND EXISTS (SELECT 1 FROM alert_outbox rec \
          WHERE rec.incident_id = held.incident_id AND rec.event = 'recovered' \
-         AND rec.expired_at IS NULL AND (rec.sent_at IS NOT NULL OR rec.owner = $1)) \
+         AND rec.sent_at IS NOT NULL) \
          ORDER BY id",
         skip_locked!(),
-        ") UPDATE alert_outbox SET sent_at = $5, superseded_at = ",
-        clock_ms!(),
-        ", claim_token = $6 FROM old WHERE alert_outbox.id = old.old_id \
+        ") UPDATE alert_outbox SET sent_at = $4, superseded_at = $4, claim_token = $5 \
+         FROM old WHERE alert_outbox.id = old.old_id \
          RETURNING id, monitor_id, incident_id, created_at"
     ))
     .bind(owner.as_str())
     .bind(epoch)
     .bind(cutoff)
-    .bind(idle)
     .bind(ms(now))
     .bind(token.as_str())
     .fetch_all(&mut *conn)
@@ -493,24 +450,21 @@ async fn take(
     // A row whose owner runs under a higher epoch is left to it. A NULL
     // epoch on either side may take a row: an engine without a lease can
     // still recover what a stopped one left, as dual sending around a
-    // witness outage is accepted. The new holder has said nothing about
-    // being busy yet.
+    // witness outage is accepted.
     let rows: Vec<OutboxRow> = sqlx::query_as(concat!(
         "WITH due AS (SELECT id AS due_id FROM alert_outbox WHERE ",
         due!(),
         " ORDER BY id LIMIT $5",
         skip_locked!(),
         ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
-         claimed_at = ",
-        clock_ms!(),
-        ", busy_until = NULL, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
+         claimed_at = $4, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
          RETURNING ",
         columns!()
     ))
     .bind(owner.as_str())
     .bind(epoch)
     .bind(cutoff)
-    .bind(idle)
+    .bind(ms(now))
     .bind(i64::from(limit))
     .bind(token.as_str())
     .fetch_all(&mut *conn)
@@ -527,53 +481,25 @@ async fn take(
     })
 }
 
-/// Refreshes the claim time, by the database's clock, if the unsent,
-/// unexpired row is still held under `token` by `owner`. `false` if it is
-/// not: a later claim took it, it was sent or expired, or it is gone.
+/// Refreshes the claim time if the unsent, unexpired row is still held
+/// under `token` by `owner`. `false` if it is not: a later claim took it,
+/// it was sent or expired, or it is gone.
 pub(super) async fn fence(
     pool: &Pool,
     id: OutboxId,
     owner: &SenderId,
     token: &ClaimToken,
+    now: Timestamp,
 ) -> Result<bool> {
-    let done = sqlx::query(concat!(
-        "UPDATE alert_outbox SET claimed_at = ",
-        clock_ms!(),
-        " WHERE id = $1 AND owner = $2 AND claim_token = $3 \
-         AND sent_at IS NULL AND expired_at IS NULL"
-    ))
+    let done = sqlx::query(
+        "UPDATE alert_outbox SET claimed_at = $4 \
+         WHERE id = $1 AND owner = $2 AND claim_token = $3 \
+         AND sent_at IS NULL AND expired_at IS NULL",
+    )
     .bind(sql_id(id.get()))
     .bind(owner.as_str())
     .bind(token.as_str())
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
-}
-
-/// As [`fence`], and notes the row busy for `wait` from now, by the
-/// database's clock, unless it already is for longer.
-pub(super) async fn busy(
-    pool: &Pool,
-    id: OutboxId,
-    owner: &SenderId,
-    token: &ClaimToken,
-    wait: Duration,
-) -> Result<bool> {
-    let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX / 4);
-    let done = sqlx::query(concat!(
-        "UPDATE alert_outbox SET claimed_at = ",
-        clock_ms!(),
-        ", busy_until = CASE WHEN busy_until IS NOT NULL AND busy_until > ",
-        clock_ms!(),
-        " + $4 THEN busy_until ELSE ",
-        clock_ms!(),
-        " + $4 END WHERE id = $1 AND owner = $2 AND claim_token = $3 \
-         AND sent_at IS NULL AND expired_at IS NULL"
-    ))
-    .bind(sql_id(id.get()))
-    .bind(owner.as_str())
-    .bind(token.as_str())
-    .bind(wait)
+    .bind(ms(now))
     .execute(pool)
     .await?;
     Ok(done.rows_affected() > 0)

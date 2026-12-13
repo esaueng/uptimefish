@@ -25,20 +25,10 @@ cut.
   out the delivery stops the same way and the row stays unsent, for the
   next engine of another process to take over (see below). A transition
   whose write committed but whose reply was lost writes no second row and
-  sends no second alert: the engine looks the first row up in the
-  background and sends it. Until storage settles whether that write
-  committed, the next result goes to the state it would move, before or
-  after the transition, so a passing check right after a lost "down"
-  still resolves the incident and sends the "recovered", after the
-  "down". Results are stored and the state moves all the while, so an
-  outage that starts and ends meanwhile is still recorded and alerted;
-  only the monitor's newer alerts wait, in order, until a lookup answers.
-  Each lookup is cut off after 40 s and retried on a backoff up to a
-  minute; after 10 minutes of failed lookups the engine sends the alerts
-  it held and leaves the row for another process to take over. One limit
+  sends no second alert when the next result retries it; the first row
+  waits for the next engine of another process (see below). One limit
   remains at the upgrade: an engine of an earlier release, or one with no
-  sender,
-  writes no outbox row with a recovery. So on the first upgrade to an
+  sender, writes no outbox row with a recovery. So on the first upgrade to an
   outbox release, a node that lost the database's reply while saving a
   recovery just before it was upgraded may miss that one "recovered"
   alert; a retried write never sends a second one. (A delivery the
@@ -61,30 +51,25 @@ cut.
   retries for its whole lifetime what the other node has taken over. A
   replayed alert skips the channels and subscribers the delivery log
   shows it already reached. A claim that fails is retried 3 times, a
-  second apart; then the engine starts anyway and keeps trying every 30 s,
-  and alerts it takes over then may go out after newer ones.
-- Engines keep claiming every minute for as long as they run, so an alert
-  another process commits after the claims at startup, such as from a
-  check still in flight as its lease lapsed, is still taken over. These
-  claims take only rows that nobody has written, claimed or checked
-  before an attempt for 5 minutes, by the database's clock, so a node
-  still sending its own alerts is not robbed of them, even when the
-  servers' clocks disagree. A node that waits out a destination's
-  `Retry-After` of a minute or more notes the wait on the row first, and
-  claims leave the row alone until it is over. New storage calls:
-  `Storage::claim_idle_outbox` and `Storage::outbox_busy`.
+  second apart, with the same claim token; then the engine starts anyway
+  and keeps trying every 30 s until a try goes through, and alerts it
+  takes over then may go out after newer ones. While a claim reports more
+  rows pending, the engine claims again with a new token until none is.
+  Engines claim only as they start: once those claims are done, an engine
+  claims no more.
 - A claim never takes over a "down" whose incident is already resolved
-  and whose "recovered" was sent, or is the claiming node's to send: it
-  marks the down superseded (`OutboxEntry::superseded_at`, reported in
-  `OutboxClaim::superseded`) and logs it, so a "down" committed late by
-  another node never goes out after its own recovery.
-- A claim left unresolved that storage refuses for good, such as one under
-  an epoch it cannot store, is dropped and logged, and an unresolved claim
-  that fails again no longer keeps the engine from claiming for itself.
+  and whose "recovered" was sent: it marks the down superseded
+  (`OutboxEntry::superseded_at`, reported in `OutboxClaim::superseded`)
+  and logs it, so it never goes out after its own recovery. A recovery
+  not sent yet supersedes nothing, even one the claiming node holds, so
+  the down is still sent, and may then arrive after its recovery.
 - A claim whose outcome is unknown outlives its engine: the next engine
   of the same process retries it first, with its token and the epoch it
   was made under, and sends what it took. So a claim that committed just
-  before a hand-over, its reply lost, is no longer stranded.
+  before a hand-over, its reply lost, is not stranded. One that fails
+  again is retried every 30 s; one that storage refuses for good, such as
+  one under an epoch it cannot store, is dropped and logged. Neither keeps
+  the engine from claiming for itself.
 - Alerts nobody sent within the hour are never sent. The claim that finds
   each logs it once, and counts it in the new `alerts_expired_unsent`
   engine stat, also shown in `/readyz`.
@@ -106,21 +91,29 @@ cut.
   is no longer read.
 - Each delivery attempt makes one more database round trip, to check the
   outbox row, and each alert one more, to mark it sent. Each engine start
-  makes one more transaction, to claim unsent alerts, and then one more
-  each minute; each alert taken over makes one more read, of who already
-  has it.
+  makes one more transaction, to claim unsent alerts, or more while rows
+  are pending or a claim fails; each alert taken over makes one more read,
+  of who already has it.
 - Delivery is at least once. A duplicate is possible for the attempt
   already on its way when another engine takes the row over, and a
   channel or subscriber that gave up, or was skipped, before a takeover is
   tried again. If who already has a taken-over alert cannot be read, it
   goes to everyone.
-- What is left on a single node: an alert whose delivery stopped unsent,
-  at the shutdown grace or after a database outage that outlasted every
-  attempt, is sent only at the server's next start, as an engine never
-  takes over its own process's rows, and not at all if that start is more
-  than an hour later; it is then counted in `alerts_expired_unsent`. On
-  two nodes, the other node's engine takes it over within about 6
-  minutes.
+- Known gaps, as takeover happens only when an engine starts, and an
+  engine never takes over its own process's rows:
+  - An alert whose save committed but whose reply was lost waits until
+    another process starts: the next restart, or the other node taking
+    over. It is lost if that happens more than an hour later, and then
+    counted in `alerts_expired_unsent`. So is an alert whose delivery
+    stopped unsent, at the shutdown grace or after a database outage that
+    outlasted every attempt, while its server runs on.
+  - An alert the old owner commits after the new engine's claims at
+    startup, such as from a check still in flight as its lease lapsed,
+    waits in the same way, and is lost in the same way.
+  - Expiry compares the `created_at` the raising server gave the alert
+    with the claiming server's clock. A claimant whose clock runs more
+    than an hour ahead expires alerts still due, and one that runs behind
+    may send an alert somewhat past the hour.
 
 ## 0.9.0 - 2026-12-13
 

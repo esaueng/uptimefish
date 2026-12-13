@@ -45,10 +45,10 @@ use crate::windows::{self, Windows};
 /// commits after its task was aborted, such as an incident whose
 /// transaction the database completes anyway, never has its alert sent by
 /// this engine. The next engine loads that state and adopts the transition
-/// without alerting; the alert's outbox row, owned by this process, is left
-/// to an engine of another process, which takes it over within the hour if
-/// one runs: as it starts, or with its periodic claims once the row has
-/// been idle for a few minutes.
+/// without alerting; the alert's outbox row, owned by this process, waits
+/// for an engine of another process to take it over as it starts: the
+/// other node's next engine, or this node's after a restart. It is not sent
+/// if that start comes more than an hour later.
 pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
 
 /// The engine could not run.
@@ -371,9 +371,9 @@ struct Background {
     maintenance: JoinHandle<()>,
     windows: JoinHandle<()>,
     agents: Option<JoinHandle<()>>,
-    /// The claims of unsent alerts after startup, for the engine's
-    /// lifetime. Aborted if dropped, as when [`Engine::run`] is, so they
-    /// never outlive the engine.
+    /// The claims at startup still unfinished, retried or continued from
+    /// the background until they are done. Aborted if dropped, as when
+    /// [`Engine::run`] is, so they never outlive the engine.
     claims: Option<AbortOnDropHandle<()>>,
 }
 

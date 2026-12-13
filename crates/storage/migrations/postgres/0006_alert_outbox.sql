@@ -52,10 +52,6 @@ CREATE TABLE alert_outbox (
     -- one of the same process. A claim's retry finds its rows by it. An
     -- expiry sets it too, to the expiring claim's.
     claim_token TEXT NOT NULL,
-    -- When its holder last touched it: wrote it, claimed it, or checked the
-    -- fence before an attempt. By the database's clock, as is the idle
-    -- check that compares it, so servers whose clocks disagree still agree
-    -- on how long a row has gone untouched.
     claimed_at BIGINT NOT NULL,
     claims INTEGER NOT NULL DEFAULT 1,
     -- Handled: every channel and subscriber has a final outcome, or the
@@ -64,13 +60,9 @@ CREATE TABLE alert_outbox (
     -- Set once, by the first engine that finds it unsent past the replay
     -- window, so a lost alert is logged once.
     expired_at BIGINT,
-    -- Until when its holder waits, by the database's clock, before its next
-    -- attempt, as when a destination asked it to retry after a while. A
-    -- claim of idle rows counts the row as touched until then.
-    busy_until BIGINT,
     -- Set, with sent_at, by a claim that found this down alert's incident
-    -- resolved and its recovery sent, or held by the claiming process: the
-    -- down is not sent after its own recovery.
+    -- resolved and its recovery sent: the down is not sent after its own
+    -- recovery.
     superseded_at BIGINT,
     -- A down alert has a cause; a recovery has its time.
     CHECK ((event = 'down' AND cause IS NOT NULL AND resolved_at IS NULL)

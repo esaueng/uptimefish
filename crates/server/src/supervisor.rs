@@ -36,8 +36,8 @@
 //!   engine on this node leaves them to it, as an engine never takes over
 //!   its own process's outbox rows, though it does finish a claim the old
 //!   engine made and never learned the outcome of; the other node's next
-//!   engine takes over those still unsent, and they stop at their next
-//!   attempt (see the engine crate's docs on takeover).
+//!   engine takes over, as it starts, those still unsent, and they stop at
+//!   their next attempt (see the engine crate's docs on takeover).
 //!
 //!   It also hands the engine over when the lease is granted under an
 //!   epoch other than the one the engine started under, including a first

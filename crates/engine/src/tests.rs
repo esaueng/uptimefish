@@ -22,7 +22,7 @@ use uptimefish_storage::{
     AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ClaimToken, ConflictKind,
     DELIVERY_LOG_RETRIES, ExpiredAlert, IncidentId, IncidentRecord, MaintenanceId,
     MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim,
-    OutboxEntry, OutboxEvent, OutboxId, OutboxProgress, OutboxPruned, Page, Result, SenderId,
+    OutboxEntry, OutboxEvent, OutboxId, OutboxProgress, OutboxPruned, Result, SenderId,
     StatusPageId, StorageError, Subscriber, SubscriberId, SubscriberTarget, SupersededAlert,
 };
 use url::Url;
@@ -170,8 +170,6 @@ struct StoreInner {
     claims: HashMap<ClaimToken, (SenderId, Option<u64>)>,
     /// The token of every `claim_outbox` call, in order.
     claim_calls: Vec<ClaimToken>,
-    /// How idle a row had to be for each of those calls to take it.
-    claim_idles: Vec<Option<Duration>>,
     /// Upcoming `claim_outbox` calls to fail with a backend error, writing
     /// nothing.
     fail_claims: u32,
@@ -187,14 +185,6 @@ struct StoreInner {
     progress_reads: u32,
     /// Upcoming `outbox_progress` reads to fail with a backend error.
     fail_progress: u32,
-    /// `monitor_outbox` reads so far.
-    outbox_reads: u32,
-    /// Upcoming `monitor_outbox` reads to fail with a backend error.
-    fail_outbox_reads: u32,
-    /// Upcoming `monitor_outbox` reads that never return.
-    hang_outbox_reads: u32,
-    /// The wait of every `outbox_busy` call, in order.
-    busy_calls: Vec<Duration>,
     /// How long the next `claim_outbox` call takes.
     slow_outbox_claim: Duration,
 }
@@ -215,13 +205,10 @@ struct OutboxRow {
     epoch: Option<u64>,
     token: ClaimToken,
     claims: u32,
-    /// When it was written, last claimed, or last checked by a fence.
+    /// When it was written or last claimed.
     claimed_at: Timestamp,
     sent_at: Option<Timestamp>,
     expired_at: Option<Timestamp>,
-    /// Until when its holder said it waits, by Tokio's clock, which stands
-    /// for the database's.
-    busy_until: Option<Instant>,
     superseded_at: Option<Timestamp>,
 }
 
@@ -256,7 +243,6 @@ impl OutboxRow {
             claims: self.claims,
             sent_at: self.sent_at,
             expired_at: self.expired_at,
-            busy_until: None,
             superseded_at: self.superseded_at,
         }
     }
@@ -299,45 +285,32 @@ impl StoreInner {
             claimed_at: draft.created_at,
             sent_at: None,
             expired_at: None,
-            busy_until: None,
             superseded_at: None,
         });
         Some(id)
     }
 
-    /// A claim, as storage makes it (see `Storage::claim_outbox`, and
-    /// `Storage::claim_idle_outbox` with `idle`), without its locks: rows
-    /// in `locked_rows` are skipped and left pending.
+    /// A claim, as storage makes it (see `Storage::claim_outbox`), without
+    /// its locks: rows in `locked_rows` are skipped and left pending.
     fn claim(
         &mut self,
         owner: &SenderId,
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
-        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
         if epoch.is_some_and(|epoch| i64::try_from(epoch).is_err()) {
             return Err(StorageError::Invalid("the epoch is too large"));
         }
-        let before = |span: Duration| {
-            Timestamp::from_unix_millis(now.as_unix_millis() - span.as_millis() as i64)
-        };
-        let cutoff = before(OUTBOX_REPLAY_WINDOW);
+        let cutoff = Timestamp::from_unix_millis(
+            now.as_unix_millis() - OUTBOX_REPLAY_WINDOW.as_millis() as i64,
+        );
         let ours = |row: &OutboxRow| &row.owner == owner;
         let open = |row: &OutboxRow| row.sent_at.is_none() && row.expired_at.is_none();
-        let may_take = |row: &OutboxRow| {
-            let epoch_allows = match (epoch, row.epoch) {
-                (Some(mine), Some(theirs)) => theirs < mine,
-                _ => true,
-            };
-            let idle_allows = idle.is_none_or(|span| {
-                row.claimed_at < before(span)
-                    && row
-                        .busy_until
-                        .is_none_or(|until| until + span < Instant::now())
-            });
-            epoch_allows && idle_allows
+        let may_take = |row: &OutboxRow| match (epoch, row.epoch) {
+            (Some(mine), Some(theirs)) => theirs < mine,
+            _ => true,
         };
         if let Some(made) = self.claims.get(token) {
             if made != &(owner.clone(), epoch) {
@@ -389,8 +362,7 @@ impl StoreInner {
                 });
             }
         }
-        // A due down whose incident is resolved and whose recovery was sent
-        // or is this process's.
+        // A due down whose incident is resolved and whose recovery was sent.
         let resolved = |incident: IncidentId| {
             self.incidents
                 .iter()
@@ -398,10 +370,7 @@ impl StoreInner {
         };
         let recovered = |incident: IncidentId| {
             self.outbox.iter().any(|r| {
-                r.incident == Some(incident)
-                    && r.event == "recovered"
-                    && r.expired_at.is_none()
-                    && (r.sent_at.is_some() || ours(r))
+                r.incident == Some(incident) && r.event == "recovered" && r.sent_at.is_some()
             })
         };
         let superseded: Vec<OutboxId> = self
@@ -439,7 +408,6 @@ impl StoreInner {
                 row.token = token.clone();
                 row.claims += 1;
                 row.claimed_at = now;
-                row.busy_until = None;
                 claim.claimed.push(row.entry());
             }
         }
@@ -802,7 +770,7 @@ impl Store for FakeStore {
         id: OutboxId,
         owner: &SenderId,
         token: &ClaimToken,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<bool> {
         let hang = self.with(|s| {
             s.fences += 1;
@@ -818,33 +786,7 @@ impl Store for FakeStore {
                 s.fail_fences -= 1;
                 return Err(backend());
             }
-            Ok(match s.held(id, owner, token) {
-                Some(row) => {
-                    row.claimed_at = now;
-                    true
-                }
-                None => false,
-            })
-        })
-    }
-
-    async fn outbox_busy(
-        &self,
-        id: OutboxId,
-        owner: &SenderId,
-        token: &ClaimToken,
-        wait: Duration,
-    ) -> Result<bool> {
-        self.with(|s| {
-            s.busy_calls.push(wait);
-            Ok(match s.held(id, owner, token) {
-                Some(row) => {
-                    let until = Instant::now() + wait;
-                    row.busy_until = Some(row.busy_until.map_or(until, |was| was.max(until)));
-                    true
-                }
-                None => false,
-            })
+            Ok(s.held(id, owner, token).is_some())
         })
     }
 
@@ -877,19 +819,17 @@ impl Store for FakeStore {
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
-        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
         let slow = self.with(|s| std::mem::take(&mut s.slow_outbox_claim));
         tokio::time::sleep(slow).await;
         self.with(|s| {
             s.claim_calls.push(token.clone());
-            s.claim_idles.push(idle);
             if s.fail_claims > 0 {
                 s.fail_claims -= 1;
                 return Err(backend());
             }
-            let claim = s.claim(owner, epoch, token, now, idle, limit)?;
+            let claim = s.claim(owner, epoch, token, now, limit)?;
             if s.lose_claim_replies > 0 {
                 s.lose_claim_replies -= 1;
                 return Err(backend());
@@ -911,32 +851,6 @@ impl Store for FakeStore {
                 progress.subscribers.extend(delivery.subscriber);
             }
             Ok(progress)
-        })
-    }
-
-    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
-        let hang = self.with(|s| {
-            let hang = s.hang_outbox_reads > 0;
-            s.hang_outbox_reads = s.hang_outbox_reads.saturating_sub(1);
-            hang
-        });
-        if hang {
-            self.with(|s| s.outbox_reads += 1);
-            std::future::pending::<()>().await;
-        }
-        self.with(|s| {
-            s.outbox_reads += 1;
-            if s.fail_outbox_reads > 0 {
-                s.fail_outbox_reads -= 1;
-                return Err(backend());
-            }
-            Ok(s.outbox
-                .iter()
-                .rev()
-                .filter(|row| row.monitor == monitor)
-                .take(page.limit as usize)
-                .map(OutboxRow::entry)
-                .collect())
         })
     }
 

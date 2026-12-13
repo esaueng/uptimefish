@@ -24,7 +24,6 @@ use crate::clock::instant_at;
 use crate::engine::Shared;
 use crate::handle::{AgentAck, Counters, InFlight};
 use crate::ledger::{Booking, End};
-use crate::lost_reply::Lookups;
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -101,15 +100,6 @@ pub(crate) struct MonitorTask {
     /// it holds across restarts, then kept up to date here. `None` until
     /// then.
     newest_result: Option<Option<Timestamp>>,
-    /// While the latest transition whose write failed may have committed:
-    /// the state as it would be if it had, which has an outage open where
-    /// `state` has none, or none where it has one. See
-    /// [`MonitorTask::process`].
-    alternative: Option<MonitorState>,
-    /// Lookups of transitions whose write failed with an outbox row, which
-    /// may have committed, and the alerts held behind them (see
-    /// [`crate::lost_reply`]).
-    lookups: Lookups,
 }
 
 impl MonitorTask {
@@ -138,8 +128,6 @@ impl MonitorTask {
             booking: None,
             active,
             newest_result: None,
-            alternative: None,
-            lookups: Lookups::new(),
         }
     }
 
@@ -160,17 +148,6 @@ impl MonitorTask {
             Some(record) => self.apply(record).await,
             None => self.reload().await,
         }
-        self.serve(&mut messages, &stop).await;
-        self.lookups.leave(&self.shared.alerts);
-    }
-
-    /// Handles messages, checks and lookups until the task should end.
-    async fn serve(
-        &mut self,
-        messages: &mut mpsc::UnboundedReceiver<Msg>,
-        stop: &CancellationToken,
-    ) {
-        let store = self.shared.store.clone();
         loop {
             if let Some(msg) = self.deferred.take() {
                 if !self.handle(msg).await {
@@ -179,27 +156,14 @@ impl MonitorTask {
                 continue;
             }
             let wake = self.wake_at();
-            let looking = self.lookups.active();
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 msg = messages.recv() => if !self.handle(msg).await {
                     return;
                 },
-                looked = self.lookups.next(&store, self.id), if looking => {
-                    self.looked_up(looked);
-                }
-                () = sleep_until(wake) => self.wake(messages, stop).await,
+                () = sleep_until(wake) => self.wake(&mut messages, &stop).await,
             }
-        }
-    }
-
-    /// Acts on what a lookup of a lost reply's row read.
-    fn looked_up(&mut self, looked: Result<Vec<uptimefish_storage::OutboxEntry>, String>) {
-        let shared = &self.shared;
-        if let Some(raiser) = shared.raiser.as_ref() {
-            self.lookups
-                .looked_up(looked, raiser, &shared.alerts, shared.clock.now());
         }
     }
 
@@ -295,9 +259,6 @@ impl MonitorTask {
                         self.missed_at = None;
                     }
                     self.state = state;
-                    // Storage's state is the one every committed write
-                    // left, so there is no other to keep.
-                    self.alternative = None;
                     self.state_loaded = true;
                 }
                 Err(error) => return self.reload_failed(error),
@@ -343,8 +304,7 @@ impl MonitorTask {
             .is_some_and(|old| switched_kind(old, &record));
         if switched {
             tracing::debug!("check kind changed; starting the state over");
-            let paused = record.monitor.paused;
-            self.each_state(|state| state.start_over(now, paused));
+            self.state.start_over(now, record.monitor.paused);
             self.missed_at = None;
         }
         // The schedule changes before any write, so a write that hangs
@@ -354,7 +314,7 @@ impl MonitorTask {
             self.set_next(None);
             let pausing = self.state.status != Status::Paused;
             if pausing {
-                self.each_state(|state| state.pause(now));
+                self.state.pause(now);
             }
             if pausing || switched {
                 self.save_state().await;
@@ -364,7 +324,7 @@ impl MonitorTask {
         }
         let resuming = self.state.status == Status::Paused;
         if resuming {
-            self.each_state(|state| state.resume(now));
+            self.state.resume(now);
             self.resumed_at = Some(now);
         }
         let previous = self.record.replace(record);
@@ -841,8 +801,7 @@ impl MonitorTask {
         outcome: &Outcome,
         at: Timestamp,
     ) -> Processed {
-        let shared = self.shared.clone();
-        let counters = &shared.counters;
+        let counters = &self.shared.counters;
         // Only this node's active checks count, as only they count in the
         // expectation.
         let counted = &counters.check_results_stored;
@@ -870,36 +829,17 @@ impl MonitorTask {
                 refused,
             };
         }
-        let store = &*shared.store;
-        let threshold = record.monitor.failure_threshold;
-        // While a transition's write may have committed, the observation
-        // goes to whichever of the two states it moves: the one it would
-        // take through a transition, whose write asks storage, which knows.
-        // A failure opens an outage only in the state without one, and a
-        // pass closes one only in the state with one, so at most one moves.
-        let moves = |mut state: MonitorState| state.observe(outcome, at, threshold).is_some();
-        let swapped = match self.alternative.as_mut() {
-            Some(alternative) if moves(*alternative) => {
-                std::mem::swap(&mut self.state, alternative);
-                true
-            }
-            _ => false,
-        };
-        let before = self.state;
-        let raise = shared.raiser.as_ref().map(|raiser| pipeline::Raise {
+        let store = &*self.shared.store;
+        let state = &mut self.state;
+        let raise = self.shared.raiser.as_ref().map(|raiser| pipeline::Raise {
             raiser,
-            now: shared.clock.now(),
+            now: self.shared.clock.now(),
         });
-        let applied =
-            pipeline::observe(store, raise, record, &mut self.state, result, outcome, at).await;
-        self.settle_states(swapped, before, &applied, outcome, at, threshold);
+        let applied = pipeline::observe(store, raise, record, state, result, outcome, at).await;
         let mut stored = applied.stored;
         let refused = applied.refused;
         if let Some(alert) = applied.alert {
-            self.lookups.dispatch(&shared.alerts, alert);
-        }
-        if let Some(unconfirmed) = applied.unconfirmed {
-            self.lookups.add(unconfirmed);
+            self.shared.alerts.dispatch(alert);
         }
         if applied.append_result && pipeline::append(store, result).await {
             stored = true;
@@ -911,65 +851,6 @@ impl MonitorTask {
             applied: true,
             stored,
             refused,
-        }
-    }
-
-    /// Keeps the two states in step after an observation was written, or
-    /// failed to be, from `before`, the state it was applied to, which was
-    /// the alternative if `swapped`.
-    ///
-    /// A transition whose write fails with an outbox row may have committed
-    /// or not; the task cannot tell until storage answers a write that
-    /// depends on it. So it keeps both states: `state`, as if it did not
-    /// commit, which the next observation retries, and `alternative`, as
-    /// if it did. Each observation goes to the one it moves through a
-    /// transition (see [`MonitorTask::process`]); that transition's write
-    /// finds out, as a down finds the incident open and adopts it, and a
-    /// recovery finds none open, and it leaves one state again. An
-    /// observation that moves neither is written from `state` and applied
-    /// to both. A write that fails changes neither, as ever, and the first
-    /// failed transition gives the alternative.
-    fn settle_states(
-        &mut self,
-        swapped: bool,
-        before: MonitorState,
-        applied: &pipeline::Applied,
-        outcome: &Outcome,
-        at: Timestamp,
-        threshold: std::num::NonZeroU32,
-    ) {
-        if applied.written {
-            let mut moved = before;
-            let transition = moved.observe(outcome, at, threshold).is_some();
-            if swapped || transition {
-                if self.alternative.take().is_some() {
-                    tracing::info!("storage has settled whether a lost write committed");
-                }
-            } else if let Some(alternative) = self.alternative.as_mut() {
-                alternative.observe(outcome, at, threshold);
-            }
-            return;
-        }
-        if swapped {
-            if let Some(alternative) = self.alternative.as_mut() {
-                std::mem::swap(&mut self.state, alternative);
-            }
-        } else if applied.unconfirmed.is_some() && self.alternative.is_none() {
-            let mut committed = before;
-            committed.observe(outcome, at, threshold);
-            self.alternative = Some(committed);
-        }
-    }
-
-    /// Applies `change` to the state, and to the alternative if there is
-    /// one, which is forgotten if that leaves them the same.
-    fn each_state(&mut self, change: impl Fn(&mut MonitorState)) {
-        change(&mut self.state);
-        if let Some(alternative) = self.alternative.as_mut() {
-            change(alternative);
-            if *alternative == self.state {
-                self.alternative = None;
-            }
         }
     }
 

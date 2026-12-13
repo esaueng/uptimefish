@@ -8,19 +8,17 @@
 //! channel and subscriber has a final outcome it marks the row sent
 //! ([`Pending`]). A row left unsent, because the engine stopped first or
 //! could not look up where to send it, stays in the outbox, where an
-//! engine of another process takes it over (see [`crate::takeover`]).
-//!
-//! A row this engine raised but never learned the id of, because the
-//! database's reply to the transition's commit was lost, is found again by
-//! its monitor's task (see [`Unconfirmed`]): no claim takes it, as claims
-//! leave a process's own rows alone.
+//! engine of another process takes it over as it starts (see
+//! [`crate::takeover`]). So does a row this engine raised but never
+//! learned the id of, because the database's reply to the transition's
+//! commit was lost: claims leave a process's own rows alone.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::OnceCell;
 use uptimefish_core::Timestamp;
 use uptimefish_storage::{
-    ClaimToken, MonitorRecord, NewOutbox, OutboxEntry, OutboxId, OutboxProgress, SenderId,
+    ClaimToken, MonitorRecord, NewOutbox, OutboxId, OutboxProgress, SenderId,
 };
 
 use crate::alert::target;
@@ -88,15 +86,6 @@ impl Raiser {
     pub fn epoch(&self) -> Option<u64> {
         self.epoch
     }
-
-    /// Whether this raiser still holds `entry`, unsent and unexpired: it
-    /// wrote the row, and no claim has taken it since.
-    pub fn holds(&self, entry: &OutboxEntry) -> bool {
-        entry.owner == self.owner
-            && entry.claim == self.token
-            && entry.sent_at.is_none()
-            && entry.expired_at.is_none()
-    }
 }
 
 /// The outbox row an alert is sent from, and the hold it is sent under:
@@ -110,26 +99,6 @@ pub(crate) struct OutboxHold {
     /// sent it to some channels and subscribers already: those the delivery
     /// log shows as delivered are skipped.
     pub replayed: bool,
-}
-
-/// A transition whose write failed with its outbox draft, so it may have
-/// committed with a row whose id this engine never learned. Its monitor's
-/// task looks the row up before it applies its next result, takes on the
-/// state saved with it if it committed, and sends it if this engine still
-/// holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Unconfirmed {
-    /// `down` or `recovered`.
-    pub event: &'static str,
-    /// The draft's `created_at`, which the row would carry.
-    pub created_at: Timestamp,
-}
-
-impl Unconfirmed {
-    /// Whether `entry` is the row this write would have committed.
-    pub fn matches(&self, entry: &OutboxEntry) -> bool {
-        entry.created_at == self.created_at && entry.event.name() == self.event
-    }
 }
 
 /// The parts of one row's alert still without a final outcome: the

@@ -34,12 +34,6 @@
 //! attempt is logged with its outbox row, the engine's lease epoch and, for
 //! a notice, its subscriber.
 //!
-//! A retry the policy waits [`BUSY_FROM`] or longer for, as a
-//! destination's `Retry-After` can ask, is first noted on the outbox row
-//! ([`Store::outbox_busy`]), so a periodic claim of another engine leaves
-//! the row alone until the wait is over, rather than taking it from a
-//! holder still sending it and retrying before the destination allows.
-//!
 //! An alert taken over from another holder ([`OutboxHold::replayed`]) goes
 //! the same way, with a fresh retry budget, except that the channels and
 //! subscribers the delivery log already shows as delivered for its row are
@@ -63,7 +57,6 @@
 //! so they never hold up channel alerts.
 
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -162,9 +155,8 @@ impl Alert {
         }
     }
 
-    /// The alert a row of the outbox announces, sent under `hold`: a row
-    /// claimed from another holder, or one this engine raised whose id the
-    /// commit's lost reply never gave it. It says what the row says, as
+    /// The alert a row of the outbox announces, sent under `hold`, as for
+    /// a row claimed from another holder. It says what the row says, as
     /// fixed when the alert was raised.
     pub fn from_outbox(entry: &uptimefish_storage::OutboxEntry, hold: OutboxHold) -> Self {
         use uptimefish_storage::OutboxEvent;
@@ -459,46 +451,6 @@ impl Alerts {
         }
     }
 
-    /// Waits `delay` before the next attempt at a delivery of the alert
-    /// whose part `pending` is. A wait of [`BUSY_FROM`] or more, as a
-    /// destination's `Retry-After` can ask for, is first noted on the
-    /// outbox row ([`Store::outbox_busy`]): the row is untouched while it
-    /// lasts, and a periodic claim would otherwise take it as idle from a
-    /// holder still sending it, and retry before the destination allows.
-    /// If that note cannot be written, the wait goes on, as the row may
-    /// still be this engine's; it may then be sent twice. `false`, without
-    /// waiting, if this engine no longer holds the row: the delivery stops
-    /// as at a failed fence.
-    async fn retry_wait(&self, pending: Option<&Pending>, delay: Duration) -> bool {
-        if let Some(pending) = pending.filter(|_| delay >= BUSY_FROM) {
-            let hold = &pending.hold;
-            let noted = tokio::time::timeout(
-                self.config.notification_timeout,
-                self.store
-                    .outbox_busy(hold.id, &hold.owner, &hold.token, delay),
-            )
-            .await;
-            match noted {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
-                    tracing::info!(
-                        outbox = %hold.id,
-                        "this engine no longer holds the alert's outbox row; not retrying"
-                    );
-                    return false;
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, outbox = %hold.id, ?delay, "could not note the wait on the alert's outbox row; another engine may take it over meanwhile");
-                }
-                Err(_) => {
-                    tracing::warn!(outbox = %hold.id, ?delay, "noting the wait on the alert's outbox row timed out; another engine may take it over meanwhile");
-                }
-            }
-        }
-        tokio::time::sleep(delay).await;
-        true
-    }
-
     /// For an alert taken over from another holder, the channels and
     /// subscribers already sent it, read once per alert. The read is
     /// retried as a channel lookup is; if it still fails, nobody is
@@ -720,10 +672,7 @@ impl Alerts {
                         ?delay,
                         "delivery failed; will retry"
                     );
-                    if !self.retry_wait(pending, delay).await {
-                        self.release_email(alert.account, reserved).await;
-                        return;
-                    }
+                    tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
                 None => {
@@ -822,14 +771,6 @@ impl Alerts {
         }
     }
 }
-
-/// The shortest wait between attempts that is noted on the alert's outbox
-/// row (see [`Alerts::retry_wait`]). Shorter ones are covered by the fence
-/// check before each attempt, which touches the row: a holder still
-/// sending touches it more often than a periodic claim's idle span
-/// ([`IDLE_CLAIM`](crate::takeover::IDLE_CLAIM)) even with this wait and a
-/// whole notification timeout between two checks.
-pub(crate) const BUSY_FROM: Duration = Duration::from_secs(60);
 
 /// What [`Alerts::fence`] allows before an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1093,10 +1034,7 @@ impl Alerts {
             };
             match retry.delay_after(attempt, error, jitter()) {
                 Some(delay) => {
-                    if !self.retry_wait(run.pending, delay).await {
-                        self.release_email(run.account, reserved).await;
-                        return false;
-                    }
+                    tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
                 None => {

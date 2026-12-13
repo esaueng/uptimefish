@@ -69,27 +69,10 @@
 //! history, never the state that counts it.
 //!
 //! A transition whose write committed but whose reply was lost is retried
-//! by the next result, which finds its work done and writes no second row.
-//! Until storage settles whether it committed, the monitor's task keeps
-//! two states, one with the outage open and one without, and applies each
-//! result to the one it moves: a failure that would open an outage goes
-//! to the state without one, so a lost "down" is retried and adopts its
-//! incident, and a pass that would close one to the state with one, so a
-//! passing check right after a lost "down" still resolves the incident and
-//! raises the "recovered". Results are stored and the state moves all the
-//! while, so an outage that starts and ends meanwhile is still seen.
-//!
-//! The engine that raised the lost row still holds it, and no claim of its
-//! own process takes it, so the monitor's task looks it up in the
-//! background, each read cut off after 40 s, and sends it if this engine
-//! still holds it. The monitor's newer alerts wait in the task, in order,
-//! until a lookup answers, then follow the row out. Failed lookups are
-//! retried on a backoff up to a minute; after 10 minutes of them the task
-//! gives up, sends the alerts it held, and leaves the row for another
-//! process. A write that never committed leaves nothing to find; the row
-//! is looked for again for a minute after the failure, and if that write
-//! did commit later still, its row waits for another process, as above.
-//! See `lost_reply`.
+//! by the next result, which finds its work done and writes no second row
+//! and sends no alert of its own. The row the first write committed is
+//! still owed, but its own process never claims it, so it waits for the
+//! next engine of another process (see [Takeover](#takeover)).
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
 //! earlier release, or one with no sender, writes no outbox row with a
@@ -224,13 +207,15 @@
 //! A claim that fails is tried again with the same claim token, which
 //! finds the rows of a claim that committed but lost its reply, 3 times a
 //! second apart; then the engine starts anyway and keeps trying every
-//! 30 s, and alerts it takes over then may go out after newer ones. While
-//! a claim reports more rows pending, it claims again with a new token: at
-//! once, before scheduling, while pages come back full, then every 5 s.
-//! Rows that nobody sent within the hour are marked expired, never sent,
-//! logged once and counted in [`EngineStats::alerts_expired_unsent`].
-//! Maintenance prunes outbox rows with the delivery log's retention, and
-//! logs those pruned that were never sent.
+//! 30 s until a try goes through, and alerts it takes over then may go out
+//! after newer ones. While a claim reports more rows pending, it claims
+//! again with a new token: at once, before scheduling, while pages come
+//! back full, then every 5 s until none is pending. A claim storage
+//! refuses for good, as for an epoch it cannot store, is dropped. Rows
+//! that nobody sent within the hour are marked expired, never sent, logged
+//! once and counted in [`EngineStats::alerts_expired_unsent`]. Maintenance
+//! prunes outbox rows with the delivery log's retention, and logs those
+//! pruned that were never sent.
 //!
 //! A claim whose outcome is not known outlives its engine. It stays in its
 //! process's book of unresolved claims until a try at it returns, and each
@@ -241,20 +226,28 @@
 //! which takes none of its own process's rows, still sends them. Those
 //! tries run one at a time, so a claim's rows are sent by one engine only.
 //!
-//! Once nothing more is pending, an engine claims again every minute for
-//! as long as it runs, so a row another process commits after its claims
-//! at startup, as from a check still in flight when that process's lease
-//! lapsed, is taken over too. These claims take only rows that nobody has
-//! written, claimed, or checked with a fence for 5 minutes, longer than a
-//! holder still sending leaves between two attempts under the default
-//! retry policy, so a peer sending its own alerts beside this engine, as
-//! two engines without a lease do, is not robbed of them.
+//! A "down" whose incident is resolved and whose "recovered" was already
+//! sent is not taken over: the claim marks it superseded, and it is logged,
+//! as it would only follow its own recovery out. A recovery that is not
+//! sent yet, whoever holds it, supersedes nothing, so such a down is still
+//! sent, and may then arrive after its recovery.
 //!
-//! What is left: rows stay unsent while only their own process runs, as
-//! when a node's only engine stops its deliveries at the shutdown grace and
-//! the node then runs on without a restart; a single node's alerts wait
-//! for its next start, and a two-node pair's for the other node's engine,
-//! which takes them over once they have been idle for 5 minutes.
+//! An engine claims only as it starts, and from the background until those
+//! claims are done. These gaps remain:
+//!
+//! - An alert whose transition committed but whose reply was lost waits
+//!   until an engine of another process starts: the next restart, or the
+//!   other node taking over. It is lost if that happens more than an hour
+//!   later. The same goes for an alert whose delivery its engine stopped
+//!   unsent, at the shutdown grace or after a database outage that
+//!   outlasts every fence check, while the process runs on.
+//! - An alert the old owner commits after this engine's claims at startup,
+//!   as from a check still in flight as its lease lapsed, waits in the same
+//!   way, and is lost the same way.
+//! - Expiry compares the `created_at` the raising server gave a row with
+//!   the claiming server's clock, so a claimant whose clock runs more than
+//!   an hour ahead expires rows still due, and one that runs behind may
+//!   send a row somewhat past the hour.
 //!
 //! # Maintenance windows
 //!
@@ -317,7 +310,6 @@ mod engine;
 mod handle;
 mod lanes;
 mod ledger;
-mod lost_reply;
 mod maintenance;
 mod monitor_task;
 mod outbox;

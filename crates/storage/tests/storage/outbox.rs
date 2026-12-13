@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::json;
-use uptimefish_core::{Failure, Incident, LocationId, MonitorId, MonitorState, Status, Timestamp};
+use uptimefish_core::{Failure, Incident, LocationId, MonitorId, MonitorState, Status};
 use uptimefish_storage::{
     AccountId, ChannelConfig, ChannelId, ChannelInput, ClaimToken, ConflictKind, DeliveryKey,
     EMAIL_KIND, NewDelivery, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxEntry,
@@ -28,9 +28,6 @@ suite!(
     claims_take_only_what_is_due,
     claims_follow_the_epochs,
     claims_come_in_pages_by_id,
-    idle_claims_take_only_rows_nobody_touched,
-    an_idle_claim_ahead_of_the_clock_takes_no_fresh_row,
-    a_busy_row_is_idle_only_after_its_wait,
     a_down_whose_recovery_went_first_is_superseded,
     unsent_rows_past_the_window_expire_once,
     an_expired_row_is_never_sent,
@@ -151,19 +148,6 @@ fn ids(entries: &[OutboxEntry]) -> Vec<OutboxId> {
     entries.iter().map(|e| e.id).collect()
 }
 
-/// This machine's clock, in Unix milliseconds. The database runs on it in
-/// these tests.
-fn wall_ms() -> i64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    i64::try_from(since.as_millis()).unwrap()
-}
-
-/// Whether `at` was read from the database's clock just now, rather than
-/// given by the caller, whose times in these tests are far in the past.
-fn touched_now(at: Timestamp) -> bool {
-    (at.as_unix_millis() - wall_ms()).abs() < MINUTE
-}
-
 async fn a_row_commits_with_its_incident(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let id = new_monitor(&*store, acme.id, "api").await;
@@ -178,10 +162,8 @@ async fn a_row_commits_with_its_incident(store: Arc<dyn Storage>) {
         .await
         .unwrap();
     let outbox = outbox.expect("a row was written");
-    let found = rows(&*store, id).await;
-    assert!(touched_now(found[0].claimed_at), "the database's clock");
     assert_eq!(
-        found,
+        rows(&*store, id).await,
         [OutboxEntry {
             id: outbox,
             account: acme.id,
@@ -198,11 +180,10 @@ async fn a_row_commits_with_its_incident(store: Arc<dyn Storage>) {
             owner: owner.clone(),
             owner_epoch: Some(7),
             claim: raised(&owner),
-            claimed_at: found[0].claimed_at,
+            claimed_at: ts(BASE + 5),
             claims: 1,
             sent_at: None,
             expired_at: None,
-            busy_until: None,
             superseded_at: None,
         }]
     );
@@ -620,7 +601,7 @@ async fn claims_take_only_what_is_due(store: Arc<dyn Storage>) {
         assert_eq!(entry.owner, b);
         assert_eq!(entry.owner_epoch, Some(4));
         assert_eq!(entry.claim, token);
-        assert!(touched_now(entry.claimed_at), "the database's clock");
+        assert_eq!(entry.claimed_at, ts(at));
         assert_eq!(entry.claims, 2);
         assert_eq!(entry.raised_epoch, None, "the raising epoch stays");
     }
@@ -766,189 +747,12 @@ async fn unsent_rows_past_the_window_expire_once(store: Arc<dyn Storage>) {
     assert_eq!(row(edge).expired_at, None);
 }
 
-/// A claim of idle rows takes only those whose claim time, set as they
-/// are written, claimed and checked by a fence, by the database's clock,
-/// is more than the idle span before the database's now, and counts only
-/// those as pending. Its retry replays it like any claim's. The spans are
-/// short, as the database's clock is real.
-async fn idle_claims_take_only_rows_nobody_touched(store: Arc<dyn Storage>) {
-    let acme = account(&*store, "Acme").await;
-    let id = new_monitor(&*store, acme.id, "api").await;
-    let a = sender("a:1");
-    let b = sender("b:1");
-    let idle = Duration::from_secs(1);
-    let (fenced, idle_up) = outage(&*store, id, &a, Some(1), BASE).await;
-    tokio::time::sleep(idle + Duration::from_millis(300)).await;
-    let (late_down, late_up) = outage(&*store, id, &a, Some(1), BASE + 10 * MINUTE).await;
-    // The holder is still sending the first down.
-    assert!(
-        store
-            .fence_outbox(fenced, &a, &raised(&a), ts(BASE + 9 * MINUTE))
-            .await
-            .unwrap()
-    );
-
-    // The caller's time only sets the replay window.
-    let now = BASE + 10 * MINUTE + 30_000;
-    let token = fresh();
-    let claim = store
-        .claim_idle_outbox(&b, Some(2), &token, ts(now), idle, OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(ids(&claim.claimed), [idle_up]);
-    assert!(touched_now(claim.claimed[0].claimed_at));
-    assert!(!claim.more_pending, "the rows still being sent are not due");
-    // A plain claim would take them.
-    let plain = store
-        .claim_outbox(&sender("c:1"), Some(2), &fresh(), ts(now), 0)
-        .await
-        .unwrap();
-    assert!(plain.more_pending);
-
-    // A retry, through either call, replays the claim.
-    let again = store
-        .claim_outbox(&b, Some(2), &token, ts(now + 5), OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(ids(&again.claimed), [idle_up]);
-    assert_eq!(again.claimed[0].claims, 2, "claimed once");
-
-    // Once nobody has touched them for the span, the rest are due; the row
-    // this process just claimed is its own. As that row is the first
-    // down's recovery, the down is superseded rather than taken.
-    tokio::time::sleep(idle + Duration::from_millis(300)).await;
-    let claim = store
-        .claim_idle_outbox(&b, Some(2), &fresh(), ts(now), idle, OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(ids(&claim.claimed), [late_down, late_up]);
-    let superseded: Vec<_> = claim.superseded.iter().map(|s| s.id).collect();
-    assert_eq!(superseded, [fenced]);
-    assert!(!claim.more_pending);
-    assert!(
-        !store
-            .fence_outbox(fenced, &a, &raised(&a), ts(now))
-            .await
-            .unwrap(),
-        "the old holder stops"
-    );
-}
-
-/// A claimant whose clock runs far ahead of the holder's, and of the
-/// database's, still sees a row its holder just touched as busy: the
-/// claim time and the idle check are both the database's clock.
-async fn an_idle_claim_ahead_of_the_clock_takes_no_fresh_row(store: Arc<dyn Storage>) {
-    let acme = account(&*store, "Acme").await;
-    let id = new_monitor(&*store, acme.id, "api").await;
-    let a = sender("a:1");
-    let b = sender("b:1");
-    let idle = Duration::from_secs(5 * 60);
-    // Raised by a holder whose clock is right.
-    let raised_at = wall_ms();
-    let (down, up) = outage(&*store, id, &a, Some(1), raised_at).await;
-    assert!(
-        store
-            .fence_outbox(down, &a, &raised(&a), ts(raised_at))
-            .await
-            .unwrap()
-    );
-
-    // Twenty minutes ahead: past the idle span, inside the replay window.
-    let ahead = ts(raised_at + 20 * MINUTE);
-    let claim = store
-        .claim_idle_outbox(&b, Some(2), &fresh(), ahead, idle, OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert!(claim.claimed.is_empty(), "took fresh rows: {claim:?}");
-    assert!(claim.expired.is_empty());
-    assert!(!claim.more_pending);
-    let found = rows(&*store, id).await;
-    assert_eq!(ids(&found), [down, up]);
-    assert!(found.iter().all(|e| e.owner == a && e.claims == 1));
-    assert!(
-        store
-            .fence_outbox(down, &a, &raised(&a), ts(raised_at))
-            .await
-            .unwrap(),
-        "the holder still holds it"
-    );
-}
-
-/// A holder waiting on a destination's `Retry-After` says until when, and
-/// a claim of idle rows leaves the row alone until that time, and the idle
-/// span after it, has passed by the database's clock, however long ago
-/// the row was last touched. A later time already noted is kept; only the
-/// holder can note one. Once the time is past, a row whose holder is gone
-/// is taken as any idle row.
-async fn a_busy_row_is_idle_only_after_its_wait(store: Arc<dyn Storage>) {
-    let acme = account(&*store, "Acme").await;
-    let id = new_monitor(&*store, acme.id, "api").await;
-    let a = sender("a:1");
-    let b = sender("b:1");
-    let idle = Duration::from_secs(1);
-    let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
-    let ra = raised(&a);
-    assert!(
-        store
-            .outbox_busy(up, &a, &ra, Duration::from_secs(2))
-            .await
-            .unwrap()
-    );
-    // A shorter wait noted after it keeps the longer.
-    assert!(
-        store
-            .outbox_busy(up, &a, &ra, Duration::from_millis(1))
-            .await
-            .unwrap()
-    );
-    let found = rows(&*store, id).await;
-    assert_eq!(found[0].busy_until, None);
-    let until = found[1].busy_until.expect("noted");
-    let wait = until.as_unix_millis() - found[1].claimed_at.as_unix_millis();
-    assert!((1_900..=2_100).contains(&wait), "{wait} ms");
-    // Nobody else can note one.
-    assert!(
-        !store
-            .outbox_busy(up, &b, &ra, Duration::from_secs(60))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .outbox_busy(up, &a, &fresh(), Duration::from_secs(60))
-            .await
-            .unwrap()
-    );
-
-    // Untouched for longer than the idle span, but still waiting.
-    tokio::time::sleep(idle + Duration::from_millis(300)).await;
-    let now = ts(BASE + MINUTE);
-    let claim = store
-        .claim_idle_outbox(&b, Some(2), &fresh(), now, idle, OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(ids(&claim.claimed), [down], "took a row still waiting");
-    assert!(!claim.more_pending);
-
-    // The holder is gone: once the wait and the idle span are past, the row
-    // is taken, and its new holder has noted no wait.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let claim = store
-        .claim_idle_outbox(&b, Some(2), &fresh(), now, idle, OUTBOX_CLAIM_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(ids(&claim.claimed), [up]);
-    assert_eq!(claim.claimed[0].busy_until, None);
-    assert!(!store.fence_outbox(up, &a, &ra, now).await.unwrap());
-}
-
-/// An unsent down whose incident is resolved, and whose recovery was sent
-/// or is the claiming process's, is marked superseded and sent rather than
-/// taken over: sent now, it would follow its own recovery. Its holder
-/// stops, and a retry of the claim reports it again. A recovery the claim
-/// takes with it does not supersede it, as both go out in row order; nor
-/// does one another process still holds, as order across processes is
-/// best-effort.
+/// An unsent down whose incident is resolved and whose recovery was sent
+/// is marked superseded and sent rather than taken over: sent now, it
+/// would follow its own recovery. Its holder stops, and a retry of the
+/// claim reports it again. A recovery not sent yet supersedes nothing,
+/// whoever holds it: the claiming process, another one, or the claim
+/// itself, which takes both in row order.
 async fn a_down_whose_recovery_went_first_is_superseded(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let a = sender("a:1");
@@ -987,7 +791,7 @@ async fn a_down_whose_recovery_went_first_is_superseded(store: Arc<dyn Storage>)
     };
     // a's down, adopted and recovered by b, whose recovery is unsent.
     let one = new_monitor(&*store, acme.id, "one").await;
-    let (incident_one, down_one) = open(one, &a, BASE).await;
+    let (_, down_one) = open(one, &a, BASE).await;
     let up_one = resolve(one, &b, 3, BASE + MINUTE).await;
     // a's down, recovered by c, which sent it.
     let two = new_monitor(&*store, acme.id, "two").await;
@@ -1022,31 +826,27 @@ async fn a_down_whose_recovery_went_first_is_superseded(store: Arc<dyn Storage>)
         .iter()
         .map(|s| (s.id, s.incident))
         .collect();
-    assert_eq!(
-        superseded,
-        [(down_one, incident_one), (down_two, incident_two)]
-    );
-    assert_eq!(claim.superseded[0].monitor, one);
+    assert_eq!(superseded, [(down_two, incident_two)]);
+    assert_eq!(claim.superseded[0].monitor, two);
     assert_eq!(claim.superseded[0].created_at, ts(BASE));
     assert_eq!(
         ids(&claim.claimed),
-        [down_three, down_four, up_four, down_five]
+        [down_one, down_three, down_four, up_four, down_five],
+        "taken, with their recoveries unsent"
     );
-    for (monitor, down) in [(one, down_one), (two, down_two)] {
-        let row = rows(&*store, monitor).await.remove(0);
-        assert_eq!(row.id, down);
-        assert_eq!(row.sent_at, Some(now), "handled");
-        assert!(touched_now(row.superseded_at.expect("superseded")));
-        assert_eq!(row.expired_at, None);
-        assert_eq!(row.claim, token);
-        assert!(
-            !store
-                .fence_outbox(down, &a, &raised(&a), now)
-                .await
-                .unwrap(),
-            "its holder stops"
-        );
-    }
+    let row = rows(&*store, two).await.remove(0);
+    assert_eq!(row.id, down_two);
+    assert_eq!(row.sent_at, Some(now), "handled");
+    assert_eq!(row.superseded_at, Some(now));
+    assert_eq!(row.expired_at, None);
+    assert_eq!((&row.owner, &row.claim), (&a, &token), "not taken over");
+    assert!(
+        !store
+            .fence_outbox(down_two, &a, &raised(&a), now)
+            .await
+            .unwrap(),
+        "its holder stops"
+    );
     // b's own recovery is untouched, for b to send, and c's for c.
     let row = rows(&*store, one).await.remove(1);
     assert_eq!(
@@ -1064,9 +864,28 @@ async fn a_down_whose_recovery_went_first_is_superseded(store: Arc<dyn Storage>)
         .await
         .unwrap();
     assert_eq!(retry, claim);
-    // Nothing is left: the superseded rows were never lost.
+    // Once b's recovery is sent, the next claim, by a process under a
+    // higher epoch, supersedes the down b took with it.
+    assert!(
+        store
+            .outbox_sent(up_one, &b, &raised(&b), now)
+            .await
+            .unwrap()
+    );
+    let later = store
+        .claim_outbox(&sender("d:1"), Some(4), &fresh(), now, OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    let superseded: Vec<_> = later.superseded.iter().map(|s| s.id).collect();
+    assert_eq!(superseded, [down_one]);
+    assert_eq!(
+        ids(&later.claimed),
+        [down_three, down_four, up_four, down_five]
+    );
+    assert!(!store.fence_outbox(down_one, &b, &token, now).await.unwrap());
+    // Nothing superseded was lost: only the rows still held are unsent.
     let pruned = store.prune_outbox(ts(BASE + DAY)).await.unwrap();
-    assert_eq!(pruned.unsent, 6, "only the rows still held");
+    assert_eq!(pruned.unsent, 5, "c's recovery and d's four");
 }
 
 async fn only_the_owner_passes_the_fence_and_marks_sent(store: Arc<dyn Storage>) {
@@ -1083,7 +902,7 @@ async fn only_the_owner_passes_the_fence_and_marks_sent(store: Arc<dyn Storage>)
             .await
             .unwrap()
     );
-    assert!(touched_now(rows(&*store, id).await[0].claimed_at));
+    assert_eq!(rows(&*store, id).await[0].claimed_at, ts(BASE + 5));
     assert!(
         !store
             .fence_outbox(down, &b, &ra, ts(BASE + 6))
@@ -1183,12 +1002,12 @@ async fn a_hand_back_stops_the_jobs_of_an_earlier_claim(store: Arc<dyn Storage>)
         .unwrap();
     assert_eq!(ids(&claim.claimed), [down, up]);
     let ta = fresh();
-    let back = store
+    let claim = store
         .claim_outbox(&a, Some(3), &ta, ts(BASE + 2 * MINUTE), OUTBOX_CLAIM_PAGE)
         .await
         .unwrap();
-    assert_eq!(ids(&back.claimed), [down, up]);
-    assert!(back.claimed.iter().all(|e| e.owner == a && e.claim == ta));
+    assert_eq!(ids(&claim.claimed), [down, up]);
+    assert!(claim.claimed.iter().all(|e| e.owner == a && e.claim == ta));
 
     let at = ts(BASE + 3 * MINUTE);
     // The epoch-1 job of process a.
@@ -1200,7 +1019,7 @@ async fn a_hand_back_stops_the_jobs_of_an_earlier_claim(store: Arc<dyn Storage>)
     // The row is still unsent, and the epoch-3 claim's jobs finish it.
     let found = rows(&*store, id).await;
     assert_eq!(found[0].sent_at, None);
-    assert_eq!(found[0].claimed_at, back.claimed[0].claimed_at);
+    assert_eq!(found[0].claimed_at, ts(BASE + 2 * MINUTE));
     assert_eq!(found[0].claims, 3);
     assert!(store.fence_outbox(down, &a, &ta, at).await.unwrap());
     assert!(store.outbox_sent(down, &a, &ta, at).await.unwrap());
@@ -1237,11 +1056,11 @@ async fn a_claim_whose_outcome_was_lost_is_found_again(store: Arc<dyn Storage>) 
         .await
         .unwrap();
     assert_eq!(retry, first, "the retry changed or missed the claim");
-    assert!(first.claimed.iter().all(|e| e.claims == 2));
-    assert_eq!(
-        rows(&*store, two).await,
-        first.claimed,
-        "unchanged by the retry"
+    let found = rows(&*store, two).await;
+    assert!(
+        found
+            .iter()
+            .all(|e| e.claims == 2 && e.claimed_at == ts(now))
     );
 
     // A new claim of the same process finds nothing, as b owns the rows.
@@ -1802,16 +1621,15 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
     let id = new_monitor(&*store, acme.id, "api").await;
     let a = sender("a:1");
     let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
-    // a's fence on the recovery, caught before it commits. (Were it the
-    // down, the claim that took the recovery would supersede the down.)
+    // a's fence, caught before it commits.
     let holder = backend
         .hold_row_with(
             "alert_outbox",
-            up.get(),
+            down.get(),
             &format!(
                 "UPDATE alert_outbox SET claimed_at = {} WHERE id = {} AND owner = 'a:1'",
                 BASE + 5,
-                up.get()
+                down.get()
             ),
         )
         .await;
@@ -1831,7 +1649,7 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
             .await
             .expect("the claim waited for the held row")
             .unwrap();
-        assert_eq!(ids(&claim.claimed), [down]);
+        assert_eq!(ids(&claim.claimed), [up]);
         assert!(claim.more_pending, "the skipped row was not reported");
         holder.release().await;
         // The caller claims again, and takes it.
@@ -1845,7 +1663,7 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
             )
             .await
             .unwrap();
-        assert_eq!(ids(&again.claimed), [up]);
+        assert_eq!(ids(&again.claimed), [down]);
         assert!(!again.more_pending);
     } else {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1973,8 +1791,7 @@ async fn an_overlapping_retry_of_a_claim_is_replayed(backend: &Backend) {
     assert!(
         found
             .iter()
-            .all(|e| e.owner == b && e.claim == token && e.claims == 2),
+            .all(|e| e.owner == b && e.claim == token && e.claims == 2 && e.claimed_at == ts(now)),
         "the retry wrote to the rows"
     );
-    assert_eq!(found, first.claimed, "the retry wrote to the rows");
 }

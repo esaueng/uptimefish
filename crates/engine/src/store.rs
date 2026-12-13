@@ -4,15 +4,13 @@
 //! in-memory fake and inject failures.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
     AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, EMAIL_KIND, IncidentRecord,
-    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OutboxClaim,
-    OutboxEntry, OutboxId, OutboxProgress, OutboxPruned, Page, Result, SenderId, Storage,
-    StorageError, SubscriberTarget,
+    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OutboxClaim, OutboxId,
+    OutboxProgress, OutboxPruned, Result, SenderId, Storage, StorageError, SubscriberTarget,
 };
 
 /// Writes that go with an agent's result (its `location` is an agent) are
@@ -79,16 +77,6 @@ pub(crate) trait Store: Send + Sync + 'static {
         token: &ClaimToken,
         now: Timestamp,
     ) -> Result<bool>;
-    /// As [`fence_outbox`](Self::fence_outbox), noting that the holder waits
-    /// `wait` before its next attempt, so a claim of idle rows leaves the
-    /// row alone until then (see [`Storage::outbox_busy`]).
-    async fn outbox_busy(
-        &self,
-        id: OutboxId,
-        owner: &SenderId,
-        token: &ClaimToken,
-        wait: Duration,
-    ) -> Result<bool>;
     /// Marks the outbox row sent, if `owner` still holds it under `token`.
     async fn outbox_sent(
         &self,
@@ -98,22 +86,17 @@ pub(crate) trait Store: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<bool>;
     /// Takes over unsent outbox rows other processes left, as the claim
-    /// `token` (see [`Storage::claim_outbox`]); with `idle`, only rows no
-    /// holder has touched for that long (see
-    /// [`Storage::claim_idle_outbox`]).
+    /// `token` (see [`Storage::claim_outbox`]).
     async fn claim_outbox(
         &self,
         owner: &SenderId,
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
-        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim>;
     /// The channels and subscribers already sent the row's alert.
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress>;
-    /// A monitor's outbox rows, newest first.
-    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>>;
     async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned>;
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>>;
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<()>;
@@ -257,16 +240,6 @@ impl Store for StorageStore {
         self.0.fence_outbox(id, owner, token, now).await
     }
 
-    async fn outbox_busy(
-        &self,
-        id: OutboxId,
-        owner: &SenderId,
-        token: &ClaimToken,
-        wait: Duration,
-    ) -> Result<bool> {
-        self.0.outbox_busy(id, owner, token, wait).await
-    }
-
     async fn outbox_sent(
         &self,
         id: OutboxId,
@@ -283,25 +256,13 @@ impl Store for StorageStore {
         epoch: Option<u64>,
         token: &ClaimToken,
         now: Timestamp,
-        idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
-        match idle {
-            Some(idle) => {
-                self.0
-                    .claim_idle_outbox(owner, epoch, token, now, idle, limit)
-                    .await
-            }
-            None => self.0.claim_outbox(owner, epoch, token, now, limit).await,
-        }
+        self.0.claim_outbox(owner, epoch, token, now, limit).await
     }
 
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {
         self.0.outbox_progress(id).await
-    }
-
-    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
-        self.0.monitor_outbox(monitor, page).await
     }
 
     async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned> {
