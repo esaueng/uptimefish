@@ -1075,6 +1075,24 @@ fn opening_never_recreates_a_parent_removed_after_the_check() {
 }
 
 #[test]
+fn a_root_ending_in_a_dot_opens_like_the_plain_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path().join("spool/.")).unwrap();
+    assert_eq!(spool.root(), dir.path().join("spool"));
+    assert!(dir.path().join("spool").join(SESSIONS).is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_where_a_directory_goes_keeps_its_already_exists_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replayed");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &path).unwrap();
+    let err = durable::create_dir(&path).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+}
+
+#[test]
 fn finishing_again_syncs_what_a_crashed_finish_created() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -1526,6 +1544,13 @@ fn a_partial_result_write_is_cut_off_before_the_seal() {
         .position(|entry| *entry == (Op::SyncFile, marker.clone()))
         .expect("the seal synced its marker");
     assert!(synced < sealed);
+    // Then the session directory, so the marker's entry is durable too.
+    assert!(
+        log[sealed..]
+            .iter()
+            .any(|entry| *entry == (Op::SyncDir, spool.session_dir(&header.session))),
+        "the seal synced the session directory after its marker"
+    );
     let session = spool.read(&header.session).unwrap();
     assert!(session.is_sealed());
     let mut read = session.results().unwrap();

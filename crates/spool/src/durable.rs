@@ -117,7 +117,10 @@ pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o750);
     match builder.create(path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::metadata(path)?.is_dir() => {
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+        {
             Ok(())
         }
         other => other,

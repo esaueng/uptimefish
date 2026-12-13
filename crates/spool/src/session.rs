@@ -238,6 +238,10 @@ impl Spool {
     }
 
     pub(crate) fn open_with(root: PathBuf, fs: Fs) -> Result<Self, SpoolError> {
+        // Drops `.` components (`spool/.` is `spool`), as creating the root
+        // one level at a time needs its last component to be its name. An
+        // empty path is the working directory.
+        let root: PathBuf = root.components().collect();
         let root = if root.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
