@@ -89,34 +89,6 @@ impl Fs {
         Ok(written)
     }
 
-    /// Creates a directory and any missing parents (mode 0750), then syncs
-    /// the parent of each directory it created, from the top down, so none
-    /// of them is lost in a crash. Parents that already existed are left
-    /// alone, so a crash between creating a directory and syncing its
-    /// parent leaves that parent unsynced for good: sync the ones that
-    /// matter on every call, as [`Spool::open`](crate::Spool::open) does.
-    pub(crate) fn create_dirs(&self, path: &Path) -> io::Result<()> {
-        let mut missing = Vec::new();
-        let mut next = Some(path);
-        while let Some(dir) = next.filter(|dir| !dir.as_os_str().is_empty()) {
-            match fs::symlink_metadata(dir) {
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(dir),
-                Err(e) => return Err(e),
-            }
-            next = dir.parent();
-        }
-        create_dir(path)?;
-        for dir in missing.iter().rev() {
-            let parent = dir
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            self.sync_dir(parent)?;
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     fn run<T>(&self, op: Op, path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let Some(hook) = &self.hook else {

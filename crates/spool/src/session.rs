@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -230,22 +230,36 @@ impl Spool {
     /// returns: it syncs the root's parent, the root and `sessions/` on
     /// every open, not only the open that creates them, so a retry after a
     /// crash finishes what the crashed open or [`Spool::create`] left
-    /// unsynced. Missing directories above the root's parent are created
-    /// and their parents synced too, but only by the open that creates
-    /// them.
+    /// unsynced. The root's parent must already exist: this creates only
+    /// the root and `sessions/`, so every entry it may create is in the
+    /// chain it syncs.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, SpoolError> {
         Self::open_with(root.into(), Fs::default())
     }
 
     pub(crate) fn open_with(root: PathBuf, fs: Fs) -> Result<Self, SpoolError> {
+        let root = if root.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            root
+        };
         let sessions = root.join(SESSIONS);
         let parent = root
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs.create_dirs(parent)
-            .map_err(SpoolError::io("creating", parent))?;
-        // Made durable by the syncs below.
+        // The root's parent must exist already. Creating missing ancestors
+        // would leave entries a retry after a crash could not know to sync.
+        if !fs::metadata(parent)
+            .map_err(SpoolError::io("opening", parent))?
+            .is_dir()
+        {
+            return Err(SpoolError::io("opening", parent)(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the spool's parent is not a directory",
+            )));
+        }
+        // Creates the root and `sessions/`; made durable by the syncs below.
         durable::create_dir(&sessions).map_err(SpoolError::io("creating", &sessions))?;
         for dir in [parent, &root, &sessions] {
             fs.sync_dir(dir).map_err(SpoolError::io("syncing", dir))?;

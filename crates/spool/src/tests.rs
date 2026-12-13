@@ -1006,21 +1006,19 @@ fn sync_dirs(dirs: &[&Path]) -> Vec<(Op, PathBuf)> {
 fn opening_a_new_spool_syncs_every_directory_it_creates() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_owned();
-    let (a, b) = (base.join("a"), base.join("a/b"));
-    let root = b.join("spool");
+    let root = base.join("spool");
     let sessions = root.join(SESSIONS);
     let hook = Hook::recorder();
     let spool = hooked(&root, &hook);
-    // The parent of each new directory, from the top down, then `sessions/`
-    // itself, so a power loss cannot drop the session that a durable
-    // acknowledgement is about to vouch for.
-    assert_eq!(hook.take(), sync_dirs(&[&base, &a, &b, &root, &sessions]));
+    // The root's parent, the root and `sessions/`, so a power loss cannot
+    // drop the session that a durable acknowledgement is about to vouch for.
+    assert_eq!(hook.take(), sync_dirs(&[&base, &root, &sessions]));
 
-    // Opening it again syncs the root's parent, the root and `sessions/`
-    // again, in case an earlier open or create crashed before it could.
+    // Opening it again syncs the same chain again, in case an earlier open
+    // or create crashed before it could.
     drop(spool);
     let spool = hooked(&root, &hook);
-    assert_eq!(hook.take(), sync_dirs(&[&b, &root, &sessions]));
+    assert_eq!(hook.take(), sync_dirs(&[&base, &root, &sessions]));
 
     // `finish` creates `replayed/`, and syncs the root for it first.
     let header = header(1_000);
@@ -1037,6 +1035,67 @@ fn opening_a_new_spool_syncs_every_directory_it_creates() {
         [
             (Op::SyncDir, root.clone()),
             (Op::SyncDir, root.join("replayed")),
+            (Op::SyncDir, root.join(SESSIONS)),
+        ]
+    );
+}
+
+#[test]
+fn opening_a_spool_whose_parent_is_missing_fails_and_creates_nothing() {
+    // A missing ancestor would be an entry no later open knows to sync, so
+    // the spool refuses to create one.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a/b/spool");
+    assert!(matches!(
+        Spool::open(&root),
+        Err(SpoolError::Io {
+            action: "opening",
+            ..
+        })
+    ));
+    assert!(!dir.path().join("a").exists());
+}
+
+#[test]
+fn finishing_again_syncs_what_a_crashed_finish_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let replayed = root.join("replayed");
+    // The first `finish` creates `replayed/` and dies before syncing the
+    // root, so the session never moves.
+    let crash = Arc::new(AtomicBool::new(false));
+    let hook = Hook::with({
+        let crash = Arc::clone(&crash);
+        let root = root.clone();
+        move |op, path| {
+            if op == Op::SyncDir && path == root && crash.load(Ordering::Relaxed) {
+                Err(io::Error::other("injected crash"))
+            } else {
+                Ok(())
+            }
+        }
+    });
+    let spool = hooked(&root, &hook);
+    let header = header(1_000);
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .seal()
+        .wait()
+        .unwrap();
+    crash.store(true, Ordering::Relaxed);
+    assert!(spool.finish(&header.session, Finish::Replayed).is_err());
+    assert!(replayed.is_dir());
+
+    // The retry finds `replayed/` there, and still syncs the root for it.
+    crash.store(false, Ordering::Relaxed);
+    hook.take();
+    spool.finish(&header.session, Finish::Replayed).unwrap();
+    assert_eq!(
+        hook.take(),
+        [
+            (Op::SyncDir, root.clone()),
+            (Op::SyncDir, replayed.clone()),
             (Op::SyncDir, root.join(SESSIONS)),
         ]
     );
@@ -1431,6 +1490,23 @@ fn a_partial_result_write_is_cut_off_before_the_seal() {
     // The torn line is gone, so the seal vouches only for whole lines.
     let segment = spool.session_dir(&header.session).join(segment_name(1));
     assert_eq!(fs::metadata(&segment).unwrap().len(), result_len(1));
+    // And the cut was synced before the seal, so a power loss cannot bring
+    // the torn line back under it.
+    let log = hook.take();
+    let cut = log
+        .iter()
+        .position(|entry| *entry == (Op::SetLen, segment.clone()))
+        .expect("the segment was cut");
+    let synced = log[cut..]
+        .iter()
+        .position(|entry| *entry == (Op::SyncFile, segment.clone()))
+        .expect("the cut was synced")
+        + cut;
+    let sealed = log
+        .iter()
+        .rposition(|(op, path)| *op == Op::SyncDir && *path == spool.session_dir(&header.session))
+        .expect("the seal synced the session directory");
+    assert!(synced < sealed);
     let session = spool.read(&header.session).unwrap();
     assert!(session.is_sealed());
     let mut read = session.results().unwrap();
