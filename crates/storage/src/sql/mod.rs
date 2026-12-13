@@ -43,7 +43,9 @@ use crate::id::{
     AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
     NoteId, OutboxId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
-use crate::outbox::{NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId};
+use crate::outbox::{
+    ClaimToken, NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId,
+};
 use crate::{
     Account, Agent, AgentLiveness, AgentMark, AgentToken, ApiToken, Bucket, Channel, ChannelInput,
     ClaimClock, DayUptime, Delivery, IncidentNote, IncidentRecord, MaintenanceFilter,
@@ -758,21 +760,34 @@ impl Storage for Store {
         &self,
         owner: &SenderId,
         epoch: Option<u64>,
+        token: &ClaimToken,
         now: Timestamp,
         limit: u32,
     ) -> Result<OutboxClaim> {
         let mut tx = self.begin_write().await?;
-        let claim = outbox::claim(&mut tx, owner, epoch, now, limit).await?;
+        let claim = outbox::claim(&mut tx, owner, epoch, token, now, limit).await?;
         tx.commit().await?;
         Ok(claim)
     }
 
-    async fn fence_outbox(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool> {
-        outbox::fence(&self.pool, id, owner, now).await
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        outbox::fence(&self.pool, id, owner, token, now).await
     }
 
-    async fn outbox_sent(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool> {
-        outbox::sent(&self.pool, id, owner, now).await
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        outbox::sent(&self.pool, id, owner, token, now).await
     }
 
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {

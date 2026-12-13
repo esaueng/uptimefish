@@ -207,10 +207,23 @@ mod tests {
     }
 
     /// A build from before the alert outbox (0.8.0, through `0005 agents`)
-    /// finds `0006 alert outbox` applied by a newer one: it keeps running if
-    /// it checked at its own start, but refuses to start again.
+    /// finds `0006 alert outbox` and `0007 deliveries outbox index` applied
+    /// by a newer one: it keeps running if it checked at its own start, but
+    /// refuses to start again.
     #[test]
     fn a_build_before_the_outbox_sees_it_as_extra() {
+        let outbox = || {
+            vec![
+                MigrationName {
+                    version: 6,
+                    description: "alert outbox".into(),
+                },
+                MigrationName {
+                    version: 7,
+                    description: "deliveries outbox index".into(),
+                },
+            ]
+        };
         for full in [
             sqlx::migrate!("./migrations/postgres"),
             sqlx::migrate!("./migrations/sqlite"),
@@ -222,18 +235,12 @@ mod tests {
             assert_eq!(compare(&full, &applied), Ok(()));
             assert_eq!(
                 compare(&before, &applied),
-                Err(SchemaMismatch::Extra(vec![MigrationName {
-                    version: 6,
-                    description: "alert outbox".into(),
-                }]))
+                Err(SchemaMismatch::Extra(outbox()))
             );
             // And the newer build refuses a database still on 0005.
             assert_eq!(
                 compare(&full, &applied[..5]),
-                Err(SchemaMismatch::Missing(vec![MigrationName {
-                    version: 6,
-                    description: "alert outbox".into(),
-                }]))
+                Err(SchemaMismatch::Missing(outbox()))
             );
         }
     }

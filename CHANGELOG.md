@@ -13,17 +13,33 @@ cut.
 
 ### Added
 
-- Migration `0006` adds the alert outbox: an `alert_outbox` table, and
-  nullable `outbox_id`, `lease_epoch` and `subscriber_id` columns on
-  `deliveries`, with their indexes. Storage can write an outbox row in the
-  same transaction as each incident it opens or resolves, and claim, fence,
-  mark sent and prune those rows; the engine does not use it yet, and still
-  sends alerts from memory. The migration only adds, so a 0.8.0 node that
-  shares the database keeps running once it is applied, and nothing it
-  writes fails. It cannot start again, though: with `database.migrate =
-  false` it refuses the unknown migration, and with `true` sqlx refuses to
-  migrate. Upgrade every node, and see
+- Migrations `0006` and `0007` add the alert outbox: an `alert_outbox`
+  table, and nullable `outbox_id`, `lease_epoch` and `subscriber_id`
+  columns on `deliveries`. Storage can write an outbox row in the same
+  transaction as each incident it opens or resolves, and claim, fence, mark
+  sent and prune those rows. Each claim has its own token, which the fence
+  and marking sent check, so a job from an earlier claim stops even when the
+  row returns to its process; a claim retried with its token gets its rows
+  back; a claim says when rows it skipped are still pending; and a row
+  reported expired is never marked sent. The engine does not use any of it
+  yet, and still sends alerts from memory.
+- The migrations only add, so a 0.8.0 node that shares the database keeps
+  running once they are applied, and nothing it writes fails. On Postgres,
+  `0006` changes only the catalog under its locks, reading no existing
+  table, and `0007` builds the index on `deliveries.outbox_id` with `CREATE
+  INDEX CONCURRENTLY`, so a running server's delivery log reads and writes
+  never wait for it. A 0.8.0 node cannot start again, though: with
+  `database.migrate = false` it refuses the unknown migrations, and with
+  `true` sqlx refuses to migrate. Upgrade every node, and see
   [deploy/README.md](deploy/README.md#upgrades) to roll back.
+
+### Changed
+
+- On Postgres, a server waiting to migrate polls for the migration lock
+  instead of waiting for it inside a query, which a concurrent index build
+  would wait for in turn. It is the same lock earlier releases take. A
+  concurrent index build that failed partway is dropped and built again the
+  next time the server migrates.
 
 ## 0.8.0 - 2026-12-12
 

@@ -1,15 +1,19 @@
 //! The Postgres backend, for the hosted platform.
 //!
 //! TLS uses rustls. Migrations take a Postgres advisory lock, so several
-//! servers starting at once migrate one at a time.
+//! servers starting at once migrate one at a time. A server waiting for the
+//! lock polls for it rather than block in a query (see [`migrate`]).
 //!
 //! A server that must not migrate, because another server owns the schema
 //! or the database is a read-only standby, opens it with
 //! [`PostgresStore::connect_verified`] instead, which only reads (see
 //! [`crate::schema`]).
 
+use std::time::Duration;
+
+use sqlx::Connection;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
 
 use crate::error::{Result, StorageError};
 use crate::schema::{self, Applied, MIGRATIONS_TABLE};
@@ -121,7 +125,7 @@ impl PostgresStore {
 
     /// Migrates the database behind a pool built elsewhere, then uses it.
     pub async fn from_pool(pool: PgPool) -> Result<Self> {
-        MIGRATOR.run(&pool).await?;
+        migrate(&pool).await?;
         Ok(Self::new(pool))
     }
 
@@ -145,6 +149,107 @@ impl PostgresStore {
         verify_migrations(&pool).await?;
         Ok(Self::new(pool))
     }
+}
+
+/// How long a migration waits between tries for the migration lock.
+const MIGRATION_LOCK_RETRY: Duration = Duration::from_millis(100);
+
+/// Indexes that migrations build with `CREATE INDEX CONCURRENTLY ... IF NOT
+/// EXISTS`. A concurrent build that fails or is cut off leaves its index
+/// behind, marked invalid, and its migration unrecorded; run again, `IF NOT
+/// EXISTS` would keep the invalid index. So one found invalid before
+/// migrating is dropped, and the migration builds it again. Under the
+/// migration lock, no build of this build's migrations is in progress.
+const CONCURRENT_INDEXES: &[&str] = &["deliveries_outbox"];
+
+/// Migrates `pool`'s database under sqlx's migration lock, which every
+/// release takes, so servers starting at once migrate one at a time.
+///
+/// sqlx's own locking waits for the lock inside a query, and a waiting
+/// query holds a snapshot. A `CREATE INDEX CONCURRENTLY` waits for every
+/// older snapshot to end, so a migrator building one while another waited
+/// in that query would deadlock with it, and Postgres would cancel one. So
+/// the lock is polled for between queries instead, and sqlx's locking is
+/// off. The lock belongs to the session, so the work runs on a connection
+/// of its own, closed at the end, even on error.
+async fn migrate(pool: &PgPool) -> Result<()> {
+    // Nothing to do, so no lock to wait for, when every migration is
+    // applied: the common case of a restart.
+    if verify_migrations(pool).await.is_ok() {
+        return Ok(());
+    }
+    let mut conn = pool.acquire().await?.detach();
+    let migrated = migrate_locked(&mut conn).await;
+    let closed = conn.close().await;
+    migrated?;
+    Ok(closed?)
+}
+
+async fn migrate_locked(conn: &mut PgConnection) -> Result<()> {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let lock = migration_lock_id(&database);
+    loop {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(lock)
+            .fetch_one(&mut *conn)
+            .await?;
+        if taken {
+            break;
+        }
+        tokio::time::sleep(MIGRATION_LOCK_RETRY).await;
+    }
+    for index in CONCURRENT_INDEXES {
+        // Resolved through `search_path`, as the migrations' names are.
+        let invalid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_index \
+             WHERE indexrelid = to_regclass($1) AND NOT indisvalid)",
+        )
+        .bind(*index)
+        .fetch_one(&mut *conn)
+        .await?;
+        if invalid {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {index}"
+            )))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    let mut migrator = Migrator::with_migrations(MIGRATOR.iter().cloned().collect());
+    migrator.set_locking(false);
+    // `run_direct`, which `run` calls, as `run` on a connection makes a
+    // future that is not `Send`.
+    migrator.run_direct(None, conn, false).await?;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(lock)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The advisory lock key sqlx's Postgres migrator takes for `database`
+/// (`generate_lock_id` in sqlx-postgres 0.9), so this build's migrations
+/// and every earlier release's exclude each other.
+fn migration_lock_id(database: &str) -> i64 {
+    0x3d32_ad9e * i64::from(crc32(database.as_bytes()))
+}
+
+/// CRC-32 (IEEE), as the `crc` crate's `CRC_32_ISO_HDLC` computes it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 /// Checks that the migrations applied to `pool`'s database are exactly the
@@ -180,4 +285,61 @@ async fn verify_migrations(pool: &PgPool) -> Result<()> {
         .collect();
     schema::compare(&MIGRATOR, &applied)
         .map_err(|mismatch| StorageError::Backend(Box::new(mismatch)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_migration_lock_follows_sqlx() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(migration_lock_id(""), 0);
+    }
+
+    /// Every index named in [`CONCURRENT_INDEXES`] is built by a
+    /// no-transaction migration of one `CREATE INDEX CONCURRENTLY IF NOT
+    /// EXISTS` statement, and every such statement names one of them.
+    #[test]
+    fn concurrent_indexes_are_listed() {
+        let mut built = Vec::new();
+        for migration in MIGRATOR.iter() {
+            let sql = migration.sql.as_str();
+            let code = sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let statements: Vec<&str> = code
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if sql.contains("CONCURRENTLY") {
+                assert!(
+                    migration.no_tx,
+                    "{} runs in a transaction",
+                    migration.version
+                );
+                assert_eq!(
+                    statements.len(),
+                    1,
+                    "{} is not one statement",
+                    migration.version
+                );
+                let name = statements[0]
+                    .strip_prefix("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .unwrap_or_else(|| panic!("{}: {}", migration.version, statements[0]));
+                built.push(name.to_owned());
+            } else {
+                assert!(
+                    !migration.no_tx,
+                    "{} runs outside a transaction",
+                    migration.version
+                );
+            }
+        }
+        assert_eq!(built, CONCURRENT_INDEXES);
+    }
 }

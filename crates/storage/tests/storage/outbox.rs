@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde_json::json;
 use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Status};
 use uptimefish_storage::{
-    AccountId, ChannelConfig, ChannelId, ChannelInput, ConflictKind, DeliveryKey, EMAIL_KIND,
-    NewDelivery, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxEntry, OutboxEvent,
-    OutboxId, Page, SenderId, Storage, StorageError, SubscriberId,
+    AccountId, ChannelConfig, ChannelId, ChannelInput, ClaimToken, ConflictKind, DeliveryKey,
+    EMAIL_KIND, NewDelivery, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxEntry,
+    OutboxEvent, OutboxId, Page, SenderId, Storage, StorageError, SubscriberId,
 };
 
 use crate::harness::{
@@ -26,7 +26,10 @@ suite!(
     claims_follow_the_epochs,
     claims_come_in_pages_by_id,
     unsent_rows_past_the_window_expire_once,
+    an_expired_row_is_never_sent,
     only_the_owner_passes_the_fence_and_marks_sent,
+    a_hand_back_stops_the_jobs_of_an_earlier_claim,
+    a_claim_whose_outcome_was_lost_is_found_again,
     progress_comes_from_successful_deliveries,
     deliveries_carry_the_outbox_fields,
     pruning_keeps_the_delivery_log,
@@ -38,11 +41,22 @@ backend_suite!(
     one_row_per_incident_and_event,
     concurrent_claims_take_disjoint_rows,
     a_claim_skips_a_row_being_marked_sent,
+    a_claim_reports_a_row_it_skipped,
     a_fence_waiting_on_a_claim_sees_the_new_owner,
 );
 
 fn sender(id: &str) -> SenderId {
     SenderId::new(id).unwrap()
+}
+
+/// The token of the engine of `owner` that raised the rows in these tests.
+fn raised(owner: &SenderId) -> ClaimToken {
+    ClaimToken::new(format!("raise.{owner}")).unwrap()
+}
+
+/// A fresh token for one claim.
+fn fresh() -> ClaimToken {
+    ClaimToken::random().unwrap()
 }
 
 fn draft(owner: &SenderId, epoch: Option<u64>, at: i64) -> NewOutbox {
@@ -53,6 +67,7 @@ fn draft(owner: &SenderId, epoch: Option<u64>, at: i64) -> NewOutbox {
         created_at: ts(at),
         raised_epoch: epoch,
         owner: owner.clone(),
+        claim: raised(owner),
     }
 }
 
@@ -157,6 +172,7 @@ async fn a_row_commits_with_its_incident(store: Arc<dyn Storage>) {
             raised_epoch: Some(7),
             owner: owner.clone(),
             owner_epoch: Some(7),
+            claim: raised(&owner),
             claimed_at: ts(BASE + 5),
             claims: 1,
             sent_at: None,
@@ -406,10 +422,10 @@ async fn one_row_per_incident_and_event(backend: &Backend) {
         format!(
             "INSERT INTO alert_outbox (account_id, monitor_id, incident_id, event, \
              monitor_name, monitor_target, started_at, resolved_at, cause, created_at, \
-             raised_epoch, owner, owner_epoch, claimed_at) \
+             raised_epoch, owner, owner_epoch, claim_token, claimed_at) \
              SELECT account_id, monitor_id, {incident}, event, monitor_name, monitor_target, \
              started_at, resolved_at, cause, created_at, raised_epoch, 'b:1', owner_epoch, \
-             claimed_at FROM alert_outbox WHERE id = {}",
+             'raise.b:1', claimed_at FROM alert_outbox WHERE id = {}",
             down.get()
         )
     };
@@ -432,34 +448,44 @@ async fn claims_take_only_what_is_due(store: Arc<dyn Storage>) {
     // Its own process's rows are left to it: its older engine may still be
     // sending them.
     let claim = store
-        .claim_outbox(&a, None, ts(at), OUTBOX_CLAIM_PAGE)
+        .claim_outbox(&a, None, &fresh(), ts(at), OUTBOX_CLAIM_PAGE)
         .await
         .unwrap();
     assert!(claim.claimed.is_empty() && claim.expired.is_empty());
+    assert!(!claim.more_pending, "its own rows are not pending for it");
 
     // Another process takes both, oldest first.
+    let token = fresh();
     let claim = store
-        .claim_outbox(&b, Some(4), ts(at), OUTBOX_CLAIM_PAGE)
+        .claim_outbox(&b, Some(4), &token, ts(at), OUTBOX_CLAIM_PAGE)
         .await
         .unwrap();
     assert_eq!(ids(&claim.claimed), [down, up]);
     for entry in &claim.claimed {
         assert_eq!(entry.owner, b);
         assert_eq!(entry.owner_epoch, Some(4));
+        assert_eq!(entry.claim, token);
         assert_eq!(entry.claimed_at, ts(at));
         assert_eq!(entry.claims, 2);
         assert_eq!(entry.raised_epoch, None, "the raising epoch stays");
     }
     assert!(claim.expired.is_empty());
+    assert!(!claim.more_pending);
     assert_eq!(rows(&*store, id).await, claim.claimed);
 
     // Sent rows are never claimed.
-    assert!(store.outbox_sent(down, &b, ts(at + 1)).await.unwrap());
+    assert!(
+        store
+            .outbox_sent(down, &b, &token, ts(at + 1))
+            .await
+            .unwrap()
+    );
     let claim = store
-        .claim_outbox(&a, Some(5), ts(at + 2), OUTBOX_CLAIM_PAGE)
+        .claim_outbox(&a, Some(5), &fresh(), ts(at + 2), OUTBOX_CLAIM_PAGE)
         .await
         .unwrap();
     assert_eq!(ids(&claim.claimed), [up]);
+    assert!(!claim.more_pending);
 }
 
 async fn claims_follow_the_epochs(store: Arc<dyn Storage>) {
@@ -471,7 +497,7 @@ async fn claims_follow_the_epochs(store: Arc<dyn Storage>) {
         let store = store.clone();
         async move {
             ids(&store
-                .claim_outbox(&sender(owner), epoch, at, OUTBOX_CLAIM_PAGE)
+                .claim_outbox(&sender(owner), epoch, &fresh(), at, OUTBOX_CLAIM_PAGE)
                 .await
                 .unwrap()
                 .claimed)
@@ -507,15 +533,21 @@ async fn claims_come_in_pages_by_id(store: Arc<dyn Storage>) {
     let b = sender("b:1");
     let at = ts(BASE + MINUTE);
     let mut claimed = Vec::new();
+    let mut pending = Vec::new();
     loop {
-        let page = store.claim_outbox(&b, Some(1), at, 4).await.unwrap();
-        let full = page.claimed.len() == 4;
+        let page = store
+            .claim_outbox(&b, Some(1), &fresh(), at, 3)
+            .await
+            .unwrap();
         claimed.extend(ids(&page.claimed));
-        if !full {
+        pending.push(page.more_pending);
+        if !page.more_pending {
             break;
         }
     }
     assert_eq!(claimed, all);
+    // Two full pages: the second says nothing is left, so no third call.
+    assert_eq!(pending, [true, false]);
     assert_eq!(OUTBOX_CLAIM_PAGE, 1000);
 }
 
@@ -527,18 +559,31 @@ async fn unsent_rows_past_the_window_expire_once(store: Arc<dyn Storage>) {
     assert_eq!(window, HOUR);
     let (old_down, old_up) = outage(&*store, id, &a, None, BASE).await;
     let (sent, sent_up) = outage(&*store, id, &a, None, BASE + 2).await;
-    assert!(store.outbox_sent(sent, &a, ts(BASE + 3)).await.unwrap());
+    assert!(
+        store
+            .outbox_sent(sent, &a, &raised(&a), ts(BASE + 3))
+            .await
+            .unwrap()
+    );
     let (edge, _) = outage(&*store, id, &a, None, BASE + 10).await;
     let now = BASE + 10 + window;
 
     // The owner's own claim expires nothing: it may still be sending.
-    let claim = store.claim_outbox(&a, None, ts(now), 10).await.unwrap();
+    let claim = store
+        .claim_outbox(&a, None, &fresh(), ts(now), 10)
+        .await
+        .unwrap();
     assert!(claim.expired.is_empty());
+    assert!(!claim.more_pending);
 
     // Another process expires the old unsent rows, once, and takes what is
     // exactly at the window's edge.
     let b = sender("b:1");
-    let claim = store.claim_outbox(&b, None, ts(now), 10).await.unwrap();
+    let claim = store
+        .claim_outbox(&b, None, &fresh(), ts(now), 10)
+        .await
+        .unwrap();
+    assert!(!claim.more_pending);
     let expired: Vec<_> = claim
         .expired
         .iter()
@@ -553,7 +598,7 @@ async fn unsent_rows_past_the_window_expire_once(store: Arc<dyn Storage>) {
     assert!(expired.contains(&(old_up, id, "recovered", at(1))));
     assert_eq!(ids(&claim.claimed)[0], edge);
     let again = store
-        .claim_outbox(&sender("c:1"), None, ts(now), 10)
+        .claim_outbox(&sender("c:1"), None, &fresh(), ts(now), 10)
         .await
         .unwrap();
     assert!(again.expired.is_empty(), "reported once");
@@ -572,24 +617,85 @@ async fn only_the_owner_passes_the_fence_and_marks_sent(store: Arc<dyn Storage>)
     let a = sender("a:1");
     let b = sender("b:1");
     let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
+    let ra = raised(&a);
 
-    assert!(store.fence_outbox(down, &a, ts(BASE + 5)).await.unwrap());
+    assert!(
+        store
+            .fence_outbox(down, &a, &ra, ts(BASE + 5))
+            .await
+            .unwrap()
+    );
     assert_eq!(rows(&*store, id).await[0].claimed_at, ts(BASE + 5));
-    assert!(!store.fence_outbox(down, &b, ts(BASE + 6)).await.unwrap());
-    assert!(!store.outbox_sent(down, &b, ts(BASE + 6)).await.unwrap());
+    assert!(
+        !store
+            .fence_outbox(down, &b, &ra, ts(BASE + 6))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .outbox_sent(down, &b, &ra, ts(BASE + 6))
+            .await
+            .unwrap()
+    );
+    // The owner with a token that is not the row's.
+    let other = fresh();
+    assert!(
+        !store
+            .fence_outbox(down, &a, &other, ts(BASE + 6))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .outbox_sent(down, &a, &other, ts(BASE + 6))
+            .await
+            .unwrap()
+    );
 
     // Once b claims it, a's next attempt stops at the fence.
+    let tb = fresh();
     store
-        .claim_outbox(&b, Some(2), ts(BASE + 7), OUTBOX_CLAIM_PAGE)
+        .claim_outbox(&b, Some(2), &tb, ts(BASE + 7), OUTBOX_CLAIM_PAGE)
         .await
         .unwrap();
-    assert!(!store.fence_outbox(down, &a, ts(BASE + 8)).await.unwrap());
-    assert!(!store.outbox_sent(down, &a, ts(BASE + 8)).await.unwrap());
-    assert!(store.fence_outbox(down, &b, ts(BASE + 8)).await.unwrap());
-    assert!(store.outbox_sent(down, &b, ts(BASE + 9)).await.unwrap());
+    assert!(
+        !store
+            .fence_outbox(down, &a, &ra, ts(BASE + 8))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .outbox_sent(down, &a, &ra, ts(BASE + 8))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fence_outbox(down, &b, &tb, ts(BASE + 8))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .outbox_sent(down, &b, &tb, ts(BASE + 9))
+            .await
+            .unwrap()
+    );
     // Sent once; then the fence fails too.
-    assert!(!store.outbox_sent(down, &b, ts(BASE + 10)).await.unwrap());
-    assert!(!store.fence_outbox(down, &b, ts(BASE + 10)).await.unwrap());
+    assert!(
+        !store
+            .outbox_sent(down, &b, &tb, ts(BASE + 10))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .fence_outbox(down, &b, &tb, ts(BASE + 10))
+            .await
+            .unwrap()
+    );
 
     let found = rows(&*store, id).await;
     assert_eq!(found[0].sent_at, Some(ts(BASE + 9)));
@@ -597,8 +703,158 @@ async fn only_the_owner_passes_the_fence_and_marks_sent(store: Arc<dyn Storage>)
     assert_eq!(found[1].sent_at, None);
     // An unknown row.
     let unknown = OutboxId(up.get() + 1_000);
-    assert!(!store.fence_outbox(unknown, &b, now()).await.unwrap());
-    assert!(!store.outbox_sent(unknown, &b, now()).await.unwrap());
+    assert!(!store.fence_outbox(unknown, &b, &tb, now()).await.unwrap());
+    assert!(!store.outbox_sent(unknown, &b, &tb, now()).await.unwrap());
+}
+
+/// A raises an alert at epoch 1, B claims it at epoch 2, and the same
+/// process A claims it back at epoch 3. A's job from epoch 1 is still
+/// retrying: it must stop at the fence and never mark the row sent, though
+/// its process owns the row again. Only the epoch-3 claim's jobs pass.
+async fn a_hand_back_stops_the_jobs_of_an_earlier_claim(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
+    let ra = raised(&a);
+    let tb = fresh();
+    let claim = store
+        .claim_outbox(&b, Some(2), &tb, ts(BASE + MINUTE), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&claim.claimed), [down, up]);
+    let ta = fresh();
+    let claim = store
+        .claim_outbox(&a, Some(3), &ta, ts(BASE + 2 * MINUTE), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&claim.claimed), [down, up]);
+    assert!(claim.claimed.iter().all(|e| e.owner == a && e.claim == ta));
+
+    let at = ts(BASE + 3 * MINUTE);
+    // The epoch-1 job of process a.
+    assert!(!store.fence_outbox(down, &a, &ra, at).await.unwrap());
+    assert!(!store.outbox_sent(down, &a, &ra, at).await.unwrap());
+    // b's jobs, under its own token or a's.
+    assert!(!store.fence_outbox(down, &b, &tb, at).await.unwrap());
+    assert!(!store.outbox_sent(down, &b, &ta, at).await.unwrap());
+    // The row is still unsent, and the epoch-3 claim's jobs finish it.
+    let found = rows(&*store, id).await;
+    assert_eq!(found[0].sent_at, None);
+    assert_eq!(found[0].claimed_at, ts(BASE + 2 * MINUTE));
+    assert_eq!(found[0].claims, 3);
+    assert!(store.fence_outbox(down, &a, &ta, at).await.unwrap());
+    assert!(store.outbox_sent(down, &a, &ta, at).await.unwrap());
+    assert_eq!(rows(&*store, id).await[0].sent_at, Some(at));
+}
+
+/// B's claim commits, but the connection drops before B hears so. Its
+/// retry with the same token gets the same rows and expiries back, and
+/// changes nothing; a claim with another token finds the rows taken.
+async fn a_claim_whose_outcome_was_lost_is_found_again(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let one = new_monitor(&*store, acme.id, "one").await;
+    let two = new_monitor(&*store, acme.id, "two").await;
+    // Old enough to expire at `now`.
+    let (old_down, old_up) = outage(&*store, one, &a, Some(1), BASE).await;
+    let now = BASE + HOUR + MINUTE;
+    let (down, up) = outage(&*store, two, &a, Some(1), now - MINUTE).await;
+
+    let token = fresh();
+    let first = store
+        .claim_outbox(&b, Some(2), &token, ts(now), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&first.claimed), [down, up]);
+    let expired = |claim: &uptimefish_storage::OutboxClaim| {
+        claim.expired.iter().map(|e| e.id).collect::<Vec<_>>()
+    };
+    assert_eq!(expired(&first), [old_down, old_up]);
+    // The outcome is lost. Later, the retry gets the same page back.
+    let retry = store
+        .claim_outbox(&b, Some(2), &token, ts(now + 5), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(retry, first, "the retry changed or missed the claim");
+    let found = rows(&*store, two).await;
+    assert!(
+        found
+            .iter()
+            .all(|e| e.claims == 2 && e.claimed_at == ts(now))
+    );
+
+    // A new claim of the same process finds nothing, as b owns the rows.
+    let again = store
+        .claim_outbox(&b, Some(2), &fresh(), ts(now + 6), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert!(again.claimed.is_empty() && again.expired.is_empty());
+    assert!(!again.more_pending);
+
+    // Once a later claim takes a row over, the retry no longer returns it.
+    let c = sender("c:1");
+    let taken = store
+        .claim_outbox(&c, Some(3), &fresh(), ts(now + 7), 1)
+        .await
+        .unwrap();
+    assert_eq!(ids(&taken.claimed), [down]);
+    let retry = store
+        .claim_outbox(&b, Some(2), &token, ts(now + 8), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&retry.claimed), [up]);
+    assert_eq!(expired(&retry), [old_down, old_up]);
+    assert!(!retry.more_pending, "c's row is c's, under a higher epoch");
+}
+
+/// A row reported expired is never also sent: its holder, waiting out a
+/// long Retry-After, fails the fence and cannot mark it sent. A row sent
+/// before the window ran out is never expired.
+async fn an_expired_row_is_never_sent(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let (down, up) = outage(&*store, id, &a, None, BASE).await;
+    let tb = fresh();
+    store
+        .claim_outbox(&b, None, &tb, ts(BASE + MINUTE), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .outbox_sent(up, &b, &tb, ts(BASE + 2 * MINUTE))
+            .await
+            .unwrap()
+    );
+
+    let now = BASE + HOUR + MINUTE;
+    let claim = store
+        .claim_outbox(&sender("c:1"), None, &fresh(), ts(now), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(
+        claim.expired.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [down]
+    );
+    assert!(claim.claimed.is_empty());
+
+    // b's retry wakes up after the expiry.
+    assert!(
+        !store
+            .fence_outbox(down, &b, &tb, ts(now + 1))
+            .await
+            .unwrap()
+    );
+    assert!(!store.outbox_sent(down, &b, &tb, ts(now + 1)).await.unwrap());
+    let found = rows(&*store, id).await;
+    assert_eq!(found[0].expired_at, Some(ts(now)));
+    assert_eq!(found[0].sent_at, None);
+    assert_eq!(found[1].sent_at, Some(ts(BASE + 2 * MINUTE)));
+    assert_eq!(found[1].expired_at, None);
 }
 
 fn channel(name: &str) -> ChannelInput {
@@ -742,7 +998,12 @@ async fn pruning_keeps_the_delivery_log(store: Arc<dyn Storage>) {
     let id = new_monitor(&*store, acme.id, "api").await;
     let a = sender("a:1");
     let (old_down, _) = outage(&*store, id, &a, None, BASE).await;
-    assert!(store.outbox_sent(old_down, &a, ts(BASE + 2)).await.unwrap());
+    assert!(
+        store
+            .outbox_sent(old_down, &a, &raised(&a), ts(BASE + 2))
+            .await
+            .unwrap()
+    );
     let (kept, _) = outage(&*store, id, &a, None, BASE + HOUR).await;
     let logged = store
         .record_delivery(&attempt(acme.id, None, old_down, None, true))
@@ -775,10 +1036,26 @@ async fn deleting_a_monitor_deletes_its_rows(store: Arc<dyn Storage>) {
     store.delete_monitor(acme.id, id).await.unwrap();
     assert!(rows(&*store, id).await.is_empty());
     // Its owner's next attempt stops at the fence.
-    assert!(!store.fence_outbox(down, &a, now()).await.unwrap());
-    assert!(store.fence_outbox(other, &a, now()).await.unwrap());
+    assert!(
+        !store
+            .fence_outbox(down, &a, &raised(&a), now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fence_outbox(other, &a, &raised(&a), now())
+            .await
+            .unwrap()
+    );
     let claim = store
-        .claim_outbox(&sender("b:1"), None, ts(BASE + MINUTE), OUTBOX_CLAIM_PAGE)
+        .claim_outbox(
+            &sender("b:1"),
+            None,
+            &fresh(),
+            ts(BASE + MINUTE),
+            OUTBOX_CLAIM_PAGE,
+        )
         .await
         .unwrap();
     assert_eq!(claim.claimed.len(), 2);
@@ -807,12 +1084,14 @@ async fn concurrent_claims_take_disjoint_rows(backend: &Backend) {
                     let mut taken = Vec::new();
                     loop {
                         let page = store
-                            .claim_outbox(&owner, Some(epoch), ts(BASE + MINUTE), 3)
+                            .claim_outbox(&owner, Some(epoch), &fresh(), ts(BASE + MINUTE), 3)
                             .await
                             .unwrap();
-                        let full = page.claimed.len() == 3;
                         taken.extend(ids(&page.claimed));
-                        if !full {
+                        // Rows the other claimer holds count as pending
+                        // until it commits; then they are its, under the
+                        // same epoch, and no longer pending.
+                        if !page.more_pending {
                             return taken;
                         }
                     }
@@ -832,8 +1111,8 @@ async fn concurrent_claims_take_disjoint_rows(backend: &Backend) {
 }
 
 /// A claim does not take a row whose owner is marking it sent: on
-/// Postgres it skips the held row without waiting; SQLite waits for the
-/// write and then finds it sent.
+/// Postgres it skips the held row without waiting, and reports it pending
+/// until it is sent; SQLite waits for the write and then finds it sent.
 async fn a_claim_skips_a_row_being_marked_sent(backend: &Backend) {
     let store = backend.store.clone();
     let acme = account(&*store, "Acme").await;
@@ -855,7 +1134,13 @@ async fn a_claim_skips_a_row_being_marked_sent(backend: &Backend) {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .claim_outbox(&sender("b:1"), None, ts(BASE + MINUTE), OUTBOX_CLAIM_PAGE)
+                .claim_outbox(
+                    &sender("b:1"),
+                    None,
+                    &fresh(),
+                    ts(BASE + MINUTE),
+                    OUTBOX_CLAIM_PAGE,
+                )
                 .await
                 .unwrap()
         })
@@ -866,15 +1151,95 @@ async fn a_claim_skips_a_row_being_marked_sent(backend: &Backend) {
             .expect("the claim waited for the held row")
             .unwrap();
         assert_eq!(ids(&claim.claimed), [up]);
+        assert!(claim.more_pending, "the held row was not reported");
         holder.release().await;
     } else {
         tokio::time::sleep(Duration::from_millis(300)).await;
         holder.release().await;
-        assert_eq!(ids(&claim.await.unwrap().claimed), [up]);
+        let claim = claim.await.unwrap();
+        assert_eq!(ids(&claim.claimed), [up]);
+        assert!(!claim.more_pending);
     }
     let found = rows(&*store, id).await;
     assert_eq!(found[0].sent_at, Some(ts(BASE + 5)));
     assert_eq!(found[0].owner, a);
+    // Once sent, nothing is pending.
+    let again = store
+        .claim_outbox(
+            &sender("b:1"),
+            None,
+            &fresh(),
+            ts(BASE + MINUTE),
+            OUTBOX_CLAIM_PAGE,
+        )
+        .await
+        .unwrap();
+    assert!(again.claimed.is_empty() && !again.more_pending);
+}
+
+/// A row its owner holds for a fence that does not end in sending it: a
+/// claim on Postgres skips it, returns a short page, and says the row is
+/// still pending, so a later claim takes it. Without that, the row would be
+/// stranded until the next engine start. SQLite waits, then takes it.
+async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let a = sender("a:1");
+    let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
+    // a's fence, caught before it commits.
+    let holder = backend
+        .hold_row_with(
+            "alert_outbox",
+            down.get(),
+            &format!(
+                "UPDATE alert_outbox SET claimed_at = {} WHERE id = {} AND owner = 'a:1'",
+                BASE + 5,
+                down.get()
+            ),
+        )
+        .await;
+    let b = sender("b:1");
+    let claim = {
+        let store = store.clone();
+        let b = b.clone();
+        tokio::spawn(async move {
+            store
+                .claim_outbox(&b, Some(2), &fresh(), ts(BASE + MINUTE), OUTBOX_CLAIM_PAGE)
+                .await
+                .unwrap()
+        })
+    };
+    if backend.is_postgres() {
+        let claim = tokio::time::timeout(Duration::from_secs(10), claim)
+            .await
+            .expect("the claim waited for the held row")
+            .unwrap();
+        assert_eq!(ids(&claim.claimed), [up]);
+        assert!(claim.more_pending, "the skipped row was not reported");
+        holder.release().await;
+        // The caller claims again, and takes it.
+        let again = store
+            .claim_outbox(
+                &b,
+                Some(2),
+                &fresh(),
+                ts(BASE + 2 * MINUTE),
+                OUTBOX_CLAIM_PAGE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&again.claimed), [down]);
+        assert!(!again.more_pending);
+    } else {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        holder.release().await;
+        let claim = claim.await.unwrap();
+        assert_eq!(ids(&claim.claimed), [down, up]);
+        assert!(!claim.more_pending);
+    }
+    let found = rows(&*store, id).await;
+    assert!(found.iter().all(|e| e.owner == b && e.sent_at.is_none()));
 }
 
 /// An attempt's fence that waits behind a claim of its row fails once the
@@ -889,8 +1254,8 @@ async fn a_fence_waiting_on_a_claim_sees_the_new_owner(backend: &Backend) {
             "alert_outbox",
             down.get(),
             &format!(
-                "UPDATE alert_outbox SET owner = 'b:1', owner_epoch = 2, claimed_at = {}, \
-                 claims = claims + 1 WHERE id = {}",
+                "UPDATE alert_outbox SET owner = 'b:1', owner_epoch = 2, claim_token = 'c:b', \
+                 claimed_at = {}, claims = claims + 1 WHERE id = {}",
                 BASE + MINUTE,
                 down.get()
             ),
@@ -900,7 +1265,12 @@ async fn a_fence_waiting_on_a_claim_sees_the_new_owner(backend: &Backend) {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .fence_outbox(down, &sender("a:1"), ts(BASE + MINUTE))
+                .fence_outbox(
+                    down,
+                    &sender("a:1"),
+                    &raised(&sender("a:1")),
+                    ts(BASE + MINUTE),
+                )
                 .await
                 .unwrap()
         })

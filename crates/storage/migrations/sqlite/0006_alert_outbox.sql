@@ -32,6 +32,12 @@ CREATE TABLE alert_outbox (
     -- engine runs under.
     owner TEXT NOT NULL,
     owner_epoch INTEGER,
+    -- The current claim: a random token, new for each claim and for the
+    -- engine that raised the row. Only its holder passes the fence or marks
+    -- the row sent, so a job left over from an earlier claim stops, even
+    -- one of the same process. A claim's retry finds its rows by it. An
+    -- expiry sets it too, to the expiring claim's.
+    claim_token TEXT NOT NULL,
     claimed_at INTEGER NOT NULL,
     claims INTEGER NOT NULL DEFAULT 1,
     sent_at INTEGER,
@@ -46,6 +52,8 @@ CREATE INDEX alert_outbox_due ON alert_outbox (created_at)
     WHERE sent_at IS NULL AND expired_at IS NULL;
 CREATE INDEX alert_outbox_created ON alert_outbox (created_at);
 CREATE INDEX alert_outbox_monitor ON alert_outbox (monitor_id);
+CREATE INDEX alert_outbox_claim ON alert_outbox (claim_token)
+    WHERE sent_at IS NULL;
 -- One alert per incident and event: a backstop under dual sending.
 CREATE UNIQUE INDEX alert_outbox_once ON alert_outbox (incident_id, event)
     WHERE incident_id IS NOT NULL;
@@ -58,5 +66,4 @@ ALTER TABLE deliveries ADD COLUMN outbox_id INTEGER
 ALTER TABLE deliveries ADD COLUMN lease_epoch INTEGER;
 -- No foreign key: an unsubscribe deletes the subscriber; the log stays.
 ALTER TABLE deliveries ADD COLUMN subscriber_id INTEGER;
-CREATE INDEX deliveries_outbox ON deliveries (outbox_id)
-    WHERE outbox_id IS NOT NULL;
+-- Its index is added by 0007, as on Postgres.

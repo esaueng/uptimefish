@@ -102,8 +102,8 @@ pub use incident::{IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
 pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
 pub use outbox::{
-    ExpiredAlert, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxClaim, OutboxEntry,
-    OutboxEvent, OutboxProgress, OutboxPruned, SenderId,
+    ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxClaim,
+    OutboxEntry, OutboxEvent, OutboxProgress, OutboxPruned, SenderId,
 };
 pub use postgres::PostgresStore;
 pub use results::{Bucket, DayUptime, Page, TimeRange, Uptime};

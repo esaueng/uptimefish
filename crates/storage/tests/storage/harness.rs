@@ -47,9 +47,12 @@ impl Holder {
                         .execute(&mut *conn)
                         .await
                         .unwrap();
+                    // Not a `CREATE INDEX CONCURRENTLY` of another test's
+                    // migration, which waits for every open transaction to
+                    // end (on its `virtualxid`), this one's included.
                     let waiting: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                         WHERE wait_event_type = 'Lock' \
+                         WHERE wait_event_type = 'Lock' AND wait_event <> 'virtualxid' \
                          AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
                     )
                     .fetch_one(&mut *conn)
@@ -81,7 +84,9 @@ impl Holder {
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity first \
                          JOIN pg_stat_activity second \
                          ON first.pid = ANY (pg_blocking_pids(second.pid)) \
-                         WHERE pg_backend_pid() = ANY (pg_blocking_pids(first.pid)))",
+                         WHERE pg_backend_pid() = ANY (pg_blocking_pids(first.pid)) \
+                         AND first.wait_event <> 'virtualxid' \
+                         AND second.wait_event <> 'virtualxid')",
                     )
                     .fetch_one(&mut *conn)
                     .await

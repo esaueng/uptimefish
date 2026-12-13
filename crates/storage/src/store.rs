@@ -47,7 +47,9 @@ use crate::id::{
 use crate::incident::{IncidentNote, IncidentRecord};
 use crate::maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 use crate::monitor::MonitorRecord;
-use crate::outbox::{NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId};
+use crate::outbox::{
+    ClaimToken, NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId,
+};
 use crate::results::{Bucket, DayUptime, Page, TimeRange, Uptime};
 use crate::secret::TokenHash;
 use crate::status_page::{
@@ -563,40 +565,65 @@ pub trait Storage: Send + Sync + 'static {
     // incident writers above.
 
     /// Takes over unsent alerts for `owner`, a server process, whose engine
-    /// runs under the lease `epoch` (`None` without one), in one
-    /// transaction:
+    /// runs under the lease `epoch` (`None` without one), as the claim
+    /// `token`, in one transaction:
     ///
     /// - Unsent rows created more than
     ///   [`OUTBOX_REPLAY_WINDOW`](crate::OUTBOX_REPLAY_WINDOW) before `now`
     ///   that another process owns are marked expired, and returned in
-    ///   [`OutboxClaim::expired`], once.
+    ///   [`OutboxClaim::expired`]. Their holders can no longer pass the
+    ///   fence or mark them sent, so an alert reported expired is never
+    ///   also sent.
     /// - Up to `limit` unsent rows within the window, oldest first, become
-    ///   `owner`'s, unless `owner` already owns them (its older engine may
-    ///   still be sending them) or their owner runs under a higher epoch.
-    ///   A `None` epoch on either side may take a row. Call again while it
-    ///   returns `limit` rows; [`OUTBOX_CLAIM_PAGE`](crate::OUTBOX_CLAIM_PAGE)
-    ///   is the usual `limit`.
+    ///   `owner`'s under `token`, unless `owner` already owns them (its
+    ///   older engine may still be sending them) or their owner runs under
+    ///   a higher epoch. A `None` epoch on either side may take a row.
+    ///   [`OUTBOX_CLAIM_PAGE`](crate::OUTBOX_CLAIM_PAGE) is the usual
+    ///   `limit`.
+    /// - [`OutboxClaim::more_pending`] says whether rows remain that the
+    ///   claim could have taken or expired. While it is set, the caller
+    ///   must keep claiming on an interval, with a new token each time: on
+    ///   Postgres, a row another transaction holds, such as a concurrent
+    ///   claim's or its owner's fence, is skipped rather than waited for,
+    ///   so a claim can return a short or empty page with rows still due.
     ///
-    /// On Postgres, rows another transaction holds, such as a concurrent
-    /// claim's, are skipped, so concurrent claims take disjoint sets.
+    /// `token` must be new for each claim, and is reused only to retry the
+    /// same claim after an error that left its outcome unknown, such as a
+    /// connection lost during the commit. A claim whose token already holds
+    /// rows changes nothing and returns those rows again, with the expiries
+    /// it reported, so a claim that committed is never lost to a retry.
     async fn claim_outbox(
         &self,
         owner: &SenderId,
         epoch: Option<u64>,
+        token: &ClaimToken,
         now: Timestamp,
         limit: u32,
     ) -> Result<OutboxClaim>;
 
-    /// Checks before a delivery attempt that `owner` still owns the unsent
-    /// row, and notes the time. `false` when it does not: another process
-    /// claimed it, it was sent, or its monitor was deleted. Then the attempt
-    /// should not be made.
-    async fn fence_outbox(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool>;
+    /// Checks before a delivery attempt that the row is still held under
+    /// `token` by `owner`, and is neither sent nor expired, and notes the
+    /// time. `false` when it is not: a later claim took it over (even one
+    /// by the same process), it was sent or expired, or its monitor was
+    /// deleted. Then the attempt should not be made.
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool>;
 
     /// Marks the row sent, once every channel and subscriber has a final
-    /// outcome. `false`, changing nothing, unless `owner` owns it and it
-    /// was unsent.
-    async fn outbox_sent(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool>;
+    /// outcome. `false`, changing nothing, unless it passes the fence
+    /// ([`fence_outbox`](Self::fence_outbox)).
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool>;
 
     /// The channels and subscribers the delivery log shows as delivered
     /// for the row, for a replay to skip.

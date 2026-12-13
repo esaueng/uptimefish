@@ -1263,8 +1263,9 @@ Read the release notes before skipping versions.
 
 A server older than the database's newest migration refuses to start, so to
 go back past a migration, restore the backup. On Postgres, the alert outbox
-(migration `0006`, added after 0.8.0) can instead be removed by hand, which
-loses the outbox and the delivery log's links to it, but nothing else. Stop
+(migrations `0006` and `0007`, added after 0.8.0) can instead be removed by
+hand, which loses the outbox and the delivery log's links to it, but nothing
+else. Dropping `outbox_id` drops its index and foreign key with it. Stop
 every server first:
 
 ```sql
@@ -1272,9 +1273,16 @@ BEGIN;
 ALTER TABLE deliveries DROP COLUMN outbox_id, DROP COLUMN lease_epoch,
     DROP COLUMN subscriber_id;
 DROP TABLE alert_outbox;
-DELETE FROM _sqlx_migrations WHERE version = 6;
+DELETE FROM _sqlx_migrations WHERE version IN (6, 7);
 COMMIT;
 ```
+
+On Postgres, `0007` builds an index with `CREATE INDEX CONCURRENTLY`, which
+does not block the delivery log's reads and writes but waits for every
+transaction already open on the database to end, so a long one delays it. If
+the build fails or is interrupted, the migration is not recorded, and the
+next `uptimefish migrate` (or start with `database.migrate = true`) drops the
+unfinished index and builds it again.
 
 ### Upgrading from UptimeWorker
 

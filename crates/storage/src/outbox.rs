@@ -9,7 +9,9 @@
 //!
 //! Delivery is at least once:
 //!
-//! - The owner checks it still owns the row before every attempt
+//! - Every holder of a row has a [`ClaimToken`] of its own: the engine
+//!   that raised it, then each claim that took it over. The holder checks
+//!   its token is still the row's before every attempt
 //!   ([`Storage::fence_outbox`](crate::Storage::fence_outbox)) and marks it
 //!   sent once every channel and subscriber has a final outcome
 //!   ([`Storage::outbox_sent`](crate::Storage::outbox_sent)).
@@ -18,9 +20,12 @@
 //!   ([`Storage::claim_outbox`](crate::Storage::claim_outbox)), skipping
 //!   channels and subscribers the delivery log already shows as delivered
 //!   ([`Storage::outbox_progress`](crate::Storage::outbox_progress)). Once
-//!   it claims a row, the old owner's next fence fails and it stops.
+//!   it claims a row, the old holder's next fence fails and it stops, even
+//!   when the row comes back to the old holder's process under a later
+//!   claim.
 //! - Rows past the window that nobody sent are marked expired once, so the
-//!   lost alert is logged once.
+//!   lost alert is logged once. An expired row is never marked sent: its
+//!   holder's next fence fails.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -36,11 +41,31 @@ use crate::id::{AccountId, ChannelId, IncidentId, OutboxId, SubscriberId};
 pub const OUTBOX_REPLAY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 /// The most rows one [`claim_outbox`](crate::Storage::claim_outbox) call
-/// takes. Call it again while it returns this many.
+/// usually takes. Call it again while [`OutboxClaim::more_pending`] is set.
 pub const OUTBOX_CLAIM_PAGE: u32 = 1000;
 
-/// Longest sender id, in bytes.
-const MAX_SENDER_BYTES: usize = 64;
+/// Longest sender id or claim token, in bytes.
+const MAX_ID_BYTES: usize = 64;
+
+/// Whether `id` is 1 to 64 ASCII letters, digits or `:`, `_`, `-`, `.`.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+}
+
+/// `prefix`, a colon and 128 random bits as 32 lowercase hex digits.
+fn random_id(prefix: &str) -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut id = format!("{prefix}:");
+    for byte in bytes {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    Some(id)
+}
 
 /// Who delivers an outbox row: one id per server process, such as
 /// `a:` and 32 hex digits. Two engines of one process share it, so a new
@@ -53,12 +78,7 @@ impl SenderId {
     /// `:`, `_`, `-`, `.`.
     pub fn new(id: impl Into<String>) -> Result<Self, StorageError> {
         let id = id.into();
-        let valid = !id.is_empty()
-            && id.len() <= MAX_SENDER_BYTES
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'));
-        if valid {
+        if valid_id(&id) {
             Ok(Self(id))
         } else {
             Err(StorageError::Invalid("the sender id is not valid"))
@@ -69,13 +89,7 @@ impl SenderId {
     /// hex digits. `None` if the system has no randomness to give, or the
     /// prefix would make the id invalid.
     pub fn random(prefix: &str) -> Option<Self> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).ok()?;
-        let mut id = format!("{prefix}:");
-        for byte in bytes {
-            id.push_str(&format!("{byte:02x}"));
-        }
-        Self::new(id).ok()
+        Self::new(random_id(prefix)?).ok()
     }
 
     pub fn as_str(&self) -> &str {
@@ -84,6 +98,46 @@ impl SenderId {
 }
 
 impl fmt::Display for SenderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One hold on outbox rows: the raising engine's on the rows it writes, or
+/// one [`claim_outbox`](crate::Storage::claim_outbox) call's on the rows it
+/// takes. The fence and [`outbox_sent`](crate::Storage::outbox_sent) pass
+/// only for the row's current token, so a job from an earlier hold stops
+/// once the row is claimed again, even by the same process.
+///
+/// Make a fresh one with [`random`](Self::random) for each engine and for
+/// each claim, and reuse a claim's token only to retry that same claim.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClaimToken(String);
+
+impl ClaimToken {
+    /// Checks a stored token: 1 to 64 ASCII letters, digits or `:`, `_`,
+    /// `-`, `.`.
+    pub fn new(token: impl Into<String>) -> Result<Self, StorageError> {
+        let token = token.into();
+        if valid_id(&token) {
+            Ok(Self(token))
+        } else {
+            Err(StorageError::Invalid("the claim token is not valid"))
+        }
+    }
+
+    /// A fresh token: `c:` and 128 random bits as 32 lowercase hex digits.
+    /// `None` if the system has no randomness to give.
+    pub fn random() -> Option<Self> {
+        Self::new(random_id("c")?).ok()
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ClaimToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -125,6 +179,10 @@ pub struct NewOutbox {
     pub raised_epoch: Option<u64>,
     /// The raising engine's process, which delivers the row.
     pub owner: SenderId,
+    /// The raising engine's own token, which its fence and
+    /// [`outbox_sent`](crate::Storage::outbox_sent) calls give. Never one
+    /// given to [`claim_outbox`](crate::Storage::claim_outbox).
+    pub claim: ClaimToken,
 }
 
 /// An outbox row.
@@ -144,6 +202,9 @@ pub struct OutboxEntry {
     pub raised_epoch: Option<u64>,
     pub owner: SenderId,
     pub owner_epoch: Option<u64>,
+    /// The current hold's token: the raising engine's, the last claim's,
+    /// or, once expired, the expiring claim's.
+    pub claim: ClaimToken,
     pub claimed_at: Timestamp,
     /// How many owners it has had, the first included.
     pub claims: u32,
@@ -164,11 +225,23 @@ pub struct ExpiredAlert {
 /// What one [`claim_outbox`](crate::Storage::claim_outbox) call did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboxClaim {
-    /// The rows now owned by the caller, by id.
+    /// The rows now held by the caller under the claim's token, by id.
     pub claimed: Vec<OutboxEntry>,
     /// Rows other processes left unsent past the window, marked expired by
-    /// this call, by id. Each is reported once, to one caller.
+    /// this claim, by id. Each is reported to one claim only, and again to
+    /// that claim's retries.
     pub expired: Vec<ExpiredAlert>,
+    /// Whether rows this claim did not take are still there for the caller
+    /// to take or expire: unsent rows of other processes that the claim
+    /// rules allow it. They were past the page, or, on Postgres, held by
+    /// another transaction (such as their owner's fence) and skipped rather
+    /// than waited for. Read after the claim, without locks.
+    ///
+    /// While it is set, the caller must keep claiming, with a new token each
+    /// time, on an interval: a row skipped while held is not taken until a
+    /// later claim finds it free. A concurrent claim that takes the rows
+    /// first can make it set needlessly; the next claim then finds none.
+    pub more_pending: bool,
 }
 
 /// Who already got an outbox row's alert, from the delivery log's
@@ -212,6 +285,18 @@ mod tests {
         assert!(SenderId::new("a b").is_err());
         assert!(SenderId::new("a".repeat(65)).is_err());
         assert!(SenderId::random("bad prefix").is_none());
+    }
+
+    #[test]
+    fn claim_tokens() {
+        let token = ClaimToken::random().unwrap();
+        assert!(token.as_str().starts_with("c:"));
+        assert_eq!(token.as_str().len(), 34);
+        assert_ne!(ClaimToken::random(), Some(token.clone()));
+        assert_eq!(ClaimToken::new(token.to_string()).unwrap(), token);
+        assert!(ClaimToken::new("").is_err());
+        assert!(ClaimToken::new("c 1").is_err());
+        assert!(ClaimToken::new("c".repeat(65)).is_err());
     }
 
     #[test]

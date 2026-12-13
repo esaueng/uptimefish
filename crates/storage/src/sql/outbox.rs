@@ -10,8 +10,8 @@ use super::{Conn, Pool, id_from, ms, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, ChannelId, IncidentId, OutboxId, SubscriberId};
 use crate::outbox::{
-    ExpiredAlert, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim, OutboxEntry, OutboxEvent,
-    OutboxProgress, OutboxPruned, SenderId, sql_epoch,
+    ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim, OutboxEntry,
+    OutboxEvent, OutboxProgress, OutboxPruned, SenderId, sql_epoch,
 };
 use crate::{IncidentRecord, Page};
 
@@ -19,7 +19,7 @@ macro_rules! columns {
     () => {
         "id, account_id, monitor_id, incident_id, event, monitor_name, monitor_target, \
          started_at, resolved_at, cause, created_at, raised_epoch, owner, owner_epoch, \
-         claimed_at, claims, sent_at, expired_at"
+         claim_token, claimed_at, claims, sent_at, expired_at"
     };
 }
 
@@ -39,6 +39,7 @@ struct OutboxRow {
     raised_epoch: Option<i64>,
     owner: String,
     owner_epoch: Option<i64>,
+    claim_token: String,
     claimed_at: i64,
     claims: i32,
     sent_at: Option<i64>,
@@ -80,6 +81,8 @@ impl TryFrom<OutboxRow> for OutboxEntry {
             raised_epoch: epoch_from(row.raised_epoch)?,
             owner: SenderId::new(row.owner).map_err(|_| corrupt("an outbox owner is not valid"))?,
             owner_epoch: epoch_from(row.owner_epoch)?,
+            claim: ClaimToken::new(row.claim_token)
+                .map_err(|_| corrupt("an outbox claim token is not valid"))?,
             claimed_at: time(row.claimed_at),
             claims: u32::try_from(row.claims).map_err(|_| corrupt("an outbox claim count"))?,
             sent_at: row.sent_at.map(time),
@@ -106,8 +109,8 @@ async fn insert(
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO alert_outbox (account_id, monitor_id, incident_id, event, monitor_name, \
          monitor_target, started_at, resolved_at, cause, created_at, raised_epoch, owner, \
-         owner_epoch, claimed_at) \
-         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $9 \
+         owner_epoch, claim_token, claimed_at) \
+         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $12, $9 \
          FROM monitors WHERE id = $1 RETURNING id",
     )
     .bind(sql_id(monitor.get()))
@@ -121,6 +124,7 @@ async fn insert(
     .bind(ms(draft.created_at))
     .bind(epoch)
     .bind(draft.owner.as_str())
+    .bind(draft.claim.as_str())
     .fetch_optional(conn)
     .await?
     .ok_or(StorageError::NotFound)?;
@@ -169,49 +173,121 @@ pub(super) async fn insert_resolved(
     .await
 }
 
+/// An expired row as a claim reports it.
+fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<ExpiredAlert> {
+    let event = match event {
+        "down" => "down",
+        "recovered" => "recovered",
+        _ => return Err(corrupt("an outbox row's event is not known")),
+    };
+    Ok(ExpiredAlert {
+        id: OutboxId(id_from(id)),
+        monitor: MonitorId(id_from(monitor)),
+        event,
+        created_at: time(created_at),
+    })
+}
+
 /// One claim, in a transaction: marks rows other processes left unsent
 /// past the window expired, then takes over up to `limit` rows that are
-/// due, oldest first. On Postgres, rows another transaction holds, such as
-/// a concurrent claim's, are skipped rather than waited for, so concurrent
-/// claims take disjoint sets and never deadlock.
+/// due, oldest first, all under `token`. On Postgres, rows another
+/// transaction holds, such as a concurrent claim's or a fence's, are
+/// skipped rather than waited for, so concurrent claims take disjoint sets
+/// and never deadlock; `more_pending` then tells the caller to come back.
+///
+/// If rows already carry `token`, an earlier call with it committed, and
+/// its outcome was lost on the way back: those rows are returned again and
+/// nothing changes.
 pub(super) async fn claim(
     conn: &mut Conn,
     owner: &SenderId,
     epoch: Option<u64>,
+    token: &ClaimToken,
     now: Timestamp,
     limit: u32,
 ) -> Result<OutboxClaim> {
     let epoch = sql_epoch(epoch)?;
     let cutoff =
         ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
+
+    let held: Vec<OutboxRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM alert_outbox WHERE claim_token = $1 AND sent_at IS NULL ORDER BY id"
+    ))
+    .bind(token.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let (claimed, expired) = if held.is_empty() {
+        take(conn, owner, epoch, token, now, cutoff, limit).await?
+    } else {
+        let mut claimed = Vec::new();
+        let mut expired = Vec::new();
+        for row in held {
+            if row.expired_at.is_some() {
+                expired.push(expired_alert(
+                    row.id,
+                    row.monitor_id,
+                    &row.event,
+                    row.created_at,
+                )?);
+            } else if row.owner == owner.as_str() {
+                claimed.push(OutboxEntry::try_from(row)?);
+            }
+        }
+        (claimed, expired)
+    };
+
+    // Without locks, so rows held elsewhere count too. What this claim
+    // took is the caller's now, so not counted.
+    let more_pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM alert_outbox \
+         WHERE sent_at IS NULL AND expired_at IS NULL AND owner <> $1 \
+         AND (created_at < $3 OR $2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2))",
+    )
+    .bind(owner.as_str())
+    .bind(epoch)
+    .bind(cutoff)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(OutboxClaim {
+        claimed,
+        expired,
+        more_pending,
+    })
+}
+
+/// The writes of a claim not made before: the expiry, then the takeover.
+async fn take(
+    conn: &mut Conn,
+    owner: &SenderId,
+    epoch: Option<i64>,
+    token: &ClaimToken,
+    now: Timestamp,
+    cutoff: i64,
+    limit: u32,
+) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+    // The expiring claim's token replaces the holder's, so the holder's
+    // next fence fails and it never marks the row sent, and a retry of this
+    // claim finds what it expired.
     let expired: Vec<(i64, i64, String, i64)> = sqlx::query_as(concat!(
         "WITH old AS (SELECT id AS old_id FROM alert_outbox \
          WHERE sent_at IS NULL AND expired_at IS NULL AND created_at < $2 AND owner <> $3 \
          ORDER BY id",
         skip_locked!(),
-        ") UPDATE alert_outbox SET expired_at = $1 FROM old WHERE alert_outbox.id = old.old_id \
+        ") UPDATE alert_outbox SET expired_at = $1, claim_token = $4 \
+         FROM old WHERE alert_outbox.id = old.old_id \
          RETURNING id, monitor_id, event, created_at"
     ))
     .bind(ms(now))
     .bind(cutoff)
     .bind(owner.as_str())
+    .bind(token.as_str())
     .fetch_all(&mut *conn)
     .await?;
     let mut expired = expired
         .into_iter()
-        .map(|(id, monitor, event, created_at)| {
-            let event = match event.as_str() {
-                "down" => "down",
-                "recovered" => "recovered",
-                _ => return Err(corrupt("an outbox row's event is not known")),
-            };
-            Ok(ExpiredAlert {
-                id: OutboxId(id_from(id)),
-                monitor: MonitorId(id_from(monitor)),
-                event,
-                created_at: time(created_at),
-            })
-        })
+        .map(|(id, monitor, event, created_at)| expired_alert(id, monitor, &event, created_at))
         .collect::<Result<Vec<_>>>()?;
     expired.sort_by_key(|alert| alert.id);
 
@@ -225,8 +301,9 @@ pub(super) async fn claim(
          AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) \
          ORDER BY id LIMIT $5",
         skip_locked!(),
-        ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claimed_at = $3, \
-         claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id RETURNING ",
+        ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
+         claimed_at = $3, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
+         RETURNING ",
         columns!()
     ))
     .bind(owner.as_str())
@@ -234,6 +311,7 @@ pub(super) async fn claim(
     .bind(ms(now))
     .bind(cutoff)
     .bind(i64::from(limit))
+    .bind(token.as_str())
     .fetch_all(&mut *conn)
     .await?;
     let mut claimed = rows
@@ -241,42 +319,49 @@ pub(super) async fn claim(
         .map(OutboxEntry::try_from)
         .collect::<Result<Vec<_>>>()?;
     claimed.sort_by_key(|entry| entry.id);
-    Ok(OutboxClaim { claimed, expired })
+    Ok((claimed, expired))
 }
 
-/// Refreshes the claim time if `owner` still owns the unsent row. `false`
-/// if it does not: another process claimed it, it was sent, or it is gone.
+/// Refreshes the claim time if the unsent, unexpired row is still held
+/// under `token` by `owner`. `false` if it is not: a later claim took it,
+/// it was sent or expired, or it is gone.
 pub(super) async fn fence(
     pool: &Pool,
     id: OutboxId,
     owner: &SenderId,
+    token: &ClaimToken,
     now: Timestamp,
 ) -> Result<bool> {
     let done = sqlx::query(
-        "UPDATE alert_outbox SET claimed_at = $3 \
-         WHERE id = $1 AND owner = $2 AND sent_at IS NULL",
+        "UPDATE alert_outbox SET claimed_at = $4 \
+         WHERE id = $1 AND owner = $2 AND claim_token = $3 \
+         AND sent_at IS NULL AND expired_at IS NULL",
     )
     .bind(sql_id(id.get()))
     .bind(owner.as_str())
+    .bind(token.as_str())
     .bind(ms(now))
     .execute(pool)
     .await?;
     Ok(done.rows_affected() > 0)
 }
 
-/// Marks the row sent if `owner` still owns it and it is unsent.
+/// Marks the row sent if it passes the fence.
 pub(super) async fn sent(
     pool: &Pool,
     id: OutboxId,
     owner: &SenderId,
+    token: &ClaimToken,
     now: Timestamp,
 ) -> Result<bool> {
     let done = sqlx::query(
-        "UPDATE alert_outbox SET sent_at = $3 \
-         WHERE id = $1 AND owner = $2 AND sent_at IS NULL",
+        "UPDATE alert_outbox SET sent_at = $4 \
+         WHERE id = $1 AND owner = $2 AND claim_token = $3 \
+         AND sent_at IS NULL AND expired_at IS NULL",
     )
     .bind(sql_id(id.get()))
     .bind(owner.as_str())
+    .bind(token.as_str())
     .bind(ms(now))
     .execute(pool)
     .await?;

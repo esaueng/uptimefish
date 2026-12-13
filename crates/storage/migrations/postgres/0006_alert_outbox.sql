@@ -9,6 +9,14 @@
 -- default on deliveries. The previous release never reads the table, and
 -- its deliveries insert names its columns, so it keeps working against a
 -- database with this migration applied.
+--
+-- Nothing here reads deliveries, which can be large, so the ACCESS
+-- EXCLUSIVE lock its ALTER takes is held only for catalog changes: the
+-- columns have no default, and the foreign key is added NOT VALID, which
+-- skips the scan that checks existing rows (all NULL here). It is still
+-- enforced for every row written from now on, and its ON DELETE action
+-- runs. The index on deliveries.outbox_id is built without blocking writes
+-- by the next migration, 0007.
 
 -- Fail rather than queue behind a long transaction of a server still
 -- running the previous release, which would hold up every write queued
@@ -38,6 +46,12 @@ CREATE TABLE alert_outbox (
     -- engine runs under.
     owner TEXT NOT NULL,
     owner_epoch BIGINT,
+    -- The current claim: a random token, new for each claim and for the
+    -- engine that raised the row. Only its holder passes the fence or marks
+    -- the row sent, so a job left over from an earlier claim stops, even
+    -- one of the same process. A claim's retry finds its rows by it. An
+    -- expiry sets it too, to the expiring claim's.
+    claim_token TEXT NOT NULL,
     claimed_at BIGINT NOT NULL,
     claims INTEGER NOT NULL DEFAULT 1,
     sent_at BIGINT,
@@ -52,17 +66,19 @@ CREATE INDEX alert_outbox_due ON alert_outbox (created_at)
     WHERE sent_at IS NULL AND expired_at IS NULL;
 CREATE INDEX alert_outbox_created ON alert_outbox (created_at);
 CREATE INDEX alert_outbox_monitor ON alert_outbox (monitor_id);
+CREATE INDEX alert_outbox_claim ON alert_outbox (claim_token)
+    WHERE sent_at IS NULL;
 -- One alert per incident and event: a backstop under dual sending.
 CREATE UNIQUE INDEX alert_outbox_once ON alert_outbox (incident_id, event)
     WHERE incident_id IS NOT NULL;
 
 -- The delivery log learns which outbox row, lease and subscriber an
 -- attempt belongs to. All nullable, so the previous release's inserts,
--- which name their columns, still work.
-ALTER TABLE deliveries ADD COLUMN outbox_id BIGINT
-    REFERENCES alert_outbox (id) ON DELETE SET NULL;
-ALTER TABLE deliveries ADD COLUMN lease_epoch BIGINT;
--- No foreign key: an unsubscribe deletes the subscriber; the log stays.
-ALTER TABLE deliveries ADD COLUMN subscriber_id BIGINT;
-CREATE INDEX deliveries_outbox ON deliveries (outbox_id)
-    WHERE outbox_id IS NOT NULL;
+-- which name their columns, still work. One statement, so one lock.
+ALTER TABLE deliveries
+    ADD COLUMN outbox_id BIGINT,
+    ADD COLUMN lease_epoch BIGINT,
+    -- No foreign key: an unsubscribe deletes the subscriber; the log stays.
+    ADD COLUMN subscriber_id BIGINT,
+    ADD CONSTRAINT deliveries_outbox_id_fkey FOREIGN KEY (outbox_id)
+        REFERENCES alert_outbox (id) ON DELETE SET NULL NOT VALID;
