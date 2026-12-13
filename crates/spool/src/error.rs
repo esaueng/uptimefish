@@ -28,6 +28,10 @@ pub enum SpoolError {
     /// A writer in this process still has the session open.
     #[error("session {0} is open for writing")]
     SessionBusy(SessionId),
+    /// Another session of the spool is open for writing in this process;
+    /// one is at a time.
+    #[error("session {0} of the spool is already open for writing")]
+    WriterOpen(SessionId),
     /// A sealed session ended cleanly and is not written again.
     #[error("session {0} is sealed")]
     Sealed(SessionId),
@@ -93,7 +97,8 @@ pub enum ReadError {
     },
 }
 
-/// Why a transition record was not made durable. Resolves a [`Pending`](crate::Pending).
+/// Why a transition record was not made durable, or why a flush, close or
+/// seal did not fully succeed. Resolves a [`Pending`](crate::Pending).
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AppendError {
     /// `transitions.jsonl` is over [`Limits::transitions_max_bytes`](crate::Limits::transitions_max_bytes),
@@ -105,14 +110,26 @@ pub enum AppendError {
     /// more transition records; reopening the session repairs its tail.
     #[error("the transition journal could not be written: {0}")]
     Failed(Arc<io::Error>),
+    /// Creating, writing or syncing a result segment failed. Only
+    /// [`Writer::flush`](crate::Writer::flush), [`Writer::close`](crate::Writer::close)
+    /// and [`Writer::seal`](crate::Writer::seal) resolve to it, every time
+    /// after the failure; transition records are still written. The writer
+    /// journals no more results, and counts the ones it lost, and every one
+    /// refused since, in `results_dropped` records with reason `io`.
+    #[error("the result journal could not be written: {0}")]
+    Results(Arc<io::Error>),
     /// The writer has stopped.
     #[error("the journal writer has stopped")]
     Closed,
 }
 
 /// Why a result was not journaled. The writer counts each one and writes a
-/// `results_dropped` record for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// `results_dropped` record for them, which names the reason in snake case,
+/// such as `"free_space"`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum DropReason {
     /// The spool's result segments reached [`Limits::max_result_bytes`](crate::Limits::max_result_bytes).
     #[error("the result journal is at its size limit")]
@@ -123,7 +140,12 @@ pub enum DropReason {
     /// The free space could not be read, so it is treated as too low.
     #[error("the filesystem's free space could not be read")]
     FreeSpaceUnknown,
-    /// Writing a result segment failed, or the writer has stopped.
+    /// Creating, writing or syncing a result segment failed, so this writer
+    /// journals no more results. See [`AppendError::Results`].
     #[error("the result journal could not be written")]
-    WriterFailed,
+    Io,
+    /// The writer has stopped. Not counted in a `results_dropped` record,
+    /// as there is no writer left to write one.
+    #[error("the journal writer has stopped")]
+    Closed,
 }

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use uptimefish_core::Timestamp;
 
+use crate::durable::{self, Fs};
 use crate::error::SpoolError;
 use crate::limits::{DiskSpace, Limits};
 use crate::reader::Session;
@@ -57,27 +58,6 @@ pub(crate) fn segments(dir: &Path) -> Result<Vec<(u32, PathBuf, u64)>, SpoolErro
     }
     found.sort_unstable_by_key(|&(n, ..)| n);
     Ok(found)
-}
-
-/// Syncs a directory, so a file created or renamed in it stays after a crash.
-pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
-fn create_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o750);
-    builder.create(path)
 }
 
 /// Names a session: `<node>-<epoch or 0>-<started_at ms>`, such as
@@ -167,20 +147,39 @@ pub enum Finish {
     Discarded,
 }
 
-/// Sessions open for writing in this process, and the spool's lock, which a
-/// writer keeps until its thread ends.
-#[derive(Debug)]
+/// Sessions in use in this process, and the spool's lock, which a writer
+/// keeps until its thread ends.
 pub(crate) struct Shared {
     root: PathBuf,
     _lock: File,
-    active: Mutex<HashSet<SessionId>>,
+    active: Mutex<Active>,
+    fs: Fs,
 }
 
-/// Marks a session as open for writing until dropped.
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The sessions being written or moved in this process.
+#[derive(Debug, Default)]
+struct Active {
+    sessions: HashSet<SessionId>,
+    /// The session open for writing, if any: there is at most one, so the
+    /// spool-wide result cap a writer counts against cannot be shared.
+    writer: Option<SessionId>,
+}
+
+/// Marks a session as in use, and as the one open for writing if it is,
+/// until dropped.
 #[derive(Debug)]
 pub(crate) struct SessionGuard {
     spool: Arc<Shared>,
     id: SessionId,
+    writer: bool,
 }
 
 impl Drop for SessionGuard {
@@ -190,11 +189,20 @@ impl Drop for SessionGuard {
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        active.remove(&self.id);
+        active.sessions.remove(&self.id);
+        if self.writer {
+            active.writer = None;
+        }
     }
 }
 
 /// The spool directory, held for writing.
+///
+/// At most one session is open for writing at a time, as at most one
+/// degraded-mode run writes at a time. That keeps the result cap, which
+/// counts every pending session, exact: [`Spool::create`] and
+/// [`Spool::reopen`] fail with [`SpoolError::WriterOpen`] until the open
+/// writer has been closed, sealed, or dropped and its thread has ended.
 ///
 /// ```text
 /// <root>/
@@ -217,10 +225,17 @@ impl Spool {
     /// takes its `LOCK`. Fails with [`SpoolError::Locked`] while another
     /// process holds it. The lock lasts until this value, its clones and
     /// every writer it made are dropped.
+    ///
+    /// Each directory it creates is made durable, by syncing its parent,
+    /// before this returns.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, SpoolError> {
-        let root = root.into();
+        Self::open_with(root.into(), Fs::default())
+    }
+
+    pub(crate) fn open_with(root: PathBuf, fs: Fs) -> Result<Self, SpoolError> {
         let sessions = root.join(SESSIONS);
-        create_dir(&sessions).map_err(SpoolError::io("creating", &sessions))?;
+        fs.create_dirs(&sessions)
+            .map_err(SpoolError::io("creating", &sessions))?;
         let lock_path = root.join(LOCK);
         let lock = OpenOptions::new()
             .create(true)
@@ -241,7 +256,8 @@ impl Spool {
             shared: Arc::new(Shared {
                 root,
                 _lock: lock,
-                active: Mutex::new(HashSet::new()),
+                active: Mutex::new(Active::default()),
+                fs,
             }),
         })
     }
@@ -290,7 +306,8 @@ impl Spool {
             return Err(SpoolError::UnsupportedVersion(header.v));
         }
         let id = &header.session;
-        let guard = self.claim(id)?;
+        let fs = &self.shared.fs;
+        let guard = self.claim(id, true)?;
         let sessions = self.shared.root.join(SESSIONS);
         let dir = self.session_dir(id);
         if fs::symlink_metadata(&dir).is_ok() {
@@ -300,20 +317,23 @@ impl Spool {
         if fs::symlink_metadata(&tmp).is_ok() {
             fs::remove_dir_all(&tmp).map_err(SpoolError::io("removing", &tmp))?;
         }
-        create_dir(&tmp).map_err(SpoolError::io("creating", &tmp))?;
+        // Made durable by the rename and the sync of `sessions/` below.
+        durable::create_dir(&tmp).map_err(SpoolError::io("creating", &tmp))?;
 
         let json = serde_json::to_vec(header).map_err(|source| SpoolError::BadHeader {
             path: tmp.join(HEADER),
             source,
         })?;
-        write_synced(&tmp.join(HEADER), &json)?;
-        write_synced(&tmp.join(TRANSITIONS), b"")?;
-        sync_dir(&tmp).map_err(SpoolError::io("syncing", &tmp))?;
+        write_synced(fs, &tmp.join(HEADER), &json)?;
+        write_synced(fs, &tmp.join(TRANSITIONS), b"")?;
+        fs.sync_dir(&tmp).map_err(SpoolError::io("syncing", &tmp))?;
         fs::rename(&tmp, &dir).map_err(SpoolError::io("naming", &dir))?;
-        sync_dir(&sessions).map_err(SpoolError::io("syncing", &sessions))?;
+        fs.sync_dir(&sessions)
+            .map_err(SpoolError::io("syncing", &sessions))?;
 
         let results_bytes = self.results_bytes()?;
         Writer::start(Start {
+            fs: fs.clone(),
             dir,
             guard,
             limits,
@@ -329,13 +349,18 @@ impl Spool {
     /// it. A torn tail on `transitions.jsonl` or on the last result segment
     /// is cut off first; damage anywhere else fails with
     /// [`SpoolError::Read`]. Sequence numbers continue from the last record.
+    ///
+    /// Both files, and the session's directory, are synced before the
+    /// writer starts, so lines a crashed process wrote but never synced are
+    /// not mistaken for durable ones.
     pub fn reopen(
         &self,
         id: &SessionId,
         limits: Limits,
         disk: impl DiskSpace,
     ) -> Result<Writer, SpoolError> {
-        let guard = self.claim(id)?;
+        let fs = &self.shared.fs;
+        let guard = self.claim(id, true)?;
         let session = self.read(id)?;
         if session.is_sealed() {
             return Err(SpoolError::Sealed(id.clone()));
@@ -344,18 +369,20 @@ impl Spool {
 
         let path = dir.join(TRANSITIONS);
         let (last_seq, end) = crate::reader::scan_transitions(&path)?;
-        truncate_to(&path, end)?;
+        repair(fs, &path, end)?;
 
         let (segment, segment_len) = match segments(&dir)?.pop() {
             Some((n, path, _)) => {
                 let end = crate::reader::scan_results(&path)?;
-                truncate_to(&path, end)?;
+                repair(fs, &path, end)?;
                 (n, end)
             }
             None => (0, 0),
         };
+        fs.sync_dir(&dir).map_err(SpoolError::io("syncing", &dir))?;
         let results_bytes = self.results_bytes()?;
         Writer::start(Start {
+            fs: fs.clone(),
             dir,
             guard,
             limits,
@@ -370,36 +397,49 @@ impl Spool {
     /// Moves a pending session to `replayed/` or `discarded/`. Pruning
     /// those is left to the caller.
     pub fn finish(&self, id: &SessionId, finish: Finish) -> Result<(), SpoolError> {
-        let _guard = self.claim(id)?;
+        let fs = &self.shared.fs;
+        let _guard = self.claim(id, false)?;
         let to_dir = self.shared.root.join(match finish {
             Finish::Replayed => REPLAYED,
             Finish::Discarded => DISCARDED,
         });
-        create_dir(&to_dir).map_err(SpoolError::io("creating", &to_dir))?;
+        fs.create_dirs(&to_dir)
+            .map_err(SpoolError::io("creating", &to_dir))?;
         let from = self.session_dir(id);
         let to = to_dir.join(id.as_str());
         if fs::symlink_metadata(&to).is_ok() {
             return Err(SpoolError::SessionExists(id.clone()));
         }
         fs::rename(&from, &to).map_err(SpoolError::io("moving", &from))?;
-        sync_dir(&to_dir).map_err(SpoolError::io("syncing", &to_dir))?;
+        fs.sync_dir(&to_dir)
+            .map_err(SpoolError::io("syncing", &to_dir))?;
         let sessions = self.shared.root.join(SESSIONS);
-        sync_dir(&sessions).map_err(SpoolError::io("syncing", &sessions))
+        fs.sync_dir(&sessions)
+            .map_err(SpoolError::io("syncing", &sessions))
     }
 
-    /// Marks a session as open for writing in this process.
-    fn claim(&self, id: &SessionId) -> Result<SessionGuard, SpoolError> {
+    /// Marks a session as in use in this process, and, for a `writer`, as
+    /// the spool's one session open for writing.
+    fn claim(&self, id: &SessionId, writer: bool) -> Result<SessionGuard, SpoolError> {
         let mut active = self
             .shared
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !active.insert(id.clone()) {
+        if active.sessions.contains(id) {
             return Err(SpoolError::SessionBusy(id.clone()));
         }
+        if writer {
+            if let Some(open) = &active.writer {
+                return Err(SpoolError::WriterOpen(open.clone()));
+            }
+            active.writer = Some(id.clone());
+        }
+        active.sessions.insert(id.clone());
         Ok(SessionGuard {
             spool: Arc::clone(&self.shared),
             id: id.clone(),
+            writer,
         })
     }
 
@@ -415,15 +455,17 @@ impl Spool {
     }
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), SpoolError> {
+fn write_synced(fs: &Fs, path: &Path, bytes: &[u8]) -> Result<(), SpoolError> {
     let mut file = File::create_new(path).map_err(SpoolError::io("creating", path))?;
     file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| fs.sync_all(&file, path))
         .map_err(SpoolError::io("writing", path))
 }
 
-/// Cuts a file back to its last good line, if it has a torn tail.
-fn truncate_to(path: &Path, end: u64) -> Result<(), SpoolError> {
+/// Cuts a file back to its last good line, if it has a torn tail, then
+/// syncs it either way: its complete lines may have been written by a
+/// process that crashed before syncing them.
+fn repair(fs: &Fs, path: &Path, end: u64) -> Result<(), SpoolError> {
     let file = OpenOptions::new()
         .write(true)
         .open(path)
@@ -434,10 +476,10 @@ fn truncate_to(path: &Path, end: u64) -> Result<(), SpoolError> {
         .len();
     if len != end {
         file.set_len(end)
-            .and_then(|()| file.sync_all())
             .map_err(SpoolError::io("cutting the torn tail of", path))?;
     }
-    Ok(())
+    fs.sync_data(&file, path)
+        .map_err(SpoolError::io("syncing", path))
 }
 
 #[cfg(test)]

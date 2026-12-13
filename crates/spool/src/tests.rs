@@ -2,14 +2,15 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use uptimefish_core::{
     CheckResult, Failure, LocationId, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
 
+use crate::durable::{Fs, Hook, Op};
 use crate::session::{SESSIONS, TRANSITIONS, segment_name};
 use crate::writer::Event;
 use crate::{frame, record, *};
@@ -157,6 +158,7 @@ fn every_body() -> Vec<Body> {
             from: at(1_000),
             to: at(1_500),
             count: 12,
+            reason: DropReason::FreeSpace,
         },
         Body::Gap {
             reason: "disk full".into(),
@@ -286,6 +288,28 @@ fn records_have_the_designed_json_shape() {
     assert_eq!(json["at"], 5);
     assert_eq!(json["key"], "abababababababababababababababab");
     assert_eq!(json["target"], serde_json::json!({"db": 12}));
+
+    let dropped = Record {
+        seq: 4,
+        at: at(9),
+        body: Body::ResultsDropped {
+            from: at(6),
+            to: at(9),
+            count: 2,
+            reason: DropReason::Io,
+        },
+    };
+    let json: serde_json::Value = serde_json::to_value(&dropped).unwrap();
+    assert_eq!(json["t"], "results_dropped");
+    assert_eq!(json["count"], 2);
+    assert_eq!(json["reason"], "io");
+    for (reason, name) in [
+        (DropReason::ResultCap, "result_cap"),
+        (DropReason::FreeSpace, "free_space"),
+        (DropReason::FreeSpaceUnknown, "free_space_unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(reason).unwrap(), name);
+    }
 
     let journal = serde_json::to_value(Ref::Journal(key(1))).unwrap();
     assert_eq!(
@@ -641,6 +665,7 @@ fn the_result_cap_drops_results_and_reports_them() {
             from: at(10),
             to: at(12),
             count: 3,
+            reason: DropReason::ResultCap,
         }
     );
 
@@ -717,14 +742,23 @@ fn the_free_space_floor_stops_results_until_space_returns() {
     let dropped: Vec<_> = records(&session)
         .into_iter()
         .filter_map(|r| match r.body {
-            Body::ResultsDropped { from, to, count } => Some((from, to, count)),
+            Body::ResultsDropped {
+                from,
+                to,
+                count,
+                reason,
+            } => Some((from, to, count, reason)),
             _ => None,
         })
         .collect();
     // Each flush reports what it has seen.
     assert_eq!(
         dropped,
-        [(at(1), at(1), 1), (at(2), at(2), 1), (at(3), at(3), 1)]
+        [
+            (at(1), at(1), 1, DropReason::FreeSpace),
+            (at(2), at(2), 1, DropReason::FreeSpace),
+            (at(3), at(3), 1, DropReason::FreeSpaceUnknown)
+        ]
     );
     let read = results(&session);
     assert_eq!(read.len(), 1);
@@ -940,4 +974,333 @@ fn handles_can_be_shared_across_threads_and_tasks() {
     shared::<Writer>();
     sent::<Pending<u64>>();
     sent::<SpoolError>();
+}
+
+/// A spool whose syncs and segment creations go through `hook`.
+fn hooked(root: &Path, hook: &Arc<Hook>) -> Spool {
+    Spool::open_with(root.to_owned(), Fs::hooked(Arc::clone(hook))).unwrap()
+}
+
+fn is_segment(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("results-"))
+}
+
+fn incident_open() -> Body {
+    every_body().swap_remove(0)
+}
+
+fn bodies(session: &Session) -> Vec<Body> {
+    records(session).into_iter().map(|r| r.body).collect()
+}
+
+#[test]
+fn opening_a_new_spool_syncs_every_directory_it_creates() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_owned();
+    let root = base.join("a").join("b").join("spool");
+    let hook = Hook::recorder();
+    let spool = hooked(&root, &hook);
+    // The parent of each new directory, from the top down: `a`, `b`,
+    // `spool` and `sessions`, so a power loss cannot drop the session that
+    // a durable acknowledgement is about to vouch for.
+    let synced: Vec<PathBuf> = vec![base.clone(), base.join("a"), base.join("a/b"), root.clone()];
+    assert_eq!(
+        hook.take(),
+        synced
+            .into_iter()
+            .map(|path| (Op::SyncDir, path))
+            .collect::<Vec<_>>()
+    );
+
+    // Opening it again creates nothing, so syncs nothing.
+    drop(spool);
+    let spool = hooked(&root, &hook);
+    assert!(hook.take().is_empty());
+
+    // `finish` creates `replayed/`, and syncs the root for it first.
+    let header = header(1_000);
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .seal()
+        .wait()
+        .unwrap();
+    hook.take();
+    spool.finish(&header.session, Finish::Replayed).unwrap();
+    assert_eq!(
+        hook.take(),
+        [
+            (Op::SyncDir, root.clone()),
+            (Op::SyncDir, root.join("replayed")),
+            (Op::SyncDir, root.join(SESSIONS)),
+        ]
+    );
+}
+
+#[test]
+fn reopening_syncs_lines_a_crashed_writer_never_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = Hook::recorder();
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    let id = header.session.clone();
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.close().wait().unwrap();
+
+    // Whole lines that a crashed writer left in the page cache, unsynced.
+    let session = spool.session_dir(&id);
+    let transitions = session.join(TRANSITIONS);
+    let segment = session.join(segment_name(1));
+    let gap = Record {
+        seq: 1,
+        at: at(5),
+        body: Body::Gap {
+            reason: "test".into(),
+        },
+    };
+    append_raw(&transitions, &frame::encode(&gap).unwrap());
+    append_raw(
+        &segment,
+        &frame::encode(&record::ResultLineRef::Result(&result(2))).unwrap(),
+    );
+
+    hook.take();
+    let writer = spool.reopen(&id, limits(), plenty()).unwrap();
+    // Nothing was cut off, and still both files and the directory are
+    // synced before the writer starts: a seal at once would otherwise find
+    // nothing of its own to sync and vouch for unsynced lines.
+    assert_eq!(
+        hook.take(),
+        [
+            (Op::SyncFile, transitions),
+            (Op::SyncFile, segment),
+            (Op::SyncDir, session),
+        ]
+    );
+    writer.seal().wait().unwrap();
+    let read = spool.read(&id).unwrap();
+    assert_eq!(records(&read), [gap]);
+    assert_eq!(results(&read).len(), 2);
+}
+
+#[test]
+fn a_failed_result_sync_is_reported_and_transitions_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = Hook::with(|op, path| {
+        if op == Op::SyncFile && is_segment(path) {
+            Err(io::Error::other("injected sync failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.append_result(&result(2)).unwrap();
+
+    // The flush cannot sync the queued results, and says so.
+    assert!(matches!(
+        writer.flush().wait(),
+        Err(AppendError::Results(_))
+    ));
+    assert!(writer.stats().results_failed);
+    assert!(!writer.stats().failed);
+    assert_eq!(writer.append_result(&result(3)), Err(DropReason::Io));
+    // Transition records are still written and synced.
+    assert_eq!(
+        writer.append(at(4), incident_open()).wait().unwrap(),
+        3,
+        "after the gap and results_dropped records"
+    );
+    assert_eq!(writer.stats().results_dropped, 3);
+    assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
+
+    let session = spool.read(&header.session).unwrap();
+    assert!(
+        session.is_sealed(),
+        "transitions are whole, so it is sealed"
+    );
+    let read = bodies(&session);
+    assert!(matches!(
+        &read[0],
+        Body::Gap { reason } if reason.contains("injected sync failure")
+    ));
+    assert_eq!(
+        read[1..],
+        [
+            Body::ResultsDropped {
+                from: at(1),
+                to: at(2),
+                count: 2,
+                reason: DropReason::Io,
+            },
+            incident_open(),
+            Body::ResultsDropped {
+                from: at(3),
+                to: at(3),
+                count: 1,
+                reason: DropReason::Io,
+            },
+        ]
+    );
+}
+
+#[test]
+fn results_queued_behind_a_failed_segment_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = Hook::with(|op, path| {
+        if op == Op::Create && path.ends_with(segment_name(2)) {
+            Err(io::Error::other("injected create failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    let limits = Limits {
+        segment_bytes: result_len(0) * 3 + 2,
+        ..limits()
+    };
+    let writer = spool.create(&header, limits, plenty()).unwrap();
+    // 3 rotates to segment 2, which cannot be created; 4 and 5 are queued
+    // behind it, or refused once the failure is seen.
+    for n in 0..6 {
+        let _ = writer.append_result(&result(n));
+    }
+    assert!(matches!(
+        writer.flush().wait(),
+        Err(AppendError::Results(_))
+    ));
+    assert_eq!(writer.stats().results_dropped, 3);
+    assert!(matches!(
+        writer.close().wait(),
+        Err(AppendError::Results(_))
+    ));
+
+    let session = spool.read(&header.session).unwrap();
+    assert_eq!(
+        results(&session)
+            .into_iter()
+            .map(|e| e.result)
+            .collect::<Vec<_>>(),
+        (0..3).map(result).collect::<Vec<_>>()
+    );
+    let read = bodies(&session);
+    assert!(matches!(&read[0], Body::Gap { .. }));
+    assert_eq!(
+        read[1..],
+        [Body::ResultsDropped {
+            from: at(3),
+            to: at(5),
+            count: 3,
+            reason: DropReason::Io,
+        }]
+    );
+}
+
+#[test]
+fn one_session_of_a_spool_is_written_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let first = header(1_000);
+    let second = header(2_000);
+    let writer = spool.create(&first, limits(), plenty()).unwrap();
+    // A second writer would count the result cap from its own snapshot of
+    // the spool, and the two together could pass it.
+    assert!(matches!(
+        spool.create(&second, limits(), plenty()),
+        Err(SpoolError::WriterOpen(open)) if open == first.session
+    ));
+    assert!(spool.pending().unwrap() == [first.session.clone()]);
+    writer.close().wait().unwrap();
+
+    let writer = spool.create(&second, limits(), plenty()).unwrap();
+    assert!(matches!(
+        spool.reopen(&first.session, limits(), plenty()),
+        Err(SpoolError::WriterOpen(_))
+    ));
+    // A session that is not being written can still be moved on.
+    spool.finish(&first.session, Finish::Discarded).unwrap();
+    writer.close().wait().unwrap();
+    spool
+        .reopen(&second.session, limits(), plenty())
+        .unwrap()
+        .seal()
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn results_queued_before_the_space_ran_low_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let header = header(1_000);
+    let transitions = dir
+        .path()
+        .join(SESSIONS)
+        .join(header.session.as_str())
+        .join(TRANSITIONS);
+    // Holds the writer in its first sync of `transitions.jsonl`, so results
+    // queue up behind it.
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new(Some((entered_tx, release_rx)));
+    let hook = Hook::with(move |op, path| {
+        if op == Op::SyncFile
+            && path == transitions
+            && let Some((entered, release)) = gate.lock().unwrap().take()
+        {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
+        Ok(())
+    });
+    let spool = hooked(dir.path(), &hook);
+    let limits = Limits {
+        min_free_bytes: 1_000,
+        ..limits()
+    };
+    let disk = plenty();
+    let writer = spool.create(&header, limits, disk.clone()).unwrap();
+    let open = writer.append(at(1), incident_open());
+    entered.recv().unwrap();
+
+    // There was room when they were queued.
+    for n in 1..=5 {
+        writer.append_result(&result(n)).unwrap();
+    }
+    assert_eq!(
+        writer.stats().results_bytes,
+        (1..=5).map(result_len).sum::<u64>()
+    );
+    // And none by the time the writer gets to them.
+    disk.set(Ok(Space {
+        available: 999,
+        total: 1 << 41,
+    }));
+    release.send(()).unwrap();
+    assert_eq!(open.wait().unwrap(), 1);
+    writer.flush().wait().unwrap();
+    let stats = writer.stats();
+    assert_eq!(stats.results_dropped, 5);
+    assert_eq!(stats.results_bytes, 0, "their reservations are given back");
+    writer.seal().wait().unwrap();
+
+    let session = spool.read(&header.session).unwrap();
+    assert!(results(&session).is_empty());
+    assert_eq!(
+        bodies(&session),
+        [
+            incident_open(),
+            Body::ResultsDropped {
+                from: at(1),
+                to: at(5),
+                count: 5,
+                reason: DropReason::FreeSpace,
+            },
+        ]
+    );
 }

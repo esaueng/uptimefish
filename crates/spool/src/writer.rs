@@ -11,7 +11,17 @@
 //! Results go through a buffer and are synced every
 //! [`Limits::sync_interval`] or [`Limits::result_sync_bytes`]. A segment is
 //! synced before the next one is created, and the directory is synced after
-//! each file is created.
+//! each file is created. The thread checks the free space again before each
+//! batch of results it writes, and drops them while it is under the floor,
+//! so results queued before the space ran low do not eat the room left for
+//! transition records.
+//!
+//! If a result segment cannot be created, written or synced, the thread
+//! stops journaling results but goes on writing transition records. It
+//! counts the results it lost, and every one refused since, in
+//! `results_dropped` records with reason `io`, writes a `gap` record, and
+//! from then on resolves every flush, close and seal to
+//! [`AppendError::Results`].
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
@@ -30,11 +40,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use uptimefish_core::{CheckResult, Timestamp};
 
+use crate::durable::Fs;
 use crate::error::{AppendError, DropReason, SpoolError};
 use crate::frame;
 use crate::limits::{DiskSpace, Limits};
 use crate::record::{Body, Record, ResultLineRef};
-use crate::session::{SEALED, SessionGuard, TRANSITIONS, segment_name, sync_dir};
+use crate::session::{SEALED, SessionGuard, TRANSITIONS, segment_name};
 
 /// Commands handled per batch before the thread syncs and acknowledges.
 const BATCH: usize = 1024;
@@ -44,11 +55,13 @@ const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What [`Spool`](crate::Spool) hands the writer to start it.
 pub(crate) struct Start {
+    pub fs: Fs,
     pub dir: PathBuf,
     pub guard: SessionGuard,
     pub limits: Limits,
     pub disk: Box<dyn DiskSpace>,
-    /// Result bytes already in the spool's pending sessions.
+    /// Result bytes already in the spool's pending sessions. No other
+    /// writer adds to them while this one is open.
     pub results_bytes: u64,
     pub next_seq: u64,
     /// The last result segment, or 0 for none.
@@ -64,8 +77,11 @@ enum Command {
         body: Body,
         ack: Ack<u64>,
     },
-    Result(Vec<u8>),
-    Dropped(Timestamp),
+    Result {
+        at: Timestamp,
+        line: Vec<u8>,
+    },
+    Dropped(Timestamp, DropReason),
     Flush(Ack<()>),
     Close {
         seal: bool,
@@ -135,6 +151,9 @@ pub struct Stats {
     pub records_dropped: u64,
     /// Writing `transitions.jsonl` failed, so no more records are written.
     pub failed: bool,
+    /// Writing a result segment failed, so no more results are journaled.
+    /// Transition records still are.
+    pub results_failed: bool,
 }
 
 /// Writes one session. Made by [`Spool::create`](crate::Spool::create) or
@@ -153,6 +172,7 @@ pub struct Writer {
 impl Writer {
     pub(crate) fn start(start: Start) -> Result<Self, SpoolError> {
         let Start {
+            fs,
             dir,
             guard,
             limits,
@@ -189,6 +209,8 @@ impl Writer {
         shared.results_bytes.store(results_bytes, Ordering::Relaxed);
 
         let mut worker = Worker {
+            fs,
+            transitions_path: path,
             dir: dir.clone(),
             limits: limits.clone(),
             shared: Arc::clone(&shared),
@@ -203,7 +225,9 @@ impl Writer {
             segment,
             segment_len,
             results_unsynced: 0,
-            drops: None,
+            unsynced: None,
+            results_error: None,
+            drops: Vec::new(),
             last_tick: Instant::now(),
             guard: Some(guard),
         };
@@ -244,9 +268,13 @@ impl Writer {
     /// Journals a check result, or drops it and says why. A dropped result
     /// is counted and reported in a `results_dropped` record. Results are
     /// synced in batches, so a crash can lose the last second of them.
+    ///
+    /// `Ok` means the result was queued. The thread may still drop it, and
+    /// count it, if the free space has run low by the time it would write
+    /// it, or if writing its segment fails.
     pub fn append_result(&self, result: &CheckResult) -> Result<(), DropReason> {
         let refused = if self.shared.results_failed.load(Ordering::Relaxed) {
-            Some(DropReason::WriterFailed)
+            Some(DropReason::Io)
         } else {
             match self.shared.space.load(Ordering::Relaxed) {
                 SPACE_LOW => Some(DropReason::FreeSpace),
@@ -258,7 +286,7 @@ impl Writer {
             return Err(self.drop_result(result, reason));
         }
         let Ok(line) = frame::encode(&ResultLineRef::Result(result)) else {
-            return Err(self.drop_result(result, DropReason::WriterFailed));
+            return Err(self.drop_result(result, DropReason::Io));
         };
         let len = line.len() as u64;
         let max = self.limits.max_result_bytes;
@@ -271,21 +299,25 @@ impl Writer {
         if reserved.is_err() {
             return Err(self.drop_result(result, DropReason::ResultCap));
         }
-        if self.tx.send(Command::Result(line)).is_err() {
-            return Err(self.drop_result(result, DropReason::WriterFailed));
+        let at = result.started_at;
+        if self.tx.send(Command::Result { at, line }).is_err() {
+            self.shared.results_bytes.fetch_sub(len, Ordering::Relaxed);
+            return Err(self.drop_result(result, DropReason::Closed));
         }
         Ok(())
     }
 
     fn drop_result(&self, result: &CheckResult, reason: DropReason) -> DropReason {
         self.shared.results_dropped.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(Command::Dropped(result.started_at));
+        let _ = self.tx.send(Command::Dropped(result.started_at, reason));
         reason
     }
 
     /// Syncs everything written so far, writes a `results_dropped` record
     /// for results dropped and not yet reported, and checks the free space
-    /// again. Resolves once done.
+    /// again. Resolves once done: to [`AppendError::Failed`] if the
+    /// transition journal has failed, else to [`AppendError::Results`] if a
+    /// result segment has.
     pub fn flush(&self) -> Pending<()> {
         let (ack, rx) = oneshot::channel();
         let _ = self.tx.send(Command::Flush(ack));
@@ -301,7 +333,9 @@ impl Writer {
     /// Syncs everything, writes `SEALED` and syncs the directory, then
     /// stops the thread and releases the session. Resolves once the thread
     /// has stopped. A session whose transition journal failed is not
-    /// sealed; this then resolves to the error.
+    /// sealed; this then resolves to the error. One whose result journal
+    /// failed is sealed, as its transitions are whole and its lost results
+    /// are counted, and this then resolves to [`AppendError::Results`].
     pub fn seal(self) -> Pending<()> {
         self.stop(true)
     }
@@ -322,6 +356,7 @@ impl Writer {
             results_dropped: self.shared.results_dropped.load(Ordering::Relaxed),
             records_dropped: self.shared.records_dropped.load(Ordering::Relaxed),
             failed: self.shared.transitions_failed.load(Ordering::Relaxed),
+            results_failed: self.shared.results_failed.load(Ordering::Relaxed),
         }
     }
 
@@ -369,17 +404,49 @@ impl<T> Future for Pending<T> {
     }
 }
 
-/// Results dropped and not yet reported.
-struct DropWindow {
+/// Results, with the start times of the first and last.
+#[derive(Debug, Clone, Copy)]
+struct Span {
     from: Timestamp,
     to: Timestamp,
     count: u64,
+}
+
+impl Span {
+    fn one(at: Timestamp) -> Self {
+        Self {
+            from: at,
+            to: at,
+            count: 1,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.from = self.from.min(other.from);
+        self.to = self.to.max(other.to);
+        self.count += other.count;
+    }
+
+    fn add(span: &mut Option<Self>, other: Self) {
+        match span {
+            Some(span) => span.merge(other),
+            None => *span = Some(other),
+        }
+    }
+}
+
+/// Results dropped for one reason and not yet reported.
+struct DropWindow {
+    reason: DropReason,
+    span: Span,
     opened: Instant,
 }
 
 /// The thread's side.
 struct Worker {
+    fs: Fs,
     dir: PathBuf,
+    transitions_path: PathBuf,
     limits: Limits,
     shared: Arc<Shared>,
     disk: Box<dyn DiskSpace>,
@@ -396,7 +463,12 @@ struct Worker {
     segment: u32,
     segment_len: u64,
     results_unsynced: u64,
-    drops: Option<DropWindow>,
+    /// The results written to the segment since its last sync.
+    unsynced: Option<Span>,
+    /// Why the result journal failed. Once set, no more results are
+    /// written; transition records still are.
+    results_error: Option<Arc<io::Error>>,
+    drops: Vec<DropWindow>,
     last_tick: Instant,
     /// Released when the thread is done with the session.
     guard: Option<SessionGuard>,
@@ -422,11 +494,20 @@ impl Worker {
             let mut close = None;
             let mut next = first;
             let mut handled = 0;
+            let mut space_checked = false;
             while let Some(command) = next.take() {
                 match command {
                     Command::Append { at, body, ack } => self.append(at, body, ack),
-                    Command::Result(line) => self.write_result(&line),
-                    Command::Dropped(at) => self.count_drop(at),
+                    Command::Result { at, line } => {
+                        // Judge each batch by the space there is now, not
+                        // by the space there was when it was queued.
+                        if !space_checked && self.results_error.is_none() {
+                            self.check_space();
+                            space_checked = true;
+                        }
+                        self.write_result(at, &line);
+                    }
+                    Command::Dropped(at, reason) => self.count_drop(Span::one(at), reason),
                     Command::Flush(ack) => flushes.push(ack),
                     Command::Close { seal, ack } => {
                         close = Some((seal, ack));
@@ -459,9 +540,20 @@ impl Worker {
         }
     }
 
-    fn status(&self) -> Result<(), AppendError> {
+    /// The transition journal's failure, if any.
+    fn transitions_status(&self) -> Result<(), AppendError> {
         match &self.transitions_error {
             Some(e) => Err(AppendError::Failed(Arc::clone(e))),
+            None => Ok(()),
+        }
+    }
+
+    /// What a flush, close or seal answers: the transition journal's
+    /// failure, else the result journal's.
+    fn status(&self) -> Result<(), AppendError> {
+        self.transitions_status()?;
+        match &self.results_error {
+            Some(e) => Err(AppendError::Results(Arc::clone(e))),
             None => Ok(()),
         }
     }
@@ -489,7 +581,7 @@ impl Worker {
 
     /// Writes one record to the buffer; it is synced later.
     fn write_record(&mut self, at: Timestamp, body: Body) -> Result<u64, AppendError> {
-        self.status()?;
+        self.transitions_status()?;
         let seq = self.next_seq;
         let line = frame::encode(&Record { seq, at, body })
             .map_err(|e| AppendError::Failed(Arc::new(io::Error::other(e))))?;
@@ -513,10 +605,10 @@ impl Worker {
             return;
         }
         self.transitions_dirty = false;
-        let synced = self
-            .transitions
-            .flush()
-            .and_then(|()| self.transitions.get_ref().sync_data());
+        let synced = self.transitions.flush().and_then(|()| {
+            self.fs
+                .sync_data(self.transitions.get_ref(), &self.transitions_path)
+        });
         if let Err(e) = synced {
             let error = self.fail_transitions(e);
             for (_, ack) in self.waiting.drain(..) {
@@ -540,43 +632,55 @@ impl Worker {
         AppendError::Failed(e)
     }
 
-    fn write_result(&mut self, line: &[u8]) {
-        if self.shared.results_failed.load(Ordering::Relaxed) {
+    fn write_result(&mut self, at: Timestamp, line: &[u8]) {
+        let len = line.len() as u64;
+        let refused = if self.results_error.is_some() {
+            Some(DropReason::Io)
+        } else {
+            match self.shared.space.load(Ordering::Relaxed) {
+                SPACE_LOW => Some(DropReason::FreeSpace),
+                SPACE_UNKNOWN => Some(DropReason::FreeSpaceUnknown),
+                _ => None,
+            }
+        };
+        if let Some(reason) = refused {
+            // None of it was written: give its bytes back to the cap.
+            self.shared.results_bytes.fetch_sub(len, Ordering::Relaxed);
+            self.shared.results_dropped.fetch_add(1, Ordering::Relaxed);
+            self.count_drop(Span::one(at), reason);
             return;
         }
-        let len = line.len() as u64;
         let rotate = self.results.is_none()
             || (self.segment_len > 0
                 && self.segment_len.saturating_add(len) > self.limits.segment_bytes);
-        let written = if rotate { self.rotate() } else { Ok(()) }.and_then(|()| {
-            self.results
-                .as_mut()
-                .map_or(Ok(()), |results| results.write_all(line))
-        });
-        if written.is_err() {
-            self.fail_results();
+        let written =
+            if rotate { self.rotate() } else { Ok(()) }.and_then(|()| match &mut self.results {
+                Some(results) => results.write_all(line),
+                None => Err(io::Error::other("no result segment is open")),
+            });
+        Span::add(&mut self.unsynced, Span::one(at));
+        if let Err(e) = written {
+            self.fail_results(e);
             return;
         }
         self.segment_len += len;
         self.results_unsynced += len;
         if self.results_unsynced >= self.limits.result_sync_bytes {
-            self.sync_results();
+            if let Err(e) = self.sync_results() {
+                self.fail_results(e);
+                return;
+            }
             self.check_space();
         }
     }
 
     /// Syncs and closes the current segment, then starts the next one.
     fn rotate(&mut self) -> io::Result<()> {
-        if self.results.is_some() {
-            self.sync_results();
-            if self.shared.results_failed.load(Ordering::Relaxed) {
-                return Err(io::Error::other("the result segment failed"));
-            }
-        }
+        self.sync_results()?;
         self.results = None;
         let next = self.segment + 1;
-        let file = File::create_new(self.dir.join(segment_name(next)))?;
-        sync_dir(&self.dir)?;
+        let file = self.fs.create_new(&self.dir.join(segment_name(next)))?;
+        self.fs.sync_dir(&self.dir)?;
         self.segment = next;
         self.segment_len = 0;
         self.results = Some(BufWriter::new(file));
@@ -584,61 +688,83 @@ impl Worker {
         Ok(())
     }
 
-    fn sync_results(&mut self) {
+    fn sync_results(&mut self) -> io::Result<()> {
         if self.results_unsynced == 0 {
-            return;
+            return Ok(());
         }
         let Some(results) = &mut self.results else {
-            return;
+            return Ok(());
         };
+        results.flush()?;
+        let path = self.dir.join(segment_name(self.segment));
+        self.fs.sync_data(results.get_ref(), &path)?;
         self.results_unsynced = 0;
-        match results.flush().and_then(|()| results.get_ref().sync_data()) {
-            Ok(()) => self.shared.event(Event::SyncResults),
-            Err(_) => self.fail_results(),
+        self.unsynced = None;
+        self.shared.event(Event::SyncResults);
+        Ok(())
+    }
+
+    /// Stops journaling results after a segment could not be created,
+    /// written or synced. The segment's buffer is discarded, not flushed,
+    /// and the results written since its last sync are counted as dropped,
+    /// though some of them may have reached the disk. The first failure
+    /// also writes a `gap` record, if the transition journal still can.
+    fn fail_results(&mut self, e: io::Error) {
+        if let Some(results) = self.results.take() {
+            let _ = results.into_parts();
+        }
+        self.results_unsynced = 0;
+        if let Some(lost) = self.unsynced.take() {
+            self.shared
+                .results_dropped
+                .fetch_add(lost.count, Ordering::Relaxed);
+            self.count_drop(lost, DropReason::Io);
+        }
+        if self.results_error.is_none() {
+            let reason = format!("the result journal could not be written: {e}");
+            self.results_error = Some(Arc::new(e));
+            self.shared.results_failed.store(true, Ordering::Relaxed);
+            let _ = self.write_record(wall_clock(), Body::Gap { reason });
         }
     }
 
-    fn fail_results(&mut self) {
-        self.shared.results_failed.store(true, Ordering::Relaxed);
-        self.results = None;
-    }
-
-    fn count_drop(&mut self, at: Timestamp) {
-        match &mut self.drops {
-            Some(window) => {
-                window.from = window.from.min(at);
-                window.to = window.to.max(at);
-                window.count += 1;
-            }
-            None => {
-                self.drops = Some(DropWindow {
-                    from: at,
-                    to: at,
-                    count: 1,
-                    opened: Instant::now(),
-                });
-            }
+    fn count_drop(&mut self, span: Span, reason: DropReason) {
+        match self.drops.iter_mut().find(|window| window.reason == reason) {
+            Some(window) => window.span.merge(span),
+            None => self.drops.push(DropWindow {
+                reason,
+                span,
+                opened: Instant::now(),
+            }),
         }
     }
 
-    /// The periodic work: report dropped results when due, sync both files,
-    /// and check the free space.
+    /// The periodic work: sync the results, report dropped results when
+    /// due, sync the transitions, and check the free space.
     fn tick(&mut self, force: bool) {
-        let due = self
-            .drops
-            .as_ref()
-            .is_some_and(|window| force || window.opened.elapsed() >= DROP_REPORT_INTERVAL);
-        if due && let Some(window) = self.drops.take() {
-            let body = Body::ResultsDropped {
-                from: window.from,
-                to: window.to,
-                count: window.count,
-            };
-            // Best effort: a failed journal has no room for it either.
-            let _ = self.write_record(window.to, body);
+        // Results first, so the results a failed sync loses are reported,
+        // and synced, in this same tick.
+        if let Err(e) = self.sync_results() {
+            self.fail_results(e);
+        }
+        let due = force
+            || self
+                .drops
+                .iter()
+                .any(|window| window.opened.elapsed() >= DROP_REPORT_INTERVAL);
+        if due {
+            for window in std::mem::take(&mut self.drops) {
+                let body = Body::ResultsDropped {
+                    from: window.span.from,
+                    to: window.span.to,
+                    count: window.span.count,
+                    reason: window.reason,
+                };
+                // Best effort: a failed journal has no room for it either.
+                let _ = self.write_record(window.span.to, body);
+            }
         }
         self.sync_transitions();
-        self.sync_results();
         self.check_space();
         self.last_tick = Instant::now();
     }
@@ -653,11 +779,22 @@ impl Worker {
     }
 
     fn seal(&mut self) -> Result<(), AppendError> {
-        self.status()?;
+        self.transitions_status()?;
         let path = self.dir.join(SEALED);
         File::create(&path)
-            .and_then(|file| file.sync_all())
-            .and_then(|()| sync_dir(&self.dir))
-            .map_err(|e| AppendError::Failed(Arc::new(e)))
+            .and_then(|file| self.fs.sync_all(&file, &path))
+            .and_then(|()| self.fs.sync_dir(&self.dir))
+            .map_err(|e| AppendError::Failed(Arc::new(e)))?;
+        self.status()
     }
+}
+
+/// The time now, for a record about the writer itself.
+fn wall_clock() -> Timestamp {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        });
+    Timestamp::from_unix_millis(millis)
 }

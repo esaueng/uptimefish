@@ -19,7 +19,9 @@
 //! - `results-NNNNNN.jsonl`: check results, one per line, in segments that
 //!   rotate at [`Limits::segment_bytes`]. Results stop, and are counted in
 //!   `results_dropped` records instead, at [`Limits::max_result_bytes`]
-//!   across the spool or below the free-space floor.
+//!   across the spool, below the free-space floor, or after a result
+//!   segment could not be written. One session of a spool is written at a
+//!   time.
 //!
 //! # Lines
 //!
@@ -38,6 +40,7 @@
 //! returned, so acting on the record after it is the same order as writing
 //! to the database first. See [`Body::is_synced`] and [`Writer`].
 
+mod durable;
 mod error;
 mod frame;
 mod limits;

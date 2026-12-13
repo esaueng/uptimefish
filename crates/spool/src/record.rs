@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uptimefish_core::{CheckResult, Failure, MonitorId, MonitorState, Timestamp};
 
-use crate::error::SpoolError;
+use crate::error::{DropReason, SpoolError};
 use crate::session::SessionId;
 
 /// The journal format this crate writes and reads.
@@ -148,11 +148,13 @@ pub enum Body {
         error_code: Option<String>,
         epoch: Option<u64>,
     },
-    /// Results not journaled, with the start times of the first and last.
+    /// Results not journaled, with the start times of the first and last,
+    /// and why.
     ResultsDropped {
         from: Timestamp,
         to: Timestamp,
         count: u64,
+        reason: DropReason,
     },
     /// The journal missed something it should have written.
     Gap { reason: String },
