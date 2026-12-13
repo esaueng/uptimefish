@@ -24,11 +24,10 @@
 //! incident open and adopts it, and the recovery finds none open. Neither
 //! writes a second outbox row or sends a second alert; the row the first
 //! write committed is still owed, and stays in the outbox for an engine
-//! that takes it over. A recovery written without the outbox, as by an
-//! engine with no sender or of the release before, whose reply was lost,
-//! sent nothing and left no row: the next recovery written with the
-//! outbox finds its incident, resolved during this outage, without a row,
-//! writes that row and sends it (see `Storage::resolve_incident`).
+//! that takes it over. A recovery committed without the outbox, as by an
+//! engine of an earlier release, left no row, and nothing here can tell it
+//! from one already sent, so it is not sent either: the one alert the
+//! upgrade can miss (see the crate docs).
 //!
 //! So the saved state always counts every stored failure, and loading a
 //! monitor can trust it alone.
@@ -202,15 +201,6 @@ pub(crate) async fn observe(
                     *state = next;
                     let started_at = resolved.map_or(down_since, |r| r.incident.started_at);
                     match &resolved {
-                        // An incident resolved earlier, by a write with no
-                        // outbox whose reply was lost, such as one of an
-                        // engine of the release before: it sent nothing,
-                        // so storage wrote its recovery's row now.
-                        Some(r)
-                            if r.incident.resolved_at != Some(at.max(r.incident.started_at)) =>
-                        {
-                            tracing::warn!(incident = %r.id, outbox = ?row.map(|id| id.get()), "monitor recovered; its incident was resolved earlier with no alert, so alerting now")
-                        }
                         Some(r) => {
                             tracing::info!(incident = %r.id, outbox = ?row.map(|id| id.get()), "monitor recovered")
                         }
@@ -218,14 +208,10 @@ pub(crate) async fn observe(
                         // one that did wrote this recovery's row: most
                         // likely this engine's own earlier write, which
                         // committed but whose reply was lost. A second
-                        // alert would announce the recovery twice. Storage
-                        // returns an incident resolved without its row
-                        // above, so none here means its row exists, or
-                        // that this outage has no incident, and so had no
-                        // down alert either.
+                        // alert would announce the recovery twice.
                         None if raise.is_some() => {
                             tracing::warn!(
-                                "monitor recovered with no incident open whose alert is owed; not alerting again"
+                                "monitor recovered, but its incident was already resolved, with its alert; not alerting again"
                             );
                             return Applied {
                                 append_result: result.is_some(),

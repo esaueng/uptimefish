@@ -171,9 +171,7 @@ pub struct NewOutbox {
     /// What the monitor checks, without query strings or fragments.
     pub monitor_target: String,
     /// When the outage began, as the engine saw it. Each row starts when
-    /// its incident did, not at this; a recovery that finds no incident
-    /// open reads it to tell an incident resolved during this outage, whose
-    /// recovery may still be owed, from one that closed an earlier outage.
+    /// its incident did, so storage does not read this.
     pub down_since: Timestamp,
     pub created_at: Timestamp,
     /// The alert-lease epoch the raising engine runs under, `None` without

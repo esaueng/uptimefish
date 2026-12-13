@@ -27,10 +27,12 @@ cut.
   attempt now leaves the alert unsent, and restarting the server does not
   send it either, until engines take over unsent rows. A transition whose
   write committed but whose reply was lost writes no second row and sends
-  no second alert when the next result retries it. A recovery that an
-  engine of the previous release, or one with no sender, committed and
-  lost the reply to was never sent; the first recovery written with the
-  outbox after it writes and sends that alert.
+  no second alert when the next result retries it. One limit remains at
+  the upgrade: an engine of an earlier release, or one with no sender,
+  keeps no record of the alerts it sends. So on the first upgrade to an
+  outbox release, a node that lost the database's reply while saving a
+  recovery just before it was upgraded may miss that one "recovered"
+  alert. It never sends one twice.
   The row is marked sent once every channel and subscriber has a
   final outcome: delivered, given up, or skipped. Delivery log entries now
   record their outbox row, the engine's alert-lease epoch and, for a
@@ -48,13 +50,9 @@ cut.
 - Deleting a monitor stops the retries of its alerts still under way, as
   its outbox rows go with it.
 - `Storage::resolve_incident` and `resolve_agent_incident` write a
-  recovery's outbox row when they resolve an open incident. With none
-  open they save the state and, as a rule, return no row: the write that
-  resolved the incident wrote its row. The exception is a monitor whose
-  latest incident was resolved at or after `NewOutbox::down_since`, during
-  this outage, and has no recovery row, as when a write without the outbox
-  lost its reply: they write that incident's row and return the incident.
-  An incident resolved before the outage, or none at all, gets no row.
+  recovery's outbox row only when they resolve an open incident; with
+  none open they save the state and return no row. `NewOutbox::down_since`
+  is no longer read.
 - Each delivery attempt makes one more database round trip, to check the
   outbox row, and each alert one more, to mark it sent.
 

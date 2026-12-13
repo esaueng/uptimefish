@@ -482,17 +482,11 @@ pub trait Storage: Send + Sync + 'static {
     /// then the record is `None`.
     ///
     /// With `outbox`, the same transaction also writes the recovery alert to
-    /// the alert outbox and returns its id, for the incident it resolved.
-    /// With none open, the outage's recovery was usually written already,
+    /// the alert outbox and returns its id, but only when it resolved an
+    /// incident. With none open, the outage's recovery was already written
     /// by whatever resolved it, such as an earlier call of this one that
-    /// committed but whose reply was lost; a second row would announce it
-    /// twice, so none is written, and both are `None`. The exception is a
-    /// recovery written without the outbox, as by an engine of the release
-    /// before: if the monitor's latest incident was resolved at or after the
-    /// draft's `down_since`, the start of this outage, and has no recovery
-    /// row, its row is written now, and that incident is returned, with the
-    /// time it was resolved then. An incident resolved before this outage,
-    /// or none at all, owes no recovery.
+    /// committed but whose reply was lost, so a second row would announce
+    /// it twice: none is written, and the id is `None`.
     async fn resolve_incident(
         &self,
         monitor: MonitorId,
