@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 uptimefish-core.workspace = true
 uptimefish-checker.workspace = true
+async-trait.workspace = true
 httpdate.workspace = true
 lettre.workspace = true
 reqwest = { workspace = true, features = ["json"] }

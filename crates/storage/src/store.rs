@@ -64,6 +64,14 @@ pub trait Storage: Send + Sync + 'static {
 
     async fn account(&self, id: AccountId) -> Result<Account>;
 
+    /// Deletes the account and everything it owns: users and their
+    /// sessions, monitors with their history, channels, status pages with
+    /// their subscribers, agents and the rest. `NotFound` if there is no
+    /// such account. The public demo deletes each visitor's copy this way
+    /// when it expires; nothing else does. Tell the engine about the
+    /// account's monitors afterwards.
+    async fn delete_account(&self, id: AccountId) -> Result<()>;
+
     /// The oldest account, creating one named
     /// [`DEFAULT_ACCOUNT_NAME`](crate::DEFAULT_ACCOUNT_NAME) if there is none.
     /// Self-hosted mode calls this at startup. Not safe to race with itself on

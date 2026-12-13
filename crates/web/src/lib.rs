@@ -137,7 +137,7 @@ pub fn router(state: WebState) -> Router {
         .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))
         .route("/login", get(login::login_form).post(login::login))
-        .route(demo::READ_ONLY_PAGE, get(shell::read_only))
+        .route("/inbox", get(demo::inbox_page))
         .route("/logout", post(login::logout))
         .route("/account", get(account::show))
         .route("/account/password", post(account::change_password))

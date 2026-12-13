@@ -543,7 +543,11 @@ async fn send_confirmation(
         give_back().await;
         return;
     };
-    let result = tokio::time::timeout(SEND_TIMEOUT, state.dispatcher().send_email(message)).await;
+    let result = tokio::time::timeout(
+        SEND_TIMEOUT,
+        state.dispatcher().send_email(account.get(), message),
+    )
+    .await;
     let error_code = match &result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(error.code().to_owned()),

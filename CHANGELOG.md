@@ -18,6 +18,34 @@ cut.
   and confirming are refused with 403 `subscriptions_full`, and the public
   page says it is not taking new subscribers. Older configurations without
   the field load unchanged.
+- `Storage::delete_account` deletes an account and everything it owns.
+
+### Changed
+
+- `uptimefish demo` is no longer read-only. Everyone who signs in with the
+  published login gets a copy of the demo of their own, deleted after two
+  hours, to change as they like: at most 40 monitors, checked every minute
+  at most, 50 copies at once and 5 an hour from one address. The made-up
+  monitors keep making up results, and their story goes on (the Orders API
+  recovers 12 minutes in); monitors visitors add are checked for real, at
+  public addresses only. Nothing is ever sent: alerts, test notifications
+  and status-page emails land in the copy's new Inbox page, with working
+  links, so subscribing to its status page works end to end. The demo
+  runs an engine, so it now needs outbound network access.
+- `ApiState::new` and `Engine::new` take any
+  `uptimefish_notify::Notifier`, which a `Dispatcher` is; its methods name
+  the account a notification is for. `Engine::with_probe` takes any
+  `Probe` in place of a `Checker`.
+
+- Dashboard, status and subscription pages ask proxies not to hide email
+  addresses (`<!--email_off-->`): Cloudflare's Email Obfuscation showed
+  them as "[email protected]", because the Content-Security-Policy blocks
+  its decoding script.
+
+### Removed
+
+- The demo's `/demo` page and its `read_only_demo` API error, with
+  `uptimefish_web::demo::read_only`.
 
 ## 0.8.1 - 2026-12-12
 

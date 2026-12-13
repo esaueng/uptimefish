@@ -24,6 +24,7 @@ use uptimefish_storage::{
     Storage,
 };
 use uptimefish_web::WebState;
+use uptimefish_web::demo::{Demo, DemoSettings};
 use url::Url;
 
 pub const BASE: &str = "https://uptime.example";
@@ -39,6 +40,8 @@ pub struct App {
     pub clock: Arc<ManualClock>,
     /// Emails the app sent.
     pub outbox: Arc<Outbox>,
+    /// The demo, for a [`demo_app`].
+    pub demo: Option<Demo>,
 }
 
 /// A mail transport that keeps what it is given.
@@ -99,17 +102,35 @@ pub async fn app() -> App {
     app_with(|_| {}).await
 }
 
-/// The read-only demo, as `uptimefish demo` serves it: the seeded data
-/// behind [`uptimefish_web::demo::read_only`].
+/// The public demo, as `uptimefish demo` serves it, without its engine:
+/// visitors who sign in with the published login get sandboxes of their
+/// own, and the demo files every notification in their inbox.
 pub async fn demo_app() -> App {
-    let mut app = app_with(|config| {
-        uptimefish_web::demo::configure(config);
-        config.client_ip_header = Some(HeaderName::from_static("cf-connecting-ip"));
-    })
-    .await;
-    uptimefish_web::demo::seed(&app.store, START).await.unwrap();
-    app.router = uptimefish_web::demo::read_only(app.router);
-    app
+    demo_app_with(DemoSettings::default()).await
+}
+
+/// The demo with `settings`.
+pub async fn demo_app_with(settings: DemoSettings) -> App {
+    let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_unix_millis(START)));
+    let demo = Demo::new(store.clone(), settings, clock.clone())
+        .await
+        .unwrap();
+    let mut config = ApiConfig::new(Url::parse(BASE).unwrap());
+    uptimefish_web::demo::configure(&mut config, demo.settings());
+    config.client_ip_header = Some(HeaderName::from_static("cf-connecting-ip"));
+    let state =
+        ApiState::new(store.clone(), Arc::new(demo.clone()), config).with_clock(clock.clone());
+    let router = demo.layer(
+        uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state))),
+    );
+    App {
+        router,
+        store,
+        clock,
+        outbox: Arc::default(),
+        demo: Some(demo),
+    }
 }
 
 /// An app whose API configuration `configure` changes first.
@@ -146,6 +167,7 @@ pub async fn app_with_state(
         store,
         clock,
         outbox,
+        demo: None,
     }
 }
 

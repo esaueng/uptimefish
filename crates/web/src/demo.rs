@@ -1,21 +1,27 @@
-//! The demo: made-up monitors with 30 days of history, and a guard that
-//! makes a deployment read-only.
+//! The demo: made-up monitors with 30 days of history, and the public
+//! demo's sandboxes.
 //!
-//! [`seed`] fills an empty store; nothing runs checks, so the data stays as
-//! seeded. `uptimefish demo` serves it with [`read_only`] around the API and
-//! web routers, for a public demo anyone may sign in to. The
-//! `examples/demo.rs` example serves the same data without the guard, for
-//! screenshots and design work.
+//! [`seed`] fills an empty store, for screenshots and design work: the
+//! `examples/demo.rs` example serves it. `uptimefish demo` serves the
+//! public demo with a [`Demo`]: everyone who selects Log in with the
+//! published login gets an account of their own, seeded the same way, to
+//! change as they like until it is deleted. Its made-up monitors keep
+//! making up results, through [`Demo::simulate`]; monitors visitors add
+//! are really checked; and nothing is ever sent: every alert and email
+//! lands in the visitor's inbox, a page of the dashboard, instead.
+
+mod inbox;
+mod sandbox;
+
+pub(crate) use inbox::inbox_page;
+pub use sandbox::{Demo, DemoSettings};
+pub(crate) use sandbox::{StartError, current};
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use serde_json::json;
 use uptimefish_api::{ApiConfig, ApiError};
 use uptimefish_core::{
     Check, CheckResult, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, HttpCheck, Incident,
@@ -24,8 +30,8 @@ use uptimefish_core::{
 };
 use uptimefish_notify::Network;
 use uptimefish_storage::{
-    AccountId, BarWindow, MaintenanceInput, MonitorGroupId, NewUser, Role, SectionInput,
-    StatusPageInput, StatusPageMonitor, Storage, StorageError,
+    AccountId, BarWindow, ChannelConfig, ChannelInput, MaintenanceInput, MonitorGroupId, NewUser,
+    Role, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError, User,
 };
 use url::Url;
 
@@ -38,110 +44,119 @@ pub enum SeedError {
     Password(#[from] ApiError),
 }
 
-tokio::task_local! {
-    /// Set while [`read_only`] handles a request, so pages can say so.
-    static READ_ONLY: ();
-}
-
-/// Whether the request being handled is in a read-only demo: the frame
-/// shows a banner and the login page the demo's sign-in.
-pub(crate) fn is_read_only() -> bool {
-    READ_ONLY.try_with(|()| ()).is_ok()
-}
-
 /// The API settings a public demo needs, on top of [`ApiConfig::new`]:
-/// public destinations only, and failed logins limited per client address
-/// alone, because its one login is published and anyone could otherwise
-/// lock it for everyone. Set `client_ip_header` behind a proxy, or every
-/// visitor shares one client address.
-pub fn configure(config: &mut ApiConfig) {
+/// public destinations only; the sandboxes' limits; sessions that end
+/// when the visitor's sandbox is deleted; and failed logins limited per
+/// client address alone, because its one login is published and anyone
+/// could otherwise lock it for everyone. Set `client_ip_header` behind a
+/// proxy, or every visitor shares one client address.
+pub fn configure(config: &mut ApiConfig, settings: &DemoSettings) {
     config.network = Network::Public;
+    config.limits = settings.limits;
+    config.session_idle = settings.lifetime;
+    config.session_absolute = settings.lifetime;
+    config.allow_signup = false;
+    config.agents_enabled = false;
     config.limit_logins_per_account = false;
-}
-
-/// Where a refused change in the dashboard is sent: a page that says the
-/// demo is read-only.
-pub(crate) const READ_ONLY_PAGE: &str = "/demo";
-
-/// Requests that change something and are still allowed: signing in and
-/// out, in the dashboard and the API.
-const ALLOWED_CHANGES: [&str; 4] = [
-    "/login",
-    "/logout",
-    "/api/v1/auth/login",
-    "/api/v1/auth/logout",
-];
-
-/// Heartbeat pings record a result whatever their method, and a heartbeat
-/// monitor's page shows its ping URL, so they are refused outright.
-const PING: &str = "/ping/";
-
-/// Makes `app` read-only: requests that only read (GET, HEAD and OPTIONS)
-/// and signing in and out pass; every other request, and every heartbeat
-/// ping, is refused before it reaches a handler. The API answers 403 with the code `read_only_demo`;
-/// the dashboard sends the browser to a page that explains, with
-/// `HX-Redirect` for htmx requests and a 303 otherwise.
-pub fn read_only(app: Router) -> Router {
-    app.layer(axum::middleware::from_fn(guard))
-}
-
-async fn guard(request: Request, next: Next) -> Response {
-    let method = request.method();
-    let path = request.uri().path();
-    let reads = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    if (reads && !path.starts_with(PING)) || ALLOWED_CHANGES.contains(&path) {
-        return READ_ONLY.scope((), next.run(request)).await;
-    }
-    refuse(&request)
-}
-
-fn refuse(request: &Request) -> Response {
-    let path = request.uri().path();
-    if path.starts_with("/api/") || path.starts_with(PING) {
-        return ApiError::new(
-            StatusCode::FORBIDDEN,
-            "read_only_demo",
-            "this is a read-only demo: changes are switched off",
-        )
-        .into_response();
-    }
-    let to = HeaderValue::from_static(READ_ONLY_PAGE);
-    if request.headers().contains_key("hx-request") {
-        // htmx follows HX-Redirect whatever the status, and would otherwise
-        // swap a whole page into the button or row that made the request.
-        return (StatusCode::FORBIDDEN, [("hx-redirect", to)]).into_response();
-    }
-    (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()
 }
 
 /// Fills an empty store with the demo: one account with an owner signed in
 /// as [`EMAIL`], about 30 monitors with 30 days of results up to `now`
-/// (Unix milliseconds), groups, tags, a status page at `/status/acme` and
-/// two maintenance windows.
+/// (Unix milliseconds), groups, tags, an alert email channel, a status
+/// page at `/status/acme` and two maintenance windows.
 pub async fn seed(store: &Arc<dyn Storage>, now: i64) -> Result<(), SeedError> {
     let account = store
         .ensure_default_account(Timestamp::from_unix_millis(now))
         .await?
         .id;
+    seed_account(store, account, EMAIL, "acme", now, Detail::Full)
+        .await
+        .map(drop)
+}
+
+/// What [`seed_account`] made.
+pub(crate) struct Seeded {
+    /// The account's owner, who signs in with [`PASSWORD`].
+    pub owner: User,
+    /// Every monitor, with how it behaves.
+    pub monitors: Vec<SeededMonitor>,
+}
+
+/// A made-up monitor, as seeded.
+#[derive(Debug, Clone)]
+pub(crate) struct SeededMonitor {
+    pub id: MonitorId,
+    pub check: Check,
+    pub base_ms: u64,
+    pub pattern: Pattern,
+}
+
+/// How much history [`seed_account`] makes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// A result every 20 minutes for 30 days and every minute for the last
+    /// 26 hours, for screenshots.
+    Full,
+    /// Every hour, and every 5 minutes for the last 26 hours: about a
+    /// quarter of the rows, so a visitor's sandbox is ready in a moment.
+    Light,
+}
+
+/// Fills `account` with the demo, its owner signing in as `email` with
+/// [`PASSWORD`] and its status page at `/status/{slug}`; see [`seed`].
+pub(crate) async fn seed_account(
+    store: &Arc<dyn Storage>,
+    account: AccountId,
+    email: &str,
+    slug: &str,
+    now: i64,
+    detail: Detail,
+) -> Result<Seeded, SeedError> {
     let hash = uptimefish_api::auth::hash_password(PASSWORD.into()).await?;
-    store
+    let owner = store
         .create_user(
             account,
             &NewUser {
-                email: EMAIL.into(),
+                email: email.into(),
                 password_hash: hash,
                 role: Role::Owner,
             },
             Timestamp::from_unix_millis(now),
         )
         .await?;
-    let monitors = seed_monitors(store, account, now).await?;
+    let seeded = seed_monitors(store, account, now, detail).await?;
+    let monitors: Vec<(MonitorId, String)> = seeded
+        .iter()
+        .map(|(monitor, group)| (monitor.id, group.clone()))
+        .collect();
+
+    // Alerts go to the on-call address, which the public demo's inbox shows.
+    let oncall = store
+        .create_channel(
+            account,
+            &ChannelInput {
+                name: "On-call email".into(),
+                kind: "email".into(),
+                config: ChannelConfig::new(json!({
+                    "kind": "email",
+                    "recipients": [ONCALL],
+                })),
+                enabled: true,
+            },
+            Timestamp::from_unix_millis(now),
+        )
+        .await?;
+    for (id, _) in &monitors {
+        store
+            .set_monitor_channels(account, *id, &[oncall.id])
+            .await?;
+    }
 
     let page = store
         .create_status_page(
             account,
             &StatusPageInput {
-                slug: "acme".into(),
+                slug: slug.into(),
                 title: "Acme Status".into(),
                 description: String::new(),
                 published: true,
@@ -248,8 +263,14 @@ pub async fn seed(store: &Arc<dyn Storage>, now: i64) -> Result<(), SeedError> {
         )
         .await?;
 
-    Ok(())
+    Ok(Seeded {
+        owner,
+        monitors: seeded.into_iter().map(|(monitor, _)| monitor).collect(),
+    })
 }
+
+/// Where the demo's alerts go.
+const ONCALL: &str = "oncall@acme.test";
 
 /// The demo's sign-in, shown on its login page.
 pub const EMAIL: &str = "demo@acme.test";
@@ -262,8 +283,8 @@ const IN_MAINTENANCE: &str = "Redis cache";
 const MAINTENANCE_AGO: i64 = 20 * MINUTE;
 
 /// How a demo monitor behaves.
-#[derive(Clone, Copy, PartialEq)]
-enum Pattern {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pattern {
     Steady,
     /// A few slow checks.
     Spiky,
@@ -276,7 +297,8 @@ enum Pattern {
     New,
 }
 
-struct Demo {
+#[derive(Clone)]
+struct Made {
     group: &'static str,
     name: &'static str,
     check: Check,
@@ -318,9 +340,9 @@ fn heartbeat() -> Check {
     })
 }
 
-fn demos() -> Vec<Demo> {
+fn demos() -> Vec<Made> {
     use Pattern::*;
-    let d = |group, name, check, base_ms, pattern| Demo {
+    let d = |group, name, check, base_ms, pattern| Made {
         group,
         name,
         check,
@@ -528,17 +550,27 @@ impl Rng {
     }
 }
 
-fn results_for(id: MonitorId, demo: &Demo, now: i64, rng: &mut Rng) -> Vec<CheckResult> {
+fn results_for(
+    id: MonitorId,
+    demo: &Made,
+    now: i64,
+    detail: Detail,
+    rng: &mut Rng,
+) -> Vec<CheckResult> {
+    let (older, recent) = match detail {
+        Detail::Full => (20 * MINUTE, MINUTE),
+        Detail::Light => (HOUR, 5 * MINUTE),
+    };
     let mut times = Vec::new();
-    // Every 20 minutes for 30 days, then every minute for the last 26 hours.
+    // Sparse for 30 days, then denser for the last 26 hours.
     let mut at = now - 30 * DAY;
     while at < now - 26 * HOUR {
         times.push(at);
-        at += 20 * MINUTE;
+        at += older;
     }
     while at < now {
         times.push(at);
-        at += MINUTE;
+        at += recent;
     }
     let base = demo.base_ms.max(1) as f64;
     times
@@ -561,35 +593,48 @@ fn results_for(id: MonitorId, demo: &Demo, now: i64, rng: &mut Rng) -> Vec<Check
             if demo.pattern != Pattern::Steady && rng.unit() < 0.0005 {
                 up = false;
             }
-            CheckResult {
-                monitor: id,
-                location: LocationId(1),
-                started_at: Timestamp::from_unix_millis(at),
-                elapsed: Duration::from_millis(if up { ms as u64 } else { 10_000 }),
-                outcome: if up {
-                    Outcome::Up {
-                        status: demo.check.http().map(|_| 200),
-                    }
-                } else if demo.check.http().is_some() {
-                    Outcome::Down {
-                        failure: Failure::Status { code: 503 },
-                    }
-                } else {
-                    Outcome::Down {
-                        failure: Failure::Timeout,
-                    }
-                },
-                tls_days_remaining: matches!(demo.check, Check::Tls(_)).then_some(64),
-            }
+            made_up_result(id, &demo.check, at, up, ms)
         })
         .collect()
+}
+
+/// A made-up result: up after `ms` milliseconds, or down as the check
+/// would fail, a 503 for HTTP and a timeout otherwise.
+pub(crate) fn made_up_result(
+    id: MonitorId,
+    check: &Check,
+    at: i64,
+    up: bool,
+    ms: f64,
+) -> CheckResult {
+    CheckResult {
+        monitor: id,
+        location: LocationId(1),
+        started_at: Timestamp::from_unix_millis(at),
+        elapsed: Duration::from_millis(if up { ms as u64 } else { 10_000 }),
+        outcome: if up {
+            Outcome::Up {
+                status: check.http().map(|_| 200),
+            }
+        } else if check.http().is_some() {
+            Outcome::Down {
+                failure: Failure::Status { code: 503 },
+            }
+        } else {
+            Outcome::Down {
+                failure: Failure::Timeout,
+            }
+        },
+        tls_days_remaining: matches!(check, Check::Tls(_)).then_some(64),
+    }
 }
 
 async fn seed_monitors(
     store: &Arc<dyn Storage>,
     account: AccountId,
     now: i64,
-) -> Result<Vec<(MonitorId, String)>, SeedError> {
+    detail: Detail,
+) -> Result<Vec<(SeededMonitor, String)>, SeedError> {
     let mut rng = Rng(0x5eed_cafe_f00d_1234);
     let mut made = Vec::new();
     for demo in demos() {
@@ -597,22 +642,40 @@ async fn seed_monitors(
             id: MonitorId(0),
             name: demo.name.into(),
             check: demo.check.clone(),
-            interval: Interval::from_secs(60).expect("a valid interval"),
+            // The new job reports once a day, so it is not overdue for a day.
+            interval: Interval::from_secs(if demo.pattern == Pattern::New {
+                86_400
+            } else {
+                60
+            })
+            .expect("a valid interval"),
             timeout: Duration::from_secs(10),
             failure_threshold: NonZeroU32::new(2).expect("non-zero"),
             paused: demo.pattern == Pattern::Paused,
         };
-        let created = Timestamp::from_unix_millis(now - 31 * DAY);
+        let created = Timestamp::from_unix_millis(if demo.pattern == Pattern::New {
+            now
+        } else {
+            now - 31 * DAY
+        });
         let id = store
             .create_monitor(account, &monitor, None, created)
             .await?
             .monitor
             .id;
-        made.push((id, demo.group.to_owned()));
+        made.push((
+            SeededMonitor {
+                id,
+                check: demo.check.clone(),
+                base_ms: demo.base_ms,
+                pattern: demo.pattern,
+            },
+            demo.group.to_owned(),
+        ));
         if demo.pattern == Pattern::New {
             continue;
         }
-        let results = results_for(id, &demo, now, &mut rng);
+        let results = results_for(id, &demo, now, detail, &mut rng);
         // Checks in the active maintenance window are stored as such.
         let (during, outside): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| {
             demo.name == IN_MAINTENANCE && r.started_at.as_unix_millis() >= now - MAINTENANCE_AGO

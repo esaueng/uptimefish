@@ -124,10 +124,11 @@ impl Layout {
         assets::url(name)
     }
 
-    /// Whether this is a read-only demo (`uptimefish demo`): every page
-    /// says so, and the login page shows the demo's sign-in.
+    /// Whether this is the public demo (`uptimefish demo`): every page
+    /// says so, the login page shows the demo's sign-in, and the
+    /// navigation has the inbox.
     pub(crate) fn demo(&self) -> bool {
-        crate::demo::is_read_only()
+        crate::demo::current().is_some()
     }
 
     /// The demo's email address, for its login page.

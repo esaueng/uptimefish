@@ -283,7 +283,7 @@ pub async fn test_channel(
     let event = Event::new(EventKind::Test);
     let outcome = match tokio::time::timeout(
         state.config().test_notification_timeout,
-        state.dispatcher().send(&config, &event),
+        state.dispatcher().send(account.get(), &config, &event),
     )
     .await
     {

@@ -1,13 +1,20 @@
 //! Accounts, users, sessions and API tokens.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use uptimefish_storage::{
-    ConflictKind, DEFAULT_ACCOUNT_NAME, NewApiToken, PasswordHash, Role, Storage, StorageError,
-    TokenHash, UserUpdate,
+use serde_json::json;
+use uptimefish_core::{
+    CheckResult, Failure, Incident, LocationId, MonitorId, MonitorState, Outcome,
 };
 
-use crate::harness::{account, new_user, now, suite, ts, user};
+use uptimefish_storage::{
+    Account, ChannelConfig, ChannelInput, ConflictKind, DEFAULT_ACCOUNT_NAME, MaintenanceInput,
+    NewApiToken, Page, PasswordHash, Role, StatusPageInput, StatusPageMonitor, Storage,
+    StorageError, TimeRange, TokenHash, UserUpdate,
+};
+
+use crate::harness::{BASE, DAY, account, monitor, new_user, now, suite, ts, user};
 
 suite!(
     default_account_is_created_once,
@@ -17,6 +24,7 @@ suite!(
     the_last_owner_is_kept,
     sessions,
     api_tokens,
+    deleting_an_account_removes_everything_it_owns,
 );
 
 async fn default_account_is_created_once(store: Arc<dyn Storage>) {
@@ -411,4 +419,257 @@ async fn api_tokens(store: Arc<dyn Storage>) {
     ));
     store.delete_user(acme.id, ada.id).await.unwrap();
     assert!(store.api_tokens(acme.id).await.unwrap().is_empty());
+}
+
+/// Fills `account` with one of almost everything an account owns, and
+/// returns its monitor.
+async fn fill(store: &dyn Storage, account: &Account, name: &str) -> MonitorId {
+    let owner = user(store, account, &format!("{name}@example.com")).await;
+    store
+        .create_session(
+            owner.id,
+            &TokenHash::of(&format!("{name}-session")),
+            now(),
+            ts(BASE + DAY),
+        )
+        .await
+        .unwrap();
+    store
+        .create_api_token(
+            account.id,
+            &NewApiToken {
+                user: owner.id,
+                name: "token".into(),
+                token_hash: TokenHash::of(&format!("{name}-token")),
+                read_only: false,
+                expires_at: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    let agent = store
+        .create_agent(account.id, "office", now())
+        .await
+        .unwrap();
+    let pushed = store
+        .create_monitor_at(account.id, &monitor("pushed"), None, Some(agent.id), now())
+        .await
+        .unwrap();
+    let id = store
+        .create_monitor(
+            account.id,
+            &monitor("api"),
+            Some(&TokenHash::of(&format!("{name}-ping"))),
+            now(),
+        )
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    store
+        .append_results(&[CheckResult {
+            monitor: id,
+            location: LocationId(1),
+            started_at: ts(BASE),
+            elapsed: Duration::from_millis(100),
+            outcome: Outcome::Up { status: Some(200) },
+            tls_days_remaining: None,
+        }])
+        .await
+        .unwrap();
+    let incident = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: ts(BASE),
+                resolved_at: None,
+                cause: Failure::Connect,
+            },
+            &MonitorState::new(),
+        )
+        .await
+        .unwrap();
+    store
+        .add_incident_note(account.id, incident.id, now(), "Looking.")
+        .await
+        .unwrap();
+    let channel = store
+        .create_channel(
+            account.id,
+            &ChannelInput {
+                name: "mail".into(),
+                kind: "email".into(),
+                config: ChannelConfig::new(json!({"to": format!("{name}@example.com")})),
+                enabled: true,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_monitor_channels(account.id, id, &[channel.id])
+        .await
+        .unwrap();
+    let group = store
+        .create_group(account.id, "group", now())
+        .await
+        .unwrap();
+    store
+        .set_monitors_group(account.id, &[id, pushed.monitor.id], Some(group.id), now())
+        .await
+        .unwrap();
+    let tag = store.create_tag(account.id, "tag", now()).await.unwrap();
+    store.tag_monitors(account.id, &[id], tag.id).await.unwrap();
+    let page = store
+        .create_status_page(
+            account.id,
+            &StatusPageInput {
+                slug: format!("{name}-status"),
+                title: name.into(),
+                description: String::new(),
+                published: true,
+                custom_hostname: None,
+                bar_window: None,
+                look: None,
+                subscriptions_enabled: Some(true),
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_status_page_monitors(
+            account.id,
+            page.id,
+            &[StatusPageMonitor {
+                monitor: id,
+                display_name: None,
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .subscribe(
+            account.id,
+            page.id,
+            &format!("fan@{name}.example"),
+            b"nonce",
+            now(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_maintenance(
+            account.id,
+            &MaintenanceInput {
+                title: "upgrade".into(),
+                description: String::new(),
+                starts_at: ts(BASE),
+                ends_at: ts(BASE + DAY),
+                monitors: vec![id],
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    id
+}
+
+async fn deleting_an_account_removes_everything_it_owns(store: Arc<dyn Storage>) {
+    let gone = account(&*store, "Gone").await;
+    let kept = account(&*store, "Kept").await;
+    let gone_monitor = fill(&*store, &gone, "gone").await;
+    let kept_monitor = fill(&*store, &kept, "kept").await;
+
+    store.delete_account(gone.id).await.unwrap();
+
+    assert!(matches!(
+        store.account(gone.id).await,
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(store.user_by_email("gone@example.com").await.unwrap(), None);
+    assert_eq!(
+        store
+            .session(&TokenHash::of("gone-session"), now())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .monitor_by_ping_token(&TokenHash::of("gone-ping"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.status_page_by_slug("gone-status").await.unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.monitor(gone.id, gone_monitor).await,
+        Err(StorageError::NotFound)
+    ));
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(record, _)| record.account != gone.id),
+        "the engine no longer finds its monitors"
+    );
+    assert!(matches!(
+        store.delete_account(gone.id).await,
+        Err(StorageError::NotFound)
+    ));
+
+    // The other account keeps everything.
+    assert_eq!(store.account(kept.id).await.unwrap().name, "Kept");
+    assert!(
+        store
+            .user_by_email("kept@example.com")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .session(&TokenHash::of("kept-session"), now())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.monitors(kept.id).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .monitor(kept.id, kept_monitor)
+            .await
+            .unwrap()
+            .monitor
+            .id,
+        kept_monitor
+    );
+    assert_eq!(store.channels(kept.id).await.unwrap().len(), 1);
+    assert!(
+        store
+            .status_page_by_slug("kept-status")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .results(
+                kept.id,
+                kept_monitor,
+                TimeRange::new(ts(BASE - DAY), ts(BASE + DAY)),
+                Page::first(10)
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

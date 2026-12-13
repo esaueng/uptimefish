@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "icons.html" as i %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Inbox</h1>
+    <p class="subtitle">Nothing in the demo is really sent. Alerts, test notifications and status-page emails arrive here instead.{% if let Some(expires) = expires %} This copy of the demo is deleted {{ expires }}.{% endif %}</p>
+  </div>
+  <a class="button" href="/inbox">Refresh</a>
+</div>
+{% if messages.is_empty() %}
+<section class="empty-state card">
+  <span class="empty-icon">{% call i::icon("mail") %}{% endcall %}</span>
+  <h2>Nothing yet</h2>
+  <p>The Orders API recovers about 12 minutes after you sign in, and its recovery alert lands here. To see one sooner, send a test from a <a href="/channels">notification channel</a>, or subscribe to your <a href="/status-pages">status page</a>.</p>
+</section>
+{% else %}
+{% for message in messages %}
+<article class="card inbox-message">
+  <header class="card-head">
+    <h2>{{ message.subject }}</h2>
+    <span class="badge">{{ message.via }}</span>
+  </header>
+  <p class="meta">To {{ message.to }} · <time datetime="{{ message.iso }}">{{ message.when }}</time></p>
+  {% if !message.body.is_empty() %}<pre class="snippet inbox-body">{{ message.body }}</pre>{% endif %}
+  {% if !message.links.is_empty() %}
+  <p class="inbox-links">{% for (label, url) in message.links %}<a class="button small" href="{{ url }}">{{ label }}</a>{% endfor %}</p>
+  {% endif %}
+</article>
+{% endfor %}
+{% endif %}
+{% endblock %}

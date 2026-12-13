@@ -1,0 +1,516 @@
+//! The public demo's sandboxes: an account of their own for every visitor
+//! who signs in with the published login, deleted after a while.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::Next;
+use uptimefish_api::{Clock, MonitorEvents};
+use uptimefish_core::{Check, CheckResult, Interval, Limits, Monitor, MonitorId, Timestamp};
+use uptimefish_notify::{
+    ChannelConfig, DeliveryError, Event, Network, Notifier, OutgoingEmail, Preview,
+};
+use uptimefish_storage::{AccountId, NewUser, Role, Storage, StorageError, User};
+
+use super::{Detail, EMAIL, Pattern, SeedError, SeededMonitor, made_up_result, seed_account};
+
+tokio::task_local! {
+    /// The demo, while [`Demo::layer`] handles a request.
+    static DEMO: Demo;
+}
+
+/// The demo serving the request being handled, if any: the login page
+/// starts a sandbox with it, and every page says it is a demo.
+pub(crate) fn current() -> Option<Demo> {
+    DEMO.try_with(Demo::clone).ok()
+}
+
+/// How the public demo's sandboxes behave.
+#[derive(Debug, Clone)]
+pub struct DemoSettings {
+    /// How long a sandbox lasts from when its visitor signs in. Their
+    /// session ends with it.
+    pub lifetime: Duration,
+    /// Most sandboxes at once. Visitors past it are asked to come back.
+    pub max_sandboxes: usize,
+    /// Most sandboxes one client address may start in an hour.
+    pub starts_per_hour: usize,
+    /// What each sandbox may use: [`DemoSettings::default`] allows ten
+    /// monitors of the visitor's own besides the made-up ones, checked
+    /// every minute at most.
+    pub limits: Limits,
+    /// Which destinations channels may name, though nothing is sent.
+    pub network: Network,
+    /// Most messages kept in each inbox; older ones are dropped.
+    pub inbox_size: usize,
+}
+
+impl Default for DemoSettings {
+    fn default() -> Self {
+        Self {
+            lifetime: Duration::from_secs(2 * 3600),
+            max_sandboxes: 30,
+            starts_per_hour: 5,
+            limits: Limits {
+                max_monitors: Some(40),
+                min_interval: Interval::from_secs(60).expect("a valid interval"),
+                monthly_alert_emails: Some(200),
+                max_agents: Some(0),
+                max_subscribers: Some(20),
+            },
+            network: Network::Public,
+            inbox_size: 50,
+        }
+    }
+}
+
+/// Why a visitor did not get a sandbox.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StartError {
+    #[error("this address started too many demos in the last hour")]
+    TooMany,
+    #[error("the demo is full")]
+    Full,
+    #[error("could not seed a sandbox: {0}")]
+    Seed(#[from] SeedError),
+    #[error("could not seed a sandbox: the task failed")]
+    Failed,
+}
+
+impl From<StorageError> for StartError {
+    fn from(error: StorageError) -> Self {
+        Self::Seed(error.into())
+    }
+}
+
+/// A notification filed in a sandbox's inbox instead of being sent.
+#[derive(Debug, Clone)]
+pub(crate) struct Message {
+    pub at: Timestamp,
+    pub preview: Preview,
+}
+
+/// The public demo: its sandboxes, their made-up monitors and their
+/// inboxes. Cheap to clone; clones share everything.
+///
+/// It is the API's and the engine's [`Notifier`], so every notification a
+/// sandbox would send lands in its inbox; [`Demo::simulate`] makes up the
+/// made-up monitors' results for the engine's probe; and
+/// [`Demo::tick`], every minute or so, pings the made-up cron jobs and
+/// deletes sandboxes that have expired.
+#[derive(Clone)]
+pub struct Demo {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Demo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Demo")
+            .field("settings", &self.inner.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Inner {
+    store: Arc<dyn Storage>,
+    settings: DemoSettings,
+    clock: Arc<dyn Clock>,
+    state: Mutex<State>,
+    /// Seeding writes many rows; a few at a time keeps the database
+    /// responsive for everyone else.
+    seeding: tokio::sync::Semaphore,
+}
+
+#[derive(Default)]
+struct State {
+    sandboxes: HashMap<AccountId, Sandbox>,
+    /// Sandboxes being seeded, which count toward the limit.
+    starting: usize,
+    /// When each client address started its recent sandboxes.
+    starts: HashMap<IpAddr, VecDeque<Timestamp>>,
+    simulated: HashMap<MonitorId, Simulated>,
+    inboxes: HashMap<AccountId, VecDeque<Message>>,
+}
+
+struct Sandbox {
+    expires_at: Timestamp,
+    /// The made-up cron jobs that report every minute.
+    heartbeats: Vec<MonitorId>,
+}
+
+/// A made-up monitor whose results are made up, while its check is the
+/// one it was seeded with.
+#[derive(Debug, Clone)]
+struct Simulated {
+    account: AccountId,
+    seeded: SeededMonitor,
+    /// When its sandbox started: its story is told from then.
+    since: Timestamp,
+}
+
+const MINUTE: i64 = 60_000;
+
+impl Demo {
+    /// A demo over an empty `store`. Reserves the published login, so no
+    /// sandbox can take it and first-run setup is never offered.
+    /// `clock` dates the inbox's messages.
+    pub async fn new(
+        store: Arc<dyn Storage>,
+        settings: DemoSettings,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, SeedError> {
+        let now = clock.now();
+        let account = store.ensure_default_account(now).await?.id;
+        let unusable = random_hex::<32>()?;
+        let hash = uptimefish_api::auth::hash_password(unusable).await?;
+        store
+            .create_user(
+                account,
+                &NewUser {
+                    email: EMAIL.into(),
+                    password_hash: hash,
+                    role: Role::Viewer,
+                },
+                now,
+            )
+            .await?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                store,
+                settings,
+                clock,
+                state: Mutex::new(State::default()),
+                seeding: tokio::sync::Semaphore::new(2),
+            }),
+        })
+    }
+
+    pub fn settings(&self) -> &DemoSettings {
+        &self.inner.settings
+    }
+
+    /// Serves `app` as the demo: its pages say so, the login page starts
+    /// sandboxes, and the inbox page shows their messages.
+    pub fn layer(&self, app: Router) -> Router {
+        let demo = self.clone();
+        app.layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let demo = demo.clone();
+                async move { DEMO.scope(demo, next.run(request)).await }
+            },
+        ))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes a sandbox for a visitor at `client` and returns its owner, to
+    /// sign in. Seeding goes on if the visitor gives up waiting, so a
+    /// sandbox is never left half made.
+    pub(crate) async fn start(&self, client: IpAddr, now: Timestamp) -> Result<User, StartError> {
+        let settings = &self.inner.settings;
+        {
+            let mut state = self.state();
+            let hour_ago = Timestamp::from_unix_millis(now.as_unix_millis() - 60 * MINUTE);
+            state.starts.retain(|_, starts| {
+                starts.retain(|at| *at > hour_ago);
+                !starts.is_empty()
+            });
+            let starts = state.starts.get(&client).map_or(0, VecDeque::len);
+            if starts >= settings.starts_per_hour {
+                return Err(StartError::TooMany);
+            }
+            if state.sandboxes.len() + state.starting >= settings.max_sandboxes {
+                return Err(StartError::Full);
+            }
+            state.starting += 1;
+            state.starts.entry(client).or_default().push_back(now);
+        }
+        let demo = self.clone();
+        let seeded = tokio::spawn(async move {
+            let result = demo.seed(now).await;
+            demo.state().starting -= 1;
+            result
+        })
+        .await;
+        match seeded {
+            Ok(result) => result,
+            Err(_) => {
+                self.state().starting -= 1;
+                Err(StartError::Failed)
+            }
+        }
+    }
+
+    async fn seed(&self, now: Timestamp) -> Result<User, StartError> {
+        let _permit = self
+            .inner
+            .seeding
+            .acquire()
+            .await
+            .map_err(|_| StartError::Failed)?;
+        let store = &self.inner.store;
+        // Unguessable, so no visitor can take a future sandbox's login or
+        // status page address and stop it from being made.
+        let tag = random_hex::<5>()?;
+        let account = store.create_account("Acme", now).await?.id;
+        let email = format!("demo-{tag}@acme.test");
+        let slug = format!("acme-{tag}");
+        let seeded = match seed_account(
+            store,
+            account,
+            &email,
+            &slug,
+            now.as_unix_millis(),
+            Detail::Light,
+        )
+        .await
+        {
+            Ok(seeded) => seeded,
+            Err(error) => {
+                if let Err(error) = store.delete_account(account).await {
+                    tracing::warn!(%error, "could not delete a half-seeded demo sandbox");
+                }
+                return Err(error.into());
+            }
+        };
+        let heartbeats = seeded
+            .monitors
+            .iter()
+            .filter(|m| {
+                matches!(m.check, Check::Heartbeat(_))
+                    && matches!(m.pattern, Pattern::Steady | Pattern::Spiky)
+            })
+            .map(|m| m.id)
+            .collect();
+        let expires_at = Timestamp::from_unix_millis(
+            now.as_unix_millis() + self.inner.settings.lifetime.as_millis() as i64,
+        );
+        let mut state = self.state();
+        for monitor in seeded.monitors {
+            state.simulated.insert(
+                monitor.id,
+                Simulated {
+                    account,
+                    seeded: monitor,
+                    since: now,
+                },
+            );
+        }
+        state.sandboxes.insert(
+            account,
+            Sandbox {
+                expires_at,
+                heartbeats,
+            },
+        );
+        tracing::info!(
+            account = account.get(),
+            sandboxes = state.sandboxes.len(),
+            "started a demo sandbox"
+        );
+        Ok(seeded.owner)
+    }
+
+    /// When the account's sandbox is deleted, if it is one.
+    pub(crate) fn expires_at(&self, account: AccountId) -> Option<Timestamp> {
+        self.state().sandboxes.get(&account).map(|s| s.expires_at)
+    }
+
+    /// The account's inbox, newest first.
+    pub(crate) fn inbox(&self, account: AccountId) -> Vec<Message> {
+        self.state()
+            .inboxes
+            .get(&account)
+            .map(|messages| messages.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn file(&self, account: u64, preview: Preview, at: Timestamp) {
+        let account = AccountId(account);
+        let size = self.inner.settings.inbox_size;
+        let mut state = self.state();
+        // Nothing is kept for an account that is not a live sandbox, such
+        // as one deleted while its alert was on the way.
+        if !state.sandboxes.contains_key(&account) {
+            return;
+        }
+        let inbox = state.inboxes.entry(account).or_default();
+        inbox.push_front(Message { at, preview });
+        inbox.truncate(size);
+    }
+
+    /// The result of checking `monitor` at `started_at`, made up, if it is
+    /// one of a sandbox's made-up monitors and still has the check it was
+    /// seeded with. `None` for anything else: check it for real.
+    pub fn simulate(&self, monitor: &Monitor, started_at: Timestamp) -> Option<CheckResult> {
+        let simulated = self.state().simulated.get(&monitor.id).cloned()?;
+        if simulated.seeded.check != monitor.check {
+            return None;
+        }
+        Some(simulated.result(started_at))
+    }
+
+    /// Pings the sandboxes' made-up cron jobs and deletes the sandboxes
+    /// that have expired, telling `events` (the engine) about both. Call it
+    /// about once a minute.
+    pub async fn tick(&self, now: Timestamp, events: &dyn MonitorEvents) {
+        let (expired, beats) = {
+            let state = self.state();
+            let expired: Vec<AccountId> = state
+                .sandboxes
+                .iter()
+                .filter(|(_, sandbox)| sandbox.expires_at <= now)
+                .map(|(account, _)| *account)
+                .collect();
+            let beats: Vec<(AccountId, MonitorId)> = state
+                .sandboxes
+                .iter()
+                .filter(|(_, sandbox)| sandbox.expires_at > now)
+                .flat_map(|(account, sandbox)| sandbox.heartbeats.iter().map(|id| (*account, *id)))
+                .collect();
+            (expired, beats)
+        };
+        for account in expired {
+            self.delete(account, events).await;
+        }
+        for (account, id) in beats {
+            self.beat(account, id, now, events).await;
+        }
+    }
+
+    /// Records a ping from a made-up cron job, as its job would, unless the
+    /// visitor paused it or made it something else.
+    async fn beat(
+        &self,
+        account: AccountId,
+        id: MonitorId,
+        now: Timestamp,
+        events: &dyn MonitorEvents,
+    ) {
+        let store = &self.inner.store;
+        let Ok(record) = store.monitor(account, id).await else {
+            return;
+        };
+        let seeded = self
+            .state()
+            .simulated
+            .get(&id)
+            .is_some_and(|s| s.seeded.check == record.monitor.check);
+        if record.monitor.paused || !seeded {
+            return;
+        }
+        match store.record_ping(id, now).await {
+            Ok(()) => events.heartbeat(id, now),
+            Err(StorageError::NotFound) => {}
+            Err(error) => tracing::warn!(%error, "could not record a demo ping"),
+        }
+    }
+
+    /// Deletes a sandbox's account and forgets it. Left for the next tick
+    /// if the database fails.
+    async fn delete(&self, account: AccountId, events: &dyn MonitorEvents) {
+        let store = &self.inner.store;
+        let monitors = match store.monitors(account).await {
+            Ok(monitors) => monitors,
+            Err(error) => {
+                tracing::warn!(%error, "could not list an expired demo sandbox's monitors");
+                return;
+            }
+        };
+        match store.delete_account(account).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not delete an expired demo sandbox");
+                return;
+            }
+        }
+        for record in &monitors {
+            events.monitor_removed(record.monitor.id);
+        }
+        let mut state = self.state();
+        state.sandboxes.remove(&account);
+        state.inboxes.remove(&account);
+        state.simulated.retain(|_, s| s.account != account);
+        tracing::info!(
+            account = account.get(),
+            sandboxes = state.sandboxes.len(),
+            "deleted an expired demo sandbox"
+        );
+    }
+}
+
+impl Simulated {
+    /// The made-up monitor's story, from its sandbox's start: the orders
+    /// API that was down recovers after 12 minutes, the payments provider
+    /// fails for three minutes 20 minutes in, the replica is sometimes
+    /// slow, and everything else stays up.
+    fn result(&self, at: Timestamp) -> CheckResult {
+        let id = self.seeded.id;
+        let age = at.as_unix_millis() - self.since.as_unix_millis();
+        let minute = at.as_unix_millis().div_euclid(MINUTE) as u64;
+        let noise = |salt: u64| unit(id.get() ^ minute.rotate_left(17) ^ salt);
+        let mut ms = self.seeded.base_ms.max(1) as f64 * (0.85 + noise(1) * 0.3);
+        let up = match self.seeded.pattern {
+            Pattern::Down => age >= 12 * MINUTE,
+            Pattern::Flaky => !(20 * MINUTE..23 * MINUTE).contains(&age),
+            Pattern::Spiky => {
+                if noise(2) < 0.04 {
+                    ms *= 4.0 + noise(3) * 6.0;
+                }
+                true
+            }
+            Pattern::Steady | Pattern::Paused | Pattern::New => true,
+        };
+        made_up_result(id, &self.seeded.check, at.as_unix_millis(), up, ms)
+    }
+}
+
+/// `N` random bytes, in hex.
+fn random_hex<const N: usize>() -> Result<String, SeedError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| SeedError::Password(uptimefish_api::ApiError::internal()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A number in `0..1` that looks random, from `seed`.
+fn unit(seed: u64) -> f64 {
+    // SplitMix64's finalizer.
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z % 10_000) as f64 / 10_000.0
+}
+
+#[async_trait::async_trait]
+impl Notifier for Demo {
+    async fn send(
+        &self,
+        account: u64,
+        channel: &ChannelConfig,
+        event: &Event,
+    ) -> Result<(), DeliveryError> {
+        channel.validate_for(&self.inner.settings.network)?;
+        self.file(account, channel.preview(event), self.inner.clock.now());
+        Ok(())
+    }
+
+    fn email_configured(&self) -> bool {
+        true
+    }
+
+    async fn send_email(&self, account: u64, email: &OutgoingEmail) -> Result<(), DeliveryError> {
+        self.file(account, email.preview(), self.inner.clock.now());
+        Ok(())
+    }
+}

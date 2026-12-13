@@ -25,6 +25,10 @@
 <script type="module" src="{{ layout.asset("app.js") }}"></script>
 </head>
 <body{% if layout.user.is_none() %} class="bare"{% endif %}>
+{#- Proxies that hide email addresses in page text, such as Cloudflare's
+    Email Obfuscation, leave this alone: their decoding script would need a
+    Content-Security-Policy exception, so the addresses would show as
+    "[email protected]". #}<!--email_off-->
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
   <div class="topbar-inner">
@@ -39,6 +43,7 @@
       <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status Pages</a>
       <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">{% call i::icon("calendar") %}{% endcall %}Maintenance</a>
       <a href="/settings" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
+      {% if layout.demo() %}<a href="/inbox" aria-current="{{ layout.current("inbox") }}">{% call i::icon("mail") %}{% endcall %}Inbox</a>{% endif %}
     </nav>
     <div class="topbar-tools">
       {% call i::theme_toggle() %}{% endcall %}
@@ -88,7 +93,7 @@
     {% endif %}
   </div>
 </header>
-{% if layout.demo() %}<p class="demo-notice" id="demo-notice">Read-only demo, made-up monitors · <a href="https://uptime.fish/">Get your own</a></p>{% endif %}
+{% if layout.demo() %}<p class="demo-notice" id="demo-notice">{% if layout.user.is_some() %}Your own demo copy, deleted after two hours · <a href="/inbox">Inbox</a>{% else %}Demo with made-up monitors{% endif %} · <a href="https://uptime.fish/">Get your own</a></p>{% endif %}
 <noscript><p class="notice warn">The dashboard needs JavaScript for forms and live updates. Status pages work without it.</p></noscript>
 <main id="main" class="wrap" tabindex="-1">
 {% if layout.in_settings() %}
@@ -115,5 +120,6 @@
   <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
 </dialog>
 {% endif %}
+<!--/email_off-->
 </body>
 </html>

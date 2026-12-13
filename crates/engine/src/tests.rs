@@ -30,13 +30,14 @@ use crate::HAND_OVER_DRAIN;
 use crate::engine::Tasks;
 use crate::handle::Counters;
 use crate::monitor_task::{Loaded, PING_READ_TIMEOUT};
-use crate::ports::{Notifier, Probe};
+use crate::ports::Probe;
 use crate::resync::Plan;
 use crate::store::Store;
 use crate::{
     CancellationToken, Clock, Engine, EngineConfig, EngineError, EngineHandle, MONITOR_RESYNC,
     MonotonicClock,
 };
+use uptimefish_notify::Notifier;
 
 const T0: i64 = 1_800_000_000_000;
 const ACCOUNT: AccountId = AccountId(1);
@@ -760,6 +761,8 @@ impl Probe for FakeProbe {
 /// One delivery attempt the notifier saw.
 #[derive(Debug, Clone)]
 struct Sent {
+    /// The account the alert was sent for.
+    account: u64,
     channel: String,
     event: &'static str,
     cause: Option<Failure>,
@@ -774,6 +777,8 @@ struct FakeNotifier {
     sent: Mutex<Vec<Sent>>,
     /// Subscriber emails sent through the server's SMTP settings.
     emails: Mutex<Vec<OutgoingEmail>>,
+    /// The account each of `emails` was sent for.
+    email_accounts: Mutex<Vec<u64>>,
     /// Whether SMTP is unset.
     no_smtp: std::sync::atomic::AtomicBool,
 }
@@ -823,6 +828,7 @@ fn channel_key(channel: &ChannelConfig) -> String {
 impl Notifier for FakeNotifier {
     async fn send(
         &self,
+        account: u64,
         channel: &ChannelConfig,
         event: &Event,
     ) -> std::result::Result<(), DeliveryError> {
@@ -833,6 +839,7 @@ impl Notifier for FakeNotifier {
             EventKind::Test => ("test", None),
         };
         self.sent.lock().unwrap().push(Sent {
+            account,
             channel: key.clone(),
             event: name,
             cause,
@@ -854,7 +861,12 @@ impl Notifier for FakeNotifier {
         !self.no_smtp.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn send_email(&self, email: &OutgoingEmail) -> std::result::Result<(), DeliveryError> {
+    async fn send_email(
+        &self,
+        account: u64,
+        email: &OutgoingEmail,
+    ) -> std::result::Result<(), DeliveryError> {
+        self.email_accounts.lock().unwrap().push(account);
         self.emails.lock().unwrap().push(email.clone());
         Ok(())
     }
@@ -1109,6 +1121,11 @@ async fn down_after_threshold_opens_one_incident_and_alerts_once() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].event, "down");
     assert_eq!(sent[0].cause, Some(Failure::Status { code: 503 }));
+    assert_eq!(
+        sent[0].account,
+        ACCOUNT.get(),
+        "the alert names its account"
+    );
     assert_eq!(h.store.deliveries(), vec![(10, "down".into(), true, None)]);
     assert_eq!(h.store.results(1).len(), h.probe.calls(1).len());
     let stats = engine.handle.stats();
@@ -3284,6 +3301,15 @@ async fn subscribers_get_down_and_recovery_emails_with_unsubscribe_links() {
     );
 
     // The one-click link carries a token the shared secret verifies.
+    assert!(
+        h.notifier
+            .email_accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|account| *account == ACCOUNT.get()),
+        "each notice names its account"
+    );
     let email = h.notifier.emails.lock().unwrap()[0].clone();
     let one_click = email.unsubscribe.expect("List-Unsubscribe");
     assert!(
