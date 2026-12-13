@@ -669,7 +669,18 @@ td.actions { justify-content: flex-end; }
 main .incident-note a.signal { display: inline-block; color: var(--down-text); font: bold 14px var(--mono); margin-right: var(--s1); }
 .incident-note a:not(.signal) { font-weight: 700; }
 :root[data-look="plain"] #incident-banner a.signal { color: var(--down-text); background: var(--down-soft); border: 1px solid var(--down-line); border-radius: var(--r-pill); padding: 0 6px; }
-noscript .notice, .demo-notice { margin: var(--s3) var(--gutter) 0; }
+noscript .notice { margin: var(--s3) var(--gutter) 0; }
+/* The demo's note: small and quiet in the bottom-left corner, clear of the
+   shoreline on the right. The page keeps room below its content for it. */
+.demo-notice {
+  position: fixed; left: var(--s3); bottom: var(--s3); z-index: 20; margin: 0;
+  max-width: calc(100vw - 2 * var(--s3)); padding: 4px var(--s3);
+  font-size: var(--fs-xs); color: var(--muted);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-pill);
+  box-shadow: var(--shadow);
+}
+.demo-notice a { color: var(--text-2); }
+body:has(#demo-notice) { padding-bottom: calc(var(--s3) * 2 + 2em); }
 
 .empty-state { text-align: center; padding: var(--s7) var(--s4); }
 .empty-state h1, .empty-state h2 { margin-bottom: var(--s2); }
