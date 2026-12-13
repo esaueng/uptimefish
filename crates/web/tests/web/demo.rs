@@ -172,6 +172,15 @@ async fn a_login_typed_over_is_filled_in_again() {
         wrong.text
     );
     assert_login_filled_in(&wrong.text);
+    assert_eq!(
+        wrong
+            .text
+            .matches("The email or password is incorrect")
+            .count(),
+        1,
+        "{}",
+        wrong.text
+    );
     assert!(!wrong.text.contains("someone@else.test"), "{}", wrong.text);
 }
 
@@ -224,4 +233,5 @@ async fn outside_a_demo_there_is_no_demo_page_or_notice() {
     let login = app.get("/login").send().await;
     assert!(!login.text.contains("demo-notice"));
     assert!(!login.text.contains(PASSWORD));
+    assert!(!login.text.contains(EMAIL));
 }
