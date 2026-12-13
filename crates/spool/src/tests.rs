@@ -11,8 +11,8 @@ use uptimefish_core::{
     CheckResult, Failure, LocationId, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
 
-use crate::durable::{Fs, Hook, Op};
-use crate::session::{SESSIONS, TRANSITIONS, segment_name};
+use crate::durable::{self, Fs, Hook, Op};
+use crate::session::{SEALED, SESSIONS, TRANSITIONS, segment_name};
 use crate::writer::Event;
 use crate::{frame, record, *};
 
@@ -1057,6 +1057,24 @@ fn opening_a_spool_whose_parent_is_missing_fails_and_creates_nothing() {
 }
 
 #[test]
+fn opening_never_recreates_a_parent_removed_after_the_check() {
+    // The root's parent passes the check, then disappears before the root
+    // is created, as a cleanup racing the open would make it. Creating the
+    // root must fail rather than recreate the parent, which nothing syncs.
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("a");
+    fs::create_dir(&parent).unwrap();
+    let root = parent.join("spool");
+    durable::create_dir(&root).unwrap();
+    durable::create_dir(&root).unwrap();
+    fs::remove_dir(&root).unwrap();
+    fs::remove_dir(&parent).unwrap();
+    let err = durable::create_dir(&root).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!parent.exists());
+}
+
+#[test]
 fn finishing_again_syncs_what_a_crashed_finish_created() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -1502,10 +1520,11 @@ fn a_partial_result_write_is_cut_off_before_the_seal() {
         .position(|entry| *entry == (Op::SyncFile, segment.clone()))
         .expect("the cut was synced")
         + cut;
+    let marker = spool.session_dir(&header.session).join(SEALED);
     let sealed = log
         .iter()
-        .rposition(|(op, path)| *op == Op::SyncDir && *path == spool.session_dir(&header.session))
-        .expect("the seal synced the session directory");
+        .position(|entry| *entry == (Op::SyncFile, marker.clone()))
+        .expect("the seal synced its marker");
     assert!(synced < sealed);
     let session = spool.read(&header.session).unwrap();
     assert!(session.is_sealed());

@@ -259,8 +259,12 @@ impl Spool {
                 "the spool's parent is not a directory",
             )));
         }
-        // Creates the root and `sessions/`; made durable by the syncs below.
-        durable::create_dir(&sessions).map_err(SpoolError::io("creating", &sessions))?;
+        // Creates the root and `sessions/`, one level at a time, so a parent
+        // removed since the check fails here rather than being recreated
+        // unsynced. Made durable by the syncs below.
+        for dir in [&root, &sessions] {
+            durable::create_dir(dir).map_err(SpoolError::io("creating", dir))?;
+        }
         for dir in [parent, &root, &sessions] {
             fs.sync_dir(dir).map_err(SpoolError::io("syncing", dir))?;
         }

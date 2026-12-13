@@ -109,13 +109,19 @@ impl Fs {
     }
 }
 
-/// Creates a directory and its missing parents, mode 0750, without syncing.
+/// Creates a directory, mode 0750, without syncing; one that exists
+/// already is fine. Never creates a missing parent: that would be an entry
+/// no caller knows to sync, so a missing parent fails with `NotFound`.
 pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o750);
-    builder.create(path)
+    match builder.create(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::metadata(path)?.is_dir() => {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// An operation [`Fs`] does.
