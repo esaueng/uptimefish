@@ -662,7 +662,7 @@ async fn a_link_confirmed_twice_at_once_succeeds_twice_at_the_limit() {
     let (first, second, ()) = tokio::join!(confirm(), confirm(), async {
         before_room_check.arrivals(2).await;
         before_room_check.release(1);
-        loop {
+        for tries in 0.. {
             let listed = app
                 .get(&format!("/api/v1/status-pages/{id}/subscribers"))
                 .auth(&owner)
@@ -671,6 +671,7 @@ async fn a_link_confirmed_twice_at_once_succeeds_twice_at_the_limit() {
             if listed.body["items"][0]["confirmed"] == true {
                 break;
             }
+            assert!(tries < 500, "the first confirmation never committed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         before_room_check.release(1);
