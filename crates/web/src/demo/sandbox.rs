@@ -141,7 +141,8 @@ struct Inner {
     store: Arc<dyn Storage>,
     settings: DemoSettings,
     clock: Arc<dyn Clock>,
-    state: Mutex<State>,
+    /// Shared with each [`SubscriptionHold`], which may outlive a request.
+    state: Arc<Mutex<State>>,
     /// Seeding writes many rows; a few at a time keeps the database
     /// responsive for everyone else.
     seeding: tokio::sync::Semaphore,
@@ -160,12 +161,85 @@ struct State {
 }
 
 /// Status-page subscriptions taken or being handled this hour: when it
-/// began, how many, and how many by each client.
+/// began, which hour it is, how many, and how many by each client that
+/// has any.
 #[derive(Default)]
 struct Subscriptions {
-    began: Option<Timestamp>,
+    began: Option<i64>,
+    hour: u64,
     taken: usize,
     by_client: HashMap<IpAddr, usize>,
+}
+
+impl Subscriptions {
+    /// Holds one of the slots of the hour at `now` for `client`, returning
+    /// that hour, or says how long until there are some again.
+    fn hold(&mut self, client: IpAddr, now: i64, settings: &DemoSettings) -> Result<u64, Duration> {
+        let began = match self.began {
+            Some(began) if now - began < 60 * MINUTE => began,
+            _ => {
+                *self = Self {
+                    began: Some(now),
+                    hour: self.hour + 1,
+                    ..Self::default()
+                };
+                now
+            }
+        };
+        let by_client = self.by_client.get(&client).copied().unwrap_or(0);
+        if self.taken >= settings.subscriptions_per_hour
+            || by_client >= settings.subscriptions_per_client
+        {
+            let left = u64::try_from(began + 60 * MINUTE - now).unwrap_or(0);
+            return Err(Duration::from_millis(left.max(1000)));
+        }
+        self.by_client.insert(client, by_client + 1);
+        self.taken += 1;
+        Ok(self.hour)
+    }
+
+    /// Gives back a slot held in `hour` for `client`, unless that hour is
+    /// over: the next one's are not its to give.
+    fn give_back(&mut self, client: IpAddr, hour: u64) {
+        if hour != self.hour {
+            return;
+        }
+        if let Some(by_client) = self.by_client.get_mut(&client) {
+            *by_client -= 1;
+            self.taken -= 1;
+            if *by_client == 0 {
+                self.by_client.remove(&client);
+            }
+        }
+    }
+}
+
+/// A subscription slot held while its request is handled. Dropped, it
+/// gives the slot back, unless [`SubscriptionHold::keep`] was called: so
+/// a request refused, failed or cancelled midway uses none.
+struct SubscriptionHold {
+    state: Arc<Mutex<State>>,
+    client: IpAddr,
+    hour: u64,
+    kept: bool,
+}
+
+impl SubscriptionHold {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for SubscriptionHold {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .subscriptions
+                .give_back(self.client, self.hour);
+        }
+    }
 }
 
 /// Whether `request` asks to subscribe to a status page, signed out.
@@ -243,7 +317,7 @@ impl Demo {
                 store,
                 settings,
                 clock,
-                state: Mutex::new(State::default()),
+                state: Arc::default(),
                 seeding: tokio::sync::Semaphore::new(2),
             }),
         })
@@ -279,12 +353,13 @@ impl Demo {
                 request.headers(),
                 request.extensions(),
             ));
-            if let Err(retry_after) = self.hold_subscription(client) {
-                return ApiError::rate_limited(retry_after).into_response();
-            }
+            let hold = match self.hold_subscription(client) {
+                Ok(hold) => hold,
+                Err(retry_after) => return ApiError::rate_limited(retry_after).into_response(),
+            };
             let response = next.run(request).await;
-            if !(response.status().is_success() || response.status().is_redirection()) {
-                self.give_back_subscription(client);
+            if response.status().is_success() || response.status().is_redirection() {
+                hold.keep();
             }
             return response;
         }
@@ -341,44 +416,18 @@ impl Demo {
 
     /// Holds one of this hour's subscription slots for `client`, or says
     /// how long until there are some again.
-    fn hold_subscription(&self, client: IpAddr) -> Result<(), Duration> {
+    fn hold_subscription(&self, client: IpAddr) -> Result<SubscriptionHold, Duration> {
         let now = self.inner.clock.now().as_unix_millis();
-        let settings = &self.inner.settings;
-        let mut state = self.state();
-        let subscriptions = &mut state.subscriptions;
-        let began = match subscriptions.began {
-            Some(began) if now - began.as_unix_millis() < 60 * MINUTE => began.as_unix_millis(),
-            _ => {
-                *subscriptions = Subscriptions {
-                    began: Some(Timestamp::from_unix_millis(now)),
-                    ..Subscriptions::default()
-                };
-                now
-            }
-        };
-        let by_client = subscriptions.by_client.entry(client).or_default();
-        if subscriptions.taken >= settings.subscriptions_per_hour
-            || *by_client >= settings.subscriptions_per_client
-        {
-            let left = u64::try_from(began + 60 * MINUTE - now).unwrap_or(0);
-            return Err(Duration::from_millis(left.max(1000)));
-        }
-        *by_client += 1;
-        subscriptions.taken += 1;
-        Ok(())
-    }
-
-    /// Gives back a slot [`Demo::hold_subscription`] held for a request
-    /// that took no subscription, unless the hour has turned since.
-    fn give_back_subscription(&self, client: IpAddr) {
-        let mut state = self.state();
-        let subscriptions = &mut state.subscriptions;
-        if let Some(by_client) = subscriptions.by_client.get_mut(&client)
-            && *by_client > 0
-        {
-            *by_client -= 1;
-            subscriptions.taken = subscriptions.taken.saturating_sub(1);
-        }
+        let hour = self
+            .state()
+            .subscriptions
+            .hold(client, now, &self.inner.settings)?;
+        Ok(SubscriptionHold {
+            state: self.inner.state.clone(),
+            client,
+            hour,
+            kept: false,
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -707,5 +756,74 @@ impl Notifier for Demo {
     async fn send_email(&self, account: u64, email: &OutgoingEmail) -> Result<(), DeliveryError> {
         self.file(account, email.preview(), self.inner.clock.now());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> DemoSettings {
+        DemoSettings {
+            subscriptions_per_hour: 3,
+            subscriptions_per_client: 2,
+            ..DemoSettings::default()
+        }
+    }
+
+    const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+    const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 2));
+
+    #[test]
+    fn a_slot_given_back_late_is_not_taken_from_the_next_hour() {
+        let mut subscriptions = Subscriptions::default();
+        let old = subscriptions.hold(A, 0, &settings()).unwrap();
+        // The hour turns while that request is handled; A takes two more.
+        let now = 61 * MINUTE;
+        subscriptions.hold(A, now, &settings()).unwrap();
+        subscriptions.hold(A, now, &settings()).unwrap();
+        subscriptions.give_back(A, old);
+        assert!(subscriptions.hold(A, now, &settings()).is_err());
+        assert_eq!(subscriptions.taken, 2);
+    }
+
+    #[test]
+    fn clients_refused_or_given_back_leave_nothing_behind() {
+        let mut subscriptions = Subscriptions::default();
+        for _ in 0..3 {
+            subscriptions.hold(A, 0, &settings()).ok();
+        }
+        subscriptions.hold(B, 0, &settings()).unwrap();
+        // Full: a new client is refused and not remembered.
+        let other = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 3));
+        assert!(subscriptions.hold(other, 0, &settings()).is_err());
+        assert!(!subscriptions.by_client.contains_key(&other));
+        let hour = subscriptions.hour;
+        subscriptions.give_back(B, hour);
+        assert!(!subscriptions.by_client.contains_key(&B));
+    }
+
+    #[test]
+    fn a_hold_dropped_unkept_gives_its_slot_back() {
+        let state: Arc<Mutex<State>> = Arc::default();
+        let hold = |state: &Arc<Mutex<State>>| {
+            let hour = state
+                .lock()
+                .unwrap()
+                .subscriptions
+                .hold(A, 0, &settings())
+                .unwrap();
+            SubscriptionHold {
+                state: state.clone(),
+                client: A,
+                hour,
+                kept: false,
+            }
+        };
+        // A request cancelled midway drops its hold.
+        drop(hold(&state));
+        assert_eq!(state.lock().unwrap().subscriptions.taken, 0);
+        hold(&state).keep();
+        assert_eq!(state.lock().unwrap().subscriptions.taken, 1);
     }
 }
