@@ -1,0 +1,31 @@
+[package]
+name = "uptimefish-spool"
+description = "The degraded-mode journal: append-only, checksummed JSON lines written while the primary database is down."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+uptimefish-core.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# Only its oneshot channel: a journal write's acknowledgement can be awaited
+# from the engine's tasks or waited for from a plain thread.
+tokio = { workspace = true, features = ["sync"] }
+
+# statvfs, for the free-space floor.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
