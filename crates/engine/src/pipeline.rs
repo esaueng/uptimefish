@@ -19,6 +19,13 @@
 //!   appended once that commits, after its alert is handed off, so a slow
 //!   or stuck append never holds back the alert.
 //!
+//! A transition whose write committed but whose reply was lost is retried
+//! by the next result, and finds its own work done: the down finds the
+//! incident open and adopts it, and the recovery finds none open. Neither
+//! writes a second outbox row or sends a second alert; the row the first
+//! write committed is still owed, and stays in the outbox for an engine
+//! that takes it over.
+//!
 //! So the saved state always counts every stored failure, and loading a
 //! monitor can trust it alone.
 
@@ -191,7 +198,25 @@ pub(crate) async fn observe(
                     *state = next;
                     let started_at = resolved.map_or(down_since, |r| r.incident.started_at);
                     match &resolved {
-                        Some(r) => tracing::info!(incident = %r.id, "monitor recovered"),
+                        Some(r) => {
+                            tracing::info!(incident = %r.id, outbox = ?row.map(|id| id.get()), "monitor recovered")
+                        }
+                        // Only a transition resolves an incident, and the
+                        // one that did wrote this recovery's row: most
+                        // likely this engine's own earlier write, which
+                        // committed but whose reply was lost. A second
+                        // alert would announce the recovery twice.
+                        None if raise.is_some() => {
+                            tracing::warn!(
+                                "monitor recovered, but its incident was already resolved, with its alert; not alerting again"
+                            );
+                            return Applied {
+                                append_result: result.is_some(),
+                                ..Applied::NOTHING
+                            };
+                        }
+                        // Without the outbox, a write whose reply was lost
+                        // sent nothing, so this is the only alert.
                         None => tracing::warn!("monitor recovered with no open incident"),
                     }
                     Applied {

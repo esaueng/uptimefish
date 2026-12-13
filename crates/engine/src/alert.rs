@@ -21,8 +21,13 @@
 //! the row ([`Store::fence_outbox`]). If it does not, because another
 //! engine took the row over or the monitor was deleted, that delivery
 //! stops: no attempt, no failure counted, and an email reservation is given
-//! back. If the check itself fails, the attempt goes ahead, as a missed
-//! alert is worse than a duplicate. Once every channel and subscriber has a
+//! back. If the check itself fails or takes longer than
+//! [`EngineConfig::notification_timeout`], this attempt is not made, since
+//! another engine may hold the row and be sending it: the check is tried
+//! again after the usual retry backoff, as an attempt that failed, but no
+//! failure is logged or counted. Once the attempts run out, the delivery
+//! stops as if the row had been taken over, and the row stays unsent for
+//! an engine that takes it over. Once every channel and subscriber has a
 //! final outcome (delivered, given up, or skipped for settings that do not
 //! parse or the monthly email limit), the row is marked sent. "Sent" so
 //! means handled; the delivery log keeps what happened to each. Every
@@ -386,34 +391,46 @@ impl Alerts {
         self.finish(pending.as_deref()).await;
     }
 
-    /// Checks before an attempt that this engine still holds the alert's
-    /// outbox row, if it has one. `false` when another engine took it over,
-    /// or it was sent, expired or deleted with its monitor: then no attempt
-    /// is made. A failed check lets the attempt go ahead, as a missed alert
-    /// is worse than a duplicate.
-    async fn fence(&self, pending: Option<&Pending>) -> bool {
+    /// Checks before attempt number `attempt` (counting from 1) that this
+    /// engine still holds the alert's outbox row, if it has one. Another
+    /// engine may have taken it over, or it may have been sent, expired or
+    /// deleted with its monitor: then the delivery stops. A check that
+    /// fails, or takes longer than the notification timeout, so that a
+    /// row lock held elsewhere never holds up the lane, says nothing about
+    /// who holds the row, so this attempt is not made either: it waits for
+    /// the next, as a failed attempt would, or stops once none is left.
+    async fn fence(&self, pending: Option<&Pending>, attempt: u32) -> Fence {
         let Some(pending) = pending else {
-            return true;
+            return Fence::Send;
         };
         let hold = &pending.hold;
         let now = self.clock.now();
-        match self
-            .store
-            .fence_outbox(hold.id, &hold.owner, &hold.token, now)
-            .await
-        {
-            Ok(true) => true,
-            Ok(false) => {
+        let checked = tokio::time::timeout(
+            self.config.notification_timeout,
+            self.store
+                .fence_outbox(hold.id, &hold.owner, &hold.token, now),
+        )
+        .await;
+        let error = match checked {
+            Ok(Ok(true)) => return Fence::Send,
+            Ok(Ok(false)) => {
                 tracing::info!(
                     outbox = %hold.id,
                     "this engine no longer holds the alert's outbox row; not sending"
                 );
-                false
+                return Fence::Stop;
             }
-            Err(error) => {
-                tracing::warn!(%error, outbox = %hold.id, "could not check the alert's outbox row; sending anyway");
-                true
-            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "timed out".to_owned(),
+        };
+        let retry = self.config.retry;
+        if attempt < retry.max_attempts {
+            let delay = retry.backoff(attempt, jitter());
+            tracing::warn!(%error, outbox = %hold.id, attempt, ?delay, "could not check the alert's outbox row; not sending this attempt, will retry");
+            Fence::Wait(delay)
+        } else {
+            tracing::warn!(%error, outbox = %hold.id, attempt, "could not check the alert's outbox row; giving up, and leaving it unsent for an engine that takes it over");
+            Fence::Stop
         }
     }
 
@@ -563,9 +580,17 @@ impl Alerts {
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
-            if !self.fence(pending).await {
-                self.release_email(alert.account, reserved).await;
-                return;
+            match self.fence(pending, attempt).await {
+                Fence::Send => {}
+                Fence::Wait(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                Fence::Stop => {
+                    self.release_email(alert.account, reserved).await;
+                    return;
+                }
             }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
@@ -697,6 +722,18 @@ impl Alerts {
             tracing::warn!(%error, "could not log the delivery");
         }
     }
+}
+
+/// What [`Alerts::fence`] allows before an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Make the attempt: no outbox row, or this engine still holds it.
+    Send,
+    /// The check failed: skip this attempt and try again after the delay.
+    Wait(std::time::Duration),
+    /// Stop the delivery, unsent: the row is not this engine's, or it could
+    /// not be checked before the attempts ran out.
+    Stop,
 }
 
 /// What [`Alerts::reserve_email`] took.
@@ -839,7 +876,8 @@ impl Alerts {
 
     /// Sends one notice to each target, in turn. `true` once each has a
     /// final outcome; `false` if the link secret could not be loaded, or
-    /// this engine no longer holds the alert's outbox row.
+    /// this engine no longer holds the alert's outbox row or could not
+    /// check that it does.
     async fn send_notices(&self, run: NoticeRun<'_>) -> bool {
         let Some(base) = self.config.public_base_url.clone() else {
             return true;
@@ -887,7 +925,8 @@ impl Alerts {
 
     /// Sends one notice within the account's email limit, retrying as the
     /// policy allows, and logs each attempt. `false` only if this engine no
-    /// longer holds the alert's outbox row, and then nothing was sent.
+    /// longer holds the alert's outbox row, or could not check that it
+    /// does, and then nothing was sent.
     async fn send_notice(
         &self,
         run: &NoticeRun<'_>,
@@ -905,9 +944,17 @@ impl Alerts {
         let retry: RetryPolicy = self.config.retry;
         let mut attempt = 1;
         loop {
-            if !self.fence(run.pending).await {
-                self.release_email(run.account, reserved).await;
-                return false;
+            match self.fence(run.pending, attempt).await {
+                Fence::Send => {}
+                Fence::Wait(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                Fence::Stop => {
+                    self.release_email(run.account, reserved).await;
+                    return false;
+                }
             }
             let result = tokio::time::timeout(
                 self.config.notification_timeout,

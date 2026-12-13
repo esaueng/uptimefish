@@ -83,6 +83,12 @@ struct StoreInner {
     slow_monitor: Duration,
     /// Upcoming `resolve_incident` calls to fail with a backend error.
     fail_resolve: u32,
+    /// Upcoming `open_incident` calls that commit and then fail with a
+    /// backend error, as if the reply were lost.
+    lose_open_replies: u32,
+    /// Upcoming `resolve_incident` calls that commit and then fail with a
+    /// backend error, as if the reply were lost.
+    lose_resolve_replies: u32,
     /// Upcoming `append_result` calls to fail with a backend error.
     fail_append: u32,
     /// Upcoming `record_observation` calls to fail with a backend error,
@@ -150,6 +156,9 @@ struct StoreInner {
     fences: u32,
     /// Upcoming fence checks to fail with a backend error.
     fail_fences: u32,
+    /// Upcoming fence checks that never return, as when the check waits
+    /// on a row lock another transaction holds.
+    hang_fences: u32,
     /// `outbox_sent` calls so far.
     sent_calls: u32,
     /// Upcoming `outbox_sent` calls to fail with a backend error.
@@ -487,6 +496,10 @@ impl Store for FakeStore {
             let row = s.write_outbox(incident.monitor, Some(record.id), "down", outbox);
             Self::save(s, incident.monitor, state);
             Self::moved_after_transition(s, incident.monitor, on);
+            if s.lose_open_replies > 0 {
+                s.lose_open_replies -= 1;
+                return Err(backend());
+            }
             Ok((record, row))
         })
     }
@@ -520,7 +533,15 @@ impl Store for FakeStore {
                     open.incident.resolve(at.max(started_at));
                     *open
                 });
-            let row = s.write_outbox(id, resolved.map(|r| r.id), "recovered", outbox);
+            // Like storage, a recovery row only with an incident resolved.
+            let row = match resolved {
+                Some(r) => s.write_outbox(id, Some(r.id), "recovered", outbox),
+                None => None,
+            };
+            if s.lose_resolve_replies > 0 {
+                s.lose_resolve_replies -= 1;
+                return Err(backend());
+            }
             Ok((resolved, row))
         })
     }
@@ -532,8 +553,16 @@ impl Store for FakeStore {
         token: &ClaimToken,
         _now: Timestamp,
     ) -> Result<bool> {
-        self.with(|s| {
+        let hang = self.with(|s| {
             s.fences += 1;
+            let hang = s.hang_fences > 0;
+            s.hang_fences = s.hang_fences.saturating_sub(1);
+            hang
+        });
+        if hang {
+            std::future::pending::<()>().await;
+        }
+        self.with(|s| {
             if s.fail_fences > 0 {
                 s.fail_fences -= 1;
                 return Err(backend());
@@ -901,6 +930,8 @@ struct FakeNotifier {
     /// Channels whose sends never return and never reach the provider,
     /// as when the engine stops before the request goes out.
     held: Mutex<Vec<String>>,
+    /// Answers to subscriber emails, by address; then `Ok`.
+    email_script: Mutex<HashMap<String, VecDeque<std::result::Result<(), DeliveryError>>>>,
 }
 
 impl FakeNotifier {
@@ -909,6 +940,13 @@ impl FakeNotifier {
             .lock()
             .unwrap()
             .insert(channel.into(), answers.into());
+    }
+
+    fn script_email(&self, to: &str, answers: Vec<std::result::Result<(), DeliveryError>>) {
+        self.email_script
+            .lock()
+            .unwrap()
+            .insert(to.into(), answers.into());
     }
 
     fn sent(&self, channel: &str) -> Vec<Sent> {
@@ -991,7 +1029,12 @@ impl Notifier for FakeNotifier {
     ) -> std::result::Result<(), DeliveryError> {
         self.email_accounts.lock().unwrap().push(account);
         self.emails.lock().unwrap().push(email.clone());
-        Ok(())
+        self.email_script
+            .lock()
+            .unwrap()
+            .get_mut(&email.to)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(Ok(()))
     }
 }
 

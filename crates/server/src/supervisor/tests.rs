@@ -564,6 +564,41 @@ async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
     }
 }
 
+/// Rule 5 after a grant lapsed: the lease's deadline passed while the
+/// witness counted as reachable, which hands the engine over, and then the
+/// witness became unreachable. The node still remembers the lapsed grant,
+/// but the engine rule 5 starts runs without a lease, so under no epoch,
+/// and the next grant starts another under its own.
+#[tokio::test(start_paused = true)]
+async fn an_engine_started_by_rule_5_runs_under_no_epoch_after_a_grant_lapsed() {
+    let h = Harness::start(Fake::new());
+    let grant = granted(1, 55 * SEC);
+    h.set(grant);
+    settle().await;
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.role(), Role::Passive);
+    assert!(!h.checking());
+
+    h.set(unreachable(grant, Duration::ZERO));
+    settle().await;
+    assert_eq!(h.role(), Role::ActiveWithoutLease);
+    assert!(h.checking());
+    tokio::time::sleep(300 * SEC).await;
+    let log = h.log();
+    assert_eq!((log.starts, log.handed_over), (2, 1), "{log:?}");
+
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    let log = h.log();
+    assert_eq!(
+        (log.starts, log.checking, log.handed_over),
+        (3, 1, 2),
+        "{log:?}"
+    );
+    assert_eq!(log.epochs, [Some(1), None, Some(2)]);
+    h.shut_down().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_node_active_without_the_lease_hands_over_at_its_first_conflict() {
     let h = Harness::start(Fake::new());

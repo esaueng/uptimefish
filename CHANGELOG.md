@@ -18,8 +18,14 @@ cut.
   alert from that row. Before every attempt, to a channel or a status-page
   subscriber, it checks that it still holds the row; if it no longer does,
   that delivery stops, without counting a failure, and an email
-  reservation is given back. If the check itself fails, the attempt goes
-  ahead. The row is marked sent once every channel and subscriber has a
+  reservation is given back. If the check itself fails, or takes longer
+  than the notification timeout, that attempt is not made, as another
+  engine may hold the row: the check is tried again on the usual retry
+  backoff, with no failure logged or counted, and once the attempts run
+  out the delivery stops the same way and the row stays unsent. A
+  transition whose write committed but whose reply was lost writes no
+  second row and sends no second alert when the next result retries it.
+  The row is marked sent once every channel and subscriber has a
   final outcome: delivered, given up, or skipped. Delivery log entries now
   record their outbox row, the engine's alert-lease epoch and, for a
   notice, the subscriber. Engines do not yet take over rows that another
@@ -35,6 +41,10 @@ cut.
 
 - Deleting a monitor stops the retries of its alerts still under way, as
   its outbox rows go with it.
+- `Storage::resolve_incident` and `resolve_agent_incident` write a
+  recovery's outbox row only when they resolve an open incident; with
+  none open they save the state and return no row. `NewOutbox::down_since`
+  is no longer read.
 - Each delivery attempt makes one more database round trip, to check the
   outbox row, and each alert one more, to mark it sent.
 

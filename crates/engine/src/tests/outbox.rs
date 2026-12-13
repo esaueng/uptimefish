@@ -163,6 +163,7 @@ async fn the_row_is_marked_sent_after_the_last_channel_and_subscriber() {
     h.link(1, 11, "webhook", "flaky");
     h.link(1, 12, "webhook", "rejects");
     h.subscriber(7, "sub@example.com", &[1]);
+    h.subscriber(8, "two@example.com", &[1]);
     h.notifier.script(
         "flaky",
         vec![Err(DeliveryError::HttpUnavailable { status: 500 }), Ok(())],
@@ -176,10 +177,10 @@ async fn the_row_is_marked_sent_after_the_last_channel_and_subscriber() {
     h.sleep_past(h.first_slot(1, 60)).await;
     settle().await;
 
-    // Delivered, given up and the notice are final; the retry is not.
+    // Delivered, given up and the notices are final; the retry is not.
     assert_eq!(h.notifier.sent("fast").len(), 1);
     assert_eq!(h.notifier.sent("rejects").len(), 1);
-    assert_eq!(h.notifier.emails().len(), 1);
+    assert_eq!(h.notifier.emails().len(), 2);
     assert_eq!(h.notifier.sent("flaky").len(), 1);
     assert_eq!(h.store.rows()[0].sent_at, None);
     assert_eq!(h.store.outbox_calls().1, 0);
@@ -189,14 +190,46 @@ async fn the_row_is_marked_sent_after_the_last_channel_and_subscriber() {
     let row = &h.store.rows()[0];
     assert!(row.sent_at.is_some());
     // One fence per attempt, then one mark.
-    assert_eq!(h.store.outbox_calls(), (5, 1));
-    // The notice names its subscriber and row.
-    assert!(
-        h.store
-            .delivery_links()
-            .contains(&(Some(row.id), None, Some(SubscriberId(7))))
-    );
+    assert_eq!(h.store.outbox_calls(), (6, 1));
+    // Each notice names its subscriber and row.
+    for subscriber in [7, 8] {
+        assert!(h.store.delivery_links().contains(&(
+            Some(row.id),
+            None,
+            Some(SubscriberId(subscriber))
+        )));
+    }
     engine.stop().await;
+}
+
+/// The channels are done, and so is the first subscriber's notice, but the
+/// second subscriber's is still retrying when the engine stops: the
+/// notices never finished, so the row stays unsent.
+#[tokio::test(start_paused = true)]
+async fn a_row_stays_unsent_while_a_later_subscriber_still_retries_at_shutdown() {
+    let mut h = Harness::new();
+    h.config.shutdown_grace = 5 * SEC;
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.subscriber(7, "one@example.com", &[1]);
+    h.subscriber(8, "two@example.com", &[1]);
+    h.notifier.script_email(
+        "two@example.com",
+        vec![Err(DeliveryError::SmtpUnavailable); 10],
+    );
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    let to: Vec<String> = h.notifier.emails().into_iter().map(|(to, _)| to).collect();
+    assert_eq!(to, ["one@example.com", "two@example.com"]);
+    assert_eq!(h.store.rows()[0].sent_at, None);
+
+    engine.stop().await;
+    assert_eq!(h.notifier.emails().len(), 2, "the retry never went out");
+    assert_eq!(h.store.rows()[0].sent_at, None);
+    assert_eq!(h.store.outbox_calls().1, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -276,16 +309,167 @@ async fn a_row_taken_over_stops_the_subscriber_notices() {
     engine.stop().await;
 }
 
+/// A fence check that fails says nothing about who holds the row: another
+/// engine may have claimed it and be sending it. So that attempt is not
+/// made, and the check is tried again after the usual backoff, with no
+/// failure logged or counted.
 #[tokio::test(start_paused = true)]
-async fn a_failed_fence_check_sends_anyway() {
+async fn a_failed_fence_check_skips_the_attempt_and_retries() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.subscriber(7, "sub@example.com", &[1]);
+    // The channel's first check and the notice's both fail.
+    h.store.with(|s| s.fail_fences = 2);
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert!(h.notifier.events("hook").is_empty());
+    assert!(h.notifier.emails().is_empty());
+    assert!(h.store.deliveries().is_empty());
+    let stats = engine.handle.stats();
+    assert_eq!((stats.notification_failures, stats.email_failures), (0, 0));
+    assert_eq!(h.store.rows()[0].sent_at, None);
+
+    // The first backoff is at most ten seconds.
+    tokio::time::sleep(10 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert_eq!(h.notifier.emails().len(), 1);
+    assert!(h.store.rows()[0].sent_at.is_some());
+    assert_eq!(h.store.outbox_calls(), (4, 1));
+    let stats = engine.handle.stats();
+    assert_eq!((stats.notification_failures, stats.email_failures), (0, 0));
+    engine.stop().await;
+}
+
+/// A fence check that fails at every attempt stops the delivery unsent,
+/// like a row taken over: the row is left for an engine that takes it
+/// over, no failure is counted, and the email reservation is given back.
+#[tokio::test(start_paused = true)]
+async fn a_fence_check_that_keeps_failing_leaves_the_row_unsent() {
+    let mut h = Harness::new();
+    h.config.limits = Arc::new(Limits {
+        monthly_alert_emails: Some(1),
+        ..Limits::UNLIMITED
+    });
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "email", "ops@example.com");
+    h.store.with(|s| s.fail_fences = 100);
+    h.probe.set(1, down());
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    tokio::time::sleep(600 * SEC).await;
+    assert!(h.notifier.sent("ops@example.com").is_empty());
+    assert!(h.store.deliveries().is_empty());
+    let stats = engine.handle.stats();
+    assert_eq!((stats.notification_failures, stats.email_failures), (0, 0));
+    // One check per attempt, five in all; never marked sent.
+    let max = h.config.retry.max_attempts;
+    assert_eq!(h.store.outbox_calls(), (max, 0));
+    assert_eq!(h.store.rows()[0].sent_at, None);
+
+    // The reservation was given back: the next alert's email fits.
+    h.store.with(|s| s.fail_fences = 0);
+    h.probe.set(1, up());
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.notifier.events("ops@example.com"), ["recovered"]);
+    assert!(h.store.rows()[1].sent_at.is_some());
+    engine.stop().await;
+}
+
+/// A fence check stuck on a row lock is bounded by the notification
+/// timeout, counts as a failed check, and never holds up the channel's
+/// lane past it.
+#[tokio::test(start_paused = true)]
+async fn a_fence_check_that_hangs_times_out_and_is_retried() {
     let h = Harness::new();
     down_with_a_hook(&h);
-    h.store.with(|s| s.fail_fences = 1);
+    h.store.with(|s| s.hang_fences = 1);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    tokio::time::sleep(h.config.notification_timeout - SEC).await;
+    assert!(h.notifier.events("hook").is_empty());
+    // The timeout, then a backoff of at most ten seconds.
+    tokio::time::sleep(12 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert!(h.store.rows()[0].sent_at.is_some());
+    assert_eq!(h.store.outbox_calls(), (2, 1));
+    let stats = engine.handle.stats();
+    assert_eq!(stats.notification_failures, 0);
+    engine.stop().await;
+}
+
+/// Regression: a recovery whose write committed, with its outbox row, but
+/// whose reply was lost, is retried by the next passing check, which finds
+/// the incident already resolved. Before, that wrote a second recovery
+/// row, with no incident, and sent it, while the first row stayed owed to
+/// a takeover: the recovery went out twice.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_whose_reply_was_lost_is_not_raised_twice() {
+    let h = Harness::new();
+    down_with_a_hook(&h);
     let engine = h.start();
     h.sleep_past(h.first_slot(1, 60)).await;
     settle().await;
     assert_eq!(h.notifier.events("hook"), ["down"]);
-    assert!(h.store.rows()[0].sent_at.is_some());
+
+    h.store.with(|s| s.lose_resolve_replies = 1);
+    h.probe.set(1, up());
+    tokio::time::sleep(60 * SEC).await;
+    // Committed, with its row, but the engine heard an error.
+    let rows = h.store.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(h.store.with(|s| !s.incidents[0].incident.is_open()));
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.state(1).status, Status::Up);
+
+    let rows = h.store.rows();
+    assert_eq!(rows.len(), 2, "no second recovery row: {rows:?}");
+    let incident = h.store.with(|s| s.incidents[0].id);
+    assert_eq!(
+        (rows[1].incident, rows[1].event),
+        (Some(incident), "recovered")
+    );
+    // Owed to a takeover, and not sent here.
+    assert_eq!(rows[1].sent_at, None);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// The same for a down: the retry finds the incident open and adopts it,
+/// with no second row and no alert of its own.
+#[tokio::test(start_paused = true)]
+async fn a_down_whose_reply_was_lost_is_not_raised_twice() {
+    let h = Harness::new();
+    down_with_a_hook(&h);
+    h.store.with(|s| s.lose_open_replies = 1);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    let rows = h.store.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].sent_at, None);
+    assert!(h.notifier.events("hook").is_empty());
+    engine.stop().await;
+}
+
+/// Without the outbox, a recovery whose reply was lost sent nothing, so
+/// the retry that finds no open incident is the only one to alert.
+#[tokio::test(start_paused = true)]
+async fn without_a_sender_a_recovery_whose_reply_was_lost_is_sent_once() {
+    let mut h = Harness::new();
+    h.config.sender = None;
+    down_with_a_hook(&h);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    h.store.with(|s| s.lose_resolve_replies = 1);
+    h.probe.set(1, up());
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
     engine.stop().await;
 }
 

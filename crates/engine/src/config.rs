@@ -34,7 +34,8 @@ pub struct EngineConfig {
     pub maintenance_interval: Duration,
     /// Retries for failed notifications.
     pub retry: RetryPolicy,
-    /// Longest one delivery attempt to one channel may take.
+    /// Longest one delivery attempt to one channel may take. The check of
+    /// the alert's outbox row before each attempt has as long again.
     pub notification_timeout: Duration,
     /// Root of the web UI, for dashboard links in alerts. `None` sends no links.
     pub public_base_url: Option<Url>,
