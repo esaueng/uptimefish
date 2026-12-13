@@ -11,7 +11,7 @@ use axum::extract::{OptionalFromRequestParts, Request};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use uptimefish_api::auth::CurrentUser;
+use uptimefish_api::auth::{CurrentUser, client_ip};
 use uptimefish_api::{ApiError, ApiState, Clock, MonitorEvents};
 use uptimefish_core::{Check, CheckResult, Interval, Limits, Monitor, MonitorId, Timestamp};
 use uptimefish_notify::{
@@ -49,11 +49,15 @@ pub struct DemoSettings {
     pub writes_per_hour: usize,
     /// Most status-page subscriptions taken, from anyone, signed out,
     /// across the whole demo in an hour. Each can add a row to a sandbox
-    /// that its visitor's budget does not count. Only those taken count,
-    /// after the API's limits per client address and per page, so no one
-    /// client can use them up. (Heartbeat pings need none: a ping adds no
-    /// row, only updates its monitor.)
+    /// that its visitor's budget does not count. A slot is held while a
+    /// request is handled and given back unless it is taken, so requests
+    /// refused anyway use none, and many at once cannot pass it together.
+    /// (Heartbeat pings need none: a ping adds no check result, only
+    /// updates its monitor, and at most a recovery alert.)
     pub subscriptions_per_hour: usize,
+    /// Most of those one client may take in an hour, an IPv6 client by its
+    /// /64, so no one client can use up the demo's.
+    pub subscriptions_per_client: usize,
     /// What each sandbox may use: [`DemoSettings::default`] allows ten
     /// monitors of the visitor's own besides the made-up ones, checked
     /// every minute at most.
@@ -72,6 +76,7 @@ impl Default for DemoSettings {
             starts_per_hour: 5,
             writes_per_hour: 120,
             subscriptions_per_hour: 600,
+            subscriptions_per_client: 10,
             limits: Limits {
                 max_monitors: Some(40),
                 min_interval: Interval::from_secs(60).expect("a valid interval"),
@@ -154,11 +159,13 @@ struct State {
     subscriptions: Subscriptions,
 }
 
-/// Status-page subscriptions taken this hour: when it began, and how many.
+/// Status-page subscriptions taken or being handled this hour: when it
+/// began, how many, and how many by each client.
 #[derive(Default)]
 struct Subscriptions {
     began: Option<Timestamp>,
     taken: usize,
+    by_client: HashMap<IpAddr, usize>,
 }
 
 /// Whether `request` asks to subscribe to a status page, signed out.
@@ -166,8 +173,12 @@ fn is_subscription(request: &Request) -> bool {
     *request.method() == Method::POST && request.uri().path().ends_with("/subscribe")
 }
 
-/// Where a session ends, which is never refused or made to wait.
-const SIGN_OUT: [&str; 2] = ["/logout", "/api/v1/auth/logout"];
+/// Whether `request` is never refused or made to wait: signing out, and
+/// heartbeat pings, which cron jobs send, cookie or not.
+fn is_exempt(request: &Request) -> bool {
+    let path = request.uri().path();
+    matches!(path, "/logout" | "/api/v1/auth/logout") || path.starts_with("/ping/")
+}
 
 struct Sandbox {
     expires_at: Timestamp,
@@ -263,19 +274,24 @@ impl Demo {
 
     async fn guard(&self, api: &ApiState, request: Request, next: Next) -> Response {
         if is_subscription(&request) {
-            if let Some(retry_after) = self.subscriptions_full() {
+            let client = client_key(client_ip(
+                api.config(),
+                request.headers(),
+                request.extensions(),
+            ));
+            if let Err(retry_after) = self.hold_subscription(client) {
                 return ApiError::rate_limited(retry_after).into_response();
             }
             let response = next.run(request).await;
-            if response.status().is_success() || response.status().is_redirection() {
-                self.state().subscriptions.taken += 1;
+            if !(response.status().is_success() || response.status().is_redirection()) {
+                self.give_back_subscription(client);
             }
             return response;
         }
         if matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
-        ) || SIGN_OUT.contains(&request.uri().path())
+        ) || is_exempt(&request)
         {
             return next.run(request).await;
         }
@@ -323,10 +339,11 @@ impl Demo {
         }
     }
 
-    /// How long until subscriptions are taken again, if this hour's are
-    /// used up.
-    fn subscriptions_full(&self) -> Option<Duration> {
+    /// Holds one of this hour's subscription slots for `client`, or says
+    /// how long until there are some again.
+    fn hold_subscription(&self, client: IpAddr) -> Result<(), Duration> {
         let now = self.inner.clock.now().as_unix_millis();
+        let settings = &self.inner.settings;
         let mut state = self.state();
         let subscriptions = &mut state.subscriptions;
         let began = match subscriptions.began {
@@ -334,18 +351,34 @@ impl Demo {
             _ => {
                 *subscriptions = Subscriptions {
                     began: Some(Timestamp::from_unix_millis(now)),
-                    taken: 0,
+                    ..Subscriptions::default()
                 };
                 now
             }
         };
-        (subscriptions.taken >= self.inner.settings.subscriptions_per_hour).then(|| {
-            Duration::from_millis(
-                u64::try_from(began + 60 * MINUTE - now)
-                    .unwrap_or(0)
-                    .max(1000),
-            )
-        })
+        let by_client = subscriptions.by_client.entry(client).or_default();
+        if subscriptions.taken >= settings.subscriptions_per_hour
+            || *by_client >= settings.subscriptions_per_client
+        {
+            let left = u64::try_from(began + 60 * MINUTE - now).unwrap_or(0);
+            return Err(Duration::from_millis(left.max(1000)));
+        }
+        *by_client += 1;
+        subscriptions.taken += 1;
+        Ok(())
+    }
+
+    /// Gives back a slot [`Demo::hold_subscription`] held for a request
+    /// that took no subscription, unless the hour has turned since.
+    fn give_back_subscription(&self, client: IpAddr) {
+        let mut state = self.state();
+        let subscriptions = &mut state.subscriptions;
+        if let Some(by_client) = subscriptions.by_client.get_mut(&client) {
+            if *by_client > 0 {
+                *by_client -= 1;
+                subscriptions.taken = subscriptions.taken.saturating_sub(1);
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

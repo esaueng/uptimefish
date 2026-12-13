@@ -709,3 +709,70 @@ async fn signed_out_subscriptions_have_a_budget_across_the_demo() {
     let later = subscribe(slug, "198.51.100.22", "c@example.net").await;
     assert_ne!(later, StatusCode::TOO_MANY_REQUESTS);
 }
+
+/// One client, an IPv6 one by its /64, takes only its share of the demo's
+/// subscriptions, and many at once cannot pass the demo's together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscriptions_are_shared_out_and_held_while_handled() {
+    let app = std::sync::Arc::new(
+        demo_app_with(DemoSettings {
+            subscriptions_per_hour: 3,
+            subscriptions_per_client: 2,
+            ..DemoSettings::default()
+        })
+        .await,
+    );
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let slug = slug(&app, account).await;
+    let subscribe = |ip: String, email: String| {
+        let (app, slug) = (app.clone(), slug.clone());
+        async move {
+            app.post(&format!("/status/{slug}/subscribe"))
+                .plain()
+                .header("cf-connecting-ip", &ip)
+                .form(&[("email", email.as_str())])
+                .send()
+                .await
+                .status
+        }
+    };
+    let taken = |status: StatusCode| status.is_success() || status.is_redirection();
+    assert!(taken(
+        subscribe("2001:db8:5:6::1".into(), "a@example.net".into()).await
+    ));
+    assert!(taken(
+        subscribe("2001:db8:5:6::2".into(), "b@example.net".into()).await
+    ));
+    let third = subscribe("2001:db8:5:6::3".into(), "c@example.net".into()).await;
+    assert_eq!(third, StatusCode::TOO_MANY_REQUESTS);
+
+    // One slot left in the demo's; many clients ask at once.
+    let mut asks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        asks.spawn(subscribe(
+            format!("198.51.100.{}", 40 + n),
+            format!("m{n}@example.net"),
+        ));
+    }
+    let statuses = asks.join_all().await;
+    assert_eq!(
+        statuses.iter().filter(|s| taken(**s)).count(),
+        1,
+        "{statuses:?}"
+    );
+}
+
+/// A cron job's ping is never refused, even with its visitor's cookie
+/// past their write budget.
+#[tokio::test]
+async fn pings_are_never_refused_by_the_demo() {
+    let app = demo_app_with(DemoSettings {
+        writes_per_hour: 0,
+        ..DemoSettings::default()
+    })
+    .await;
+    let session = sign_in(&app).await;
+    let ping = app.post("/ping/not-a-token").cookie(&session).send().await;
+    assert_ne!(ping.status, StatusCode::TOO_MANY_REQUESTS);
+}
