@@ -1,7 +1,8 @@
 //! Opening a database again reruns migrations without harm, later
 //! migrations keep existing data, the in-memory SQLite store works, and a
 //! Postgres store opened without migrating checks the applied migrations
-//! with reads alone.
+//! with reads alone. The previous release (0.8.0) keeps working against a
+//! database with the alert outbox applied.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -10,14 +11,16 @@ use sqlx::Connection;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use uptimefish_core::{Failure, Incident, MonitorState};
 use uptimefish_storage::{
-    AccountId, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, Page, PageLook, PostgresStore,
-    SchemaMismatch, SqliteStore, StatusPageInput, Storage, StorageError,
+    AccountId, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, NewOutbox, Page, PageLook,
+    PostgresStore, SchemaMismatch, SenderId, SqliteStore, StatusPageInput, Storage, StorageError,
+    SubscriberId,
 };
 
 use crate::harness::{
-    BASE, Backend, account, drop_schema, fresh_schema, monitor, now, postgres_pool, postgres_url,
-    ts,
+    BASE, Backend, DAY, account, drop_schema, fresh_schema, monitor, now, postgres_pool,
+    postgres_url, ts,
 };
 
 async fn reopen(backend: Backend) {
@@ -107,6 +110,9 @@ async fn old_deliveries_survive_the_key_migration(store: &dyn Storage) {
         ok: true,
         error_code: None,
         key: Some(DeliveryKey::from_bytes([9; 16])),
+        outbox: None,
+        lease_epoch: None,
+        subscriber: None,
     };
     let first = store.record_delivery(&sent).await.unwrap();
     assert_eq!(store.record_delivery(&sent).await.unwrap(), first);
@@ -269,7 +275,7 @@ async fn postgres_page_looks_migrate_existing_pages() {
 }
 
 /// The newest migration, which every check below expects to be applied.
-const NEWEST: i64 = 5;
+const NEWEST: i64 = 6;
 
 /// Why opening `schema` without migrating failed.
 async fn mismatch(pool: sqlx::PgPool) -> SchemaMismatch {
@@ -429,11 +435,13 @@ async fn postgres_verified_open_refuses_a_missing_migration() {
             error,
             SchemaMismatch::Missing(vec![MigrationName {
                 version: NEWEST,
-                description: "agents".into(),
+                description: "alert outbox".into(),
             }])
         );
         assert!(
-            error.to_string().contains("lacks migration 0005 agents"),
+            error
+                .to_string()
+                .contains("lacks migration 0006 alert outbox"),
             "{error}"
         );
     }
@@ -626,5 +634,455 @@ async fn postgres_default_account_only_reads() {
     assert_eq!(store.default_account().await.unwrap(), Some(first.clone()));
     assert_eq!(store.ensure_default_account(now()).await.unwrap(), first);
     store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// The last migration before the alert outbox: what 0.8.0 runs.
+const BEFORE_OUTBOX: i64 = 5;
+
+/// A monitor, an open incident and a delivery for it, written as 0.8.0's
+/// schema had them.
+fn old_outage() -> String {
+    let check = serde_json::to_string(&monitor("api").check).unwrap();
+    format!(
+        "INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
+        INSERT INTO monitors (account_id, name, check_config, interval_secs, timeout_ms,
+            failure_threshold, paused, created_at, updated_at)
+            VALUES (1, 'api', '{check}', 60, 10000, 2, FALSE, 0, 0);
+        INSERT INTO incidents (monitor_id, started_at, resolved_at, cause)
+            VALUES (1, {BASE}, NULL, '{{\"kind\":\"timeout\"}}');
+        INSERT INTO deliveries (account_id, channel_kind, event, at, ok, error_code,
+            incident_id, delivery_key)
+            VALUES (1, 'email', 'down', {BASE}, TRUE, NULL, 1,
+            '0909090909090909090909090909090a');"
+    )
+}
+
+/// After the outbox migration, 0.8.0's delivery reads back with no outbox,
+/// epoch or subscriber, and its open incident, which has no outbox row,
+/// resolves with one.
+async fn an_old_outage_survives_the_outbox_migration(store: &dyn Storage) {
+    let acme = AccountId(1);
+    let log = store.deliveries(acme, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].outbox, log[0].lease_epoch, log[0].subscriber),
+        (None, None, None)
+    );
+    assert!(log[0].key.is_some());
+    let id = uptimefish_core::MonitorId(1);
+    let open = store.open_incident_for(acme, id).await.unwrap().unwrap();
+    assert!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let owner = SenderId::new("a:1").unwrap();
+    let draft = NewOutbox {
+        monitor_name: "api".into(),
+        monitor_target: "https://example.com/health".into(),
+        down_since: ts(BASE + 1),
+        created_at: ts(BASE + 2),
+        raised_epoch: Some(9),
+        owner: owner.clone(),
+    };
+    let (resolved, outbox) = store
+        .resolve_incident(id, ts(BASE + 2), &MonitorState::new(), Some(&draft))
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, open.id);
+    let rows = store.monitor_outbox(id, Page::first(10)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(Some(rows[0].id), outbox);
+    assert_eq!(rows[0].incident, Some(open.id));
+    assert_eq!(rows[0].started_at, ts(BASE));
+}
+
+#[tokio::test]
+async fn sqlite_the_outbox_migration_keeps_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimefish.db");
+    let pool = sqlite_pool(&file).await;
+    migrator_through("sqlite", BEFORE_OUTBOX, &migrations)
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(old_outage()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = SqliteStore::open(&file).await.unwrap();
+    an_old_outage_survives_the_outbox_migration(&store).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_the_outbox_migration_keeps_old_rows() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    migrator_through("postgres", BEFORE_OUTBOX, dir.path())
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(old_outage()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    an_old_outage_survives_the_outbox_migration(&store).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+async fn sqlite_pool(file: &Path) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+/// Seeds what the outbox's foreign keys point at, with this release's
+/// store: a monitor with an open incident and its outbox row, a channel,
+/// and a delivery logged against the row. Returns the monitor.
+async fn outbox_in_use(store: &dyn Storage) -> uptimefish_core::MonitorId {
+    let acme = account(store, "Acme").await;
+    let id = store
+        .create_monitor(acme.id, &monitor("api"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let draft = NewOutbox {
+        monitor_name: "api".into(),
+        monitor_target: "https://example.com/health".into(),
+        down_since: ts(BASE),
+        created_at: ts(BASE),
+        raised_epoch: Some(3),
+        owner: SenderId::new("a:1").unwrap(),
+    };
+    let (incident, outbox) = store
+        .open_incident(
+            &Incident {
+                monitor: id,
+                started_at: ts(BASE),
+                resolved_at: None,
+                cause: Failure::Timeout,
+            },
+            &MonitorState::new(),
+            Some(&draft),
+        )
+        .await
+        .unwrap();
+    store
+        .record_delivery(&NewDelivery {
+            account: acme.id,
+            channel: None,
+            incident: Some(incident.id),
+            channel_kind: EMAIL_KIND.into(),
+            event: "down".into(),
+            at: ts(BASE),
+            ok: true,
+            error_code: None,
+            key: Some(DeliveryKey::from_bytes([1; 16])),
+            outbox,
+            lease_epoch: Some(3),
+            subscriber: Some(SubscriberId(5)),
+        })
+        .await
+        .unwrap();
+    id
+}
+
+/// The previous release's own SQL, copied verbatim from 0.8.0's (and
+/// 0.7.0's, which is the same) `sql/channels.rs`,
+/// `sql/incidents.rs` and `sql/monitors.rs`, run in one transaction on
+/// `$tx`. `$lock` is its backend's `LOCK_MONITOR`. Each statement must
+/// still succeed with the outbox applied: the new columns are nullable and
+/// 0.8.0's inserts name their columns.
+macro_rules! previous_writes {
+    ($tx:expr, $lock:expr) => {{
+        let tx = $tx;
+        let monitor = 1_i64;
+        // Resolving the incident this release opened.
+        sqlx::query($lock)
+            .bind(monitor)
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        let (resolved,): (i64,) = sqlx::query_as(
+            "UPDATE incidents \
+             SET resolved_at = CASE WHEN $1 < started_at THEN started_at ELSE $1 END \
+             WHERE monitor_id = $2 AND resolved_at IS NULL RETURNING id",
+        )
+        .bind(BASE + 10)
+        .bind(monitor)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitor_states (monitor_id, state) \
+             SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM monitors WHERE id = $1) \
+             ON CONFLICT (monitor_id) DO UPDATE SET state = excluded.state",
+        )
+        .bind(monitor)
+        .bind(sqlx::types::Json(MonitorState::new()))
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        // Opening another.
+        sqlx::query($lock)
+            .bind(monitor)
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+        let (opened,): (i64,) = sqlx::query_as(
+            "INSERT INTO incidents (monitor_id, started_at, resolved_at, cause) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(monitor)
+        .bind(BASE + 20)
+        .bind(None::<i64>)
+        .bind(sqlx::types::Json(Failure::Timeout))
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        // Logging its delivery, and reading the log.
+        let logged: Option<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "INSERT INTO deliveries \
+             (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+             delivery_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING RETURNING \
+             id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+             delivery_key",
+        )
+        .bind(1_i64)
+        .bind(None::<i64>)
+        .bind(Some(opened))
+        .bind(EMAIL_KIND)
+        .bind("down")
+        .bind(BASE + 20)
+        .bind(true)
+        .bind(None::<String>)
+        .bind(Some("02020202020202020202020202020202"))
+        .fetch_optional(&mut **tx)
+        .await
+        .unwrap();
+        assert!(logged.is_some());
+        let log: Vec<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT id, account_id, channel_id, incident_id, channel_kind, event, at, ok, \
+             error_code, delivery_key FROM deliveries WHERE account_id = $1 \
+             ORDER BY at DESC, id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(1_i64)
+        .bind(10_i64)
+        .bind(0_i64)
+        .fetch_all(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(log.len(), 2);
+        let (sent,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM deliveries WHERE account_id = $1 AND channel_kind = $2 \
+             AND ok = TRUE AND at >= $3 AND at < $4",
+        )
+        .bind(1_i64)
+        .bind(EMAIL_KIND)
+        .bind(BASE)
+        .bind(BASE + DAY)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        assert_eq!(sent, 2);
+        (resolved, opened)
+    }};
+}
+
+/// 0.8.0's pruning and deletes, which reach the outbox through its
+/// foreign keys.
+macro_rules! previous_deletes {
+    ($pool:expr) => {{
+        let pool = $pool;
+        // Prunes the delivery logged against the outbox row.
+        let pruned = sqlx::query("DELETE FROM deliveries WHERE at < $1")
+            .bind(BASE + 20)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(pruned.rows_affected(), 1);
+        // Deletes the monitor, and with it its outbox row.
+        let deleted = sqlx::query("DELETE FROM monitors WHERE id = $1 AND account_id = $2")
+            .bind(1_i64)
+            .bind(1_i64)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+    }};
+}
+
+/// What 0.8.0 wrote reads back through this release, without outbox
+/// fields, and its deletes took the outbox rows with them.
+async fn previous_writes_read_back(store: &dyn Storage, opened: i64) {
+    let acme = AccountId(1);
+    let log = store.deliveries(acme, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].incident, None, "its incident went with the monitor");
+    assert_eq!(
+        (log[0].outbox, log[0].lease_epoch, log[0].subscriber),
+        (None, None, None)
+    );
+    assert!(opened > 0);
+    let monitor = uptimefish_core::MonitorId(1);
+    assert!(
+        store
+            .monitor_outbox(monitor, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_previous_keeps_working_after_the_outbox_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("uptimefish.db");
+    let store = SqliteStore::open(&file).await.unwrap();
+    let id = outbox_in_use(&store).await;
+    assert_eq!(id.get(), 1);
+
+    let pool = sqlite_pool(&file).await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (_, opened) = previous_writes!(&mut tx, "SELECT 1 FROM monitors WHERE id = $1");
+    tx.commit().await.unwrap();
+    // The outbox row from this release is still there, unchanged.
+    assert_eq!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    previous_deletes!(&pool);
+    pool.close().await;
+
+    previous_writes_read_back(&store, opened).await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn postgres_previous_keeps_working_after_the_outbox_migration() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
+        .await
+        .unwrap();
+    let id = outbox_in_use(&store).await;
+    assert_eq!(id.get(), 1);
+
+    let pool = postgres_pool(&url, &schema).await;
+    let mut tx = pool.begin().await.unwrap();
+    let (_, opened) = previous_writes!(
+        &mut tx,
+        "SELECT 1 FROM monitors WHERE id = $1 FOR NO KEY UPDATE"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store
+            .monitor_outbox(id, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    previous_deletes!(&pool);
+    pool.close().await;
+
+    previous_writes_read_back(&store, opened).await;
+    store.close().await;
+    drop_schema(&url, &schema).await;
+}
+
+/// Rolling back to 0.8.0 with `migrate = true` fails once the outbox is
+/// applied: sqlx refuses a database with a migration it does not know, so
+/// a rollback needs a manual down script.
+fn refused_as_unknown(error: sqlx::migrate::MigrateError) {
+    assert!(
+        matches!(error, sqlx::migrate::MigrateError::VersionMissing(6)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_previous_cannot_migrate_after_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir(&migrations).unwrap();
+    let file = dir.path().join("uptimefish.db");
+    SqliteStore::open(&file).await.unwrap().close().await;
+    let pool = sqlite_pool(&file).await;
+    let previous = migrator_through("sqlite", BEFORE_OUTBOX, &migrations).await;
+    refused_as_unknown(previous.run(&pool).await.unwrap_err());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_previous_cannot_migrate_after_the_outbox() {
+    let Some(url) = postgres_url() else {
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    migrated_then(&url, &schema, "SELECT 1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = postgres_pool(&url, &schema).await;
+    let previous = migrator_through("postgres", BEFORE_OUTBOX, dir.path()).await;
+    refused_as_unknown(previous.run(&pool).await.unwrap_err());
+    pool.close().await;
     drop_schema(&url, &schema).await;
 }

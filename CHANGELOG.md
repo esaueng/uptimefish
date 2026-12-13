@@ -11,6 +11,20 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- Migration `0006` adds the alert outbox: an `alert_outbox` table, and
+  nullable `outbox_id`, `lease_epoch` and `subscriber_id` columns on
+  `deliveries`, with their indexes. Storage can write an outbox row in the
+  same transaction as each incident it opens or resolves, and claim, fence,
+  mark sent and prune those rows; the engine does not use it yet, and still
+  sends alerts from memory. The migration only adds, so a 0.8.0 node that
+  shares the database keeps running once it is applied, and nothing it
+  writes fails. It cannot start again, though: with `database.migrate =
+  false` it refuses the unknown migration, and with `true` sqlx refuses to
+  migrate. Upgrade every node, and see
+  [deploy/README.md](deploy/README.md#upgrades) to roll back.
+
 ## 0.8.0 - 2026-12-12
 
 ### Added

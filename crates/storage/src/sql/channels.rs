@@ -12,7 +12,8 @@ use crate::account::check_name;
 use crate::calendar::month_bounds;
 use crate::channel::check_code;
 use crate::error::{ConflictKind, Result, StorageError};
-use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId};
+use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId, OutboxId, SubscriberId};
+use crate::outbox::sql_epoch;
 use crate::{Channel, ChannelConfig, ChannelInput, Delivery, DeliveryKey, NewDelivery, Page};
 
 macro_rules! columns {
@@ -197,6 +198,9 @@ struct DeliveryRow {
     ok: bool,
     error_code: Option<String>,
     delivery_key: Option<String>,
+    outbox_id: Option<i64>,
+    lease_epoch: Option<i64>,
+    subscriber_id: Option<i64>,
 }
 
 impl TryFrom<DeliveryRow> for Delivery {
@@ -209,6 +213,14 @@ impl TryFrom<DeliveryRow> for Delivery {
             })?),
             None => None,
         };
+        let lease_epoch = row
+            .lease_epoch
+            .map(|epoch| {
+                u64::try_from(epoch).map_err(|_| {
+                    StorageError::corrupt(std::io::Error::other("a delivery's epoch is negative"))
+                })
+            })
+            .transpose()?;
         Ok(Delivery {
             id: DeliveryId(id_from(row.id)),
             account: AccountId(id_from(row.account_id)),
@@ -220,18 +232,22 @@ impl TryFrom<DeliveryRow> for Delivery {
             ok: row.ok,
             error_code: row.error_code,
             key,
+            outbox: row.outbox_id.map(|id| OutboxId(id_from(id))),
+            lease_epoch,
+            subscriber: row.subscriber_id.map(|id| SubscriberId(id_from(id))),
         })
     }
 }
 
 macro_rules! delivery_columns {
     () => {
-        "id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code,          delivery_key"
+        "id, account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+         delivery_key, outbox_id, lease_epoch, subscriber_id"
     };
 }
 
-/// Logs a delivery after checking its channel and incident are in its
-/// account. Runs in a transaction. A delivery whose key is already logged
+/// Logs a delivery after checking its channel, incident and outbox row are
+/// in its account. Runs in a transaction. A delivery whose key is already logged
 /// stores nothing and returns the logged entry, even if its channel or
 /// incident was deleted since.
 pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> Result<Delivery> {
@@ -240,6 +256,7 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     if let Some(code) = &delivery.error_code {
         check_code(code, "the error code is not valid")?;
     }
+    let lease_epoch = sql_epoch(delivery.lease_epoch)?;
     if let Some(key) = delivery.key
         && let Some(logged) = by_key(&mut *conn, key).await?
     {
@@ -260,7 +277,11 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     // Two writes of one key racing past the lookup: the second stores
     // nothing and reads the first's entry below.
     let row: Option<DeliveryRow> = sqlx::query_as(concat!(
-        "INSERT INTO deliveries          (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code,          delivery_key)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)          ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING RETURNING ",
+        "INSERT INTO deliveries \
+         (account_id, channel_id, incident_id, channel_kind, event, at, ok, error_code, \
+         delivery_key, outbox_id, lease_epoch, subscriber_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+         ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING RETURNING ",
         delivery_columns!()
     ))
     .bind(account)
@@ -272,6 +293,9 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     .bind(delivery.ok)
     .bind(delivery.error_code.as_deref())
     .bind(delivery.key.map(|key| key.to_string()))
+    .bind(delivery.outbox.map(|id| sql_id(id.get())))
+    .bind(lease_epoch)
+    .bind(delivery.subscriber.map(|id| sql_id(id.get())))
     .fetch_optional(&mut *conn)
     .await?;
     match (row, delivery.key) {
@@ -287,7 +311,8 @@ pub(super) async fn record_delivery(conn: &mut Conn, delivery: &NewDelivery) -> 
     }
 }
 
-/// `NotFound` unless the delivery's channel and incident are in its account.
+/// `NotFound` unless the delivery's channel, incident and outbox row are in
+/// its account.
 async fn check_links(conn: &mut Conn, delivery: &NewDelivery) -> Result<()> {
     let account = sql_id(delivery.account.get());
     if let Some(channel) = delivery.channel {
@@ -303,8 +328,15 @@ async fn check_links(conn: &mut Conn, delivery: &NewDelivery) -> Result<()> {
         )
         .bind(sql_id(incident.get()))
         .bind(account)
-        .fetch_one(conn)
+        .fetch_one(&mut *conn)
         .await?;
+    }
+    if let Some(outbox) = delivery.outbox {
+        sqlx::query("SELECT 1 FROM alert_outbox WHERE id = $1 AND account_id = $2")
+            .bind(sql_id(outbox.get()))
+            .bind(account)
+            .fetch_one(conn)
+            .await?;
     }
     Ok(())
 }
@@ -323,9 +355,9 @@ async fn by_key(conn: &mut Conn, key: DeliveryKey) -> Result<Option<Delivery>> {
 
 /// The entry logged under `delivery`'s key, if it records the same
 /// delivery. Keys are random, so another delivery under the same key means
-/// a sender reused one: `Conflict`. A logged channel or incident must match;
-/// one the log no longer has may have been deleted, which clears it there,
-/// so it matches any.
+/// a sender reused one: `Conflict`. A logged channel, incident or outbox row
+/// must match; one the log no longer has may have been deleted or pruned,
+/// which clears it there, so it matches any.
 fn same_delivery(logged: Delivery, delivery: &NewDelivery) -> Result<Delivery> {
     let same = logged.account == delivery.account
         && logged.channel.is_none_or(|id| delivery.channel == Some(id))
@@ -336,7 +368,10 @@ fn same_delivery(logged: Delivery, delivery: &NewDelivery) -> Result<Delivery> {
         && logged.event == delivery.event
         && logged.at == delivery.at
         && logged.ok == delivery.ok
-        && logged.error_code == delivery.error_code;
+        && logged.error_code == delivery.error_code
+        && logged.outbox.is_none_or(|id| delivery.outbox == Some(id))
+        && logged.lease_epoch == delivery.lease_epoch
+        && logged.subscriber == delivery.subscriber;
     if same {
         Ok(logged)
     } else {

@@ -21,7 +21,7 @@ use serde_json::Value;
 use uptimefish_core::Timestamp;
 
 use crate::error::StorageError;
-use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId};
+use crate::id::{AccountId, ChannelId, DeliveryId, IncidentId, OutboxId, SubscriberId};
 
 /// The channel kind whose deliveries count toward the monthly email limit.
 pub const EMAIL_KIND: &str = "email";
@@ -93,6 +93,14 @@ pub struct Delivery {
     pub error_code: Option<String>,
     /// `None` for entries logged before keys existed, or without one.
     pub key: Option<DeliveryKey>,
+    /// The alert outbox row the attempt delivers. `None` for entries
+    /// logged before the outbox, without one, or once the row is pruned.
+    pub outbox: Option<OutboxId>,
+    /// The alert-lease epoch the sending engine ran under, if any.
+    pub lease_epoch: Option<u64>,
+    /// The status page subscriber a notice went to. Kept after the
+    /// subscriber is deleted.
+    pub subscriber: Option<SubscriberId>,
 }
 
 /// A delivery to log.
@@ -112,6 +120,14 @@ pub struct NewDelivery {
     /// every retry of that write. Without a key, every write adds an entry,
     /// so a write must not be retried.
     pub key: Option<DeliveryKey>,
+    /// The alert outbox row the attempt delivers, if any. `NotFound` if it
+    /// is not in the delivery's account.
+    pub outbox: Option<OutboxId>,
+    /// The alert-lease epoch the sending engine runs under, if any.
+    pub lease_epoch: Option<u64>,
+    /// The status page subscriber a notice goes to, if any. Not checked:
+    /// the subscriber may be deleted by the time the attempt is logged.
+    pub subscriber: Option<SubscriberId>,
 }
 
 /// A delivery's idempotency key: 128 random bits, stored as 32 lowercase

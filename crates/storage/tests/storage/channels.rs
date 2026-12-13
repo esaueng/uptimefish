@@ -157,6 +157,9 @@ fn delivery(account: uptimefish_storage::AccountId, kind: &str, at: i64, ok: boo
         ok,
         error_code: (!ok).then(|| "http_500".into()),
         key: None,
+        outbox: None,
+        lease_epoch: None,
+        subscriber: None,
     }
 }
 
@@ -205,7 +208,7 @@ async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
         .unwrap()
         .monitor
         .id;
-    let incident = store
+    let (incident, _) = store
         .open_incident(
             &Incident {
                 monitor: id,
@@ -214,6 +217,7 @@ async fn a_delivery_key_is_logged_once(store: Arc<dyn Storage>) {
                 cause: Failure::Dns,
             },
             &MonitorState::new(),
+            None,
         )
         .await
         .unwrap();
@@ -383,7 +387,7 @@ async fn deliveries_are_logged(store: Arc<dyn Storage>) {
         .unwrap()
         .monitor
         .id;
-    let incident = store
+    let (incident, _) = store
         .open_incident(
             &Incident {
                 monitor: id,
@@ -392,6 +396,7 @@ async fn deliveries_are_logged(store: Arc<dyn Storage>) {
                 cause: Failure::Dns,
             },
             &MonitorState::new(),
+            None,
         )
         .await
         .unwrap();

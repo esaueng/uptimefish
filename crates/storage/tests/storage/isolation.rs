@@ -75,7 +75,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
         }])
         .await
         .unwrap();
-    let a_incident = store
+    let (a_incident, _) = store
         .open_incident(
             &Incident {
                 monitor: m,
@@ -84,6 +84,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
                 cause: Failure::Connect,
             },
             &MonitorState::new(),
+            None,
         )
         .await
         .unwrap();

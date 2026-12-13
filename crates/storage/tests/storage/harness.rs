@@ -211,6 +211,52 @@ impl Backend {
         }
     }
 
+    /// Whether this is the Postgres backend.
+    pub fn is_postgres(&self) -> bool {
+        matches!(self.kind, Kind::Postgres { .. })
+    }
+
+    /// Runs `statements` over a separate connection, outside any store, as
+    /// another server or an older release would.
+    pub async fn execute(&self, statements: &str) -> Result<(), sqlx::Error> {
+        let statements = AssertSqlSafe(statements.to_owned());
+        match &self.kind {
+            Kind::Sqlite(dir) => {
+                let options = SqliteConnectOptions::new()
+                    .filename(dir.path().join("uptimefish.db"))
+                    .foreign_keys(true);
+                let mut conn = SqliteConnection::connect_with(&options).await?;
+                sqlx::raw_sql(statements).execute(&mut conn).await?;
+                conn.close().await
+            }
+            Kind::Postgres { url, schema } => {
+                let options = PgConnectOptions::from_str(url)
+                    .unwrap()
+                    .options([("search_path", schema)]);
+                let mut conn = PgConnection::connect_with(&options).await?;
+                sqlx::raw_sql(statements).execute(&mut conn).await?;
+                conn.close().await
+            }
+        }
+    }
+
+    /// Holds row `id` of `table` like [`hold_row`](Self::hold_row), then
+    /// runs `statements` in the same transaction, which commit when the
+    /// holder is released: a change caught in flight.
+    pub async fn hold_row_with(&self, table: &str, id: u64, statements: &str) -> Holder {
+        let mut holder = self.hold_row(table, id).await;
+        let statements = AssertSqlSafe(statements.to_owned());
+        match &mut holder {
+            Holder::Sqlite(conn) => {
+                sqlx::raw_sql(statements).execute(&mut *conn).await.unwrap();
+            }
+            Holder::Postgres(conn) => {
+                sqlx::raw_sql(statements).execute(&mut *conn).await.unwrap();
+            }
+        }
+        holder
+    }
+
     /// Runs `statements` in a transaction over a separate connection that
     /// holds `table` until the holder is released, when they commit. In
     /// Postgres the lock is `ACCESS EXCLUSIVE`, so even reads of `table`

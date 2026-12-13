@@ -521,6 +521,9 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
             key: DeliveryKey::random(),
+            outbox: None,
+            lease_epoch: None,
+            subscriber: None,
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the delivery");
@@ -762,6 +765,9 @@ impl Alerts {
             ok,
             error_code: code.map(str::to_owned),
             key: DeliveryKey::random(),
+            outbox: None,
+            lease_epoch: None,
+            subscriber: None,
         };
         if let Err(error) = self.record(&delivery, reserved).await {
             tracing::warn!(%error, "could not log the subscriber notice");

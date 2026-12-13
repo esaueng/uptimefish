@@ -300,6 +300,9 @@ pub async fn test_channel(
         ok: outcome.is_ok(),
         error_code: outcome.as_ref().err().map(|error| error.code().to_owned()),
         key: DeliveryKey::random(),
+        outbox: None,
+        lease_epoch: None,
+        subscriber: None,
     };
     record_delivery_with_retries(&delivery, || state.storage().record_delivery(&delivery)).await?;
     outcome.map_err(delivery_error)

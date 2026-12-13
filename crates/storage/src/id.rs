@@ -91,3 +91,7 @@ id_type!(
     /// Identifies a push agent's token.
     AgentTokenId
 );
+id_type!(
+    /// Identifies an alert in the outbox.
+    OutboxId
+);

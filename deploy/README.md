@@ -1261,6 +1261,21 @@ primary, then the node: until its migrations match, it refuses to start.
 
 Read the release notes before skipping versions.
 
+A server older than the database's newest migration refuses to start, so to
+go back past a migration, restore the backup. On Postgres, the alert outbox
+(migration `0006`, added after 0.8.0) can instead be removed by hand, which
+loses the outbox and the delivery log's links to it, but nothing else. Stop
+every server first:
+
+```sql
+BEGIN;
+ALTER TABLE deliveries DROP COLUMN outbox_id, DROP COLUMN lease_epoch,
+    DROP COLUMN subscriber_id;
+DROP TABLE alert_outbox;
+DELETE FROM _sqlx_migrations WHERE version = 6;
+COMMIT;
+```
+
 ### Upgrading from UptimeWorker
 
 Uptime Fish was called UptimeWorker up to 0.1.0. The rename changed every

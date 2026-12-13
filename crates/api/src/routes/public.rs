@@ -566,6 +566,9 @@ async fn send_confirmation(
         ok: error_code.is_none(),
         error_code,
         key: DeliveryKey::random(),
+        outbox: None,
+        lease_epoch: None,
+        subscriber: None,
     };
     match reservation {
         Some(reservation) => state.log_email(reservation, &delivery).await,

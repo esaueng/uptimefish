@@ -79,6 +79,9 @@ mod tests {
             ok: true,
             error_code: None,
             key,
+            outbox: None,
+            lease_epoch: None,
+            subscriber: None,
         }
     }
 

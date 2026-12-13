@@ -459,9 +459,11 @@ impl App {
                     cause: Failure::Status { code: 503 },
                 },
                 &state,
+                None,
             )
             .await
             .unwrap()
+            .0
     }
 
     /// A status page listing `monitors`, made in storage.

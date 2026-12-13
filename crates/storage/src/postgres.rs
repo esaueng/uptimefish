@@ -83,6 +83,17 @@ macro_rules! clock_ms {
     };
 }
 
+/// Appended to the alert outbox's claim queries, after `ORDER BY` and
+/// `LIMIT`: rows another transaction holds, such as a concurrent claim's,
+/// are skipped rather than waited for, so concurrent claims take disjoint
+/// sets and never deadlock. `NO KEY`, as a claim changes no key, so it does
+/// not wait for delivery log inserts that refer to the row.
+macro_rules! skip_locked {
+    () => {
+        " FOR NO KEY UPDATE SKIP LOCKED"
+    };
+}
+
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]
 #[path = "sql/mod.rs"]

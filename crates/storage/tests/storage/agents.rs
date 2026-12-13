@@ -773,7 +773,7 @@ async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Stor
     let down = result(id, agent.id, BASE + 3 * MINUTE, false);
     state.observe(&down.outcome, down.started_at, threshold);
     store
-        .open_agent_incident(agent.id, &incident(BASE + 3 * MINUTE), &state)
+        .open_agent_incident(agent.id, &incident(BASE + 3 * MINUTE), &state, None)
         .await
         .unwrap();
     assert_eq!(history().await, 2);
@@ -797,12 +797,12 @@ async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Stor
         not_assigned(store.append_agent_result(&later, true).await);
         not_assigned(
             store
-                .resolve_agent_incident(agent.id, id, later.started_at, &next)
+                .resolve_agent_incident(agent.id, id, later.started_at, &next, None)
                 .await,
         );
         not_assigned(
             store
-                .open_agent_incident(agent.id, &incident(BASE + 5 * MINUTE), &next)
+                .open_agent_incident(agent.id, &incident(BASE + 5 * MINUTE), &next, None)
                 .await,
         );
         assert_eq!(history().await, 2, "no result written");
@@ -836,7 +836,7 @@ async fn an_agents_writes_are_refused_once_its_monitor_moves(store: Arc<dyn Stor
     not_found(store.record_agent_observation(&up, &state).await);
     not_found(
         store
-            .open_agent_incident(agent.id, &incident(BASE), &state)
+            .open_agent_incident(agent.id, &incident(BASE), &state, None)
             .await,
     );
 }

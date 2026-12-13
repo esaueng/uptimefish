@@ -1375,13 +1375,15 @@ async fn an_old_outage_still_worries_the_fish() {
                     outage_since: Some(at),
                     last_failure_at: Some(at),
                 },
+                None,
             )
             .await
             .unwrap();
         app.store
-            .resolve_incident(flaky, app.now(), &up)
+            .resolve_incident(flaky, app.now(), &up, None)
             .await
             .unwrap()
+            .0
             .unwrap();
     }
     // The bell's recent eight are all resolved, but the old outage is open.

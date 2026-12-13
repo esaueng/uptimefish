@@ -301,7 +301,7 @@ async fn incidents_and_notes() {
     let owner = app.setup_owner().await;
     let id = app.monitor(&owner, "Site").await;
     let started = Timestamp::from_unix_millis(START - 60_000);
-    let record = app
+    let (record, _) = app
         .store
         .open_incident(
             &Incident {
@@ -317,6 +317,7 @@ async fn incidents_and_notes() {
                 outage_since: Some(started),
                 last_failure_at: Some(started),
             },
+            None,
         )
         .await
         .unwrap();
@@ -456,6 +457,7 @@ async fn changing_to_or_from_a_heartbeat_starts_the_state_over() {
                 outage_since: Some(down),
                 last_failure_at: Some(down),
             },
+            None,
         )
         .await
         .unwrap();

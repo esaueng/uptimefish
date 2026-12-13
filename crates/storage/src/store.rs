@@ -42,11 +42,12 @@ use crate::error::Result;
 use crate::group::{MonitorGroup, Tag};
 use crate::id::{
     AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
-    NoteId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
+    NoteId, OutboxId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
 use crate::incident::{IncidentNote, IncidentRecord};
 use crate::maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 use crate::monitor::MonitorRecord;
+use crate::outbox::{NewOutbox, OutboxClaim, OutboxEntry, OutboxProgress, OutboxPruned, SenderId};
 use crate::results::{Bucket, DayUptime, Page, TimeRange, Uptime};
 use crate::secret::TokenHash;
 use crate::status_page::{
@@ -455,21 +456,30 @@ pub trait Storage: Send + Sync + 'static {
     /// Opens an incident and saves the state that opened it, in one
     /// transaction. `Conflict(OpenIncident)` if one is already open, and
     /// then the state is not saved either.
+    ///
+    /// With `outbox`, the same transaction also writes the down alert the
+    /// incident owes to the alert outbox, and returns its id: either both
+    /// commit or neither does.
     async fn open_incident(
         &self,
         incident: &Incident,
         state: &MonitorState,
-    ) -> Result<IncidentRecord>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)>;
 
     /// Resolves the monitor's open incident at `at` and saves `state`, in one
     /// transaction. The state is saved even when no incident is open, and
-    /// then the result is `None`.
+    /// then the record is `None`.
+    ///
+    /// With `outbox`, the same transaction also writes the recovery alert to
+    /// the alert outbox, even when no incident was open, and returns its id.
     async fn resolve_incident(
         &self,
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,
-    ) -> Result<Option<IncidentRecord>>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)>;
 
     // An agent's results. The API checks that a monitor runs from the agent
     // before it takes the agent's results, but the monitor can move before
@@ -499,7 +509,8 @@ pub trait Storage: Send + Sync + 'static {
         agent: LocationId,
         incident: &Incident,
         state: &MonitorState,
-    ) -> Result<IncidentRecord>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)>;
 
     /// [`resolve_incident`](Self::resolve_incident) for a result of
     /// `agent`. `NotFound` if the monitor is gone.
@@ -509,7 +520,8 @@ pub trait Storage: Send + Sync + 'static {
         monitor: MonitorId,
         at: Timestamp,
         state: &MonitorState,
-    ) -> Result<Option<IncidentRecord>>;
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)>;
 
     async fn open_incident_for(
         &self,
@@ -546,6 +558,56 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<Vec<IncidentNote>>;
 
     async fn delete_incident_note(&self, account: AccountId, id: NoteId) -> Result<()>;
+
+    // The alert outbox (see `OutboxEntry`). Rows are written by the
+    // incident writers above.
+
+    /// Takes over unsent alerts for `owner`, a server process, whose engine
+    /// runs under the lease `epoch` (`None` without one), in one
+    /// transaction:
+    ///
+    /// - Unsent rows created more than
+    ///   [`OUTBOX_REPLAY_WINDOW`](crate::OUTBOX_REPLAY_WINDOW) before `now`
+    ///   that another process owns are marked expired, and returned in
+    ///   [`OutboxClaim::expired`], once.
+    /// - Up to `limit` unsent rows within the window, oldest first, become
+    ///   `owner`'s, unless `owner` already owns them (its older engine may
+    ///   still be sending them) or their owner runs under a higher epoch.
+    ///   A `None` epoch on either side may take a row. Call again while it
+    ///   returns `limit` rows; [`OUTBOX_CLAIM_PAGE`](crate::OUTBOX_CLAIM_PAGE)
+    ///   is the usual `limit`.
+    ///
+    /// On Postgres, rows another transaction holds, such as a concurrent
+    /// claim's, are skipped, so concurrent claims take disjoint sets.
+    async fn claim_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim>;
+
+    /// Checks before a delivery attempt that `owner` still owns the unsent
+    /// row, and notes the time. `false` when it does not: another process
+    /// claimed it, it was sent, or its monitor was deleted. Then the attempt
+    /// should not be made.
+    async fn fence_outbox(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool>;
+
+    /// Marks the row sent, once every channel and subscriber has a final
+    /// outcome. `false`, changing nothing, unless `owner` owns it and it
+    /// was unsent.
+    async fn outbox_sent(&self, id: OutboxId, owner: &SenderId, now: Timestamp) -> Result<bool>;
+
+    /// The channels and subscribers the delivery log shows as delivered
+    /// for the row, for a replay to skip.
+    async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress>;
+
+    /// A monitor's outbox rows, newest first.
+    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>>;
+
+    /// Deletes outbox rows created before `before`, counting those never
+    /// sent. Delivery log entries for them stay, without the link.
+    async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned>;
 
     // Notification channels.
 

@@ -643,7 +643,7 @@ async fn seed_monitors(
                 outage_since: Some(started),
                 last_failure_at: Some(started),
             };
-            store.open_incident(&incident, &down).await?;
+            store.open_incident(&incident, &down, None).await?;
             let resolved = Timestamp::from_unix_millis(now - start + minutes * MINUTE);
             let up = MonitorState {
                 status: Status::Up,
@@ -652,7 +652,7 @@ async fn seed_monitors(
                 outage_since: None,
                 last_failure_at: Some(started),
             };
-            store.resolve_incident(id, resolved, &up).await?;
+            store.resolve_incident(id, resolved, &up, None).await?;
         }
         let state = match demo.pattern {
             Pattern::Down => {
@@ -664,7 +664,7 @@ async fn seed_monitors(
                     outage_since: Some(started),
                     last_failure_at: Some(Timestamp::from_unix_millis(now - MINUTE)),
                 };
-                let incident = store
+                let (incident, _) = store
                     .open_incident(
                         &Incident {
                             monitor: id,
@@ -673,6 +673,7 @@ async fn seed_monitors(
                             cause: Failure::Status { code: 503 },
                         },
                         &state,
+                        None,
                     )
                     .await?;
                 store
