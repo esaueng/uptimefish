@@ -33,6 +33,11 @@ cut.
   `database.migrate = false` it refuses the unknown migrations, and with
   `true` sqlx refuses to migrate. Upgrade every node, and see
   [deploy/README.md](deploy/README.md#upgrades) to roll back.
+- `Limits::max_subscribers` caps the confirmed email subscribers across all
+  of an account's status pages (default: no limit). At the cap, subscribing
+  and confirming are refused with 403 `subscriptions_full`, and the public
+  page says it is not taking new subscribers. Older configurations without
+  the field load unchanged.
 
 ### Changed
 

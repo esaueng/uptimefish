@@ -88,6 +88,9 @@ pub struct EmailPauses {
     pub after_log: Option<Arc<Pause>>,
     /// When a confirmation task ends, however it ends. Never holds.
     pub finished: Option<Arc<Pause>>,
+    /// In confirming a subscription, after the link's subscriber is read
+    /// and before the subscriber limit is checked.
+    pub before_room_check: Option<Arc<Pause>>,
     /// How many upcoming tries to give back a claim fail, as if storage
     /// were down.
     pub fail_give_backs: Option<Arc<AtomicU32>>,

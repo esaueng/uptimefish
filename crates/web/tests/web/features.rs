@@ -7,7 +7,7 @@ use uptimefish_storage::{
     BarWindow, MaintenanceFilter, MaintenanceInput, Page, SectionInput, StatusPageMonitor,
 };
 
-use crate::harness::{OWNER, app, link};
+use crate::harness::{OWNER, app, app_with, link};
 
 /// `2026-01-01T00:00` plus `minutes`, as a `datetime-local` value.
 fn local(minutes: i64) -> String {
@@ -513,6 +513,47 @@ async fn the_status_page_editor_arranges_sections() {
         "24 per monitor"
     );
     assert!(public.text.contains("Get notified"));
+}
+
+#[tokio::test]
+async fn a_full_page_says_it_is_not_taking_subscribers() {
+    let app = app_with(|config| config.limits.max_subscribers = Some(0)).await;
+    let _owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let api = app
+        .http_monitor(account, "API", "https://api.example/")
+        .await;
+    app.page(account, "acme", true, None, &[(api, None)]).await;
+    let page = app
+        .store
+        .status_page_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap();
+    let input = uptimefish_storage::StatusPageInput {
+        slug: page.slug.clone(),
+        title: page.title.clone(),
+        description: page.description.clone(),
+        published: true,
+        custom_hostname: None,
+        bar_window: Some(page.bar_window),
+        look: Some(page.look),
+        subscriptions_enabled: Some(true),
+    };
+    app.store
+        .update_status_page(account, page.id, &input, app.now())
+        .await
+        .unwrap();
+
+    let full = app
+        .post("/status/acme/subscribe")
+        .plain()
+        .form(&[("email", "reader@example.net")])
+        .send()
+        .await;
+    assert_eq!(full.status, StatusCode::FORBIDDEN);
+    assert!(full.text.contains("Not taking new subscribers"));
+    assert!(full.text.contains("/status/acme"), "links back to the page");
 }
 
 #[tokio::test]

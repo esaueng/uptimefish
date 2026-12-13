@@ -136,6 +136,11 @@ fn refused(error: &ApiError, back: Option<(String, String)>) -> Result<Response,
             "Email updates are not available",
             "This status page does not offer email updates.".to_owned(),
         ),
+        "subscriptions_full" => (
+            "Not taking new subscribers",
+            "This status page is not taking new subscribers right now. Please try again later."
+                .to_owned(),
+        ),
         _ if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             ("Check the address", sentence(error.message()))
         }
