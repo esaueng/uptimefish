@@ -37,13 +37,30 @@ async fn first_monitor(app: &App) -> MonitorId {
         .id
 }
 
+/// The login form as the demo draws it: both fields filled in with the
+/// demo's login, and the address nowhere else on the page, since a proxy
+/// that hides email addresses in page text leaves attributes alone.
+fn assert_login_filled_in(page: &str) {
+    assert!(
+        page.contains(&format!("name=\"email\" type=\"email\" value=\"{EMAIL}\"")),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!(
+            "name=\"password\" type=\"password\" value=\"{PASSWORD}\""
+        )),
+        "{page}"
+    );
+    assert_eq!(page.matches(EMAIL).count(), 1, "{page}");
+    assert!(page.contains("autocomplete=\"off\""), "{page}");
+}
+
 #[tokio::test]
-async fn the_login_page_shows_the_demo_login_and_every_page_says_it_is_a_demo() {
+async fn the_login_page_fills_in_the_demo_login_and_every_page_says_it_is_a_demo() {
     let app = demo_app().await;
     let login = app.get("/login").send().await;
     login.ok();
-    assert!(login.text.contains(EMAIL), "{}", login.text);
-    assert!(login.text.contains(PASSWORD));
+    assert_login_filled_in(&login.text);
     assert!(login.text.contains("id=\"demo-notice\""));
 
     let session = sign_in(&app).await;
@@ -137,6 +154,37 @@ async fn heartbeat_pings_are_refused_whatever_their_method() {
 }
 
 #[tokio::test]
+async fn a_login_typed_over_is_filled_in_again() {
+    let app = demo_app().await;
+    let wrong = app
+        .post("/login")
+        .form(&[
+            ("email", "someone@else.test"),
+            ("password", "not it"),
+            ("next", "/"),
+        ])
+        .send()
+        .await;
+    assert_eq!(
+        wrong.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        wrong.text
+    );
+    assert_login_filled_in(&wrong.text);
+    assert_eq!(
+        wrong
+            .text
+            .matches("The email or password is incorrect")
+            .count(),
+        1,
+        "{}",
+        wrong.text
+    );
+    assert!(!wrong.text.contains("someone@else.test"), "{}", wrong.text);
+}
+
+#[tokio::test]
 async fn wrong_passwords_from_one_visitor_never_lock_out_another() {
     let app = demo_app().await;
     let mut limited = false;
@@ -185,4 +233,5 @@ async fn outside_a_demo_there_is_no_demo_page_or_notice() {
     let login = app.get("/login").send().await;
     assert!(!login.text.contains("demo-notice"));
     assert!(!login.text.contains(PASSWORD));
+    assert!(!login.text.contains(EMAIL));
 }

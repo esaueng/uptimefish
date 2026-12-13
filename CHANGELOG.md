@@ -23,12 +23,12 @@ cut.
   back; a claim says when rows it skipped are still pending; and a row
   reported expired is never marked sent. The engine does not use any of it
   yet, and still sends alerts from memory.
-- The migrations only add, so a 0.8.0 node that shares the database keeps
+- The migrations only add, so a 0.8.x node that shares the database keeps
   running once they are applied, and nothing it writes fails. On Postgres,
   `0006` changes only the catalog under its locks, reading no existing
   table, and `0007` builds the index on `deliveries.outbox_id` with `CREATE
   INDEX CONCURRENTLY`, so a running server's delivery log reads and writes
-  never wait for it. A 0.8.0 node cannot start again, though: with
+  never wait for it. A 0.8.x node cannot start again, though: with
   `database.migrate = false` it refuses the unknown migrations, and with
   `true` sqlx refuses to migrate. Upgrade every node, and see
   [deploy/README.md](deploy/README.md#upgrades) to roll back.
@@ -40,6 +40,18 @@ cut.
   would wait for in turn. It is the same lock earlier releases take. A
   concurrent index build that failed partway is dropped and built again the
   next time the server migrates.
+
+## 0.8.1 - 2026-12-12
+
+### Changed
+
+- `uptimefish demo`'s login page fills in the demo's login, so a visitor
+  only selects Log in, and fills it in again on every load, including after
+  a login typed over it fails. The address is no longer written in the
+  page's text, where proxies that hide email addresses, such as
+  Cloudflare's Email Obfuscation, replaced it.
+- The demo's read-only banner is now a small note in the bottom-left
+  corner: "Read-only demo, made-up monitors · Get your own".
 
 ## 0.8.0 - 2026-12-12
 
