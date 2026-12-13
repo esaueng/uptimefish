@@ -229,9 +229,7 @@ impl Claimer {
             } = self.try_claim(true).await;
             match tried {
                 Tried::Claimed { full: true } if more => failed = 0,
-                // A refused claim says nothing of the rows another claim
-                // reported pending: a new token can still take them.
-                Tried::Claimed { .. } | Tried::Retried | Tried::Impossible if more => {
+                Tried::Claimed { .. } | Tried::Retried if more => {
                     tracing::info!(
                         "unsent alerts are still held elsewhere; claiming them from the background, \
                          so they may go out after newer alerts"
@@ -303,9 +301,7 @@ impl Claimer {
             } = self.try_claim(pending).await;
             (wait, pending) = match tried {
                 Tried::Claimed { full: true } if more => (Duration::ZERO, true),
-                Tried::Claimed { .. } | Tried::Retried | Tried::Impossible if more => {
-                    (MORE_PENDING_CLAIM, true)
-                }
+                Tried::Claimed { .. } | Tried::Retried if more => (MORE_PENDING_CLAIM, true),
                 Tried::Failed => (BACKGROUND_CLAIM, pending || more),
                 Tried::Claimed { .. } | Tried::Impossible | Tried::Retried => {
                     if !unresolved {
