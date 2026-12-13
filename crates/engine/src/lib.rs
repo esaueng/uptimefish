@@ -62,11 +62,17 @@
 //! with it. An alert cut off before it is handled, by a crash, the shutdown
 //! deadline, a failed lookup of its channels, or a database outage that
 //! outlasts every check of its row before an attempt, leaves its row
-//! unsent: the alert owed is recorded, though no engine takes over
-//! another's unsent rows yet, so it is not sent, even on a single node and
-//! even after a restart. A crash between a transition's commit and
-//! appending its result loses that result from the history, never the
-//! state that counts it.
+//! unsent, and the next engine of another server process takes it over
+//! (see [Takeover](#takeover)): the other node's, or this node's after a
+//! restart, as a restarted server is a new process. A crash between a
+//! transition's commit and appending its result loses that result from the
+//! history, never the state that counts it.
+//!
+//! A transition whose write committed but whose reply was lost is retried
+//! by the next result, which finds its work done and writes no second row
+//! and sends no alert of its own. The row the first write committed is
+//! still owed, but its own process never claims it, so it waits for the
+//! next engine of another process (see [Takeover](#takeover)).
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
 //! earlier release, or one with no sender, writes no outbox row with a
@@ -165,9 +171,11 @@
 //! # Notifications
 //!
 //! Each enabled channel linked to the monitor gets its own task, so a slow or
-//! failing channel never holds up checks or other channels. A channel gets a
-//! monitor's alerts in order, so "recovered" never overtakes a "down" that is
-//! still being retried. Retryable errors
+//! failing channel never holds up checks or other channels. Within one
+//! engine, a channel gets a monitor's alerts in order, so "recovered" never
+//! overtakes a "down" that engine is still retrying; alerts of different
+//! engines, as across a hand-over, have no such order (see Takeover).
+//! Retryable errors
 //! are retried with jittered exponential backoff, honouring `Retry-After`
 //! ([`RetryPolicy`]). Every attempt is written to the delivery log. Email
 //! channels count against [`Limits::monthly_alert_emails`](uptimefish_core::Limits::monthly_alert_emails);
@@ -182,6 +190,82 @@
 //! so a delivery stops once another engine takes its row over, or the
 //! monitor is deleted. Every attempt is logged with its outbox row and
 //! [`EngineConfig::lease_epoch`].
+//!
+//! # Takeover
+//!
+//! Each engine, as it starts, claims the outbox rows that other server
+//! processes left unsent, up to an hour old, and queues them before it
+//! schedules any monitor, so within a monitor the alerts claimed then go
+//! ahead of those this engine's checks raise. A lane holds a bounded
+//! number of alerts; one a full lane refuses is left unsent, as any alert
+//! a full lane refuses is. Rows a claim skipped because another
+//! transaction held them, or rows of a claim that failed at startup, may
+//! be claimed before the checks run, while pages come back full, or else
+//! from the background once they run. Beyond that the order of replayed alerts is best-effort:
+//! across monitors sharing a channel, across claims, and across engines,
+//! including a hand-over within one process, a replayed alert can reach a
+//! channel after a newer one, and a "down" after its "recovered". A claim
+//! never takes a
+//! row its own process owns, since an older engine of the process may still
+//! be sending it, nor one whose owner runs under a higher alert-lease
+//! epoch; an engine with no epoch, or a row raised without one, may take
+//! any. The holder a row is taken from stops at its next attempt, when its
+//! fence check fails, so at most the attempt already on the wire is sent
+//! twice. A replayed alert gets a fresh retry budget and skips the channels
+//! and subscribers the delivery log shows it already reached; one that
+//! gave up or was skipped there is tried again.
+//!
+//! A claim that fails is tried again with the same claim token, which
+//! finds the rows of a claim that committed but lost its reply, 3 times a
+//! second apart; then the engine starts anyway and keeps trying every
+//! 30 s until a try goes through, and alerts it takes over then may go out
+//! after newer ones. While any claim that returns reports more rows
+//! pending, a retry of an earlier engine's claim included, it claims
+//! again with a new token: at once, before scheduling, while pages come
+//! back full, then every 5 s until none is pending. A claim storage
+//! refuses for good, as for an epoch it cannot store, is dropped. Rows
+//! that nobody sent within the hour are marked expired, never sent, logged
+//! once and counted in [`EngineStats::alerts_expired_unsent`]. Maintenance
+//! prunes outbox rows with the delivery log's retention, and logs those
+//! pruned that were never sent.
+//!
+//! A claim whose outcome is not known outlives its engine. It stays in its
+//! process's book of unresolved claims until a try at it returns, and each
+//! claim of any engine of the process first retries those, with their own
+//! token and the epoch they were made under, and sends what they took. So
+//! when a claim commits but loses its reply and a new lease grant hands
+//! the engine over before it retries, the next engine of the same process,
+//! which takes none of its own process's rows, still sends them. Those
+//! tries run one at a time, so a claim's rows are sent by one engine only.
+//!
+//! A "down" whose incident is resolved is never taken over: the claim
+//! marks it superseded, and it is logged. Its "recovered" covers it,
+//! whether that was sent, gave up after its retries, or is still unsent,
+//! and then taken over and sent in its own right. The claim reads the
+//! incident in the statement that picks the rows it takes, so it never
+//! takes a down after it has seen its incident resolved. That makes a late
+//! "down" rarer, not impossible: a down taken while its incident was open
+//! can still follow its "recovered" when the two go out from different
+//! claims or engines. The accepted cost: in rare cases where a down's
+//! sending was cut short, a webhook may receive a "recovered" without its
+//! "down".
+//!
+//! An engine claims only as it starts, and from the background until those
+//! claims are done. These gaps remain:
+//!
+//! - An alert whose transition committed but whose reply was lost waits
+//!   until an engine of another process starts: the next restart, or the
+//!   other node taking over. It is lost if that happens more than an hour
+//!   later. The same goes for an alert whose delivery its engine stopped
+//!   unsent, at the shutdown grace or after a database outage that
+//!   outlasts every fence check, while the process runs on.
+//! - An alert the old owner commits after this engine's claims at startup,
+//!   as from a check still in flight as its lease lapsed, waits in the same
+//!   way, and is lost the same way.
+//! - Expiry compares the `created_at` the raising server gave a row with
+//!   the claiming server's clock, so a claimant whose clock runs more than
+//!   an hour ahead expires rows still due, and one that runs behind may
+//!   send a row somewhat past the hour.
 //!
 //! # Maintenance windows
 //!
@@ -212,7 +296,8 @@
 //! already under way: checks in flight finish and go through the whole
 //! pipeline, for up to [`HAND_OVER_DRAIN`], and every alert and notice
 //! raised by a committed transition is delivered, with its retries, with no
-//! deadline until shutdown begins. A missed alert is worse than a
+//! deadline until shutdown begins, unless the next engine of another
+//! process takes its row over first. A missed alert is worse than a
 //! duplicate. [`Engine::checks_stopped`] says when the checks are done, so
 //! the next engine can start once they are, while the last notifications
 //! may still be going out. A check still running at [`HAND_OVER_DRAIN`] is
@@ -251,6 +336,7 @@ mod ports;
 mod resync;
 mod retry;
 mod store;
+mod takeover;
 mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};

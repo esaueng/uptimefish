@@ -361,14 +361,21 @@ prunes old data only while it is active:
   duplicate: checks in flight finish and are stored, and every alert and
   subscriber notice of an incident already opened or resolved, or a
   maintenance start already claimed, is still delivered, with its
-  retries, until it succeeds, runs out of attempts, or the server shuts
-  down. So a delivery can go out after the lease is lost, and the other
-  node, which adopts the saved state, does not send it again. The node
-  becomes active again only once its checks in flight have finished, or
-  after 2 minutes, when a check still stuck, as on a database lock, is
-  aborted and its monitor logged; a write stuck that long that commits
-  later may lose its alert. The
-  dashboard, API and status pages keep working from the shared database.
+  retries, until it succeeds, runs out of attempts, the server shuts
+  down, or the other node takes it over. So a delivery can go out after
+  the lease is lost. The other node, which adopts the saved state, raises
+  no second alert for it, but its engine takes over, as it starts, every
+  alert under an hour old that this node left unsent (they are kept in
+  the database's alert outbox), and this node's retries of those stop at
+  their next attempt. It claims as it starts, and from the background
+  only until those claims are done, so an alert this node commits after
+  that, from a check still in flight, may wait for the next engine start
+  on the other node (or this node's own next restart), and is lost if
+  that comes more than an hour later. The node becomes active
+  again only once its checks in flight have finished, or after 2 minutes,
+  when a check still stuck, as on a database lock, is aborted and its
+  monitor logged; a write stuck that long that commits later leaves its
+  alert waiting in the same way. The dashboard, API and status pages keep working from the shared database.
   Edits take effect when the node is next active. Heartbeat pings are
   stored; the active node reads the last stored ping before it counts a
   deadline missed, so a ping that reached the passive node counts too. A

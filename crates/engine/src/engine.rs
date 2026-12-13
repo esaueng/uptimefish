@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{self, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use uptimefish_checker::Checker;
 use uptimefish_core::MonitorId;
@@ -30,6 +31,7 @@ use crate::outbox::Raiser;
 use crate::ports::Probe;
 use crate::resync::{Plan, Resync};
 use crate::store::{StorageStore, Store};
+use crate::takeover::{Claimer, Next};
 use crate::windows::{self, Windows};
 
 /// The longest a hand-over waits for the checks in flight to go through the
@@ -41,9 +43,12 @@ use crate::windows::{self, Windows};
 ///
 /// Aborting one has a residual risk: a write stalled past this bound that
 /// commits after its task was aborted, such as an incident whose
-/// transaction the database completes anyway, has lost the alert that
-/// would have followed it. The next engine loads that state and adopts the
-/// transition without alerting.
+/// transaction the database completes anyway, never has its alert sent by
+/// this engine. The next engine loads that state and adopts the transition
+/// without alerting; the alert's outbox row, owned by this process, waits
+/// for an engine of another process to take it over as it starts: the
+/// other node's next engine, or this node's after a restart. It is not sent
+/// if that start comes more than an hour later.
 pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
 
 /// The engine could not run.
@@ -215,7 +220,8 @@ impl Engine {
     /// already under way is not lost: checks in flight finish and go
     /// through the whole pipeline, storage writes included, and every alert
     /// and notice raised by a committed transition or claim is delivered,
-    /// with its retries. Checks still in flight
+    /// with its retries, unless another process's engine takes its outbox
+    /// row over, when it stops at its next attempt. Checks still in flight
     /// [`HAND_OVER_DRAIN`] after the hand-over are aborted, and their
     /// monitors logged. Notifications are not cut short until `shutdown` is
     /// cancelled too, which gives them, and the checks if sooner,
@@ -277,6 +283,20 @@ impl Engine {
             () = hand_over.cancelled() => None,
             started = starting => Some(started?),
         };
+        // Alerts other processes left unsent are taken over and queued
+        // before any monitor is scheduled, so each goes out ahead of what
+        // this engine's checks raise. Out of the select above: a claim
+        // under way finishes, so the rows it took are not dropped unsent.
+        let mut claims = None;
+        if started.is_some()
+            && let Some(mut claimer) = Claimer::new(&shared)
+        {
+            claims = claimer
+                .at_startup(&stop, &hand_over)
+                .await
+                .map(|next| (claimer, next));
+        }
+        let started = started.filter(|_| !stop.is_cancelled() && !hand_over.is_cancelled());
         match started {
             Some((monitors, loaded)) => {
                 let mut resync = Resync::new(
@@ -291,7 +311,7 @@ impl Engine {
                     tasks.spawn(id, Some(Loaded { record, state }));
                 }
                 shared.ledger.start();
-                let mut background = Background::spawn(&shared, &stop, loaded);
+                let mut background = Background::spawn(&shared, &stop, loaded, claims);
                 let mut commands_open = true;
                 loop {
                     tokio::select! {
@@ -332,7 +352,7 @@ impl Engine {
                 background.stop_pruning_and_agents().await;
                 let limit = DrainLimit::new(&grace, &hand_over);
                 tasks.drain(&limit).await;
-                background.finish_windows(&limit).await;
+                background.finish_windows_and_claims(&limit).await;
             }
             None => {
                 tracing::info!("engine stopped before it started");
@@ -351,6 +371,10 @@ struct Background {
     maintenance: JoinHandle<()>,
     windows: JoinHandle<()>,
     agents: Option<JoinHandle<()>>,
+    /// The claims at startup still unfinished, retried or continued from
+    /// the background until they are done. Aborted if dropped, as when
+    /// [`Engine::run`] is, so they never outlive the engine.
+    claims: Option<AbortOnDropHandle<()>>,
 }
 
 impl Background {
@@ -358,8 +382,14 @@ impl Background {
         shared: &Arc<Shared>,
         stop: &CancellationToken,
         loaded: Option<Vec<MaintenanceWindow>>,
+        claims: Option<(Claimer, Next)>,
     ) -> Self {
         Self {
+            claims: claims.map(|(claimer, next)| {
+                AbortOnDropHandle::new(tokio::spawn(
+                    claimer.run(next, stop.clone()).in_current_span(),
+                ))
+            }),
             maintenance: tokio::spawn(
                 maintenance::run(shared.clone(), stop.clone()).in_current_span(),
             ),
@@ -384,9 +414,10 @@ impl Background {
         }
     }
 
-    /// Waits for the windows task, already told to stop, until `limit`
-    /// expires.
-    async fn finish_windows(mut self, limit: &DrainLimit<'_>) {
+    /// Waits for the windows and claim tasks, already told to stop, until
+    /// `limit` expires. A claim under way finishes, and its alerts are
+    /// queued, unless the limit cuts it short.
+    async fn finish_windows_and_claims(mut self, limit: &DrainLimit<'_>) {
         let finished = tokio::select! {
             biased;
             _ = &mut self.windows => true,
@@ -395,6 +426,17 @@ impl Background {
         if !finished {
             self.windows.abort();
             let _ = self.windows.await;
+        }
+        if let Some(mut claims) = self.claims {
+            let finished = tokio::select! {
+                biased;
+                _ = &mut claims => true,
+                () = limit.expired() => false,
+            };
+            if !finished {
+                claims.abort();
+                let _ = claims.await;
+            }
         }
     }
 }

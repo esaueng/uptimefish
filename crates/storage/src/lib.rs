@@ -103,7 +103,7 @@ pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
 pub use outbox::{
     ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_CLAIM_PAGE, OUTBOX_REPLAY_WINDOW, OutboxClaim,
-    OutboxEntry, OutboxEvent, OutboxProgress, OutboxPruned, SenderId,
+    OutboxEntry, OutboxEvent, OutboxProgress, OutboxPruned, SenderId, SupersededAlert,
 };
 pub use postgres::PostgresStore;
 pub use results::{Bucket, DayUptime, Page, TimeRange, Uptime};

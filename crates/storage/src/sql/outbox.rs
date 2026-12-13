@@ -11,7 +11,7 @@ use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{AccountId, ChannelId, IncidentId, OutboxId, SubscriberId};
 use crate::outbox::{
     ClaimToken, ExpiredAlert, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim, OutboxEntry,
-    OutboxEvent, OutboxProgress, OutboxPruned, SenderId, sql_epoch,
+    OutboxEvent, OutboxProgress, OutboxPruned, SenderId, SupersededAlert, sql_epoch,
 };
 use crate::{IncidentRecord, Page};
 
@@ -19,7 +19,7 @@ macro_rules! columns {
     () => {
         "id, account_id, monitor_id, incident_id, event, monitor_name, monitor_target, \
          started_at, resolved_at, cause, created_at, raised_epoch, owner, owner_epoch, \
-         claim_token, claimed_at, claims, sent_at, expired_at"
+         claim_token, claimed_at, claims, sent_at, expired_at, superseded_at"
     };
 }
 
@@ -44,6 +44,7 @@ struct OutboxRow {
     claims: i32,
     sent_at: Option<i64>,
     expired_at: Option<i64>,
+    superseded_at: Option<i64>,
 }
 
 fn corrupt(what: &'static str) -> StorageError {
@@ -87,6 +88,7 @@ impl TryFrom<OutboxRow> for OutboxEntry {
             claims: u32::try_from(row.claims).map_err(|_| corrupt("an outbox claim count"))?,
             sent_at: row.sent_at.map(time),
             expired_at: row.expired_at.map(time),
+            superseded_at: row.superseded_at.map(time),
         })
     }
 }
@@ -187,9 +189,34 @@ fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<
     })
 }
 
+/// The rows a claim of `owner` under `epoch` may take: unsent, unexpired,
+/// within the window (`created_at >= cutoff`), of another process, and of
+/// no higher epoch. `$1` is the owner, `$2` the epoch and `$3` the cutoff.
+macro_rules! due {
+    () => {
+        "sent_at IS NULL AND expired_at IS NULL AND created_at >= $3 AND owner <> $1 \
+         AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2)"
+    };
+}
+
+/// Whether the row `held` is a down alert whose incident is resolved. Such
+/// a down is never taken by a claim, whether its recovery was sent, failed
+/// every retry, or is still unsent: its recovery covers it, and is sent or
+/// taken over in its own right, so a webhook may get a "recovered" without
+/// its "down" when the down's sending was lost. The recovery row's state
+/// plays no part. An incident is never reopened, so a resolved one stays
+/// resolved.
+macro_rules! covered {
+    () => {
+        "held.event = 'down' AND EXISTS (SELECT 1 FROM incidents \
+         WHERE incidents.id = held.incident_id AND incidents.resolved_at IS NOT NULL)"
+    };
+}
+
 /// One claim, in a transaction: marks rows other processes left unsent
-/// past the window expired, then takes over up to `limit` rows that are
-/// due, oldest first, all under `token`. On Postgres, rows another
+/// past the window expired, takes over up to `limit` rows that are due,
+/// oldest first, except down alerts whose incident is resolved, then marks
+/// those downs superseded, all under `token`. On Postgres, rows another
 /// transaction holds, such as a concurrent claim's or a fence's, are
 /// skipped rather than waited for, so concurrent claims take disjoint sets
 /// and never deadlock; `more_pending` then tells the caller to come back.
@@ -213,7 +240,7 @@ pub(super) async fn claim(
     let cutoff =
         ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
 
-    let (claimed, expired) = match made_by(conn, token).await? {
+    let taken = match made_by(conn, token).await? {
         Some(made) => replay_own(conn, owner, epoch, token, made).await?,
         None => {
             // An engine's token, which no claim records (see
@@ -265,10 +292,19 @@ pub(super) async fn claim(
     .fetch_one(&mut *conn)
     .await?;
     Ok(OutboxClaim {
-        claimed,
-        expired,
+        claimed: taken.claimed,
+        expired: taken.expired,
+        superseded: taken.superseded,
         more_pending,
     })
+}
+
+/// What a claim took, expired and superseded, each by id.
+#[derive(Default)]
+struct Taken {
+    claimed: Vec<OutboxEntry>,
+    expired: Vec<ExpiredAlert>,
+    superseded: Vec<SupersededAlert>,
 }
 
 /// A claim token another claim, process, epoch or engine holds.
@@ -294,7 +330,7 @@ async fn replay_own(
     epoch: Option<i64>,
     token: &ClaimToken,
     (made_owner, made_epoch): (String, Option<i64>),
-) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+) -> Result<Taken> {
     if made_owner != owner.as_str() || made_epoch != epoch {
         return Err(token_taken());
     }
@@ -302,38 +338,60 @@ async fn replay_own(
 }
 
 /// What the claim `token`, recorded as `owner`'s, still holds: the unsent
-/// rows it took, and those it expired.
-async fn replay(
-    conn: &mut Conn,
-    owner: &SenderId,
-    token: &ClaimToken,
-) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+/// rows it took, those it expired, and those it superseded.
+async fn replay(conn: &mut Conn, owner: &SenderId, token: &ClaimToken) -> Result<Taken> {
     let held: Vec<OutboxRow> = sqlx::query_as(concat!(
         "SELECT ",
         columns!(),
-        " FROM alert_outbox WHERE claim_token = $1 AND sent_at IS NULL ORDER BY id"
+        " FROM alert_outbox WHERE claim_token = $1 \
+         AND (sent_at IS NULL OR superseded_at IS NOT NULL) ORDER BY id"
     ))
     .bind(token.as_str())
     .fetch_all(&mut *conn)
     .await?;
-    let mut claimed = Vec::new();
-    let mut expired = Vec::new();
+    let mut taken = Taken::default();
     for row in held {
-        if row.expired_at.is_some() {
-            expired.push(expired_alert(
+        if row.superseded_at.is_some() {
+            taken.superseded.push(superseded_alert(
+                row.id,
+                row.monitor_id,
+                row.incident_id,
+                row.created_at,
+            )?);
+        } else if row.expired_at.is_some() {
+            taken.expired.push(expired_alert(
                 row.id,
                 row.monitor_id,
                 &row.event,
                 row.created_at,
             )?);
         } else if row.owner == owner.as_str() {
-            claimed.push(OutboxEntry::try_from(row)?);
+            taken.claimed.push(OutboxEntry::try_from(row)?);
         }
     }
-    Ok((claimed, expired))
+    Ok(taken)
 }
 
-/// The writes of a claim not made before: the expiry, then the takeover.
+/// A superseded row as a claim reports it.
+fn superseded_alert(
+    id: i64,
+    monitor: i64,
+    incident: Option<i64>,
+    created_at: i64,
+) -> Result<SupersededAlert> {
+    Ok(SupersededAlert {
+        id: OutboxId(id_from(id)),
+        monitor: MonitorId(id_from(monitor)),
+        incident: IncidentId(id_from(
+            incident.ok_or_else(|| corrupt("a superseded outbox row has no incident"))?,
+        )),
+        created_at: time(created_at),
+    })
+}
+
+/// The writes of a claim not made before: the expiry, then the takeover of
+/// rows due (see `due!`) and the superseding of covered downs (see
+/// `covered!`).
 async fn take(
     conn: &mut Conn,
     owner: &SenderId,
@@ -342,7 +400,7 @@ async fn take(
     now: Timestamp,
     cutoff: i64,
     limit: u32,
-) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+) -> Result<Taken> {
     // The expiring claim's token replaces the holder's, so the holder's
     // next fence fails and it never marks the row sent, and a retry of this
     // claim finds what it expired.
@@ -367,35 +425,79 @@ async fn take(
         .collect::<Result<Vec<_>>>()?;
     expired.sort_by_key(|alert| alert.id);
 
-    // A row whose owner runs under a higher epoch is left to it. A NULL
-    // epoch on either side may take a row: an engine without a lease can
-    // still recover what a stopped one left, as dual sending around a
-    // witness outage is accepted.
+    // The takeover. A row whose owner runs under a higher epoch is left
+    // to it. A NULL epoch on either side may take a row: an engine without
+    // a lease can still recover what a stopped one left, as dual sending
+    // around a witness outage is accepted. A down whose incident is
+    // resolved is never taken (see `covered!`): the incident is read in
+    // this statement, under the snapshot that picks and locks the rows, so
+    // no down is taken once the claim sees its incident resolved. One
+    // resolved after that snapshot is taken, and sent ahead of its
+    // recovery, which has a higher id.
     let rows: Vec<OutboxRow> = sqlx::query_as(concat!(
-        "WITH due AS (SELECT id AS due_id FROM alert_outbox \
-         WHERE sent_at IS NULL AND expired_at IS NULL AND created_at >= $4 AND owner <> $1 \
-         AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2) \
-         ORDER BY id LIMIT $5",
+        "WITH due AS (SELECT id AS due_id FROM alert_outbox held WHERE ",
+        due!(),
+        " AND NOT (",
+        covered!(),
+        ") ORDER BY id LIMIT $5",
         skip_locked!(),
         ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
-         claimed_at = $3, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
+         claimed_at = $4, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
          RETURNING ",
         columns!()
     ))
     .bind(owner.as_str())
     .bind(epoch)
-    .bind(ms(now))
     .bind(cutoff)
+    .bind(ms(now))
     .bind(i64::from(limit))
     .bind(token.as_str())
     .fetch_all(&mut *conn)
     .await?;
+
+    // The downs left due because their incident is resolved are marked
+    // handled, under this claim's token, so their holder's fence fails and
+    // a retry of this claim finds them. The downs taken above are this
+    // process's now, so no longer due here, and an incident is never
+    // reopened, so every down the takeover left for being covered is
+    // covered still. Those another transaction holds are skipped and stay
+    // pending.
+    let superseded: Vec<(i64, i64, Option<i64>, i64)> = sqlx::query_as(concat!(
+        "WITH old AS (SELECT id AS old_id FROM alert_outbox held WHERE ",
+        due!(),
+        " AND ",
+        covered!(),
+        " ORDER BY id",
+        skip_locked!(),
+        ") UPDATE alert_outbox SET sent_at = $4, superseded_at = $4, claim_token = $5 \
+         FROM old WHERE alert_outbox.id = old.old_id \
+         RETURNING id, monitor_id, incident_id, created_at"
+    ))
+    .bind(owner.as_str())
+    .bind(epoch)
+    .bind(cutoff)
+    .bind(ms(now))
+    .bind(token.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut superseded = superseded
+        .into_iter()
+        .map(|(id, monitor, incident, created_at)| {
+            superseded_alert(id, monitor, incident, created_at)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    superseded.sort_by_key(|alert| alert.id);
+
     let mut claimed = rows
         .into_iter()
         .map(OutboxEntry::try_from)
         .collect::<Result<Vec<_>>>()?;
     claimed.sort_by_key(|entry| entry.id);
-    Ok((claimed, expired))
+    Ok(Taken {
+        claimed,
+        expired,
+        superseded,
+    })
 }
 
 /// Refreshes the claim time if the unsent, unexpired row is still held

@@ -7,13 +7,19 @@
 //! delivery attempt it checks it still holds the row, and once every
 //! channel and subscriber has a final outcome it marks the row sent
 //! ([`Pending`]). A row left unsent, because the engine stopped first or
-//! could not look up where to send it, stays in the outbox, where a later
-//! engine of another process can take it over.
+//! could not look up where to send it, stays in the outbox, where an
+//! engine of another process takes it over as it starts (see
+//! [`crate::takeover`]). So does a row this engine raised but never
+//! learned the id of, because the database's reply to the transition's
+//! commit was lost: claims leave a process's own rows alone.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::sync::OnceCell;
 use uptimefish_core::Timestamp;
-use uptimefish_storage::{ClaimToken, MonitorRecord, NewOutbox, OutboxId, SenderId};
+use uptimefish_storage::{
+    ClaimToken, MonitorRecord, NewOutbox, OutboxId, OutboxProgress, SenderId,
+};
 
 use crate::alert::target;
 use crate::config::EngineConfig;
@@ -67,7 +73,18 @@ impl Raiser {
             id,
             owner: self.owner.clone(),
             token: self.token.clone(),
+            replayed: false,
         }
+    }
+
+    /// The process the rows are raised for.
+    pub fn owner(&self) -> &SenderId {
+        &self.owner
+    }
+
+    /// The lease epoch the engine runs under.
+    pub fn epoch(&self) -> Option<u64> {
+        self.epoch
     }
 }
 
@@ -78,6 +95,10 @@ pub(crate) struct OutboxHold {
     pub id: OutboxId,
     pub owner: SenderId,
     pub token: ClaimToken,
+    /// Whether the row was taken over from another holder, which may have
+    /// sent it to some channels and subscribers already: those the delivery
+    /// log shows as delivered are skipped.
+    pub replayed: bool,
 }
 
 /// The parts of one row's alert still without a final outcome: the
@@ -91,6 +112,9 @@ pub(crate) struct OutboxHold {
 pub(crate) struct Pending {
     pub hold: OutboxHold,
     parts: AtomicUsize,
+    /// For a replayed row, who already got it, read once for the channels
+    /// and the notices both.
+    pub progress: OnceCell<OutboxProgress>,
 }
 
 impl Pending {
@@ -99,6 +123,7 @@ impl Pending {
         Self {
             hold,
             parts: AtomicUsize::new(parts),
+            progress: OnceCell::new(),
         }
     }
 
@@ -144,6 +169,7 @@ mod tests {
             id: OutboxId(1),
             owner: SenderId::new("n:1").unwrap(),
             token: ClaimToken::new("c:1").unwrap(),
+            replayed: false,
         };
         let pending = Pending::new(hold, 2);
         assert!(!pending.finish());

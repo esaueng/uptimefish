@@ -23,11 +23,12 @@
 //! by the next result, and finds its own work done: the down finds the
 //! incident open and adopts it, and the recovery finds none open. Neither
 //! writes a second outbox row or sends a second alert; the row the first
-//! write committed is still owed, and stays in the outbox for an engine
-//! that takes it over. A recovery committed without the outbox, as by an
-//! engine of an earlier release, left no row, and nothing here can tell it
-//! from one already sent, so it is not sent either: the one alert the
-//! upgrade can miss (see the crate docs).
+//! write committed is still owed, and stays in the outbox until an engine
+//! of another process takes it over as it starts (see the crate docs). A
+//! recovery committed without the outbox, as by an engine of an earlier
+//! release, left no row, and nothing here can tell it from one already
+//! sent, so it is not sent either: the one alert the upgrade can miss (see
+//! the crate docs).
 //!
 //! So the saved state always counts every stored failure, and loading a
 //! monitor can trust it alone.

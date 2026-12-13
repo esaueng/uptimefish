@@ -600,6 +600,14 @@ pub trait Storage: Send + Sync + 'static {
     ///   a higher epoch. A `None` epoch on either side may take a row.
     ///   [`OUTBOX_CLAIM_PAGE`](crate::OUTBOX_CLAIM_PAGE) is the usual
     ///   `limit`.
+    /// - Of the rows it could take, a down alert whose incident is
+    ///   resolved is never taken: it is marked superseded and sent, and
+    ///   returned in [`OutboxClaim::superseded`]. Its recovery covers it,
+    ///   sent or not, and sent now, the down could follow that recovery.
+    ///   Its holder can no longer pass the fence. The incident is read in
+    ///   the statement that picks the rows to take, so no down is taken
+    ///   after the claim has seen its incident resolved; it does not count
+    ///   against `limit`.
     /// - [`OutboxClaim::more_pending`] says whether rows remain that the
     ///   claim could have taken or expired. While it is set, the caller
     ///   must keep claiming on an interval, with a new token each time: on

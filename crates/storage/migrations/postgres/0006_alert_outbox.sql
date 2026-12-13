@@ -54,10 +54,16 @@ CREATE TABLE alert_outbox (
     claim_token TEXT NOT NULL,
     claimed_at BIGINT NOT NULL,
     claims INTEGER NOT NULL DEFAULT 1,
+    -- Handled: every channel and subscriber has a final outcome, or the
+    -- row was superseded.
     sent_at BIGINT,
     -- Set once, by the first engine that finds it unsent past the replay
     -- window, so a lost alert is logged once.
     expired_at BIGINT,
+    -- Set, with sent_at, by a claim that found this down alert's incident
+    -- resolved: its recovery covers it, sent or not, and the down is never
+    -- sent after it. Tells a retry of the claim which rows it superseded.
+    superseded_at BIGINT,
     -- A down alert has a cause; a recovery has its time.
     CHECK ((event = 'down' AND cause IS NOT NULL AND resolved_at IS NULL)
         OR (event = 'recovered' AND cause IS NULL AND resolved_at IS NOT NULL))

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uptimefish_core::Timestamp;
-use uptimefish_storage::month_bounds;
+use uptimefish_storage::{OUTBOX_REPLAY_WINDOW, month_bounds};
 
 use crate::config::Retention;
 use crate::engine::Shared;
@@ -31,13 +31,35 @@ pub(crate) async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     }
 }
 
-/// Deletes results, rollups, delivery log entries, unconfirmed subscribers
-/// and agents' batch ids older than their retention, and expired sessions. Each step
-/// runs even if another fails.
+/// Deletes results, rollups, delivery log entries, alert outbox rows,
+/// unconfirmed subscribers and agents' batch ids older than their
+/// retention, and expired sessions. Each step runs even if another fails.
 ///
 /// Deliveries from the current UTC month are always kept, whatever the
 /// retention, because they are the count behind the monthly email limit.
+/// Outbox rows are kept as long as the delivery log, and never less than
+/// [`OUTBOX_REPLAY_WINDOW`], so no row is pruned while it could still be
+/// sent. Rows pruned that were never sent are logged.
 pub(crate) async fn prune(store: &dyn Store, now: Timestamp, retention: &Retention) {
+    match store
+        .prune_outbox(before(now, retention.deliveries.max(OUTBOX_REPLAY_WINDOW)))
+        .await
+    {
+        Ok(pruned) if pruned.unsent > 0 => tracing::warn!(
+            deleted = pruned.deleted,
+            never_sent = pruned.unsent,
+            "pruned expired alert outbox rows, some of them never sent"
+        ),
+        Ok(pruned) if pruned.deleted > 0 => tracing::info!(
+            what = "alert outbox rows",
+            deleted = pruned.deleted,
+            "pruned expired data"
+        ),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(what = "alert outbox rows", %error, "could not prune expired data");
+        }
+    }
     let results = store.prune_results(before(now, retention.results)).await;
     let rollups = store.prune_rollups(before(now, retention.rollups)).await;
     let (month_start, _) = month_bounds(now);
