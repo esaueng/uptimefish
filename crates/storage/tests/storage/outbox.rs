@@ -1802,15 +1802,16 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
     let id = new_monitor(&*store, acme.id, "api").await;
     let a = sender("a:1");
     let (down, up) = outage(&*store, id, &a, Some(1), BASE).await;
-    // a's fence, caught before it commits.
+    // a's fence on the recovery, caught before it commits. (Were it the
+    // down, the claim that took the recovery would supersede the down.)
     let holder = backend
         .hold_row_with(
             "alert_outbox",
-            down.get(),
+            up.get(),
             &format!(
                 "UPDATE alert_outbox SET claimed_at = {} WHERE id = {} AND owner = 'a:1'",
                 BASE + 5,
-                down.get()
+                up.get()
             ),
         )
         .await;
@@ -1830,7 +1831,7 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
             .await
             .expect("the claim waited for the held row")
             .unwrap();
-        assert_eq!(ids(&claim.claimed), [up]);
+        assert_eq!(ids(&claim.claimed), [down]);
         assert!(claim.more_pending, "the skipped row was not reported");
         holder.release().await;
         // The caller claims again, and takes it.
@@ -1844,7 +1845,7 @@ async fn a_claim_reports_a_row_it_skipped(backend: &Backend) {
             )
             .await
             .unwrap();
-        assert_eq!(ids(&again.claimed), [down]);
+        assert_eq!(ids(&again.claimed), [up]);
         assert!(!again.more_pending);
     } else {
         tokio::time::sleep(Duration::from_millis(300)).await;
