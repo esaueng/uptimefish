@@ -45,7 +45,9 @@ cut.
   rows skipped because another transaction held them, and rows from a
   claim that failed at startup. The engine starts its checks without
   them and claims them from the background (every 5 s, or every 30 s
-  after a failure), so a new alert can reach a channel first. An alert
+  after a failure), so a new alert can reach a channel first. Order holds
+  per monitor only: a replayed alert still being retried for one monitor
+  can reach a shared channel after a new alert for another. An alert
   cut off by a crash, a deploy, the shutdown grace or a hand-over is so
   sent by the other node's next engine, or by this node's after a
   restart. It never takes a row its own process owns,
@@ -75,7 +77,10 @@ cut.
   The down is then taken over. If its recovery is taken over too, the
   down goes out first, as rows are sent in order. If the engine that
   resolved the incident sends the recovery itself, the down may arrive
-  after it.
+  after it. The same holds when the down and its recovery are taken by
+  different claims: a down taken by a claim whose reply was lost, and
+  sent only when that claim's token is retried, can go out after a
+  recovery a later claim already sent.
 - A claim whose outcome is unknown outlives its engine: the next engine
   of the same process retries it first, with its token and the epoch it
   was made under, and sends what it took. So a claim that committed just

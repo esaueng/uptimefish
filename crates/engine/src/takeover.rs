@@ -49,10 +49,13 @@
 //!   "recovered" covers it, whether that was sent, gave up after its
 //!   retries, or is still unsent and taken over in its own right. So when
 //!   a down's sending was cut short, a webhook may get the "recovered"
-//!   without its "down", but never a "down" after its "recovered", except
-//!   in one race: a down taken over just before its incident resolves goes
-//!   out ahead of its recovery when both are replayed, as rows are sent in
+//!   without its "down", and a "down" after its "recovered" only in two
+//!   races. A down taken over just before its incident resolves goes out
+//!   ahead of its recovery when one claim replays both, as rows are sent in
 //!   id order, but may follow a recovery its raising engine sends itself.
+//!   And a down taken by a claim whose reply was lost goes out only when
+//!   that claim's token is retried, which may be after a later claim sent
+//!   its recovery.
 //!   No recovery is superseded, as incidents are never reopened.
 //! - **Expired rows.** Rows past the window that a claim marks expired are
 //!   never sent. Each is logged once, and counted in
@@ -226,7 +229,9 @@ impl Claimer {
             } = self.try_claim(true).await;
             match tried {
                 Tried::Claimed { full: true } if more => failed = 0,
-                Tried::Claimed { .. } | Tried::Retried if more => {
+                // A refused claim says nothing of the rows another claim
+                // reported pending: a new token can still take them.
+                Tried::Claimed { .. } | Tried::Retried | Tried::Impossible if more => {
                     tracing::info!(
                         "unsent alerts are still held elsewhere; claiming them from the background, \
                          so they may go out after newer alerts"
@@ -298,7 +303,9 @@ impl Claimer {
             } = self.try_claim(pending).await;
             (wait, pending) = match tried {
                 Tried::Claimed { full: true } if more => (Duration::ZERO, true),
-                Tried::Claimed { .. } | Tried::Retried if more => (MORE_PENDING_CLAIM, true),
+                Tried::Claimed { .. } | Tried::Retried | Tried::Impossible if more => {
+                    (MORE_PENDING_CLAIM, true)
+                }
                 Tried::Failed => (BACKGROUND_CLAIM, pending || more),
                 Tried::Claimed { .. } | Tried::Impossible | Tried::Retried => {
                     if !unresolved {
