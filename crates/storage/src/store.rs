@@ -483,10 +483,10 @@ pub trait Storage: Send + Sync + 'static {
     ///
     /// With `outbox`, the same transaction also writes the recovery alert to
     /// the alert outbox and returns its id, but only when it resolved an
-    /// incident. With none open, the outage's recovery was already written
-    /// by whatever resolved it, such as an earlier call of this one that
-    /// committed but whose reply was lost, so a second row would announce
-    /// it twice: none is written, and the id is `None`.
+    /// incident. With none open, no row is written and the id is `None`:
+    /// whatever resolved the incident, such as an earlier call of this one
+    /// that committed but whose reply was lost, owns its recovery, and a
+    /// second row could announce it twice.
     async fn resolve_incident(
         &self,
         monitor: MonitorId,

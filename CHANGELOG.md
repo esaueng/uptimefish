@@ -29,10 +29,12 @@ cut.
   write committed but whose reply was lost writes no second row and sends
   no second alert when the next result retries it. One limit remains at
   the upgrade: an engine of an earlier release, or one with no sender,
-  keeps no record of the alerts it sends. So on the first upgrade to an
+  writes no outbox row with a recovery. So on the first upgrade to an
   outbox release, a node that lost the database's reply while saving a
   recovery just before it was upgraded may miss that one "recovered"
-  alert. It never sends one twice.
+  alert; a retried write never sends a second one. (A delivery the
+  recipient handled but did not acknowledge in time is retried as before,
+  and can still arrive twice.)
   The row is marked sent once every channel and subscriber has a
   final outcome: delivered, given up, or skipped. Delivery log entries now
   record their outbox row, the engine's alert-lease epoch and, for a

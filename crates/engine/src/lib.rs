@@ -69,14 +69,15 @@
 //! state that counts it.
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
-//! earlier release, or one with no sender, sends from memory and keeps no
-//! record of what it sent, so a recovery it committed but lost the reply
-//! to just before the node is upgraded is never sent: the upgraded engine
-//! finds no incident open, or loads the monitor up, and cannot tell that
-//! recovery from one already announced. It sends nothing rather than risk
-//! a second "recovered" alert. It can happen only on the first upgrade to
-//! an outbox release, or when an engine first runs with a sender; no alert
-//! is ever sent twice.
+//! earlier release, or one with no sender, writes no outbox row with a
+//! recovery, so a recovery it committed but lost the reply to just before
+//! the node is upgraded is never sent: the upgraded engine finds no
+//! incident open, or loads the monitor up, and cannot tell that recovery
+//! from one already announced. It sends nothing rather than risk a second
+//! "recovered" alert. It can happen only on the first upgrade to an outbox
+//! release, or when an engine first runs with a sender. A retried write
+//! never sends a second alert; a delivery the recipient handled but did not
+//! acknowledge in time is retried, as before, and can arrive twice.
 //!
 //! # Heartbeats
 //!

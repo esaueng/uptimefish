@@ -22,6 +22,7 @@ suite!(
     a_row_commits_with_its_incident,
     a_recovery_row_starts_with_its_incident,
     a_recovery_with_nothing_open_writes_no_row,
+    a_recovery_after_a_legacy_resolve_writes_no_row,
     an_agent_recovery_with_nothing_open_writes_no_row,
     a_refused_transition_writes_no_row,
     claims_take_only_what_is_due,
@@ -295,6 +296,46 @@ async fn a_recovery_with_nothing_open_writes_no_row(store: Arc<dyn Storage>) {
         .unwrap();
     assert_eq!((none, row), (None, None));
     assert!(rows(&*store, other).await.is_empty());
+}
+
+/// Regression: an incident that an engine without the outbox resolved has no
+/// recovery row, since that engine sent its alert from memory. An outbox
+/// engine that still holds the monitor down must not write one for it: it
+/// cannot tell that recovery from one already sent, and sending it would
+/// announce it twice.
+async fn a_recovery_after_a_legacy_resolve_writes_no_row(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let owner = sender("b:1");
+    store
+        .open_incident(&incident(id, BASE), &state(Status::Down, BASE), None)
+        .await
+        .unwrap();
+    let (legacy, row) = store
+        .resolve_incident(
+            id,
+            ts(BASE + 9 * MINUTE),
+            &state(Status::Up, BASE + 9 * MINUTE),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(legacy.is_some());
+    assert_eq!(row, None);
+
+    // The outbox engine's draft dates the outage from its start, so the
+    // legacy resolve falls inside it.
+    let recovery = NewOutbox {
+        down_since: ts(BASE),
+        ..draft(&owner, Some(3), BASE + 10 * MINUTE)
+    };
+    let at = BASE + 11 * MINUTE;
+    let (none, row) = store
+        .resolve_incident(id, ts(at), &state(Status::Up, at), Some(&recovery))
+        .await
+        .unwrap();
+    assert_eq!((none, row), (None, None));
+    assert!(rows(&*store, id).await.is_empty());
 }
 
 /// Regression: the same for an agent's monitor. The retry finds the

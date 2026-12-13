@@ -204,14 +204,17 @@ pub(crate) async fn observe(
                         Some(r) => {
                             tracing::info!(incident = %r.id, outbox = ?row.map(|id| id.get()), "monitor recovered")
                         }
-                        // Only a transition resolves an incident, and the
-                        // one that did wrote this recovery's row: most
-                        // likely this engine's own earlier write, which
-                        // committed but whose reply was lost. A second
-                        // alert would announce the recovery twice.
+                        // No incident was open. Most likely this engine's
+                        // own earlier write resolved it, committed, and
+                        // lost the reply, so its row exists; or an engine
+                        // without the outbox resolved it and sent from
+                        // memory; or the monitor was down with no incident,
+                        // so no outage was announced. None can be told
+                        // apart safely, and an alert could announce the
+                        // recovery twice.
                         None if raise.is_some() => {
                             tracing::warn!(
-                                "monitor recovered, but its incident was already resolved, with its alert; not alerting again"
+                                "monitor recovered with no incident open; not alerting, as its recovery may already have been announced"
                             );
                             return Applied {
                                 append_result: result.is_some(),
