@@ -51,8 +51,8 @@ pub struct DemoSettings {
     /// across the whole demo in an hour. Each can add a row to a sandbox
     /// that its visitor's budget does not count. Only those taken count,
     /// after the API's limits per client address and per page, so no one
-    /// client can use them up. (Heartbeat pings need none: a monitor keeps
-    /// at most one result a minute however often it is pinged.)
+    /// client can use them up. (Heartbeat pings need none: a ping adds no
+    /// row, only updates its monitor.)
     pub subscriptions_per_hour: usize,
     /// What each sandbox may use: [`DemoSettings::default`] allows ten
     /// monitors of the visitor's own besides the made-up ones, checked
