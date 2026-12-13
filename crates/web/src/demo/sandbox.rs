@@ -214,31 +214,24 @@ impl Subscriptions {
     }
 }
 
-/// A subscription slot held while its request is handled. Dropped, it
-/// gives the slot back, unless [`SubscriptionHold::keep`] was called: so
-/// a request refused, failed or cancelled midway uses none.
+/// A subscription slot held while its request is handled. The slot is
+/// used unless [`SubscriptionHold::give_back`] returns it, which the guard
+/// does when the API refuses the request. A request cancelled midway keeps
+/// it: its subscriber may already be stored, and a client that cancels
+/// uses no more than one whose subscriptions are taken.
 struct SubscriptionHold {
     state: Arc<Mutex<State>>,
     client: IpAddr,
     hour: u64,
-    kept: bool,
 }
 
 impl SubscriptionHold {
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for SubscriptionHold {
-    fn drop(&mut self) {
-        if !self.kept {
-            self.state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .subscriptions
-                .give_back(self.client, self.hour);
-        }
+    fn give_back(self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscriptions
+            .give_back(self.client, self.hour);
     }
 }
 
@@ -358,8 +351,8 @@ impl Demo {
                 Err(retry_after) => return ApiError::rate_limited(retry_after).into_response(),
             };
             let response = next.run(request).await;
-            if response.status().is_success() || response.status().is_redirection() {
-                hold.keep();
+            if !(response.status().is_success() || response.status().is_redirection()) {
+                hold.give_back();
             }
             return response;
         }
@@ -426,7 +419,6 @@ impl Demo {
             state: self.inner.state.clone(),
             client,
             hour,
-            kept: false,
         })
     }
 
@@ -804,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_dropped_unkept_gives_its_slot_back() {
+    fn a_slot_is_given_back_only_when_asked() {
         let state: Arc<Mutex<State>> = Arc::default();
         let hold = |state: &Arc<Mutex<State>>| {
             let hour = state
@@ -817,13 +809,13 @@ mod tests {
                 state: state.clone(),
                 client: A,
                 hour,
-                kept: false,
             }
         };
-        // A request cancelled midway drops its hold.
-        drop(hold(&state));
+        // A request the API refused.
+        hold(&state).give_back();
         assert_eq!(state.lock().unwrap().subscriptions.taken, 0);
-        hold(&state).keep();
+        // A request cancelled midway, whose subscriber may be stored.
+        drop(hold(&state));
         assert_eq!(state.lock().unwrap().subscriptions.taken, 1);
     }
 }
