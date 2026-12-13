@@ -23,6 +23,11 @@ pub struct Limits {
     /// Most push agents, or `None` for no limit.
     #[serde(default)]
     pub max_agents: Option<u32>,
+    /// Most confirmed email subscribers across all of the account's status
+    /// pages, or `None` for no limit. Subscribers waiting to confirm are not
+    /// counted, so sign-ups nobody confirms cannot fill the allowance.
+    #[serde(default)]
+    pub max_subscribers: Option<u32>,
 }
 
 /// A change that would exceed the limits.
@@ -34,6 +39,8 @@ pub enum LimitError {
     IntervalTooShort { min: Interval },
     #[error("the agent limit of {max} is reached")]
     TooManyAgents { max: u32 },
+    #[error("the subscriber limit of {max} is reached")]
+    TooManySubscribers { max: u32 },
 }
 
 impl Limits {
@@ -43,6 +50,7 @@ impl Limits {
         min_interval: Interval::MIN,
         monthly_alert_emails: None,
         max_agents: None,
+        max_subscribers: None,
     };
 
     /// Whether `monitor` may be added to an account that has `existing` other monitors.
@@ -69,6 +77,15 @@ impl Limits {
     pub fn allow_new_agent(&self, existing: u32) -> Result<(), LimitError> {
         match self.max_agents {
             Some(max) if existing >= max => Err(LimitError::TooManyAgents { max }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether an account that has `existing` confirmed subscribers may
+    /// take another.
+    pub fn allow_new_subscriber(&self, existing: u32) -> Result<(), LimitError> {
+        match self.max_subscribers {
+            Some(max) if existing >= max => Err(LimitError::TooManySubscribers { max }),
             _ => Ok(()),
         }
     }
@@ -109,6 +126,7 @@ mod tests {
             min_interval: Interval::from_secs(180).unwrap(),
             monthly_alert_emails: Some(100),
             max_agents: Some(2),
+            max_subscribers: Some(100),
         };
         assert_eq!(limits.allow_new(&monitor(180), 49), Ok(()));
         assert_eq!(
@@ -126,6 +144,11 @@ mod tests {
             limits.allow_new_agent(2),
             Err(LimitError::TooManyAgents { max: 2 })
         );
+        assert_eq!(limits.allow_new_subscriber(99), Ok(()));
+        assert_eq!(
+            limits.allow_new_subscriber(100),
+            Err(LimitError::TooManySubscribers { max: 100 })
+        );
         assert!(limits.allow_alert_email(99));
         assert!(!limits.allow_alert_email(100));
     }
@@ -136,5 +159,13 @@ mod tests {
         assert!(Limits::UNLIMITED.allow_alert_email(u32::MAX));
         assert_eq!(Limits::UNLIMITED.max_agents, None);
         assert_eq!(Limits::UNLIMITED.allow_new_agent(u32::MAX), Ok(()));
+        assert_eq!(Limits::UNLIMITED.allow_new_subscriber(u32::MAX), Ok(()));
+    }
+
+    #[test]
+    fn older_configs_without_a_subscriber_limit_still_load() {
+        let json = r#"{"max_monitors":null,"min_interval":300,"monthly_alert_emails":null}"#;
+        let limits: Limits = serde_json::from_str(json).unwrap();
+        assert_eq!(limits.max_subscribers, None);
     }
 }

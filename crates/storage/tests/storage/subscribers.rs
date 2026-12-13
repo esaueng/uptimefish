@@ -121,7 +121,13 @@ async fn subscribe_confirm_and_leave(store: Arc<dyn Storage>) {
         Some(ts(3)),
         "a send a whole cooldown ago is old enough"
     );
+    assert_eq!(
+        store.count_subscribers(acme).await.unwrap(),
+        0,
+        "a pending subscriber is not counted"
+    );
     let confirmed = store.confirm_subscriber(created.id, ts(4)).await.unwrap();
+    assert_eq!(store.count_subscribers(acme).await.unwrap(), 1);
     assert_eq!(confirmed.confirmation_sent_at, Some(ts(3)));
     assert_eq!(confirmed.confirmed_at, Some(ts(4)));
     let twice = store.confirm_subscriber(created.id, ts(5)).await.unwrap();
@@ -293,6 +299,8 @@ async fn subscribers_stay_in_their_account(store: Arc<dyn Storage>) {
         .subscriber()
         .id;
     store.confirm_subscriber(theirs_sub, ts(2)).await.unwrap();
+    assert_eq!(store.count_subscribers(other).await.unwrap(), 1);
+    assert_eq!(store.count_subscribers(acme).await.unwrap(), 0);
     not_found(
         store
             .page_subscribers(acme, theirs.id, Page::first(10))

@@ -11,6 +11,14 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- `Limits::max_subscribers` caps the confirmed email subscribers across all
+  of an account's status pages (default: no limit). At the cap, subscribing
+  and confirming are refused with 403 `subscriptions_full`, and the public
+  page says it is not taking new subscribers. Older configurations without
+  the field load unchanged.
+
 ## 0.8.1 - 2026-12-12
 
 ### Changed
