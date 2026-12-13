@@ -26,15 +26,21 @@
 //! - Rows past the window that nobody sent are marked expired once, so the
 //!   lost alert is logged once. An expired row is never marked sent: its
 //!   holder's next fence fails.
-//! - A down alert whose incident is already resolved, and whose recovery
-//!   was sent, is not taken over but marked superseded (and so sent): its
-//!   recovery has gone out ahead of it, and a down after its own recovery
-//!   would tell subscribers the monitor is down when it is up. A recovery
-//!   that is not sent yet supersedes nothing, even one the claiming
-//!   process holds: it may never be sent, and a missed down is worse than
-//!   one that follows its recovery. A recovery is never superseded:
-//!   incidents are never reopened, so a resolved incident's recovery
-//!   always stays true.
+//! - A claim never takes over a down alert whose incident is already
+//!   resolved: it marks it superseded (and so handled) instead. Its
+//!   recovery covers it, whether that recovery was sent, gave up after its
+//!   retries, or is still unsent and so taken over and sent in its own
+//!   right; the recovery row's state plays no part. A down sent after its
+//!   own recovery would tell subscribers the monitor is down when it is up.
+//!   The cost: when a down's sending was cut short, a webhook may get the
+//!   "recovered" without its "down". The incident is read in the statement
+//!   that picks and locks the rows to take, so a claim never takes a down
+//!   after it has seen its incident resolved. A down whose incident
+//!   resolves during the claim, after that statement, is taken; its
+//!   recovery's row comes after it, so a caller that sends in id order
+//!   sends the down first when it takes both. A recovery is never
+//!   superseded: incidents are never reopened, so a resolved incident's
+//!   recovery always stays true.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -220,8 +226,8 @@ pub struct OutboxEntry {
     /// outcome, or it was superseded.
     pub sent_at: Option<Timestamp>,
     pub expired_at: Option<Timestamp>,
-    /// When a claim found its incident already recovered and the recovery
-    /// sent, so it was marked handled without being sent.
+    /// When a claim found its incident already resolved, so it was marked
+    /// handled without being sent.
     pub superseded_at: Option<Timestamp>,
 }
 
@@ -254,8 +260,8 @@ pub struct OutboxClaim {
     /// this claim, by id. Each is reported to one claim only, and again to
     /// that claim's retries.
     pub expired: Vec<ExpiredAlert>,
-    /// Down alerts other processes left unsent whose incident is resolved
-    /// and whose recovery was sent, marked superseded by this claim instead of taken over, by id. The
+    /// Down alerts other processes left unsent whose incident is resolved,
+    /// marked superseded by this claim instead of taken over, by id. The
     /// claim would have taken them otherwise. Reported as `expired` is.
     pub superseded: Vec<SupersededAlert>,
     /// Whether rows this claim did not take are still there for the caller

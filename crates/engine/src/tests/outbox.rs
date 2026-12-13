@@ -6,7 +6,7 @@ use uptimefish_storage::{ChannelInput, OUTBOX_CLAIM_PAGE, Page, SqliteStore, Sto
 const MS: Duration = Duration::from_millis(1);
 
 use super::*;
-use crate::takeover::{BACKGROUND_CLAIM, CLAIM_RETRIES, CLAIM_RETRY_DELAY};
+use crate::takeover::{BACKGROUND_CLAIM, CLAIM_RETRIES, CLAIM_RETRY_DELAY, MORE_PENDING_CLAIM};
 use crate::{Engine, SystemClock};
 
 impl FakeStore {
@@ -1040,12 +1040,13 @@ async fn a_down_whose_recovery_was_sent_is_superseded_not_sent() {
     engine.stop().await;
 }
 
-/// A "down" whose incident is resolved but whose "recovered" is not sent
-/// yet is still sent: by the claim at startup when the recovery is held by
-/// this engine's own process (an older engine of it may never send it),
-/// and, with its recovery, in row order, when another process held both.
+/// A "down" whose incident is resolved is superseded even while its
+/// "recovered" is unsent: the recovery covers it. Held by this engine's
+/// own process, the recovery is left to its holder; held by another
+/// process, it is taken over and sent, alone. A webhook may so get a
+/// "recovered" without its "down", but never a "down" after it.
 #[tokio::test(start_paused = true)]
-async fn a_down_whose_recovery_is_unsent_is_still_sent() {
+async fn a_down_whose_recovery_is_unsent_is_superseded_and_the_recovery_sent() {
     let mut h = Harness::new();
     h.config.lease_epoch = Some(2);
     let me = h.config.sender.clone().unwrap();
@@ -1063,28 +1064,85 @@ async fn a_down_whose_recovery_is_unsent_is_still_sent() {
     let engine = h.start();
     settle().await;
 
-    let rows = h.store.rows();
-    assert!(
-        rows.iter().all(|row| row.superseded_at.is_none()),
-        "{rows:?}"
-    );
-    let down = h.store.row(mine_down.id);
-    assert_eq!((&down.owner, down.claims), (&me, 2), "taken over");
-    assert!(down.sent_at.is_some());
-    assert_eq!(h.notifier.events("hook"), ["down"]);
+    for row in [&mine_down, &their_down] {
+        let row = h.store.row(row.id);
+        assert!(row.superseded_at.is_some(), "{row:?}");
+        assert_eq!(row.owner.as_str(), "a:old", "never taken over");
+    }
+    assert!(h.notifier.events("hook").is_empty());
     let up = h.store.row(mine_up.id);
     assert_eq!(
         (&up.token, up.sent_at),
         (&mine_up.token, None),
         "left to its holder"
     );
-    for row in [&their_down, &their_up] {
-        let row = h.store.row(row.id);
-        assert_eq!(&row.owner, &me);
-        assert!(row.sent_at.is_some());
-    }
-    assert_eq!(h.notifier.events("other"), ["down", "recovered"]);
+    let up = h.store.row(their_up.id);
+    assert_eq!((&up.owner, up.claims), (&me, 2), "taken over");
+    assert!(up.sent_at.is_some());
+    assert_eq!(h.notifier.events("other"), ["recovered"]);
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.notifier.events("other"), ["recovered"]);
     engine.stop().await;
+}
+
+/// A retry of an earlier engine's claim that reports rows still pending
+/// keeps the background claimer going, though the book is then empty and
+/// the claimer had nothing pending of its own: it claims again, and sends
+/// what is pending.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_engine_s_claim_that_reports_more_pending_keeps_the_claimer_going() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = Some(1);
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", None);
+    h.store.with(|s| s.lose_claim_replies = 1);
+    let old = h.start();
+    settle().await;
+    let first = h.store.claim_calls();
+    assert_eq!(first.len(), 1);
+    old.hand_over.cancel();
+    old.shutdown.cancel();
+    old.task.await.unwrap().unwrap();
+
+    // The next engine's retry of the old claim fails; its own claim finds
+    // nothing pending.
+    h.config.lease_epoch = Some(2);
+    h.store.with(|s| s.fail_claims = 1);
+    let new = h.start();
+    settle().await;
+    assert_eq!(h.store.claim_calls().len(), 3);
+
+    // A row another process commits after that, which the old claim's
+    // retry reports pending.
+    let late = h
+        .store
+        .seed(1, recovered_event(ts(T0)), ts(T0), "b:late", None);
+    tokio::time::sleep(BACKGROUND_CLAIM).await;
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[3], first[0], "the old claim, from the background");
+    assert!(h.store.row(left.id).sent_at.is_some());
+    assert_eq!(h.store.row(late.id).owner.as_str(), "b:late");
+
+    tokio::time::sleep(MORE_PENDING_CLAIM).await;
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 5, "claimed again: {calls:?}");
+    assert!(!first.contains(&calls[4]), "with a new token");
+    let row = h.store.row(late.id);
+    assert_eq!(row.token, calls[4]);
+    assert!(row.sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+
+    // Nothing is left unresolved or pending.
+    tokio::time::sleep(10 * BACKGROUND_CLAIM).await;
+    assert_eq!(h.store.claim_calls().len(), 5);
+    new.stop().await;
 }
 
 /// Aborting the engine's run stops its claims too.

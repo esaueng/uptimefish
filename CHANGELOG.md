@@ -40,11 +40,15 @@ cut.
   notice, the subscriber.
 - Engines take over the alerts other server processes left unsent. As it
   starts, before it schedules any check, an engine claims the outbox rows
-  under an hour old that another process left unsent, and sends them
-  ahead of any new alert, so a "down" still reaches each channel before
-  its "recovered". An alert cut off by a crash, a deploy, the shutdown
-  grace or a hand-over is so sent by the other node's next engine, or by
-  this node's after a restart. It never takes a row its own process owns,
+  under an hour old that another process left unsent. The rows claimed
+  then are sent ahead of any new alert. Rows claimed later are not:
+  rows skipped because another transaction held them, and rows from a
+  claim that failed at startup. The engine starts its checks without
+  them and claims them from the background (every 5 s, or every 30 s
+  after a failure), so a new alert can reach a channel first. An alert
+  cut off by a crash, a deploy, the shutdown grace or a hand-over is so
+  sent by the other node's next engine, or by this node's after a
+  restart. It never takes a row its own process owns,
   as an older engine of the process may still be sending it, nor one whose
   owner runs under a higher alert-lease epoch. The holder a row is taken
   from stops at its next attempt, so after a hand-back a node no longer
@@ -53,16 +57,25 @@ cut.
   shows it already reached. A claim that fails is retried 3 times, a
   second apart, with the same claim token; then the engine starts anyway
   and keeps trying every 30 s until a try goes through, and alerts it
-  takes over then may go out after newer ones. While a claim reports more
-  rows pending, the engine claims again with a new token until none is.
-  Engines claim only as they start: once those claims are done, an engine
-  claims no more.
-- A claim never takes over a "down" whose incident is already resolved
-  and whose "recovered" was sent: it marks the down superseded
-  (`OutboxEntry::superseded_at`, reported in `OutboxClaim::superseded`)
-  and logs it, so it never goes out after its own recovery. A recovery
-  not sent yet supersedes nothing, even one the claiming node holds, so
-  the down is still sent, and may then arrive after its recovery.
+  takes over then may go out after newer ones. While any claim that
+  returns reports more rows pending, including the retry of an earlier
+  engine's claim, the engine claims again with a new token until none
+  does. Engines claim only as they start: once those claims are done, an
+  engine claims no more.
+- A claim never takes over a "down" whose incident is already resolved.
+  It marks the down superseded (`OutboxEntry::superseded_at`, reported
+  in `OutboxClaim::superseded`) and logs it. Its "recovered" covers it in
+  every case: sent, given up after its retries, or unsent and taken over
+  in its own right. The claim checks the incident in the same statement
+  that picks the rows it takes, so it never takes a down after it has
+  seen the incident resolved. The cost, in rare cases where a down's
+  sending was cut short: a webhook may receive a "recovered" without its
+  "down", but never a "down" after its "recovered". One race remains:
+  an incident that resolves while a claim runs, after the claim read it.
+  The down is then taken over. If its recovery is taken over too, the
+  down goes out first, as rows are sent in order. If the engine that
+  resolved the incident sends the recovery itself, the down may arrive
+  after it.
 - A claim whose outcome is unknown outlives its engine: the next engine
   of the same process retries it first, with its token and the epoch it
   was made under, and sends what it took. So a claim that committed just

@@ -199,10 +199,24 @@ macro_rules! due {
     };
 }
 
+/// Whether the row `held` is a down alert whose incident is resolved. Such
+/// a down is never taken by a claim, whether its recovery was sent, failed
+/// every retry, or is still unsent: its recovery covers it, and is sent or
+/// taken over in its own right, so a webhook may get a "recovered" without
+/// its "down" when the down's sending was lost. The recovery row's state
+/// plays no part. An incident is never reopened, so a resolved one stays
+/// resolved.
+macro_rules! covered {
+    () => {
+        "held.event = 'down' AND EXISTS (SELECT 1 FROM incidents \
+         WHERE incidents.id = held.incident_id AND incidents.resolved_at IS NOT NULL)"
+    };
+}
+
 /// One claim, in a transaction: marks rows other processes left unsent
-/// past the window expired, marks the due down alerts whose recovery was
-/// sent superseded, then takes over up to `limit` rows that are due,
-/// oldest first, all under `token`. On Postgres, rows another
+/// past the window expired, takes over up to `limit` rows that are due,
+/// oldest first, except down alerts whose incident is resolved, then marks
+/// those downs superseded, all under `token`. On Postgres, rows another
 /// transaction holds, such as a concurrent claim's or a fence's, are
 /// skipped rather than waited for, so concurrent claims take disjoint sets
 /// and never deadlock; `more_pending` then tells the caller to come back.
@@ -375,8 +389,9 @@ fn superseded_alert(
     })
 }
 
-/// The writes of a claim not made before: the expiry, then the superseding
-/// and takeover of rows due (see `due!`).
+/// The writes of a claim not made before: the expiry, then the takeover of
+/// rows due (see `due!`) and the superseding of covered downs (see
+/// `covered!`).
 async fn take(
     conn: &mut Conn,
     owner: &SenderId,
@@ -410,23 +425,49 @@ async fn take(
         .collect::<Result<Vec<_>>>()?;
     expired.sort_by_key(|alert| alert.id);
 
-    // A down due whose incident is resolved and whose recovery was sent
-    // would only follow its recovery out: it is marked handled instead,
-    // under this claim's token, so its holder stops and a retry of this
-    // claim finds it. A recovery not sent yet does not count, whoever holds
-    // it, this claim included: the down is taken over and sent, as a down
-    // that may arrive after its recovery is better than one never sent. An
-    // incident is never reopened, so no recovery is superseded.
-    let superseded: Vec<(i64, i64, Option<i64>, i64)> = sqlx::query_as(concat!(
-        "WITH old AS (SELECT id AS old_id FROM alert_outbox held \
-         WHERE event = 'down' AND incident_id IS NOT NULL AND ",
+    // The takeover. A row whose owner runs under a higher epoch is left
+    // to it. A NULL epoch on either side may take a row: an engine without
+    // a lease can still recover what a stopped one left, as dual sending
+    // around a witness outage is accepted. A down whose incident is
+    // resolved is never taken (see `covered!`): the incident is read in
+    // this statement, under the snapshot that picks and locks the rows, so
+    // no down is taken once the claim sees its incident resolved. One
+    // resolved after that snapshot is taken, and sent ahead of its
+    // recovery, which has a higher id.
+    let rows: Vec<OutboxRow> = sqlx::query_as(concat!(
+        "WITH due AS (SELECT id AS due_id FROM alert_outbox held WHERE ",
         due!(),
-        " AND EXISTS (SELECT 1 FROM incidents \
-         WHERE incidents.id = held.incident_id AND incidents.resolved_at IS NOT NULL) \
-         AND EXISTS (SELECT 1 FROM alert_outbox rec \
-         WHERE rec.incident_id = held.incident_id AND rec.event = 'recovered' \
-         AND rec.sent_at IS NOT NULL) \
-         ORDER BY id",
+        " AND NOT (",
+        covered!(),
+        ") ORDER BY id LIMIT $5",
+        skip_locked!(),
+        ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
+         claimed_at = $4, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
+         RETURNING ",
+        columns!()
+    ))
+    .bind(owner.as_str())
+    .bind(epoch)
+    .bind(cutoff)
+    .bind(ms(now))
+    .bind(i64::from(limit))
+    .bind(token.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+
+    // The downs left due because their incident is resolved are marked
+    // handled, under this claim's token, so their holder's fence fails and
+    // a retry of this claim finds them. The downs taken above are this
+    // process's now, so no longer due here, and an incident is never
+    // reopened, so every down the takeover left for being covered is
+    // covered still. Those another transaction holds are skipped and stay
+    // pending.
+    let superseded: Vec<(i64, i64, Option<i64>, i64)> = sqlx::query_as(concat!(
+        "WITH old AS (SELECT id AS old_id FROM alert_outbox held WHERE ",
+        due!(),
+        " AND ",
+        covered!(),
+        " ORDER BY id",
         skip_locked!(),
         ") UPDATE alert_outbox SET sent_at = $4, superseded_at = $4, claim_token = $5 \
          FROM old WHERE alert_outbox.id = old.old_id \
@@ -447,28 +488,6 @@ async fn take(
         .collect::<Result<Vec<_>>>()?;
     superseded.sort_by_key(|alert| alert.id);
 
-    // A row whose owner runs under a higher epoch is left to it. A NULL
-    // epoch on either side may take a row: an engine without a lease can
-    // still recover what a stopped one left, as dual sending around a
-    // witness outage is accepted.
-    let rows: Vec<OutboxRow> = sqlx::query_as(concat!(
-        "WITH due AS (SELECT id AS due_id FROM alert_outbox WHERE ",
-        due!(),
-        " ORDER BY id LIMIT $5",
-        skip_locked!(),
-        ") UPDATE alert_outbox SET owner = $1, owner_epoch = $2, claim_token = $6, \
-         claimed_at = $4, claims = claims + 1 FROM due WHERE alert_outbox.id = due.due_id \
-         RETURNING ",
-        columns!()
-    ))
-    .bind(owner.as_str())
-    .bind(epoch)
-    .bind(cutoff)
-    .bind(ms(now))
-    .bind(i64::from(limit))
-    .bind(token.as_str())
-    .fetch_all(&mut *conn)
-    .await?;
     let mut claimed = rows
         .into_iter()
         .map(OutboxEntry::try_from)

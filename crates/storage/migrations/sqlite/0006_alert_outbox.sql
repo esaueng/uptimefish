@@ -47,8 +47,8 @@ CREATE TABLE alert_outbox (
     -- window, so a lost alert is logged once.
     expired_at INTEGER,
     -- Set, with sent_at, by a claim that found this down alert's incident
-    -- resolved and its recovery sent: the down is not sent after its own
-    -- recovery.
+    -- resolved: its recovery covers it, sent or not, and the down is never
+    -- sent after it. Tells a retry of the claim which rows it superseded.
     superseded_at INTEGER,
     -- A down alert has a cause; a recovery has its time.
     CHECK ((event = 'down' AND cause IS NOT NULL AND resolved_at IS NULL)

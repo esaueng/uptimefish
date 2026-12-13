@@ -312,6 +312,14 @@ impl StoreInner {
             (Some(mine), Some(theirs)) => theirs < mine,
             _ => true,
         };
+        // As storage reads it after every claim, a retry's included:
+        // whether rows remain that this owner and epoch could take or
+        // expire.
+        let pending = |outbox: &[OutboxRow]| {
+            outbox.iter().any(|row| {
+                open(row) && !ours(row) && (row.draft.created_at < cutoff || may_take(row))
+            })
+        };
         if let Some(made) = self.claims.get(token) {
             if made != &(owner.clone(), epoch) {
                 return Err(StorageError::Conflict(ConflictKind::ClaimToken));
@@ -343,7 +351,7 @@ impl StoreInner {
                     .filter(|r| r.superseded_at.is_some())
                     .map(|r| r.superseded())
                     .collect(),
-                more_pending: false,
+                more_pending: pending(&self.outbox),
             });
         }
         self.claims.insert(token.clone(), (owner.clone(), epoch));
@@ -362,47 +370,30 @@ impl StoreInner {
                 });
             }
         }
-        // A due down whose incident is resolved and whose recovery was sent.
-        let resolved = |incident: IncidentId| {
-            self.incidents
-                .iter()
-                .any(|r| r.id == incident && !r.incident.is_open())
+        // A down whose incident is resolved is never taken: it is marked
+        // superseded once the takeover is done.
+        let incidents = &self.incidents;
+        let covered = |row: &OutboxRow| {
+            row.event == "down"
+                && row.incident.is_some_and(|incident| {
+                    incidents
+                        .iter()
+                        .any(|r| r.id == incident && !r.incident.is_open())
+                })
         };
-        let recovered = |incident: IncidentId| {
-            self.outbox.iter().any(|r| {
-                r.incident == Some(incident) && r.event == "recovered" && r.sent_at.is_some()
-            })
+        let due = |row: &OutboxRow| {
+            open(row)
+                && !ours(row)
+                && may_take(row)
+                && row.draft.created_at >= cutoff
+                && !locked.contains(&row.id)
         };
-        let superseded: Vec<OutboxId> = self
-            .outbox
-            .iter()
-            .filter(|row| {
-                open(row)
-                    && !ours(row)
-                    && may_take(row)
-                    && row.draft.created_at >= cutoff
-                    && row.event == "down"
-                    && !locked.contains(&row.id)
-                    && row
-                        .incident
-                        .is_some_and(|incident| resolved(incident) && recovered(incident))
-            })
-            .map(|row| row.id)
-            .collect();
-        for row in &mut self.outbox {
-            if superseded.contains(&row.id) {
-                row.sent_at = Some(now);
-                row.superseded_at = Some(now);
-                row.token = token.clone();
-                claim.superseded.push(row.superseded());
-            }
-        }
         let limit = self.claim_limit.unwrap_or(limit) as usize;
         for row in &mut self.outbox {
             if claim.claimed.len() == limit {
                 break;
             }
-            if open(row) && !ours(row) && may_take(row) && !locked.contains(&row.id) {
+            if due(row) && !covered(row) {
                 row.owner = owner.clone();
                 row.epoch = epoch;
                 row.token = token.clone();
@@ -411,10 +402,15 @@ impl StoreInner {
                 claim.claimed.push(row.entry());
             }
         }
-        claim.more_pending = self
-            .outbox
-            .iter()
-            .any(|row| open(row) && !ours(row) && (row.draft.created_at < cutoff || may_take(row)));
+        for row in &mut self.outbox {
+            if due(row) && covered(row) {
+                row.sent_at = Some(now);
+                row.superseded_at = Some(now);
+                row.token = token.clone();
+                claim.superseded.push(row.superseded());
+            }
+        }
+        claim.more_pending = pending(&self.outbox);
         Ok(claim)
     }
 

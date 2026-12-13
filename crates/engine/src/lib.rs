@@ -193,8 +193,12 @@
 //!
 //! Each engine, as it starts, claims the outbox rows that other server
 //! processes left unsent, up to an hour old, and queues them before it
-//! schedules any monitor, so a replayed "down" still reaches each channel
-//! ahead of the alerts this engine's checks raise. A claim never takes a
+//! schedules any monitor, so the alerts claimed then reach each channel
+//! ahead of the alerts this engine's checks raise. That holds only for
+//! rows claimed at startup: rows a claim skipped because another
+//! transaction held them, or rows of a claim that failed at startup, are
+//! claimed from the background once the checks run, and may go out after
+//! newer alerts. A claim never takes a
 //! row its own process owns, since an older engine of the process may still
 //! be sending it, nor one whose owner runs under a higher alert-lease
 //! epoch; an engine with no epoch, or a row raised without one, may take
@@ -208,7 +212,8 @@
 //! finds the rows of a claim that committed but lost its reply, 3 times a
 //! second apart; then the engine starts anyway and keeps trying every
 //! 30 s until a try goes through, and alerts it takes over then may go out
-//! after newer ones. While a claim reports more rows pending, it claims
+//! after newer ones. While any claim that returns reports more rows
+//! pending, a retry of an earlier engine's claim included, it claims
 //! again with a new token: at once, before scheduling, while pages come
 //! back full, then every 5 s until none is pending. A claim storage
 //! refuses for good, as for an epoch it cannot store, is dropped. Rows
@@ -226,11 +231,19 @@
 //! which takes none of its own process's rows, still sends them. Those
 //! tries run one at a time, so a claim's rows are sent by one engine only.
 //!
-//! A "down" whose incident is resolved and whose "recovered" was already
-//! sent is not taken over: the claim marks it superseded, and it is logged,
-//! as it would only follow its own recovery out. A recovery that is not
-//! sent yet, whoever holds it, supersedes nothing, so such a down is still
-//! sent, and may then arrive after its recovery.
+//! A "down" whose incident is resolved is never taken over: the claim
+//! marks it superseded, and it is logged. Its "recovered" covers it,
+//! whether that was sent, gave up after its retries, or is still unsent,
+//! and then taken over and sent in its own right. The claim reads the
+//! incident in the statement that picks the rows it takes, so it never
+//! takes a down after it has seen its incident resolved. The accepted
+//! cost: in rare cases where a down's sending was cut short, a webhook may
+//! receive a "recovered" without its "down", but never a "down" after its
+//! "recovered". The one exception is a race: an incident that resolves
+//! while a claim runs, after the claim read it open, leaves the down taken
+//! over. It goes out ahead of its recovery when the recovery is taken over
+//! too, as rows are sent in id order, but may follow a recovery its
+//! raising engine sends itself.
 //!
 //! An engine claims only as it starts, and from the background until those
 //! claims are done. These gaps remain:

@@ -5,14 +5,14 @@
 //! unsent and that are still within
 //! [`OUTBOX_REPLAY_WINDOW`](uptimefish_storage::OUTBOX_REPLAY_WINDOW)
 //! ([`Store::claim_outbox`](crate::store::Store::claim_outbox)), and hands
-//! each to the alert sender as if it had raised it, in row order. So a
-//! replayed alert enters its monitor's lane before any alert a check of
-//! this engine raises, and a "down" still reaches each channel before its
-//! "recovered". The rules of who may take a row are storage's: never a row
-//! this process owns (an older engine of the process may still be sending
-//! it), never one whose owner runs under a higher lease epoch, and either
-//! may lack an epoch. The holder a row is taken from stops at its next
-//! fence check.
+//! each to the alert sender as if it had raised it, in row order. So an
+//! alert claimed at startup enters its monitor's lane before any alert a
+//! check of this engine raises. Rows claimed later, from the background
+//! (see below), do not. The rules of who may take a row are storage's:
+//! never a row this process owns (an older engine of the process may still
+//! be sending it), never one whose owner runs under a higher lease epoch,
+//! and either may lack an epoch. The holder a row is taken from stops at
+//! its next fence check.
 //!
 //! - **Retries.** A claim that fails is tried again
 //!   [`CLAIM_RETRIES`] times, [`CLAIM_RETRY_DELAY`] apart, with the same
@@ -39,17 +39,21 @@
 //!   claiming for itself.
 //! - **More pending.** A claim takes at most
 //!   [`OUTBOX_CLAIM_PAGE`](uptimefish_storage::OUTBOX_CLAIM_PAGE) rows, and
-//!   on Postgres skips rows another transaction holds. While it reports
-//!   more, the engine claims again with a new token: at once while the
+//!   on Postgres skips rows another transaction holds. While any claim
+//!   that returns reports more, a retry of an earlier engine's claim
+//!   included, the engine claims again with a new token: at once while the
 //!   pages come back full, still before scheduling, and otherwise every
 //!   [`MORE_PENDING_CLAIM`] from the background.
-//! - **Superseded downs.** A "down" whose incident is resolved and whose
-//!   "recovered" was sent is never taken over: storage marks it
-//!   superseded, and the engine logs it. Sent now, it would follow its own
-//!   recovery out. A recovery not sent yet supersedes nothing, even one
-//!   this process holds, as it may never go out: the down is taken over
-//!   and sent, and may then arrive after its recovery. No recovery is
-//!   superseded, as incidents are never reopened.
+//! - **Superseded downs.** A "down" whose incident is resolved is never
+//!   taken over: storage marks it superseded, and the engine logs it. Its
+//!   "recovered" covers it, whether that was sent, gave up after its
+//!   retries, or is still unsent and taken over in its own right. So when
+//!   a down's sending was cut short, a webhook may get the "recovered"
+//!   without its "down", but never a "down" after its "recovered", except
+//!   in one race: a down taken over just before its incident resolves goes
+//!   out ahead of its recovery when both are replayed, as rows are sent in
+//!   id order, but may follow a recovery its raising engine sends itself.
+//!   No recovery is superseded, as incidents are never reopened.
 //! - **Expired rows.** Rows past the window that a claim marks expired are
 //!   never sent. Each is logged once, and counted in
 //!   [`EngineStats::alerts_expired_unsent`](crate::EngineStats::alerts_expired_unsent).
@@ -145,9 +149,8 @@ pub(crate) struct Claimer {
 /// What one try at a claim came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tried {
-    /// This claimer's claim committed; `more` if rows may be left, `full`
-    /// if it took a whole page.
-    Claimed { more: bool, full: bool },
+    /// This claimer's claim committed; `full` if it took a whole page.
+    Claimed { full: bool },
     /// It failed, and may have committed: it stays in the book, and is
     /// tried again with the same token.
     Failed,
@@ -158,12 +161,15 @@ enum Tried {
     Retried,
 }
 
-/// What one try came to, and whether the book still holds claims, this
-/// claimer's or an earlier engine's, whose outcome is not known.
+/// What one try came to, whether the book still holds claims, this
+/// claimer's or an earlier engine's, whose outcome is not known, and
+/// whether any claim that returned in it, this claimer's or a retry of an
+/// earlier engine's, reported rows still pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Try {
     tried: Tried,
     unresolved: bool,
+    more: bool,
 }
 
 /// Why a try at one claim did not return its rows.
@@ -213,16 +219,14 @@ impl Claimer {
     ) -> Option<Next> {
         let mut failed = 0;
         loop {
-            let Try { tried, unresolved } = self.try_claim(true).await;
+            let Try {
+                tried,
+                unresolved,
+                more,
+            } = self.try_claim(true).await;
             match tried {
-                Tried::Claimed { more: false, .. } | Tried::Impossible | Tried::Retried => {
-                    return unresolved.then_some(Next {
-                        wait: BACKGROUND_CLAIM,
-                        pending: false,
-                    });
-                }
-                Tried::Claimed { full: true, .. } => failed = 0,
-                Tried::Claimed { .. } => {
+                Tried::Claimed { full: true } if more => failed = 0,
+                Tried::Claimed { .. } | Tried::Retried if more => {
                     tracing::info!(
                         "unsent alerts are still held elsewhere; claiming them from the background, \
                          so they may go out after newer alerts"
@@ -230,6 +234,12 @@ impl Claimer {
                     return Some(Next {
                         wait: MORE_PENDING_CLAIM,
                         pending: true,
+                    });
+                }
+                Tried::Claimed { .. } | Tried::Impossible | Tried::Retried => {
+                    return unresolved.then_some(Next {
+                        wait: BACKGROUND_CLAIM,
+                        pending: false,
                     });
                 }
                 Tried::Failed if failed < CLAIM_RETRIES => {
@@ -263,11 +273,13 @@ impl Claimer {
 
     /// Finishes the claims at startup from the background, first after
     /// `next.wait`: a failed claim is tried again every
-    /// [`BACKGROUND_CLAIM`] with its token, and while rows are pending a
-    /// new claim is made every [`MORE_PENDING_CLAIM`], or at once after a
-    /// full page. Returns once nothing is pending and the book holds no
-    /// unresolved claim, or once `stop` is cancelled. A claim under way
-    /// when `stop` is cancelled finishes, and what it takes is sent.
+    /// [`BACKGROUND_CLAIM`] with its token, and while any claim that
+    /// returns, a retry of an earlier engine's included, reports rows
+    /// pending, a new claim is made every [`MORE_PENDING_CLAIM`], or at
+    /// once after a full page. Returns once no claim reports rows pending
+    /// and the book holds no unresolved claim, or once `stop` is cancelled.
+    /// A claim under way when `stop` is cancelled finishes, and what it
+    /// takes is sent.
     pub async fn run(mut self, next: Next, stop: CancellationToken) {
         let Next {
             mut wait,
@@ -279,12 +291,16 @@ impl Claimer {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
             }
-            let Try { tried, unresolved } = self.try_claim(pending).await;
+            let Try {
+                tried,
+                unresolved,
+                more,
+            } = self.try_claim(pending).await;
             (wait, pending) = match tried {
-                Tried::Claimed { full: true, .. } => (Duration::ZERO, true),
-                Tried::Claimed { more: true, .. } => (MORE_PENDING_CLAIM, true),
-                Tried::Failed => (BACKGROUND_CLAIM, pending),
-                Tried::Claimed { more: false, .. } | Tried::Impossible | Tried::Retried => {
+                Tried::Claimed { full: true } if more => (Duration::ZERO, true),
+                Tried::Claimed { .. } | Tried::Retried if more => (MORE_PENDING_CLAIM, true),
+                Tried::Failed => (BACKGROUND_CLAIM, pending || more),
+                Tried::Claimed { .. } | Tried::Impossible | Tried::Retried => {
                     if !unresolved {
                         tracing::debug!("the claims at startup are done");
                         return;
@@ -307,12 +323,14 @@ impl Claimer {
         let book = self.book.clone();
         let mut book = book.lock().await;
         let mut own = None;
+        let mut more = false;
         let mut next = 0;
         while let Some(claim) = book.get(next).cloned() {
             let mine = self.own.as_ref() == Some(&claim.token);
             match self.attempt(&claim).await {
                 Ok(taken) => {
                     book.remove(next);
+                    more |= taken.more_pending;
                     if mine {
                         self.own = None;
                         own = Some(Self::tried(&taken));
@@ -353,21 +371,27 @@ impl Claimer {
         let tried = match own {
             Some(own) => own,
             None if !fresh => Tried::Retried,
-            None => self.fresh_claim(&mut book).await,
+            None => {
+                let (tried, pending) = self.fresh_claim(&mut book).await;
+                more |= pending;
+                tried
+            }
         };
         Try {
             tried,
             unresolved: !book.is_empty(),
+            more,
         }
     }
 
-    /// A new claim, with a new token, entered in `book` until it returns.
-    async fn fresh_claim(&mut self, book: &mut Vec<Unresolved>) -> Tried {
+    /// A new claim, with a new token, entered in `book` until it returns,
+    /// and whether it reported rows still pending.
+    async fn fresh_claim(&mut self, book: &mut Vec<Unresolved>) -> (Tried, bool) {
         let Some(token) = ClaimToken::random() else {
             tracing::error!(
                 "no randomness for an outbox claim token; not taking over unsent alerts"
             );
-            return Tried::Impossible;
+            return (Tried::Impossible, false);
         };
         let claim = Unresolved {
             token,
@@ -378,8 +402,9 @@ impl Claimer {
             Ok(taken) => {
                 book.pop();
                 let tried = Self::tried(&taken);
+                let more = taken.more_pending;
                 self.take(taken, &claim.token);
-                tried
+                (tried, more)
             }
             Err(Unanswered::Refused(error)) => {
                 book.pop();
@@ -387,7 +412,7 @@ impl Claimer {
                     %error,
                     "storage refused an outbox claim for good; not taking over unsent alerts"
                 );
-                Tried::Impossible
+                (Tried::Impossible, false)
             }
             Err(Unanswered::Failed(error)) => {
                 self.own = Some(claim.token);
@@ -395,7 +420,7 @@ impl Claimer {
                     %error,
                     "could not claim unsent alerts; will try again with the same claim"
                 );
-                Tried::Failed
+                (Tried::Failed, false)
             }
         }
     }
@@ -403,7 +428,6 @@ impl Claimer {
     /// What a claim that returned came to.
     fn tried(claim: &OutboxClaim) -> Tried {
         Tried::Claimed {
-            more: claim.more_pending,
             full: claim.claimed.len() >= OUTBOX_CLAIM_PAGE as usize,
         }
     }
@@ -462,8 +486,8 @@ impl Claimer {
                 monitor = %superseded.monitor,
                 incident = %superseded.incident,
                 created_at = %superseded.created_at,
-                "a down alert left unsent has its recovery sent already; it will not be sent \
-                 after it"
+                "a down alert left unsent has its incident resolved already; its recovery covers \
+                 it, so it will not be sent"
             );
         }
         if !claim.claimed.is_empty() {
