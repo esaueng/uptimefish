@@ -797,9 +797,20 @@ impl Storage for Store {
         id: OutboxId,
         owner: &SenderId,
         token: &ClaimToken,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<bool> {
-        outbox::fence(&self.pool, id, owner, token, now).await
+        // The database's clock, so every claim time is on one clock.
+        outbox::fence(&self.pool, id, owner, token).await
+    }
+
+    async fn outbox_busy(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        wait: Duration,
+    ) -> Result<bool> {
+        outbox::busy(&self.pool, id, owner, token, wait).await
     }
 
     async fn outbox_sent(

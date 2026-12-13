@@ -8,7 +8,8 @@ const MS: Duration = Duration::from_millis(1);
 use std::collections::HashSet;
 
 use super::*;
-use crate::takeover::{IDLE_CLAIM, PERIODIC_CLAIM};
+use crate::lost_reply;
+use crate::takeover::{CLAIM_RETRIES, CLAIM_RETRY_DELAY, IDLE_CLAIM, PERIODIC_CLAIM};
 use crate::{Engine, SystemClock};
 
 impl FakeStore {
@@ -517,37 +518,118 @@ async fn a_one_check_outage_whose_down_lost_its_reply_still_recovers() {
     engine.stop().await;
 }
 
-/// A "down" lost its reply, and the lookup before the next check fails.
-/// That check is held back rather than applied, so the "recovered" of the
-/// check after it can never be queued ahead of the "down" still owed: the
-/// lookup goes through first, and the down is sent before the recovery.
+/// A "down" lost its reply, and every lookup of its row fails. The task
+/// goes on: the next check's pass resolves the incident, and a second
+/// outage starts and ends, each result stored and each transition written.
+/// Only their alerts wait, held behind the down still owed, so none goes
+/// out ahead of it. Once a lookup goes through, the down goes out first,
+/// then the rest, in order, each once.
 #[tokio::test(start_paused = true)]
-async fn a_recovery_never_goes_out_ahead_of_a_down_still_looked_up() {
+async fn failed_lookups_hold_only_the_alerts_while_results_flow() {
     let h = Harness::new();
     down_with_a_hook(&h);
-    h.store.with(|s| s.lose_open_replies = 1);
+    h.store.with(|s| {
+        s.lose_open_replies = 1;
+        s.fail_outbox_reads = u32::MAX;
+    });
     let engine = h.start();
     h.sleep_past(h.first_slot(1, 60)).await;
     settle().await;
+    assert_eq!(h.store.rows().len(), 1, "committed");
     assert!(h.notifier.events("hook").is_empty());
 
-    // Still failing; the lookup fails.
-    h.store.with(|s| s.fail_outbox_reads = 1);
-    tokio::time::sleep(60 * SEC).await;
-    settle().await;
-    assert!(h.notifier.events("hook").is_empty());
-    assert_eq!(h.store.with(|s| s.outbox_reads), 1);
-
-    // Passing, and the lookup goes through.
-    h.probe.set(1, up());
-    tokio::time::sleep(60 * SEC).await;
-    settle().await;
-    tokio::time::sleep(300 * SEC).await;
-    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
-    assert!(h.store.with(|s| !s.incidents[0].incident.is_open()));
+    // The outage ends, and a second starts and ends, while lookups fail.
+    for outcome in [up(), down(), up()] {
+        h.probe.set(1, outcome);
+        tokio::time::sleep(60 * SEC).await;
+        settle().await;
+    }
+    // The lost write's own result went with it, as any failed write's
+    // does; every one since is stored.
+    assert_eq!(h.store.results(1).len(), 3, "every result stored");
+    assert_eq!(h.store.state(1).status, Status::Up);
+    let incidents = h.store.with(|s| s.incidents.clone());
+    assert_eq!(incidents.len(), 2, "the second outage was seen");
+    assert!(incidents.iter().all(|i| !i.incident.is_open()));
     let rows = h.store.rows();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.iter().all(|row| row.sent_at.is_some()), "{rows:?}");
+    let events: Vec<_> = rows.iter().map(|row| row.event).collect();
+    assert_eq!(events, ["down", "recovered", "down", "recovered"]);
+    assert!(h.store.with(|s| s.outbox_reads) >= 4, "kept trying");
+    assert!(h.notifier.events("hook").is_empty(), "held behind the down");
+
+    h.store.with(|s| s.fail_outbox_reads = 0);
+    tokio::time::sleep(lost_reply::RETRY_MAX + SEC).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.events("hook"),
+        ["down", "recovered", "down", "recovered"]
+    );
+    let links: Vec<_> = h.store.delivery_links().iter().map(|l| l.0).collect();
+    let ids: Vec<_> = h.store.rows().iter().map(|row| Some(row.id)).collect();
+    assert_eq!(links, ids, "each row once, in order");
+    assert!(h.store.rows().iter().all(|row| row.sent_at.is_some()));
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.notifier.events("hook").len(), 4, "once each");
+    engine.stop().await;
+}
+
+/// The same with lookups that hang: each is cut off, and the task goes on
+/// storing results and writing transitions all the while. The alerts held
+/// behind the lost down wait for `GIVE_UP`, and at most one more lookup:
+/// then the lookup is given up, they go out, in order, and the down is
+/// left unsent for another process to take over.
+#[tokio::test(start_paused = true)]
+async fn hung_lookups_are_cut_off_and_given_up_after_a_while() {
+    let h = Harness::new();
+    down_with_a_hook(&h);
+    h.store.with(|s| {
+        s.lose_open_replies = 1;
+        s.hang_outbox_reads = u32::MAX;
+    });
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    let failed_at = Instant::now();
+    settle().await;
+    assert_eq!(h.store.rows().len(), 1, "committed");
+
+    for outcome in [up(), down(), up()] {
+        h.probe.set(1, outcome);
+        tokio::time::sleep(60 * SEC).await;
+        settle().await;
+    }
+    // The lost write's own result went with it, as any failed write's
+    // does; every one since is stored.
+    assert_eq!(h.store.results(1).len(), 3, "every result stored");
+    let incidents = h.store.with(|s| s.incidents.clone());
+    assert_eq!(incidents.len(), 2, "the second outage was seen");
+    assert!(incidents.iter().all(|i| !i.incident.is_open()));
+    assert_eq!(h.store.rows().len(), 4);
+    assert!(h.notifier.events("hook").is_empty(), "held behind the down");
+    let reads = h.store.with(|s| s.outbox_reads);
+    assert!(reads >= 2, "each hung lookup was cut off: {reads}");
+
+    // Still held just before the cap; given up by the end of the first
+    // lookup to end after it.
+    tokio::time::sleep_until(failed_at + lost_reply::GIVE_UP - SEC).await;
+    assert!(h.notifier.events("hook").is_empty());
+    assert_eq!(h.store.results(1).len(), 9, "results go on");
+    let bound = lost_reply::GIVE_UP + lost_reply::RETRY_MAX + lost_reply::LOOKUP_TIMEOUT;
+    tokio::time::sleep_until(failed_at + bound + SEC).await;
+    settle().await;
+    assert_eq!(
+        h.notifier.events("hook"),
+        ["recovered", "down", "recovered"]
+    );
+    let rows = h.store.rows();
+    assert_eq!(rows[0].sent_at, None, "left for another process");
+    assert!(
+        rows[1..].iter().all(|row| row.sent_at.is_some()),
+        "{rows:?}"
+    );
+    // No more lookups once given up.
+    let reads = h.store.with(|s| s.outbox_reads);
+    tokio::time::sleep(600 * SEC).await;
+    assert_eq!(h.store.with(|s| s.outbox_reads), reads);
     engine.stop().await;
 }
 
@@ -1020,6 +1102,150 @@ async fn a_row_committed_after_startup_is_taken_over_once_idle() {
     let calls = h.store.claim_calls();
     assert_eq!(calls.iter().collect::<HashSet<_>>().len(), calls.len());
     engine.stop().await;
+}
+
+/// Another process's engine commits a down after this engine's claims at
+/// startup, and stops before sending it. This engine's next failed check
+/// adopts the incident, without an alert, and the pass after it resolves
+/// it and sends the recovery. The periodic claim that then finds the down
+/// idle marks it superseded instead of sending it after its own recovery.
+#[tokio::test(start_paused = true)]
+async fn a_down_whose_recovery_went_first_is_superseded_not_sent() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = Some(2);
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.claim_calls().len(), 1);
+
+    let at = h.clock.now();
+    open_outage(&h, 1, at);
+    let late = h.store.seed(1, down_event(), at, "a:old", Some(1));
+    h.store.with(|s| {
+        let incident = s.incidents[0].id;
+        s.outbox[late.id.get() as usize - 1].incident = Some(incident);
+    });
+    h.probe.set(1, down());
+    h.sleep_past(h.first_slot(1, 60)).await;
+    tokio::time::sleep(60 * SEC).await;
+    assert_eq!(h.store.with(|s| s.incidents.len()), 1, "adopted");
+    assert!(h.notifier.events("hook").is_empty());
+    h.probe.set(1, up());
+    tokio::time::sleep(60 * SEC).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["recovered"]);
+    assert!(h.store.with(|s| !s.incidents[0].incident.is_open()));
+
+    // The periodic claims find the down idle.
+    tokio::time::sleep(IDLE_CLAIM + 2 * PERIODIC_CLAIM).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["recovered"], "no down after it");
+    let row = h.store.row(late.id);
+    assert!(row.superseded_at.is_some(), "{row:?}");
+    assert!(row.sent_at.is_some(), "handled");
+    assert!(h.store.claim_calls().contains(&row.token));
+    assert_eq!(row.owner.as_str(), "a:old", "never taken over");
+    assert!(h.store.rows().iter().all(|row| row.sent_at.is_some()));
+    assert_eq!(engine.handle.stats().alerts_expired_unsent, 0);
+    engine.stop().await;
+}
+
+/// A destination asks for a retry in ten minutes. The holder notes the
+/// wait on the row before it sleeps, so a periodic claim by another
+/// process, to which the row looks untouched for longer than the idle span,
+/// leaves it alone; the holder retries when the destination allows, and
+/// sends it once.
+#[tokio::test(start_paused = true)]
+async fn a_long_retry_after_keeps_a_periodic_claim_off_the_row() {
+    let h = Harness::new();
+    down_with_a_hook(&h);
+    h.notifier.script(
+        "hook",
+        vec![Err(DeliveryError::RateLimited {
+            retry_after: Some(600 * SEC),
+        })],
+    );
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert_eq!(h.store.with(|s| s.busy_calls.clone()), [600 * SEC]);
+
+    // Untouched for longer than the idle span, but still waiting.
+    tokio::time::sleep(IDLE_CLAIM + 60 * SEC).await;
+    let peer = SenderId::new("b:peer").unwrap();
+    let now = h.clock.now();
+    let claim = h
+        .store
+        .with(|s| {
+            s.claim(
+                &peer,
+                None,
+                &ClaimToken::random().unwrap(),
+                now,
+                Some(IDLE_CLAIM),
+                OUTBOX_CLAIM_PAGE,
+            )
+        })
+        .unwrap();
+    assert!(claim.claimed.is_empty(), "took a row whose holder waits");
+    assert!(!claim.more_pending);
+
+    tokio::time::sleep(240 * SEC).await;
+    settle().await;
+    assert_eq!(h.notifier.events("hook"), ["down", "down"]);
+    let row = &h.store.rows()[0];
+    assert!(row.sent_at.is_some());
+    assert_ne!(row.owner, peer);
+    engine.stop().await;
+}
+
+/// A claim the process's book still holds, which storage now refuses for
+/// good, as one made under an epoch it cannot store, is dropped. It never
+/// keeps the next engine of the process from its own claim in the same
+/// pass, nor from any later one.
+#[tokio::test(start_paused = true)]
+async fn a_claim_storage_refuses_for_good_does_not_block_later_claims() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = Some(u64::MAX);
+    let me = h.config.sender.clone().unwrap();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", None);
+    // Every try at startup fails before storage reads the epoch.
+    h.store.with(|s| s.fail_claims = CLAIM_RETRIES + 1);
+    let old = h.start();
+    tokio::time::sleep(CLAIM_RETRIES * CLAIM_RETRY_DELAY + SEC).await;
+    let first = h.store.claim_calls();
+    assert_eq!(first.len(), CLAIM_RETRIES as usize + 1);
+    assert!(first.iter().all(|token| *token == first[0]), "one claim");
+    old.hand_over.cancel();
+    old.shutdown.cancel();
+    old.task.await.unwrap().unwrap();
+
+    h.config.lease_epoch = Some(7);
+    let new = h.start();
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), first.len() + 2, "{calls:?}");
+    assert_eq!(calls[first.len()], first[0], "the old claim, refused");
+    assert_ne!(calls[first.len() + 1], first[0], "then its own");
+    let row = h.store.row(left.id);
+    assert_eq!((&row.owner, row.epoch), (&me, Some(7)));
+    assert!(row.sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+
+    // Dropped, so never tried again.
+    tokio::time::sleep(3 * PERIODIC_CLAIM).await;
+    let later = h.store.claim_calls();
+    assert!(later.len() > calls.len());
+    assert!(!later[calls.len()..].contains(&first[0]));
+    new.stop().await;
 }
 
 /// Aborting the engine's run stops its claims too.

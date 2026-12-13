@@ -25,12 +25,17 @@ cut.
   out the delivery stops the same way and the row stays unsent, for the
   next engine of another process to take over (see below). A transition
   whose write committed but whose reply was lost writes no second row and
-  sends no second alert: before the monitor's next result is applied, the
-  engine looks the first row up, takes on the state saved with it, and
-  sends it, so a passing check right after a lost "down" still resolves
-  the incident and sends the "recovered", after the "down". While that
-  lookup fails, the monitor's results are held back, as after a failed
-  write, so no newer alert of the monitor goes out ahead of it. One limit
+  sends no second alert: the engine looks the first row up in the
+  background and sends it. Until storage settles whether that write
+  committed, the next result goes to the state it would move, before or
+  after the transition, so a passing check right after a lost "down"
+  still resolves the incident and sends the "recovered", after the
+  "down". Results are stored and the state moves all the while, so an
+  outage that starts and ends meanwhile is still recorded and alerted;
+  only the monitor's newer alerts wait, in order, until a lookup answers.
+  Each lookup is cut off after 40 s and retried on a backoff up to a
+  minute; after 10 minutes of failed lookups the engine sends the alerts
+  it held and leaves the row for another process to take over. One limit
   remains at the upgrade: an engine of an earlier release, or one with no
   sender,
   writes no outbox row with a recovery. So on the first upgrade to an
@@ -62,8 +67,20 @@ cut.
   another process commits after the claims at startup, such as from a
   check still in flight as its lease lapsed, is still taken over. These
   claims take only rows that nobody has written, claimed or checked
-  before an attempt for 5 minutes, so a node still sending its own alerts
-  is not robbed of them. New storage call: `Storage::claim_idle_outbox`.
+  before an attempt for 5 minutes, by the database's clock, so a node
+  still sending its own alerts is not robbed of them, even when the
+  servers' clocks disagree. A node that waits out a destination's
+  `Retry-After` of a minute or more notes the wait on the row first, and
+  claims leave the row alone until it is over. New storage calls:
+  `Storage::claim_idle_outbox` and `Storage::outbox_busy`.
+- A claim never takes over a "down" whose incident is already resolved
+  and whose "recovered" was sent, or is the claiming node's to send: it
+  marks the down superseded (`OutboxEntry::superseded_at`, reported in
+  `OutboxClaim::superseded`) and logs it, so a "down" committed late by
+  another node never goes out after its own recovery.
+- A claim left unresolved that storage refuses for good, such as one under
+  an epoch it cannot store, is dropped and logged, and an unresolved claim
+  that fails again no longer keeps the engine from claiming for itself.
 - A claim whose outcome is unknown outlives its engine: the next engine
   of the same process retries it first, with its token and the epoch it
   was made under, and sends what it took. So a claim that committed just

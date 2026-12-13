@@ -600,6 +600,11 @@ pub trait Storage: Send + Sync + 'static {
     ///   a higher epoch. A `None` epoch on either side may take a row.
     ///   [`OUTBOX_CLAIM_PAGE`](crate::OUTBOX_CLAIM_PAGE) is the usual
     ///   `limit`.
+    /// - Of the rows it could take, a down alert whose incident is
+    ///   resolved, and whose recovery row was sent or is `owner`'s, is not
+    ///   taken but marked superseded and sent, and returned in
+    ///   [`OutboxClaim::superseded`]: sent now, it would follow its own
+    ///   recovery. Its holder can no longer pass the fence.
     /// - [`OutboxClaim::more_pending`] says whether rows remain that the
     ///   claim could have taken or expired. While it is set, the caller
     ///   must keep claiming on an interval, with a new token each time: on
@@ -629,12 +634,16 @@ pub trait Storage: Send + Sync + 'static {
 
     /// As [`claim_outbox`](Self::claim_outbox), taking only rows no holder
     /// has touched for `idle`: neither written, claimed, nor checked by a
-    /// fence ([`fence_outbox`](Self::fence_outbox)) since `now - idle`, so
-    /// a holder still sending them is left alone.
-    /// [`OutboxClaim::more_pending`] counts only such rows, and those past
-    /// the window, which are expired as by `claim_outbox`. A retry with the
-    /// same token replays the claim as `claim_outbox` does, whichever of
-    /// the two made it.
+    /// fence ([`fence_outbox`](Self::fence_outbox)) for `idle`, nor marked
+    /// busy ([`outbox_busy`](Self::outbox_busy)) until a time less than
+    /// `idle` ago, so a holder still sending them, or waiting on a
+    /// destination that asked it to, is left alone. Both sides of that
+    /// comparison are the database's clock, not `now`, so a caller whose
+    /// clock runs ahead cannot find a row idle that its holder just
+    /// touched. [`OutboxClaim::more_pending`] counts only such rows, and
+    /// those past the window, which are expired as by `claim_outbox`. A
+    /// retry with the same token replays the claim as `claim_outbox` does,
+    /// whichever of the two made it.
     async fn claim_idle_outbox(
         &self,
         owner: &SenderId,
@@ -647,8 +656,9 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Checks before a delivery attempt that the row is still held under
     /// `token` by `owner`, and is neither sent nor expired, and notes the
-    /// time. `false` when it is not: a later claim took it over (even one
-    /// by the same process), it was sent or expired, or its monitor was
+    /// time, by the database's clock: `now`, the caller's, is not used for
+    /// it. `false` when it is not: a later claim took it over (even one by
+    /// the same process), it was sent or expired, or its monitor was
     /// deleted. Then the attempt should not be made.
     async fn fence_outbox(
         &self,
@@ -656,6 +666,20 @@ pub trait Storage: Send + Sync + 'static {
         owner: &SenderId,
         token: &ClaimToken,
         now: Timestamp,
+    ) -> Result<bool>;
+
+    /// As [`fence_outbox`](Self::fence_outbox), and notes that the holder
+    /// waits `wait` before its next attempt, as a destination asked: a claim
+    /// of idle rows ([`claim_idle_outbox`](Self::claim_idle_outbox)) counts
+    /// the row as touched until then, by the database's clock. A later
+    /// time already noted is kept. `false`, changing nothing, unless it
+    /// passes the fence.
+    async fn outbox_busy(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        wait: Duration,
     ) -> Result<bool>;
 
     /// Marks the row sent, once every channel and subscriber has a final

@@ -18,14 +18,13 @@ use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord, OUTBOX_REPLAY_WINDOW, Page};
+use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord};
 
-use crate::alert::Alert;
 use crate::clock::instant_at;
 use crate::engine::Shared;
 use crate::handle::{AgentAck, Counters, InFlight};
 use crate::ledger::{Booking, End};
-use crate::outbox::Unconfirmed;
+use crate::lost_reply::Lookups;
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -39,17 +38,6 @@ const RELOAD_RETRY: Duration = Duration::from_secs(30);
 /// late.
 pub(crate) const PING_READ_TIMEOUT: Duration =
     ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
-
-/// How long a transition whose write failed is looked for in the outbox
-/// once a lookup finds no row for it (see
-/// [`MonitorTask::settle_unconfirmed`]).
-const UNCONFIRMED_LOOKUP: Duration = Duration::from_secs(60);
-/// How many of a monitor's newest outbox rows that lookup reads. The row
-/// is among the newest: the monitor raises no other until its
-/// transition's write is retried.
-const UNCONFIRMED_ROWS: u32 = 20;
-/// The most such transitions a task remembers; older ones are forgotten.
-const MAX_UNCONFIRMED: usize = 8;
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, PartialEq, Eq)]
@@ -113,10 +101,15 @@ pub(crate) struct MonitorTask {
     /// it holds across restarts, then kept up to date here. `None` until
     /// then.
     newest_result: Option<Option<Timestamp>>,
-    /// Transitions whose write failed with an outbox row, which may have
-    /// committed, and when each failed: looked up before the next
-    /// observation is applied (see [`MonitorTask::settle_unconfirmed`]).
-    unconfirmed: Vec<(Unconfirmed, Instant)>,
+    /// While the latest transition whose write failed may have committed:
+    /// the state as it would be if it had, which has an outage open where
+    /// `state` has none, or none where it has one. See
+    /// [`MonitorTask::process`].
+    alternative: Option<MonitorState>,
+    /// Lookups of transitions whose write failed with an outbox row, which
+    /// may have committed, and the alerts held behind them (see
+    /// [`crate::lost_reply`]).
+    lookups: Lookups,
 }
 
 impl MonitorTask {
@@ -145,7 +138,8 @@ impl MonitorTask {
             booking: None,
             active,
             newest_result: None,
-            unconfirmed: Vec::new(),
+            alternative: None,
+            lookups: Lookups::new(),
         }
     }
 
@@ -166,6 +160,17 @@ impl MonitorTask {
             Some(record) => self.apply(record).await,
             None => self.reload().await,
         }
+        self.serve(&mut messages, &stop).await;
+        self.lookups.leave(&self.shared.alerts);
+    }
+
+    /// Handles messages, checks and lookups until the task should end.
+    async fn serve(
+        &mut self,
+        messages: &mut mpsc::UnboundedReceiver<Msg>,
+        stop: &CancellationToken,
+    ) {
+        let store = self.shared.store.clone();
         loop {
             if let Some(msg) = self.deferred.take() {
                 if !self.handle(msg).await {
@@ -174,14 +179,27 @@ impl MonitorTask {
                 continue;
             }
             let wake = self.wake_at();
+            let looking = self.lookups.active();
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 msg = messages.recv() => if !self.handle(msg).await {
                     return;
                 },
-                () = sleep_until(wake) => self.wake(&mut messages, &stop).await,
+                looked = self.lookups.next(&store, self.id), if looking => {
+                    self.looked_up(looked);
+                }
+                () = sleep_until(wake) => self.wake(messages, stop).await,
             }
+        }
+    }
+
+    /// Acts on what a lookup of a lost reply's row read.
+    fn looked_up(&mut self, looked: Result<Vec<uptimefish_storage::OutboxEntry>, String>) {
+        let shared = &self.shared;
+        if let Some(raiser) = shared.raiser.as_ref() {
+            self.lookups
+                .looked_up(looked, raiser, &shared.alerts, shared.clock.now());
         }
     }
 
@@ -277,6 +295,9 @@ impl MonitorTask {
                         self.missed_at = None;
                     }
                     self.state = state;
+                    // Storage's state is the one every committed write
+                    // left, so there is no other to keep.
+                    self.alternative = None;
                     self.state_loaded = true;
                 }
                 Err(error) => return self.reload_failed(error),
@@ -322,7 +343,8 @@ impl MonitorTask {
             .is_some_and(|old| switched_kind(old, &record));
         if switched {
             tracing::debug!("check kind changed; starting the state over");
-            self.state.start_over(now, record.monitor.paused);
+            let paused = record.monitor.paused;
+            self.each_state(|state| state.start_over(now, paused));
             self.missed_at = None;
         }
         // The schedule changes before any write, so a write that hangs
@@ -332,7 +354,7 @@ impl MonitorTask {
             self.set_next(None);
             let pausing = self.state.status != Status::Paused;
             if pausing {
-                self.state.pause(now);
+                self.each_state(|state| state.pause(now));
             }
             if pausing || switched {
                 self.save_state().await;
@@ -342,7 +364,7 @@ impl MonitorTask {
         }
         let resuming = self.state.status == Status::Paused;
         if resuming {
-            self.state.resume(now);
+            self.each_state(|state| state.resume(now));
             self.resumed_at = Some(now);
         }
         let previous = self.record.replace(record);
@@ -848,31 +870,36 @@ impl MonitorTask {
                 refused,
             };
         }
-        if !self.settle_unconfirmed(record).await {
-            // Held back, as by a failed write: the next result retries.
-            return Processed {
-                applied: true,
-                stored: false,
-                refused: false,
-            };
-        }
         let store = &*shared.store;
-        let state = &mut self.state;
+        let threshold = record.monitor.failure_threshold;
+        // While a transition's write may have committed, the observation
+        // goes to whichever of the two states it moves: the one it would
+        // take through a transition, whose write asks storage, which knows.
+        // A failure opens an outage only in the state without one, and a
+        // pass closes one only in the state with one, so at most one moves.
+        let moves = |mut state: MonitorState| state.observe(outcome, at, threshold).is_some();
+        let swapped = match self.alternative.as_mut() {
+            Some(alternative) if moves(*alternative) => {
+                std::mem::swap(&mut self.state, alternative);
+                true
+            }
+            _ => false,
+        };
+        let before = self.state;
         let raise = shared.raiser.as_ref().map(|raiser| pipeline::Raise {
             raiser,
             now: shared.clock.now(),
         });
-        let applied = pipeline::observe(store, raise, record, state, result, outcome, at).await;
+        let applied =
+            pipeline::observe(store, raise, record, &mut self.state, result, outcome, at).await;
+        self.settle_states(swapped, before, &applied, outcome, at, threshold);
         let mut stored = applied.stored;
         let refused = applied.refused;
         if let Some(alert) = applied.alert {
-            shared.alerts.dispatch(alert);
+            self.lookups.dispatch(&shared.alerts, alert);
         }
         if let Some(unconfirmed) = applied.unconfirmed {
-            if self.unconfirmed.len() >= MAX_UNCONFIRMED {
-                self.unconfirmed.remove(0);
-            }
-            self.unconfirmed.push((unconfirmed, Instant::now()));
+            self.lookups.add(unconfirmed);
         }
         if applied.append_result && pipeline::append(store, result).await {
             stored = true;
@@ -887,109 +914,63 @@ impl MonitorTask {
         }
     }
 
-    /// Settles the transitions in `unconfirmed` before the next
-    /// observation of `record` is applied, and says whether it may be.
+    /// Keeps the two states in step after an observation was written, or
+    /// failed to be, from `before`, the state it was applied to, which was
+    /// the alternative if `swapped`.
     ///
-    /// Each transition was raised by this engine, whose write failed or
-    /// lost its reply, so its alert was never sent, and no claim of this
-    /// process would take its row. The lookup reads the monitor's newest
-    /// outbox rows:
-    ///
-    /// - A row found means the write committed. The task's state is the
-    ///   one from before it, so the saved state, with the transition and
-    ///   anything after it, is loaded in its place, and the row is sent if
-    ///   this engine still holds it and it is within the replay window;
-    ///   held elsewhere, sent or expired, it is not. Then the observation
-    ///   is applied to the state storage holds, so a passing check after a
-    ///   lost "down" resolves the incident and raises the "recovered".
-    /// - A row not found means the write most likely rolled back, and the
-    ///   observation is applied, retrying the transition. In case its
-    ///   commit was still under way, the transition is looked for again
-    ///   before later observations, until [`UNCONFIRMED_LOOKUP`] after its
-    ///   write failed; if it committed after that, its row is left to a
-    ///   claim by another process, as it is when this engine stops first.
-    /// - A lookup that fails holds the observation back, as a failed write
-    ///   does, so no newer alert of the monitor is raised, let alone sent,
-    ///   ahead of one still owed. The next observation tries again. After
-    ///   the replay window, when the row could no longer be sent, the
-    ///   transitions are given up and the observation applied.
-    async fn settle_unconfirmed(&mut self, record: &MonitorRecord) -> bool {
-        if self.unconfirmed.is_empty() {
-            return true;
-        }
-        let Some(raiser) = self.shared.raiser.as_ref() else {
-            self.unconfirmed.clear();
-            return true;
-        };
-        let store = &self.shared.store;
-        let looked_up = match store
-            .monitor_outbox(self.id, Page::first(UNCONFIRMED_ROWS))
-            .await
-        {
-            Ok(rows) => {
-                let committed = self
-                    .unconfirmed
-                    .iter()
-                    .any(|(unconfirmed, _)| rows.iter().any(|row| unconfirmed.matches(row)));
-                if committed {
-                    store
-                        .state(record.account, self.id)
-                        .await
-                        .map(|state| (rows, Some(state.unwrap_or_default())))
-                } else {
-                    Ok((rows, None))
+    /// A transition whose write fails with an outbox row may have committed
+    /// or not; the task cannot tell until storage answers a write that
+    /// depends on it. So it keeps both states: `state`, as if it did not
+    /// commit, which the next observation retries, and `alternative`, as
+    /// if it did. Each observation goes to the one it moves through a
+    /// transition (see [`MonitorTask::process`]); that transition's write
+    /// finds out, as a down finds the incident open and adopts it, and a
+    /// recovery finds none open, and it leaves one state again. An
+    /// observation that moves neither is written from `state` and applied
+    /// to both. A write that fails changes neither, as ever, and the first
+    /// failed transition gives the alternative.
+    fn settle_states(
+        &mut self,
+        swapped: bool,
+        before: MonitorState,
+        applied: &pipeline::Applied,
+        outcome: &Outcome,
+        at: Timestamp,
+        threshold: std::num::NonZeroU32,
+    ) {
+        if applied.written {
+            let mut moved = before;
+            let transition = moved.observe(outcome, at, threshold).is_some();
+            if swapped || transition {
+                if self.alternative.take().is_some() {
+                    tracing::info!("storage has settled whether a lost write committed");
                 }
+            } else if let Some(alternative) = self.alternative.as_mut() {
+                alternative.observe(outcome, at, threshold);
             }
-            Err(error) => Err(error),
-        };
-        let (rows, saved) = match looked_up {
-            Ok(found) => found,
-            Err(error) => {
-                let oldest = self.unconfirmed.first().map(|(_, failed_at)| *failed_at);
-                if oldest.is_some_and(|at| at.elapsed() >= OUTBOX_REPLAY_WINDOW) {
-                    tracing::error!(
-                        %error,
-                        "could not look up an alert whose write may have committed for an hour; \
-                         giving up on it"
-                    );
-                    self.unconfirmed.clear();
-                    return true;
-                }
-                tracing::warn!(
-                    %error,
-                    "could not look up an alert whose write may have committed; holding back this \
-                     result until it is"
-                );
-                return false;
-            }
-        };
-        if let Some(saved) = saved {
-            if saved != self.state {
-                // As at a reload: the saved state stands in for the miss
-                // this task counted.
-                self.missed_at = None;
-            }
-            self.state = saved;
+            return;
         }
-        let now = self.shared.clock.now();
-        let window = i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX);
-        let oldest = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(window));
-        let alerts = &self.shared.alerts;
-        self.unconfirmed.retain(|(unconfirmed, failed_at)| {
-            let Some(row) = rows.iter().find(|row| unconfirmed.matches(row)) else {
-                return failed_at.elapsed() < UNCONFIRMED_LOOKUP;
-            };
-            if raiser.holds(row) && row.created_at >= oldest {
-                tracing::info!(
-                    outbox = %row.id,
-                    event = unconfirmed.event,
-                    "found the alert a write whose reply was lost committed; sending it"
-                );
-                alerts.dispatch(Alert::from_outbox(row, raiser.hold(row.id)));
+        if swapped {
+            if let Some(alternative) = self.alternative.as_mut() {
+                std::mem::swap(&mut self.state, alternative);
             }
-            false
-        });
-        true
+        } else if applied.unconfirmed.is_some() && self.alternative.is_none() {
+            let mut committed = before;
+            committed.observe(outcome, at, threshold);
+            self.alternative = Some(committed);
+        }
+    }
+
+    /// Applies `change` to the state, and to the alternative if there is
+    /// one, which is forgotten if that leaves them the same.
+    fn each_state(&mut self, change: impl Fn(&mut MonitorState)) {
+        change(&mut self.state);
+        if let Some(alternative) = self.alternative.as_mut() {
+            change(alternative);
+            if *alternative == self.state {
+                self.alternative = None;
+            }
+        }
     }
 
     async fn save_state(&self) {

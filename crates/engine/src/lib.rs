@@ -70,18 +70,26 @@
 //!
 //! A transition whose write committed but whose reply was lost is retried
 //! by the next result, which finds its work done and writes no second row.
-//! The engine that raised it still holds the first row, which no claim of
-//! its own process takes, so before its monitor's task applies the next
-//! result it looks the row up. Found, the task takes on the state saved
-//! with the transition, sends the row, and only then applies the result,
-//! so a passing check right after a lost "down" still resolves the
-//! incident and sends the "recovered", after the "down". While the lookup
-//! fails, results are held back, as after a failed write, so nothing newer
-//! goes out ahead of it; after an hour of failed lookups the row could no
-//! longer be sent, and the task gives up on it. A write that never
-//! committed leaves nothing to find, and the lookup gives up a minute after
-//! the failure; if that write did commit later still, its row waits for
-//! another process, as above.
+//! Until storage settles whether it committed, the monitor's task keeps
+//! two states, one with the outage open and one without, and applies each
+//! result to the one it moves: a failure that would open an outage goes
+//! to the state without one, so a lost "down" is retried and adopts its
+//! incident, and a pass that would close one to the state with one, so a
+//! passing check right after a lost "down" still resolves the incident and
+//! raises the "recovered". Results are stored and the state moves all the
+//! while, so an outage that starts and ends meanwhile is still seen.
+//!
+//! The engine that raised the lost row still holds it, and no claim of its
+//! own process takes it, so the monitor's task looks it up in the
+//! background, each read cut off after 40 s, and sends it if this engine
+//! still holds it. The monitor's newer alerts wait in the task, in order,
+//! until a lookup answers, then follow the row out. Failed lookups are
+//! retried on a backoff up to a minute; after 10 minutes of them the task
+//! gives up, sends the alerts it held, and leaves the row for another
+//! process. A write that never committed leaves nothing to find; the row
+//! is looked for again for a minute after the failure, and if that write
+//! did commit later still, its row waits for another process, as above.
+//! See `lost_reply`.
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
 //! earlier release, or one with no sender, writes no outbox row with a
@@ -309,6 +317,7 @@ mod engine;
 mod handle;
 mod lanes;
 mod ledger;
+mod lost_reply;
 mod maintenance;
 mod monitor_task;
 mod outbox;

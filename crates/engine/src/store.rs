@@ -79,6 +79,16 @@ pub(crate) trait Store: Send + Sync + 'static {
         token: &ClaimToken,
         now: Timestamp,
     ) -> Result<bool>;
+    /// As [`fence_outbox`](Self::fence_outbox), noting that the holder waits
+    /// `wait` before its next attempt, so a claim of idle rows leaves the
+    /// row alone until then (see [`Storage::outbox_busy`]).
+    async fn outbox_busy(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        wait: Duration,
+    ) -> Result<bool>;
     /// Marks the outbox row sent, if `owner` still holds it under `token`.
     async fn outbox_sent(
         &self,
@@ -245,6 +255,16 @@ impl Store for StorageStore {
         now: Timestamp,
     ) -> Result<bool> {
         self.0.fence_outbox(id, owner, token, now).await
+    }
+
+    async fn outbox_busy(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        wait: Duration,
+    ) -> Result<bool> {
+        self.0.outbox_busy(id, owner, token, wait).await
     }
 
     async fn outbox_sent(

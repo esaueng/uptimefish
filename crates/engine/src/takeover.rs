@@ -31,7 +31,10 @@
 //!   engine stopped before it retried, is still sent, by the next engine
 //!   of the same process, whose own claims skip those rows. One try at a
 //!   time, under the book's lock, so a claim's rows are sent by one engine
-//!   only: the engine that made it never learned of them.
+//!   only: the engine that made it never learned of them. One that storage
+//!   refuses for good, as one under an epoch it cannot store, never
+//!   committed, and is dropped and logged; one that fails again stays for
+//!   the next try. Neither keeps the engine from claiming for itself.
 //! - **More pending.** A claim takes at most
 //!   [`OUTBOX_CLAIM_PAGE`](uptimefish_storage::OUTBOX_CLAIM_PAGE) rows, and
 //!   on Postgres skips rows another transaction holds. While it reports
@@ -45,7 +48,18 @@
 //!   lapsed, is still taken over. These take only rows that no holder has
 //!   touched for [`IDLE_CLAIM`], so a holder still sending, such as a peer
 //!   engine sending its own alerts beside this one without a lease, is not
-//!   robbed of a row it is working on.
+//!   robbed of a row it is working on. Storage times that by its own
+//!   clock, so servers whose clocks disagree agree on it, and a holder
+//!   that waits out a destination's long `Retry-After` notes the wait on
+//!   the row first (see [`crate::alert`]), which counts as a touch until
+//!   it ends.
+//! - **Superseded downs.** A "down" whose incident is resolved and whose
+//!   "recovered" was sent, or is this process's to send, is never taken
+//!   over: storage marks it superseded, and the engine logs it. Sent now,
+//!   it would follow its own recovery out, as when another process commits
+//!   a down after this engine's claims at startup and this engine adopts
+//!   the incident and recovers it before a periodic claim finds the down.
+//!   No recovery is superseded, as incidents are never reopened.
 //! - **Expired rows.** Rows past the window that a claim marks expired are
 //!   never sent. Each is logged once, and counted in
 //!   [`EngineStats::alerts_expired_unsent`](crate::EngineStats::alerts_expired_unsent).
@@ -81,12 +95,17 @@ pub(crate) const MORE_PENDING_CLAIM: Duration = Duration::from_secs(5);
 /// How often an engine claims once nothing more is pending.
 pub(crate) const PERIODIC_CLAIM: Duration = Duration::from_secs(60);
 /// How long a row must have gone untouched for a periodic claim to take
-/// it. Its holder touches it as it writes it, and with a fence check before
-/// every delivery attempt, so a holder still sending touches it more often
-/// than this: under the default retry policy the longest wait between two
-/// attempts is 80 s, and an attempt is cut off at the 30 s notification
-/// timeout. A row stranded by its holder waits this long, and up to
-/// [`PERIODIC_CLAIM`] more, well inside the hour of the replay window.
+/// it, by the database's clock. Its holder touches it as it writes it, and
+/// with a fence check before every delivery attempt, so a holder still
+/// sending touches it more often than this: under the default retry
+/// policy the longest wait between two attempts is 80 s, and an attempt is
+/// cut off at the 30 s notification timeout. A longer wait, as a
+/// destination's `Retry-After` can ask for, is noted on the row first, and
+/// the row counts as touched until it ends (see
+/// [`BUSY_FROM`](crate::alert::BUSY_FROM)). A row stranded by its holder
+/// waits this long after its last touch, and up to [`PERIODIC_CLAIM`]
+/// more, well inside the hour of the replay window unless its holder
+/// waited out most of that hour.
 pub(crate) const IDLE_CLAIM: Duration = Duration::from_secs(300);
 /// The longest one claim may take: the storage pool's wait for a
 /// connection, and 10 s more for the transaction. One that takes longer
@@ -149,8 +168,10 @@ enum Tried {
 
 /// Why a try at one claim did not return its rows.
 enum Unanswered {
-    /// Storage refused its token, and never will take it.
-    Refused,
+    /// Storage refused it, and always will: its token is another's, or its
+    /// input is invalid, such as an epoch storage cannot hold. It never
+    /// committed, so there is nothing to find again.
+    Refused(String),
     /// It failed or timed out, and may have committed.
     Failed(String),
 }
@@ -271,21 +292,24 @@ impl Claimer {
     }
 
     /// One try at a claim, under the book's lock. First the process's
-    /// unresolved claims, oldest first, each with its own token and epoch;
-    /// a failure among them ends the try. If this claimer's own claim was
-    /// among them, its outcome is the try's. Otherwise a new claim, with a
-    /// new token, of rows untouched for `idle` if given, entered in the
-    /// book until it returns. The rows each claim takes are sent, and the
-    /// rows it expires logged and counted.
+    /// unresolved claims, oldest first, each with its own token and epoch:
+    /// one storage refuses for good is dropped, and one that fails again
+    /// stays for the next try, but neither stops the others, nor this
+    /// claimer's new claim. If this claimer's own claim was among them, its
+    /// outcome is the try's. Otherwise a new claim, with a new token, of
+    /// rows untouched for `idle` if given, entered in the book until it
+    /// returns. The rows each claim takes are sent, and the rows it expires
+    /// or supersedes logged.
     async fn try_claim(&mut self, idle: Option<Duration>) -> Tried {
         let book = self.book.clone();
         let mut book = book.lock().await;
         let mut own = None;
-        while let Some(claim) = book.first().cloned() {
+        let mut next = 0;
+        while let Some(claim) = book.get(next).cloned() {
             let mine = self.own.as_ref() == Some(&claim.token);
             match self.attempt(&claim).await {
                 Ok(taken) => {
-                    book.remove(0);
+                    book.remove(next);
                     if mine {
                         self.own = None;
                         own = Some(Self::tried(&taken));
@@ -297,8 +321,14 @@ impl Claimer {
                     }
                     self.take(taken, &claim.token);
                 }
-                Err(Unanswered::Refused) => {
-                    book.remove(0);
+                Err(Unanswered::Refused(error)) => {
+                    book.remove(next);
+                    tracing::error!(
+                        %error,
+                        epoch = ?claim.epoch,
+                        "storage refused an unresolved claim for good; dropping it, as it never \
+                         committed"
+                    );
                     if mine {
                         self.own = None;
                         own = Some(Tried::Failed);
@@ -307,9 +337,13 @@ impl Claimer {
                 Err(Unanswered::Failed(error)) => {
                     tracing::warn!(
                         %error,
+                        epoch = ?claim.epoch,
                         "could not claim unsent alerts; will try again with the same claim"
                     );
-                    return Tried::Failed;
+                    if mine {
+                        own = Some(Tried::Failed);
+                    }
+                    next += 1;
                 }
             }
         }
@@ -335,8 +369,9 @@ impl Claimer {
                 self.take(taken, &claim.token);
                 tried
             }
-            Err(Unanswered::Refused) => {
+            Err(Unanswered::Refused(error)) => {
                 book.pop();
+                tracing::error!(%error, "storage refused an outbox claim; dropping it");
                 Tried::Failed
             }
             Err(Unanswered::Failed(error)) => {
@@ -375,19 +410,21 @@ impl Claimer {
         .await;
         match claimed {
             Ok(Ok(claim)) => Ok(claim),
-            Ok(Err(StorageError::Conflict(ConflictKind::ClaimToken))) => {
-                // Only a token reused in a way storage refuses; it never
-                // will take this one, so the next try gets a new one.
-                tracing::error!("storage refused an outbox claim token; dropping that claim");
-                Err(Unanswered::Refused)
-            }
+            // A token reused in a way storage refuses, or input it cannot
+            // take, such as an epoch past what it stores: refused before
+            // anything was written, and every time. The next try gets a new
+            // token.
+            Ok(Err(
+                error @ (StorageError::Conflict(ConflictKind::ClaimToken)
+                | StorageError::Invalid(_)),
+            )) => Err(Unanswered::Refused(error.to_string())),
             Ok(Err(error)) => Err(Unanswered::Failed(error.to_string())),
             Err(_) => Err(Unanswered::Failed("timed out".to_owned())),
         }
     }
 
-    /// Sends the rows `claim` took, under its `token`, and logs and counts
-    /// those it expired.
+    /// Sends the rows `claim` took, under its `token`, logs and counts
+    /// those it expired, and logs those it superseded.
     fn take(&self, claim: OutboxClaim, token: &ClaimToken) {
         let shared = &self.shared;
         if !claim.expired.is_empty() {
@@ -403,6 +440,16 @@ impl Claimer {
                 event = expired.event,
                 created_at = %expired.created_at,
                 "an alert was never sent and is past the replay window; it will not be sent"
+            );
+        }
+        for superseded in &claim.superseded {
+            tracing::warn!(
+                outbox = %superseded.id,
+                monitor = %superseded.monitor,
+                incident = %superseded.incident,
+                created_at = %superseded.created_at,
+                "a down alert left unsent has its recovery sent or under way already; it will \
+                 not be sent after it"
             );
         }
         if !claim.claimed.is_empty() {

@@ -23,7 +23,7 @@ use uptimefish_storage::{
     DELIVERY_LOG_RETRIES, ExpiredAlert, IncidentId, IncidentRecord, MaintenanceId,
     MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim,
     OutboxEntry, OutboxEvent, OutboxId, OutboxProgress, OutboxPruned, Page, Result, SenderId,
-    StatusPageId, StorageError, Subscriber, SubscriberId, SubscriberTarget,
+    StatusPageId, StorageError, Subscriber, SubscriberId, SubscriberTarget, SupersededAlert,
 };
 use url::Url;
 
@@ -191,6 +191,10 @@ struct StoreInner {
     outbox_reads: u32,
     /// Upcoming `monitor_outbox` reads to fail with a backend error.
     fail_outbox_reads: u32,
+    /// Upcoming `monitor_outbox` reads that never return.
+    hang_outbox_reads: u32,
+    /// The wait of every `outbox_busy` call, in order.
+    busy_calls: Vec<Duration>,
     /// How long the next `claim_outbox` call takes.
     slow_outbox_claim: Duration,
 }
@@ -215,9 +219,23 @@ struct OutboxRow {
     claimed_at: Timestamp,
     sent_at: Option<Timestamp>,
     expired_at: Option<Timestamp>,
+    /// Until when its holder said it waits, by Tokio's clock, which stands
+    /// for the database's.
+    busy_until: Option<Instant>,
+    superseded_at: Option<Timestamp>,
 }
 
 impl OutboxRow {
+    /// As a claim reports it superseded.
+    fn superseded(&self) -> SupersededAlert {
+        SupersededAlert {
+            id: self.id,
+            monitor: self.monitor,
+            incident: self.incident.expect("a superseded down has its incident"),
+            created_at: self.draft.created_at,
+        }
+    }
+
     /// As storage returns it.
     fn entry(&self) -> OutboxEntry {
         OutboxEntry {
@@ -238,6 +256,8 @@ impl OutboxRow {
             claims: self.claims,
             sent_at: self.sent_at,
             expired_at: self.expired_at,
+            busy_until: None,
+            superseded_at: self.superseded_at,
         }
     }
 }
@@ -279,6 +299,8 @@ impl StoreInner {
             claimed_at: draft.created_at,
             sent_at: None,
             expired_at: None,
+            busy_until: None,
+            superseded_at: None,
         });
         Some(id)
     }
@@ -295,11 +317,13 @@ impl StoreInner {
         idle: Option<Duration>,
         limit: u32,
     ) -> Result<OutboxClaim> {
+        if epoch.is_some_and(|epoch| i64::try_from(epoch).is_err()) {
+            return Err(StorageError::Invalid("the epoch is too large"));
+        }
         let before = |span: Duration| {
             Timestamp::from_unix_millis(now.as_unix_millis() - span.as_millis() as i64)
         };
         let cutoff = before(OUTBOX_REPLAY_WINDOW);
-        let idle_before = idle.map(before);
         let ours = |row: &OutboxRow| &row.owner == owner;
         let open = |row: &OutboxRow| row.sent_at.is_none() && row.expired_at.is_none();
         let may_take = |row: &OutboxRow| {
@@ -307,7 +331,13 @@ impl StoreInner {
                 (Some(mine), Some(theirs)) => theirs < mine,
                 _ => true,
             };
-            epoch_allows && idle_before.is_none_or(|before| row.claimed_at < before)
+            let idle_allows = idle.is_none_or(|span| {
+                row.claimed_at < before(span)
+                    && row
+                        .busy_until
+                        .is_none_or(|until| until + span < Instant::now())
+            });
+            epoch_allows && idle_allows
         };
         if let Some(made) = self.claims.get(token) {
             if made != &(owner.clone(), epoch) {
@@ -317,12 +347,12 @@ impl StoreInner {
             let held: Vec<&OutboxRow> = self
                 .outbox
                 .iter()
-                .filter(|r| &r.token == token && r.sent_at.is_none())
+                .filter(|r| &r.token == token && (r.sent_at.is_none() || r.superseded_at.is_some()))
                 .collect();
             return Ok(OutboxClaim {
                 claimed: held
                     .iter()
-                    .filter(|r| r.expired_at.is_none() && ours(r))
+                    .filter(|r| r.sent_at.is_none() && r.expired_at.is_none() && ours(r))
                     .map(|r| r.entry())
                     .collect(),
                 expired: held
@@ -334,6 +364,11 @@ impl StoreInner {
                         event: r.event,
                         created_at: r.draft.created_at,
                     })
+                    .collect(),
+                superseded: held
+                    .iter()
+                    .filter(|r| r.superseded_at.is_some())
+                    .map(|r| r.superseded())
                     .collect(),
                 more_pending: false,
             });
@@ -354,6 +389,45 @@ impl StoreInner {
                 });
             }
         }
+        // A due down whose incident is resolved and whose recovery was sent
+        // or is this process's.
+        let resolved = |incident: IncidentId| {
+            self.incidents
+                .iter()
+                .any(|r| r.id == incident && !r.incident.is_open())
+        };
+        let recovered = |incident: IncidentId| {
+            self.outbox.iter().any(|r| {
+                r.incident == Some(incident)
+                    && r.event == "recovered"
+                    && r.expired_at.is_none()
+                    && (r.sent_at.is_some() || ours(r))
+            })
+        };
+        let superseded: Vec<OutboxId> = self
+            .outbox
+            .iter()
+            .filter(|row| {
+                open(row)
+                    && !ours(row)
+                    && may_take(row)
+                    && row.draft.created_at >= cutoff
+                    && row.event == "down"
+                    && !locked.contains(&row.id)
+                    && row
+                        .incident
+                        .is_some_and(|incident| resolved(incident) && recovered(incident))
+            })
+            .map(|row| row.id)
+            .collect();
+        for row in &mut self.outbox {
+            if superseded.contains(&row.id) {
+                row.sent_at = Some(now);
+                row.superseded_at = Some(now);
+                row.token = token.clone();
+                claim.superseded.push(row.superseded());
+            }
+        }
         let limit = self.claim_limit.unwrap_or(limit) as usize;
         for row in &mut self.outbox {
             if claim.claimed.len() == limit {
@@ -365,6 +439,7 @@ impl StoreInner {
                 row.token = token.clone();
                 row.claims += 1;
                 row.claimed_at = now;
+                row.busy_until = None;
                 claim.claimed.push(row.entry());
             }
         }
@@ -753,6 +828,26 @@ impl Store for FakeStore {
         })
     }
 
+    async fn outbox_busy(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        wait: Duration,
+    ) -> Result<bool> {
+        self.with(|s| {
+            s.busy_calls.push(wait);
+            Ok(match s.held(id, owner, token) {
+                Some(row) => {
+                    let until = Instant::now() + wait;
+                    row.busy_until = Some(row.busy_until.map_or(until, |was| was.max(until)));
+                    true
+                }
+                None => false,
+            })
+        })
+    }
+
     async fn outbox_sent(
         &self,
         id: OutboxId,
@@ -820,6 +915,15 @@ impl Store for FakeStore {
     }
 
     async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
+        let hang = self.with(|s| {
+            let hang = s.hang_outbox_reads > 0;
+            s.hang_outbox_reads = s.hang_outbox_reads.saturating_sub(1);
+            hang
+        });
+        if hang {
+            self.with(|s| s.outbox_reads += 1);
+            std::future::pending::<()>().await;
+        }
         self.with(|s| {
             s.outbox_reads += 1;
             if s.fail_outbox_reads > 0 {

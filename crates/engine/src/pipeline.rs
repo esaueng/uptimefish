@@ -25,12 +25,13 @@
 //! writes a second outbox row or sends a second alert. The row the first
 //! write committed is still owed, and no claim takes it, as claims leave a
 //! process's own rows alone, so the failed write is reported to the
-//! monitor's task as [`Unconfirmed`]: before it applies its next result,
-//! the task looks the row up, and if the write committed takes on the
-//! state storage saved with it and sends the row if this engine still
-//! holds it (see `MonitorTask::settle_unconfirmed`). Until a lookup
-//! answers, the task applies no newer result, so no newer alert goes out
-//! ahead of it. A recovery committed without the outbox, as by an
+//! monitor's task as [`Unconfirmed`]: the task looks the row up in the
+//! background and sends it if this engine still holds it, holding the
+//! monitor's newer alerts behind it until a lookup answers (see
+//! `crate::lost_reply`). Meanwhile it applies each result to whichever of
+//! the states before and after the transition the result moves, so the
+//! write that follows asks storage which one holds (see
+//! `MonitorTask::settle_states`). A recovery committed without the outbox, as by an
 //! engine of an earlier release, left no row, and nothing here can tell it
 //! from one already sent, so it is not sent either: the one alert the
 //! upgrade can miss (see the crate docs).
@@ -64,6 +65,8 @@ pub(crate) struct Applied {
     /// A transition whose write failed with an outbox draft, and so may
     /// have committed a row this engine never got the id of.
     pub unconfirmed: Option<Unconfirmed>,
+    /// Whether the observation was written, so `state` now holds it.
+    pub written: bool,
 }
 
 impl Applied {
@@ -73,6 +76,7 @@ impl Applied {
         stored: false,
         refused: false,
         unconfirmed: None,
+        written: false,
     };
 
     /// What a failed write leaves: nothing, or a refusal to note.
@@ -155,6 +159,7 @@ pub(crate) async fn observe(
                     *state = next;
                     Applied {
                         stored: result.is_some(),
+                        written: true,
                         ..Applied::NOTHING
                     }
                 }
@@ -192,6 +197,7 @@ pub(crate) async fn observe(
                             hold(raise, row),
                         )),
                         append_result: result.is_some(),
+                        written: true,
                         ..Applied::NOTHING
                     }
                 }
@@ -204,6 +210,7 @@ pub(crate) async fn observe(
                             tracing::info!("monitor down; incident already open");
                             Applied {
                                 stored: result.is_some(),
+                                written: true,
                                 ..Applied::NOTHING
                             }
                         }
@@ -246,6 +253,7 @@ pub(crate) async fn observe(
                             );
                             return Applied {
                                 append_result: result.is_some(),
+                                written: true,
                                 ..Applied::NOTHING
                             };
                         }
@@ -264,6 +272,7 @@ pub(crate) async fn observe(
                             hold(raise, row),
                         )),
                         append_result: result.is_some(),
+                        written: true,
                         ..Applied::NOTHING
                     }
                 }
