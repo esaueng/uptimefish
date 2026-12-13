@@ -192,13 +192,16 @@
 //! # Takeover
 //!
 //! Each engine, as it starts, claims the outbox rows that other server
-//! processes left unsent, up to an hour old, and queues them before it
-//! schedules any monitor, so the alerts claimed then reach each channel
-//! ahead of the alerts this engine's checks raise. That holds only for
-//! rows claimed at startup: rows a claim skipped because another
-//! transaction held them, or rows of a claim that failed at startup, are
-//! claimed from the background once the checks run, and may go out after
-//! newer alerts. A claim never takes a
+//! processes left unsent, up to an hour old, and queues each in its
+//! monitor's lane before it schedules any monitor, so within a monitor the
+//! alerts claimed then go ahead of those this engine's checks raise. Rows
+//! a claim skipped because another transaction held them, or rows of a
+//! claim that failed at startup, are claimed from the background once the
+//! checks run. Beyond that the order of replayed alerts is best-effort:
+//! across monitors sharing a channel, across claims, and across engines,
+//! including a hand-over within one process, a replayed alert can reach a
+//! channel after a newer one, and a "down" after its "recovered". A claim
+//! never takes a
 //! row its own process owns, since an older engine of the process may still
 //! be sending it, nor one whose owner runs under a higher alert-lease
 //! epoch; an engine with no epoch, or a row raised without one, may take
@@ -236,14 +239,12 @@
 //! whether that was sent, gave up after its retries, or is still unsent,
 //! and then taken over and sent in its own right. The claim reads the
 //! incident in the statement that picks the rows it takes, so it never
-//! takes a down after it has seen its incident resolved. The accepted
-//! cost: in rare cases where a down's sending was cut short, a webhook may
-//! receive a "recovered" without its "down", but never a "down" after its
-//! "recovered". The one exception is a race: an incident that resolves
-//! while a claim runs, after the claim read it open, leaves the down taken
-//! over. It goes out ahead of its recovery when the recovery is taken over
-//! too, as rows are sent in id order, but may follow a recovery its
-//! raising engine sends itself.
+//! takes a down after it has seen its incident resolved. That makes a late
+//! "down" rarer, not impossible: a down taken while its incident was open
+//! can still follow its "recovered" when the two go out from different
+//! claims or engines. The accepted cost: in rare cases where a down's
+//! sending was cut short, a webhook may receive a "recovered" without its
+//! "down".
 //!
 //! An engine claims only as it starts, and from the background until those
 //! claims are done. These gaps remain:

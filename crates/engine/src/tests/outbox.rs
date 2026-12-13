@@ -1044,7 +1044,7 @@ async fn a_down_whose_recovery_was_sent_is_superseded_not_sent() {
 /// "recovered" is unsent: the recovery covers it. Held by this engine's
 /// own process, the recovery is left to its holder; held by another
 /// process, it is taken over and sent, alone. A webhook may so get a
-/// "recovered" without its "down", but never a "down" after it.
+/// "recovered" without its "down", and no late "down" in this case.
 #[tokio::test(start_paused = true)]
 async fn a_down_whose_recovery_is_unsent_is_superseded_and_the_recovery_sent() {
     let mut h = Harness::new();

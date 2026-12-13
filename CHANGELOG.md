@@ -40,14 +40,15 @@ cut.
   notice, the subscriber.
 - Engines take over the alerts other server processes left unsent. As it
   starts, before it schedules any check, an engine claims the outbox rows
-  under an hour old that another process left unsent. The rows claimed
-  then are sent ahead of any new alert. Rows claimed later are not:
-  rows skipped because another transaction held them, and rows from a
-  claim that failed at startup. The engine starts its checks without
-  them and claims them from the background (every 5 s, or every 30 s
-  after a failure), so a new alert can reach a channel first. Order holds
-  per monitor only: a replayed alert still being retried for one monitor
-  can reach a shared channel after a new alert for another. An alert
+  under an hour old that another process left unsent, and queues each in
+  its monitor's lane before any alert its own checks raise for that
+  monitor. Rows skipped because another transaction held them, and rows
+  from a claim that failed at startup, are claimed later from the
+  background (every 5 s, or every 30 s after a failure). The order of
+  replayed alerts is best-effort beyond that: across monitors sharing a
+  channel, across claims, and across engines, including a hand-over
+  within one process, a replayed alert can reach a channel after a newer
+  one, and a "down" after its "recovered". An alert
   cut off by a crash, a deploy, the shutdown grace or a hand-over is so
   sent by the other node's next engine, or by this node's after a
   restart. It never takes a row its own process owns,
@@ -70,17 +71,12 @@ cut.
   every case: sent, given up after its retries, or unsent and taken over
   in its own right. The claim checks the incident in the same statement
   that picks the rows it takes, so it never takes a down after it has
-  seen the incident resolved. The cost, in rare cases where a down's
-  sending was cut short: a webhook may receive a "recovered" without its
-  "down", but never a "down" after its "recovered". One race remains:
-  an incident that resolves while a claim runs, after the claim read it.
-  The down is then taken over. If its recovery is taken over too, the
-  down goes out first, as rows are sent in order. If the engine that
-  resolved the incident sends the recovery itself, the down may arrive
-  after it. The same holds when the down and its recovery are taken by
-  different claims: a down taken by a claim whose reply was lost, and
-  sent only when that claim's token is retried, can go out after a
-  recovery a later claim already sent.
+  seen the incident resolved. This makes a late "down" rarer, not
+  impossible: a down taken while its incident was still open can still
+  arrive after its "recovered" when the two go out from different claims
+  or engines, as above. The cost, in rare cases where a down's sending
+  was cut short: a webhook may receive a "recovered" without its
+  "down".
 - A claim whose outcome is unknown outlives its engine: the next engine
   of the same process retries it first, with its token and the epoch it
   was made under, and sends what it took. So a claim that committed just

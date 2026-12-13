@@ -7,8 +7,11 @@
 //! ([`Store::claim_outbox`](crate::store::Store::claim_outbox)), and hands
 //! each to the alert sender as if it had raised it, in row order. So an
 //! alert claimed at startup enters its monitor's lane before any alert a
-//! check of this engine raises. Rows claimed later, from the background
-//! (see below), do not. The rules of who may take a row are storage's:
+//! check of this engine raises for that monitor. Nothing more is promised
+//! about order: rows claimed later, from the background (see below), and
+//! rows of different claims, monitors or engines, a hand-over within the
+//! process included, can go out after newer alerts, and a "down" after its
+//! "recovered". The rules of who may take a row are storage's:
 //! never a row this process owns (an older engine of the process may still
 //! be sending it), never one whose owner runs under a higher lease epoch,
 //! and either may lack an epoch. The holder a row is taken from stops at
@@ -49,13 +52,9 @@
 //!   "recovered" covers it, whether that was sent, gave up after its
 //!   retries, or is still unsent and taken over in its own right. So when
 //!   a down's sending was cut short, a webhook may get the "recovered"
-//!   without its "down", and a "down" after its "recovered" only in two
-//!   races. A down taken over just before its incident resolves goes out
-//!   ahead of its recovery when one claim replays both, as rows are sent in
-//!   id order, but may follow a recovery its raising engine sends itself.
-//!   And a down taken by a claim whose reply was lost goes out only when
-//!   that claim's token is retried, which may be after a later claim sent
-//!   its recovery.
+//!   without its "down". The rule makes a late "down" rarer, not
+//!   impossible: one taken while its incident was open can still follow
+//!   its "recovered" when the two go out from different claims or engines.
 //!   No recovery is superseded, as incidents are never reopened.
 //! - **Expired rows.** Rows past the window that a claim marks expired are
 //!   never sent. Each is logged once, and counted in
