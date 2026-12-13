@@ -99,6 +99,15 @@ pub async fn app() -> App {
     app_with(|_| {}).await
 }
 
+/// The read-only demo, as `uptimefish demo` serves it: the seeded data
+/// behind [`uptimefish_web::demo::read_only`].
+pub async fn demo_app() -> App {
+    let mut app = app().await;
+    uptimefish_web::demo::seed(&app.store, START).await.unwrap();
+    app.router = uptimefish_web::demo::read_only(app.router);
+    app
+}
+
 /// An app whose API configuration `configure` changes first.
 pub async fn app_with(configure: impl FnOnce(&mut ApiConfig)) -> App {
     app_with_state(configure, |state| state).await

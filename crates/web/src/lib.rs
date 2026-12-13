@@ -71,6 +71,7 @@
 
 pub mod assets;
 mod auth;
+pub mod demo;
 mod error;
 mod format;
 mod forms;
@@ -136,6 +137,7 @@ pub fn router(state: WebState) -> Router {
         .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))
         .route("/login", get(login::login_form).post(login::login))
+        .route(demo::READ_ONLY_PAGE, get(shell::read_only))
         .route("/logout", post(login::logout))
         .route("/account", get(account::show))
         .route("/account/password", post(account::change_password))

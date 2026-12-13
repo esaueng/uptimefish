@@ -4,7 +4,11 @@
 <div class="auth-wrap">
 <section class="card auth-card">
   <h1>Log in</h1>
+  {% if layout.demo() %}
+  <p class="meta">Sign in to the read-only demo as <strong>{{ layout.demo_email() }}</strong> with the password <strong>{{ layout.demo_password() }}</strong>.</p>
+  {% else %}
   <p class="meta">Sign in to see your monitors.</p>
+  {% endif %}
   {% call m::form_error(errors) %}{% endcall %}
   <form class="form" method="post" action="/login" hx-boost="true" hx-push-url="false">
     <input type="hidden" name="next" value="{{ next }}">

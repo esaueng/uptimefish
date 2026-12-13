@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use uptimefish_server::config::Purpose;
 use uptimefish_server::config::env::CONFIG_VAR;
+use uptimefish_server::config::{LogConfig, LogFormat, Purpose};
+use uptimefish_server::demo::DemoOptions;
 use uptimefish_server::server::{self, Hooks};
 use uptimefish_server::{Config, VERSION, commands, logging, report};
 use uptimefish_storage::Role;
@@ -40,6 +41,23 @@ enum Command {
     },
     /// Validate the configuration and print it, with secrets hidden.
     CheckConfig,
+    /// Serve a read-only demo with made-up monitors, from memory. It reads
+    /// no config file or database, runs no checks and sends nothing;
+    /// anyone may sign in with the login on its login page, and every
+    /// change is refused. Restart it to reset the demo.
+    Demo {
+        /// The address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        listen: std::net::SocketAddr,
+        /// Where visitors reach the demo, such as https://demo.uptime.fish.
+        #[arg(long, default_value = "http://localhost:8081/")]
+        base_url: url::Url,
+        /// A header a trusted reverse proxy sets to the client's address,
+        /// such as CF-Connecting-IP. Only set it behind a proxy that
+        /// overwrites the header.
+        #[arg(long, value_name = "HEADER")]
+        trusted_proxy_header: Option<axum::http::HeaderName>,
+    },
     /// Print the version.
     Version,
 }
@@ -68,11 +86,25 @@ fn main() -> ExitCode {
         println!("uptimefish {VERSION}");
         return ExitCode::SUCCESS;
     }
+    if let Command::Demo {
+        listen,
+        base_url,
+        trusted_proxy_header,
+    } = command
+    {
+        return demo(DemoOptions {
+            listen,
+            base_url,
+            client_ip_header: trusted_proxy_header,
+        });
+    }
     // Commands that only use the database skip `[witness]`, whose token is
     // often readable by the service alone.
     let purpose = match command {
         Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
-        Command::Serve | Command::CheckConfig | Command::Version => Purpose::Serve,
+        Command::Serve | Command::CheckConfig | Command::Version | Command::Demo { .. } => {
+            Purpose::Serve
+        }
     };
     let config = match Config::load_for(purpose, cli.config.as_deref()) {
         Ok(config) => config,
@@ -117,7 +149,7 @@ fn main() -> ExitCode {
                 println!("created {} user {}", user.role, user.email);
                 Ok(())
             }
-            Command::CheckConfig | Command::Version => Ok(()),
+            Command::CheckConfig | Command::Version | Command::Demo { .. } => Ok(()),
         }
     });
     match result {
@@ -152,6 +184,36 @@ async fn serve(config: &Config) -> Result<(), String> {
         std::process::exit(1);
     });
     running.wait().await.map_err(|e| report(&e))
+}
+
+/// `uptimefish demo`: needs no config, and logs at `info` as text.
+fn demo(options: DemoOptions) -> ExitCode {
+    logging::init(&LogConfig {
+        level: "info".into(),
+        format: LogFormat::Text,
+    });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: could not start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let mut signals = Signals::install().map_err(|e| format!("cannot handle signals: {e}"))?;
+        uptimefish_server::demo::run(options, async move { signals.recv().await }).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "exiting");
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// SIGTERM and Ctrl-C (SIGINT).

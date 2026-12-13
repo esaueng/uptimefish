@@ -1,0 +1,160 @@
+//! The read-only demo: anyone may sign in with the published login and look
+//! around, but every change, and every heartbeat ping, is refused.
+
+use axum::http::StatusCode;
+use uptimefish_core::MonitorId;
+use uptimefish_web::demo::{EMAIL, PASSWORD};
+
+use crate::harness::{App, app, demo_app};
+
+/// Signs in with the demo's published login, as its login page does.
+async fn sign_in(app: &App) -> String {
+    let response = app
+        .post("/login")
+        .form(&[("email", EMAIL), ("password", PASSWORD), ("next", "/")])
+        .send()
+        .await;
+    response.session().expect("the demo login works")
+}
+
+/// A monitor that is running, not paused.
+async fn first_monitor(app: &App) -> MonitorId {
+    let account = app.account_of(EMAIL).await;
+    app.store
+        .monitors(account)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| !record.monitor.paused)
+        .expect("the demo has running monitors")
+        .monitor
+        .id
+}
+
+#[tokio::test]
+async fn the_login_page_shows_the_demo_login_and_every_page_says_it_is_a_demo() {
+    let app = demo_app().await;
+    let login = app.get("/login").send().await;
+    login.ok();
+    assert!(login.text.contains(EMAIL), "{}", login.text);
+    assert!(login.text.contains(PASSWORD));
+    assert!(login.text.contains("id=\"demo-notice\""));
+
+    let session = sign_in(&app).await;
+    let home = app.get("/").cookie(&session).send().await;
+    home.ok();
+    assert!(home.text.contains("id=\"demo-notice\""));
+    let page = app.get("/status/acme").send().await;
+    page.ok();
+}
+
+#[tokio::test]
+async fn changes_in_the_dashboard_are_refused_and_explained() {
+    let app = demo_app().await;
+    let session = sign_in(&app).await;
+    let id = first_monitor(&app).await;
+    let pause = format!("/monitors/{id}/pause");
+
+    // htmx: sent to the explanation, not swapped into the button.
+    let refused = app.post(&pause).cookie(&session).send().await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.header("hx-redirect"), Some("/demo"));
+    // A plain form post.
+    let refused = app.post(&pause).cookie(&session).plain().send().await;
+    assert_eq!(refused.status, StatusCode::SEE_OTHER);
+    assert_eq!(refused.header("location"), Some("/demo"));
+
+    let account = app.account_of(EMAIL).await;
+    let monitor = app.store.monitor(account, id).await.unwrap();
+    assert!(!monitor.monitor.paused, "the monitor was paused");
+
+    // The password stays the published one.
+    let refused = app
+        .post("/account/password")
+        .cookie(&session)
+        .form(&[
+            ("current_password", PASSWORD),
+            ("new_password", "a different password"),
+            ("confirm_password", "a different password"),
+        ])
+        .send()
+        .await;
+    assert_eq!(refused.header("hx-redirect"), Some("/demo"));
+    sign_in(&app).await;
+
+    let explained = app.get("/demo").cookie(&session).send().await;
+    explained.ok();
+    assert!(explained.text.contains("This demo is read-only"));
+}
+
+#[tokio::test]
+async fn changes_through_the_api_are_refused() {
+    let app = demo_app().await;
+    let session = sign_in(&app).await;
+    let id = first_monitor(&app).await;
+    for (path, body) in [
+        ("/api/v1/monitors".to_owned(), "{}"),
+        (format!("/api/v1/monitors/{id}/pause"), ""),
+        ("/api/v1/tokens".to_owned(), r#"{"name":"mine"}"#),
+        (
+            "/api/v1/public/status-pages/acme/subscribe".to_owned(),
+            r#"{"email":"a@b.c"}"#,
+        ),
+    ] {
+        let refused = app
+            .post(&path)
+            .cookie(&session)
+            .body("application/json", body.as_bytes().to_vec())
+            .send()
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            refused.text.contains("\"read_only_demo\""),
+            "{path}: {}",
+            refused.text
+        );
+    }
+    // Reads still work.
+    let list = app.get("/api/v1/monitors").cookie(&session).send().await;
+    list.ok();
+}
+
+#[tokio::test]
+async fn heartbeat_pings_are_refused_whatever_their_method() {
+    let app = demo_app().await;
+    for path in ["/ping/anything", "/ping/anything/fail"] {
+        let refused = app.get(path).send().await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+        let refused = app.post(path).send().await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn signing_out_still_works() {
+    let app = demo_app().await;
+    let session = sign_in(&app).await;
+    let out = app.post("/logout").cookie(&session).send().await;
+    assert!(
+        out.status.is_redirection() || out.status.is_success(),
+        "{}",
+        out.status
+    );
+    let home = app.get("/").cookie(&session).send().await;
+    assert!(
+        home.status.is_redirection(),
+        "still signed in: {}",
+        home.status
+    );
+}
+
+#[tokio::test]
+async fn outside_a_demo_there_is_no_demo_page_or_notice() {
+    let app = app().await;
+    app.setup().await;
+    let missing = app.get("/demo").send().await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let login = app.get("/login").send().await;
+    assert!(!login.text.contains("demo-notice"));
+    assert!(!login.text.contains(PASSWORD));
+}

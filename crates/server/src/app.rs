@@ -67,10 +67,13 @@ pub fn router(api: ApiState, health: Health) -> Router {
         .route("/readyz", get(readyz))
         .with_state(health);
     let web = uptimefish_web::router(WebState::new(api.clone()));
-    uptimefish_api::router(api)
-        .merge(web)
-        .merge(readyz)
-        .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
+    with_middleware(uptimefish_api::router(api).merge(web).merge(readyz))
+}
+
+/// Request ids, request spans, panic recovery and asset compression around
+/// `app`, as described above; `uptimefish demo` uses them too.
+pub(crate) fn with_middleware(app: Router) -> Router {
+    app.layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
         .layer(axum::middleware::map_request(negotiate_assets_only))
         .layer(CatchPanicLayer::new())
         .layer(PropagateRequestIdLayer::x_request_id())
