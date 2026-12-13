@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uptimefish_checker::Checker;
 use uptimefish_core::MonitorId;
-use uptimefish_notify::Dispatcher;
+use uptimefish_notify::Notifier;
 use uptimefish_storage::{MaintenanceWindow, Storage, StorageError};
 
 use crate::agents;
@@ -26,7 +26,7 @@ use crate::handle::{Command, Counters, EngineHandle};
 use crate::ledger::Ledger;
 use crate::maintenance;
 use crate::monitor_task::{Loaded, MonitorTask, Msg};
-use crate::ports::{Notifier, Probe};
+use crate::ports::Probe;
 use crate::resync::{Plan, Resync};
 use crate::store::{StorageStore, Store};
 use crate::windows::{self, Windows};
@@ -88,19 +88,34 @@ impl fmt::Debug for Engine {
 
 impl Engine {
     /// An engine over `storage`, running checks with `checker` and sending
-    /// alerts with `dispatcher`. Use a [`MonotonicClock`](crate::MonotonicClock).
+    /// alerts with `notifier`, normally a
+    /// [`Dispatcher`](uptimefish_notify::Dispatcher). Use a
+    /// [`MonotonicClock`](crate::MonotonicClock).
     pub fn new(
         config: EngineConfig,
         storage: Arc<dyn Storage>,
         checker: Checker,
-        dispatcher: Arc<Dispatcher>,
+        notifier: Arc<dyn Notifier>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ConfigError> {
+        Self::with_probe(config, storage, Arc::new(checker), notifier, clock)
+    }
+
+    /// Like [`Engine::new`], with checks run by `probe` rather than a
+    /// [`Checker`]: the public demo's makes up results for its made-up
+    /// monitors and checks everything else.
+    pub fn with_probe(
+        config: EngineConfig,
+        storage: Arc<dyn Storage>,
+        probe: Arc<dyn Probe>,
+        notifier: Arc<dyn Notifier>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         Self::from_parts(
             config,
             Arc::new(StorageStore(storage)),
-            Arc::new(checker),
-            dispatcher,
+            probe,
+            notifier,
             clock,
         )
     }

@@ -20,8 +20,10 @@ uptimefish-core.workspace = true
 uptimefish-notify.workspace = true
 uptimefish-storage.workspace = true
 askama.workspace = true
+async-trait.workspace = true
 # `form` reads urlencoded form posts; `multipart` the Twingate key upload.
 axum = { workspace = true, features = ["form", "multipart"] }
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

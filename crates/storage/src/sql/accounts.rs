@@ -50,6 +50,20 @@ pub(super) async fn account(pool: &Pool, id: AccountId) -> Result<Account> {
     Ok(row.into())
 }
 
+/// Every row the account owns goes with it, through the schema's
+/// `ON DELETE CASCADE` references.
+pub(super) async fn delete_account(conn: &mut Conn, id: AccountId) -> Result<()> {
+    let deleted = sqlx::query("DELETE FROM accounts WHERE id = $1")
+        .bind(sql_id(id.get()))
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if deleted == 0 {
+        return Err(StorageError::NotFound);
+    }
+    Ok(())
+}
+
 pub(super) async fn oldest_account(conn: &mut Conn) -> Result<Option<Account>> {
     let row: Option<AccountRow> =
         sqlx::query_as("SELECT id, name, created_at FROM accounts ORDER BY id LIMIT 1")

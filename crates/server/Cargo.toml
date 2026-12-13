@@ -24,6 +24,7 @@ uptimefish-mesh.workspace = true
 uptimefish-notify.workspace = true
 uptimefish-storage.workspace = true
 uptimefish-web.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 getrandom.workspace = true

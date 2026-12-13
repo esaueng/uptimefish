@@ -232,6 +232,7 @@ pub use config::{ConfigError, EngineConfig, LimitsSource, MONITOR_RESYNC, Retent
 pub use engine::{Engine, EngineError, HAND_OVER_DRAIN};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};
+pub use ports::Probe;
 pub use retry::RetryPolicy;
 pub use tokio_util::sync::CancellationToken;
 

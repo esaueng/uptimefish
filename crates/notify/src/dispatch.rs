@@ -206,6 +206,50 @@ impl Dispatcher {
     }
 }
 
+/// Sends an account's notifications: alerts to its channels and its status
+/// pages' subscriber emails. [`Dispatcher`] delivers them; the public demo
+/// files them in an inbox the visitor can read instead.
+///
+/// `account` is the id of the account the notification is for, as storage
+/// numbers accounts. A [`Dispatcher`] ignores it.
+#[async_trait::async_trait]
+pub trait Notifier: Send + Sync + 'static {
+    /// Validates the channel and attempts delivery once, like
+    /// [`Dispatcher::send`].
+    async fn send(
+        &self,
+        account: u64,
+        channel: &ChannelConfig,
+        event: &Event,
+    ) -> Result<(), DeliveryError>;
+
+    /// Whether email can be sent, like [`Dispatcher::email_configured`].
+    fn email_configured(&self) -> bool;
+
+    /// Sends one subscriber email once, like [`Dispatcher::send_email`].
+    async fn send_email(&self, account: u64, email: &OutgoingEmail) -> Result<(), DeliveryError>;
+}
+
+#[async_trait::async_trait]
+impl Notifier for Dispatcher {
+    async fn send(
+        &self,
+        _account: u64,
+        channel: &ChannelConfig,
+        event: &Event,
+    ) -> Result<(), DeliveryError> {
+        Dispatcher::send(self, channel, event).await
+    }
+
+    fn email_configured(&self) -> bool {
+        Dispatcher::email_configured(self)
+    }
+
+    async fn send_email(&self, _account: u64, email: &OutgoingEmail) -> Result<(), DeliveryError> {
+        Dispatcher::send_email(self, email).await
+    }
+}
+
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 mod tests;

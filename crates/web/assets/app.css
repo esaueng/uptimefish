@@ -681,6 +681,10 @@ noscript .notice { margin: var(--s3) var(--gutter) 0; }
 }
 .demo-notice a { color: var(--text-2); }
 body:has(#demo-notice) { padding-bottom: calc(var(--s3) * 2 + 2em); }
+.inbox-message .card-head h2 { font-size: var(--fs-md, 1rem); overflow-wrap: anywhere; }
+.inbox-message .meta { margin: 0 0 var(--s2); overflow-wrap: anywhere; }
+.inbox-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.inbox-links { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0; }
 
 .empty-state { text-align: center; padding: var(--s7) var(--s4); }
 .empty-state h1, .empty-state h2 { margin-bottom: var(--s2); }

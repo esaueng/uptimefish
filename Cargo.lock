@@ -3231,6 +3231,7 @@ dependencies = [
 name = "uptimefish-notify"
 version = "0.8.1"
 dependencies = [
+ "async-trait",
  "httpdate",
  "lettre",
  "rcgen",
@@ -3251,6 +3252,7 @@ dependencies = [
 name = "uptimefish-server"
 version = "0.8.1"
 dependencies = [
+ "async-trait",
  "axum",
  "clap",
  "getrandom 0.4.3",
@@ -3316,7 +3318,9 @@ name = "uptimefish-web"
 version = "0.8.1"
 dependencies = [
  "askama",
+ "async-trait",
  "axum",
+ "getrandom 0.4.3",
  "http-body-util",
  "lettre",
  "serde",

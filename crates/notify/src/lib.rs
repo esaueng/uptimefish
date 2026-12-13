@@ -22,13 +22,15 @@ mod dispatch;
 mod email;
 mod event;
 mod http;
+mod preview;
 mod render;
 mod subscriber;
 
 pub use config::{ChannelConfig, RedactedChannel, ValidationError};
-pub use dispatch::{BuildError, DeliveryError, Dispatcher};
+pub use dispatch::{BuildError, DeliveryError, Dispatcher, Notifier};
 pub use email::{MailTransport, SmtpConfig, SmtpCredentials, SmtpTls};
 pub use event::{Event, EventKind, Links, MonitorDetails};
+pub use preview::Preview;
 pub use subscriber::{
     LinkError, LinkPurpose, LinkSigner, LinkToken, MAX_LINK_TOKEN_BYTES, Notice, OutgoingEmail,
     SUBSCRIBER_LINK_SECRET, confirm_url, confirmation_email, notice_email, one_click_url,

@@ -10,7 +10,7 @@
       back what was typed over it when the page reloads. The address appears
       only in the field's value: a proxy that hides email addresses in page
       text, as Cloudflare's Email Obfuscation does, leaves attributes alone. -#}
-  <p class="meta">The demo's login is filled in. Select Log in to look around; nothing you do here changes it.</p>
+  <p class="meta">The demo's login is filled in. Select Log in to get your own copy for two hours: change anything, add monitors of your own, and read the alerts and emails it sends in its inbox.</p>
   {% call m::form_error(errors) %}{% endcall %}
   <form class="form" method="post" action="/login" hx-boost="true" hx-push-url="false" autocomplete="off">
     <input type="hidden" name="next" value="{{ next }}">

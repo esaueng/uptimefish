@@ -41,11 +41,12 @@ enum Command {
     },
     /// Validate the configuration and print it, with secrets hidden.
     CheckConfig,
-    /// Serve a read-only demo with made-up monitors, from a temporary
-    /// SQLite file. It reads no config file or database, runs no checks and
-    /// sends nothing;
-    /// anyone may sign in with the login on its login page, and every
-    /// change is refused. Restart it to reset the demo.
+    /// Serve the public demo from a temporary SQLite file. Everyone who
+    /// signs in with the login on its login page gets a copy of their own
+    /// with made-up monitors, to change as they like for two hours.
+    /// Monitors they add are checked for real, at public addresses only;
+    /// nothing is ever sent: alerts and emails land in the copy's inbox.
+    /// It reads no config file or database. Restart it to start over.
     Demo {
         /// The address to listen on.
         #[arg(long, default_value = "127.0.0.1:8081")]

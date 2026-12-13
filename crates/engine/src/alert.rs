@@ -49,9 +49,9 @@ use crate::config::EngineConfig;
 use crate::engine::Grace;
 use crate::handle::Counters;
 use crate::lanes::Lanes;
-use crate::ports::Notifier;
 use crate::retry::{RetryPolicy, jitter};
 use crate::store::Store;
+use uptimefish_notify::Notifier;
 
 /// Delivery log code for an email skipped by the monthly limit.
 pub(crate) const EMAIL_LIMIT: &str = "email_limit";
@@ -402,7 +402,7 @@ impl Alerts {
         loop {
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
-                self.notifier.send(&config, event),
+                self.notifier.send(alert.account.get(), &config, event),
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));
@@ -706,7 +706,7 @@ impl Alerts {
         loop {
             let result = tokio::time::timeout(
                 self.config.notification_timeout,
-                self.notifier.send_email(email),
+                self.notifier.send_email(run.account.get(), email),
             )
             .await
             .unwrap_or(Err(DeliveryError::Timeout));

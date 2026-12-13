@@ -1,36 +1,41 @@
-//! `uptimefish demo`: a read-only public demo.
+//! `uptimefish demo`: the public demo.
 //!
 //! It serves the API, the dashboard and status pages over a fresh SQLite
-//! file in a new temporary directory, filled by
-//! [`uptimefish_web::demo::seed`] and removed on exit, behind
-//! [`uptimefish_web::demo::read_only`]: anyone may sign in with the
-//! published demo login and look around, but nothing can be changed. No
-//! config file or database is used, no checks run and nothing is sent:
-//! there is no engine, no SMTP, and notification channels are refused with
-//! every other change. Restart it to reset the demo and bring its history
-//! up to date. Expired sessions are pruned every few minutes, as the
-//! engine would, so visitors who never sign out do not pile up.
+//! file in a new temporary directory, removed on exit, with a
+//! [`Demo`]: everyone who signs in with the published login gets a
+//! sandbox of their own, seeded with made-up monitors, to change as they
+//! like for two hours. An engine runs as on a real node: the made-up
+//! monitors' results are made up by the [`DemoProbe`], and monitors
+//! visitors add are checked for real, at public addresses only. Nothing
+//! is ever sent: the demo is the engine's and the API's notifier, and
+//! files every alert and email in the visitor's inbox. No config file or
+//! database is used. Restart it to start over.
 //!
 //! A file rather than an in-memory database: an in-memory database lives on
 //! one connection, and if the pool ever dropped it, for a request cut off
 //! while the connection was being checked, its replacement would be empty.
 
 use std::future::{Future, IntoFuture};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use axum::http::HeaderName;
 use tokio_util::sync::CancellationToken;
-use uptimefish_api::{ApiConfig, ApiState};
-use uptimefish_core::Timestamp;
-use uptimefish_notify::{Dispatcher, Network};
+use uptimefish_api::{ApiConfig, ApiState, SystemClock};
+use uptimefish_checker::Checker;
+use uptimefish_core::{Check, CheckResult, LocationId, Monitor, Timestamp};
+use uptimefish_engine::{Engine, EngineConfig, MonotonicClock, Probe};
+use uptimefish_notify::{Network, Notifier};
 use uptimefish_storage::{SqliteStore, Storage};
 use uptimefish_web::WebState;
+use uptimefish_web::demo::{Demo, DemoSettings};
 use url::Url;
 
 use crate::app;
+use crate::events::CurrentEngine;
 
 /// How the demo is served.
 #[derive(Debug, Clone)]
@@ -47,12 +52,13 @@ pub struct DemoOptions {
     pub client_ip_header: Option<HeaderName>,
 }
 
-/// Seeds the demo and serves it until `shutdown` resolves.
+/// Serves the demo until `shutdown` resolves.
 ///
 /// The address is bound before anything else, so a demo that cannot listen
-/// starts nothing. The session pruner runs alongside the server rather than
-/// as a task of its own, and stops when serving does, after any prune in
-/// progress; the database is then closed before its directory is removed.
+/// starts nothing. The engine and the demo's minute tick run alongside the
+/// server rather than as tasks of their own, and stop when serving does,
+/// the tick after any run in progress; the database is then closed before
+/// its directory is removed.
 pub async fn run(
     options: DemoOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -73,8 +79,18 @@ pub async fn run(
     result
 }
 
-/// How often expired sessions are pruned.
-const PRUNE_EVERY: Duration = Duration::from_secs(600);
+/// How often the made-up cron jobs report and expired sandboxes go.
+const TICK: Duration = Duration::from_secs(60);
+
+/// The demo's one location, on its results.
+const LOCATION: LocationId = LocationId(1);
+
+/// Most checks the demo runs at once, so it never crowds out the node it
+/// shares.
+const MAX_CONCURRENT_CHECKS: usize = 32;
+
+/// The resolver the demo's DNS monitors ask: Cloudflare's, public.
+const DNS_UPSTREAM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 async fn serve(
     options: DemoOptions,
@@ -82,26 +98,51 @@ async fn serve(
     sqlite: SqliteStore,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
-    let now = unix_millis()?;
     let store: Arc<dyn Storage> = Arc::new(sqlite);
-    uptimefish_web::demo::seed(&store, now)
-        .await
-        .map_err(|e| format!("cannot seed the demo: {e}"))?;
+    let demo = Demo::new(
+        store.clone(),
+        DemoSettings::default(),
+        Arc::new(SystemClock),
+    )
+    .await
+    .map_err(|e| format!("cannot prepare the demo: {e}"))?;
 
-    let mut config = ApiConfig::new(options.base_url);
-    uptimefish_web::demo::configure(&mut config);
+    let mut config = ApiConfig::new(options.base_url.clone());
+    uptimefish_web::demo::configure(&mut config, demo.settings());
     config.client_ip_header = options.client_ip_header;
-    let dispatcher = Dispatcher::new(Network::Public, Duration::from_secs(5), None)
-        .map_err(|e| format!("cannot build the dispatcher: {e}"))?;
-    let api = ApiState::new(store.clone(), Arc::new(dispatcher), config);
+    let mut checks = uptimefish_checker::Config::new(LOCATION, Network::Public);
+    // DNS monitors ask a public resolver, never the host's, which may
+    // answer for private zones.
+    checks.dns_upstream = Some(DNS_UPSTREAM);
+    let checker = Checker::new(checks).map_err(|e| format!("cannot build the checker: {e}"))?;
+    let mut engine_config = EngineConfig::new(LOCATION);
+    engine_config.max_concurrent_checks = MAX_CONCURRENT_CHECKS;
+    engine_config.public_base_url = Some(options.base_url);
+    engine_config.limits = Arc::new(demo.settings().limits);
+    let notifier: Arc<dyn Notifier> = Arc::new(demo.clone());
+    let probe = DemoProbe {
+        demo: demo.clone(),
+        checker,
+    };
+    let engine = Engine::with_probe(
+        engine_config,
+        store.clone(),
+        Arc::new(probe),
+        notifier.clone(),
+        Arc::new(MonotonicClock::new()),
+    )
+    .map_err(|e| format!("cannot build the engine: {e}"))?;
+    let current = CurrentEngine::default();
+    current.set(engine.handle());
+    let api = ApiState::new(store, notifier, config).with_events(Arc::new(current.clone()));
     let web = uptimefish_web::router(WebState::new(api.clone()));
-    let demo = uptimefish_web::demo::read_only(uptimefish_api::router(api).merge(web));
-    let router = app::with_middleware(demo);
+    let router =
+        app::with_middleware(demo.layer(uptimefish_api::router(api.clone()).merge(web), api));
 
     tracing::info!(
         listen = %options.listen,
         email = uptimefish_web::demo::EMAIL,
-        "serving the read-only demo"
+        "serving the demo"
     );
     let served = axum::serve(
         listener,
@@ -115,20 +156,43 @@ async fn serve(
         stop.cancel();
         served.map_err(|e| format!("the demo server failed: {e}"))
     };
-    let pruner = repeat_until(PRUNE_EVERY, stop.clone().cancelled_owned(), move || {
-        prune_sessions(store.clone())
+    let engine = async {
+        let ran = engine.run(stop.clone()).await;
+        // An engine that fails stops the demo too.
+        stop.cancel();
+        ran.map_err(|e| format!("the demo's engine failed: {e}"))
+    };
+    let ticker = repeat_until(TICK, stop.clone().cancelled_owned(), || {
+        let (demo, current) = (demo.clone(), current.clone());
+        async move {
+            if let Ok(now) = now() {
+                demo.tick(now, &current).await;
+            }
+        }
     });
-    let (served, ()) = tokio::join!(server, pruner);
-    served
+    let (served, ran, ()) = tokio::join!(server, engine, ticker);
+    served.and(ran)
 }
 
-/// Deletes expired sessions once.
-async fn prune_sessions(store: Arc<dyn Storage>) {
-    let Ok(now) = unix_millis() else { return };
-    match store.prune_sessions(Timestamp::from_unix_millis(now)).await {
-        Ok(0) => {}
-        Ok(deleted) => tracing::info!(deleted, "pruned expired sessions"),
-        Err(error) => tracing::warn!(%error, "could not prune expired sessions"),
+/// Checks the demo's monitors: makes up results for the made-up ones and
+/// checks the rest for real.
+struct DemoProbe {
+    demo: Demo,
+    checker: Checker,
+}
+
+#[async_trait]
+impl Probe for DemoProbe {
+    fn can_run(&self, check: &Check) -> bool {
+        // Made-up DNS monitors need no resolver.
+        matches!(check, Check::Dns(_)) || self.checker.can_run(check)
+    }
+
+    async fn check(&self, monitor: &Monitor, started_at: Timestamp) -> CheckResult {
+        match self.demo.simulate(monitor, started_at) {
+            Some(result) => result,
+            None => Probe::check(&self.checker, monitor, started_at).await,
+        }
     }
 }
 
@@ -152,12 +216,14 @@ where
     }
 }
 
-fn unix_millis() -> Result<i64, String> {
+fn now() -> Result<Timestamp, String> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("the clock is before 1970: {e}"))?
         .as_millis();
-    i64::try_from(millis).map_err(|e| format!("the clock is out of range: {e}"))
+    i64::try_from(millis)
+        .map(Timestamp::from_unix_millis)
+        .map_err(|e| format!("the clock is out of range: {e}"))
 }
 
 /// A new directory under the system's temporary directory, readable by
@@ -235,7 +301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_the_pruner_lets_a_prune_in_progress_finish() {
+    async fn stopping_the_tick_lets_a_run_in_progress_finish() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::oneshot;
 
@@ -258,11 +324,7 @@ mod tests {
                 }
             }
         };
-        let pruner = tokio::spawn(repeat_until(
-            PRUNE_EVERY,
-            stop.clone().cancelled_owned(),
-            job,
-        ));
+        let pruner = tokio::spawn(repeat_until(TICK, stop.clone().cancelled_owned(), job));
 
         started_rx.await.unwrap();
         stop.cancel();

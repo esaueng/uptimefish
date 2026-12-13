@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use uptimefish_core::Timestamp;
-use uptimefish_notify::{Dispatcher, LinkSigner, SUBSCRIBER_LINK_SECRET};
+use uptimefish_notify::{LinkSigner, Notifier, SUBSCRIBER_LINK_SECRET};
 use uptimefish_storage::{EmailBook, Storage};
 
 use crate::auth::rate_limit::Limiters;
@@ -32,7 +32,7 @@ pub struct ApiState {
 #[derive(Clone)]
 struct Inner {
     storage: Arc<dyn Storage>,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Arc<dyn Notifier>,
     config: ApiConfig,
     clock: Arc<dyn Clock>,
     events: Arc<dyn MonitorEvents>,
@@ -52,8 +52,15 @@ struct Inner {
 }
 
 impl ApiState {
-    /// State with the system clock and no engine connected.
-    pub fn new(storage: Arc<dyn Storage>, dispatcher: Arc<Dispatcher>, config: ApiConfig) -> Self {
+    /// State with the system clock and no engine connected. `dispatcher`
+    /// sends test notifications and subscriber confirmations: normally a
+    /// [`Dispatcher`](uptimefish_notify::Dispatcher), and the public demo's
+    /// inbox there.
+    pub fn new(
+        storage: Arc<dyn Storage>,
+        dispatcher: Arc<dyn Notifier>,
+        config: ApiConfig,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 storage,
@@ -147,7 +154,7 @@ impl ApiState {
         &self.inner.storage
     }
 
-    pub fn dispatcher(&self) -> &Arc<Dispatcher> {
+    pub fn dispatcher(&self) -> &Arc<dyn Notifier> {
         &self.inner.dispatcher
     }
 

@@ -33,6 +33,10 @@
 <script type="module" src="{{ asset("public.js") }}"></script>
 </head>
 <body class="public">
+{#- Proxies that hide email addresses in page text, such as Cloudflare's
+    Email Obfuscation, leave this alone: their decoding script would need a
+    Content-Security-Policy exception, so the addresses would show as
+    "[email protected]". #}<!--email_off-->
 <a class="skip-link" href="#main">Skip to content</a>
 <main id="main" class="wrap" tabindex="-1">
   <div class="sp-top">
@@ -110,5 +114,6 @@
   <footer class="sp-foot">{% if look == "fish" %}<span>Powered by</span>{% call i::wordmark("sp-foot-mark") %}{% endcall %}{% else %}Powered by Uptime Fish{% endif %}</footer>
   {% if look == "fish" %}{% call i::shoreline() %}{% endcall %}{% endif %}
 </main>
+<!--/email_off-->
 </body>
 </html>

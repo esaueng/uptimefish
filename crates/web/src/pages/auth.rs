@@ -12,6 +12,7 @@ use uptimefish_api::auth::{CurrentUser, client_ip, end_session, start_session, v
 
 use super::{html, html_with};
 use crate::auth::{safe_next, see_other};
+use crate::demo::StartError;
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
@@ -124,6 +125,45 @@ pub(crate) async fn login(
     let api = state.api();
     let ip = client_ip(api.config(), &parts.headers, &parts.extensions);
     let next = safe_next(Some(&form.next)).to_owned();
+    // The demo's published login makes the visitor a sandbox of their own.
+    if let Some(demo) = crate::demo::current()
+        && form.email.trim().eq_ignore_ascii_case(crate::demo::EMAIL)
+        && form.password == crate::demo::PASSWORD
+    {
+        let user = match demo.start(ip, api.now()).await {
+            Ok(user) => user,
+            Err(error) => {
+                let (status, message) = match error {
+                    StartError::TooMany => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "You started several demos in the last hour. Try again later.",
+                    ),
+                    StartError::Full => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The demo is full right now. Try again in a few minutes.",
+                    ),
+                    StartError::Seed(_) | StartError::Failed => {
+                        tracing::error!(%error, "could not start a demo sandbox");
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "The demo could not start. Try again in a few minutes.",
+                        )
+                    }
+                };
+                let page = LoginPage {
+                    layout: Layout::bare("Log in"),
+                    email: form.email,
+                    next,
+                    errors: FieldErrors::form(message.to_owned()),
+                };
+                return html_with(status, &page);
+            }
+        };
+        let cookie = start_session(api, &user, &parts.headers).await?;
+        let mut response = see_other(&parts.headers, &next);
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+        return Ok(response);
+    }
     let user = match verify_login(api, ip, &form.email, &form.password).await {
         Ok(user) => user,
         Err(error)

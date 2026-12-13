@@ -159,6 +159,13 @@ impl Storage for Store {
         accounts::account(&self.pool, id).await
     }
 
+    async fn delete_account(&self, id: AccountId) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        accounts::delete_account(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn ensure_default_account(&self, now: Timestamp) -> Result<Account> {
         let mut tx = self.begin_write().await?;
         let account = accounts::ensure_default_account(&mut tx, now).await?;
