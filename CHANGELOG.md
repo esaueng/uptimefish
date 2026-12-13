@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-12
+
 ### Changed
 
 - `uptimefish demo`'s login page fills in the demo's login, so a visitor
