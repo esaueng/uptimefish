@@ -14,7 +14,8 @@ use crate::session::{HEADER, SEALED, SessionId, TRANSITIONS, segments};
 
 /// A session on disk, for reading. Reading takes no lock, so a session can
 /// be read while it is written; the line being written then reads as a
-/// torn tail.
+/// torn tail. A sealed session has no torn tail, since everything in it was
+/// synced before `SEALED` was, so a bad last line there is corruption.
 #[derive(Debug)]
 pub struct Session {
     dir: PathBuf,
@@ -68,7 +69,9 @@ impl Session {
         &self.header
     }
 
-    /// Whether the session ended with a clean stop.
+    /// Whether the session ended with a clean stop. A writer that could not
+    /// cut a failed result segment back to a whole line leaves its session
+    /// unsealed, for [`Spool::reopen`](crate::Spool::reopen) to repair.
     pub fn is_sealed(&self) -> bool {
         self.sealed
     }
@@ -76,7 +79,7 @@ impl Session {
     /// The records of `transitions.jsonl`, in file order.
     pub fn transitions(&self) -> Result<Transitions, SpoolError> {
         let path = self.dir.join(TRANSITIONS);
-        let frames = Frames::open(&path, true).map_err(SpoolError::io("opening", &path))?;
+        let frames = Frames::open(&path, !self.sealed).map_err(SpoolError::io("opening", &path))?;
         Ok(Transitions { frames })
     }
 
@@ -90,6 +93,7 @@ impl Session {
             segments: segments.into_iter(),
             current: None,
             torn_tail: None,
+            sealed: self.sealed,
         })
     }
 }
@@ -100,8 +104,10 @@ struct Version {
 }
 
 /// The records of `transitions.jsonl`. Yields an error for each corrupt or
-/// unknown line and reads on; see [`ReadError`]. A torn tail ends the
-/// records without an error, and [`Transitions::torn_tail`] says where.
+/// unknown line and reads on; see [`ReadError`]. In an unsealed session a
+/// torn tail ends the records without an error, and
+/// [`Transitions::torn_tail`] says where; in a sealed one it is
+/// [`ReadError::Corrupt`].
 pub struct Transitions {
     frames: Frames,
 }
@@ -142,13 +148,16 @@ pub struct ResultEntry {
     pub result: CheckResult,
 }
 
-/// The results of every segment, in order. Only the last segment may have a
-/// torn tail; one in an earlier segment is corruption, since a segment is
-/// synced before the next is started. Errors are as for [`Transitions`].
+/// The results of every segment, in order. Only the last segment of an
+/// unsealed session may have a torn tail; one in an earlier segment, or in
+/// a sealed session, is corruption, since a segment is synced before the
+/// next is started and every segment before `SEALED` is written. Errors are
+/// as for [`Transitions`].
 pub struct Results {
     segments: vec::IntoIter<(u32, PathBuf)>,
     current: Option<(u32, Frames)>,
     torn_tail: Option<(u32, u64)>,
+    sealed: bool,
 }
 
 impl Results {
@@ -186,8 +195,8 @@ impl Iterator for Results {
                 }
             }
             let (segment, path) = self.segments.next()?;
-            let last = self.segments.len() == 0;
-            match Frames::open(&path, last) {
+            let tail_allowed = self.segments.len() == 0 && !self.sealed;
+            match Frames::open(&path, tail_allowed) {
                 Ok(frames) => self.current = Some((segment, frames)),
                 Err(source) => {
                     self.segments = Vec::new().into_iter();

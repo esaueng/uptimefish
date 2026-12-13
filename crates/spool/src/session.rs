@@ -226,16 +226,30 @@ impl Spool {
     /// process holds it. The lock lasts until this value, its clones and
     /// every writer it made are dropped.
     ///
-    /// Each directory it creates is made durable, by syncing its parent,
-    /// before this returns.
+    /// The root, `sessions/` and their entries are made durable before this
+    /// returns: it syncs the root's parent, the root and `sessions/` on
+    /// every open, not only the open that creates them, so a retry after a
+    /// crash finishes what the crashed open or [`Spool::create`] left
+    /// unsynced. Missing directories above the root's parent are created
+    /// and their parents synced too, but only by the open that creates
+    /// them.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, SpoolError> {
         Self::open_with(root.into(), Fs::default())
     }
 
     pub(crate) fn open_with(root: PathBuf, fs: Fs) -> Result<Self, SpoolError> {
         let sessions = root.join(SESSIONS);
-        fs.create_dirs(&sessions)
-            .map_err(SpoolError::io("creating", &sessions))?;
+        let parent = root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs.create_dirs(parent)
+            .map_err(SpoolError::io("creating", parent))?;
+        // Made durable by the syncs below.
+        durable::create_dir(&sessions).map_err(SpoolError::io("creating", &sessions))?;
+        for dir in [parent, &root, &sessions] {
+            fs.sync_dir(dir).map_err(SpoolError::io("syncing", dir))?;
+        }
         let lock_path = root.join(LOCK);
         let lock = OpenOptions::new()
             .create(true)
@@ -350,9 +364,11 @@ impl Spool {
     /// is cut off first; damage anywhere else fails with
     /// [`SpoolError::Read`]. Sequence numbers continue from the last record.
     ///
-    /// Both files, and the session's directory, are synced before the
-    /// writer starts, so lines a crashed process wrote but never synced are
-    /// not mistaken for durable ones.
+    /// Both files, the session's directory and `sessions/` are synced
+    /// before the writer starts, so lines a crashed process wrote but never
+    /// synced are not mistaken for durable ones, and a session a crashed
+    /// [`Spool::create`] named but never synced into `sessions/` is not
+    /// lost after the writer has acknowledged a record.
     pub fn reopen(
         &self,
         id: &SessionId,
@@ -380,6 +396,9 @@ impl Spool {
             None => (0, 0),
         };
         fs.sync_dir(&dir).map_err(SpoolError::io("syncing", &dir))?;
+        let sessions = self.shared.root.join(SESSIONS);
+        fs.sync_dir(&sessions)
+            .map_err(SpoolError::io("syncing", &sessions))?;
         let results_bytes = self.results_bytes()?;
         Writer::start(Start {
             fs: fs.clone(),
@@ -403,8 +422,11 @@ impl Spool {
             Finish::Replayed => REPLAYED,
             Finish::Discarded => DISCARDED,
         });
-        fs.create_dirs(&to_dir)
-            .map_err(SpoolError::io("creating", &to_dir))?;
+        durable::create_dir(&to_dir).map_err(SpoolError::io("creating", &to_dir))?;
+        // Every time, not only when `to_dir` is new: an earlier `finish` may
+        // have created it and crashed before this sync.
+        fs.sync_dir(&self.shared.root)
+            .map_err(SpoolError::io("syncing", &self.shared.root))?;
         let from = self.session_dir(id);
         let to = to_dir.join(id.as_str());
         if fs::symlink_metadata(&to).is_ok() {
@@ -475,7 +497,7 @@ fn repair(fs: &Fs, path: &Path, end: u64) -> Result<(), SpoolError> {
         .map_err(SpoolError::io("reading the size of", path))?
         .len();
     if len != end {
-        file.set_len(end)
+        fs.set_len(&file, path, end)
             .map_err(SpoolError::io("cutting the torn tail of", path))?;
     }
     fs.sync_data(&file, path)

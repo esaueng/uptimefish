@@ -18,10 +18,14 @@
 //!
 //! If a result segment cannot be created, written or synced, the thread
 //! stops journaling results but goes on writing transition records. It
-//! counts the results it lost, and every one refused since, in
-//! `results_dropped` records with reason `io`, writes a `gap` record, and
-//! from then on resolves every flush, close and seal to
-//! [`AppendError::Results`].
+//! cuts the segment back to the end of its last synced line and syncs it,
+//! so no torn or unsynced line is left behind, then counts the results it
+//! cut or never wrote, and every one refused since, in `results_dropped`
+//! records with reason `io`. It writes a `gap` record, and from then on
+//! resolves every flush, close and seal to [`AppendError::Results`]. If
+//! the segment cannot be cut back either, it says so in a second `gap`
+//! record and does not seal the session, so a reader treats the segment's
+//! tail as a crash's and [`Spool::reopen`](crate::Spool::reopen) repairs it.
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
@@ -197,7 +201,11 @@ impl Writer {
                 .append(true)
                 .open(&path)
                 .map_err(SpoolError::io("opening", &path))?;
-            Some(BufWriter::new(file))
+            Some(BufWriter::new(Segment {
+                fs: fs.clone(),
+                file,
+                path,
+            }))
         } else {
             None
         };
@@ -224,9 +232,12 @@ impl Writer {
             results,
             segment,
             segment_len,
+            // `reopen` synced the segment, and `create` has none.
+            synced_len: segment_len,
             results_unsynced: 0,
             unsynced: None,
             results_error: None,
+            results_torn: None,
             drops: Vec::new(),
             last_tick: Instant::now(),
             guard: Some(guard),
@@ -334,8 +345,12 @@ impl Writer {
     /// stops the thread and releases the session. Resolves once the thread
     /// has stopped. A session whose transition journal failed is not
     /// sealed; this then resolves to the error. One whose result journal
-    /// failed is sealed, as its transitions are whole and its lost results
-    /// are counted, and this then resolves to [`AppendError::Results`].
+    /// failed is sealed, as its transitions are whole, its segments end
+    /// with whole synced lines and its lost results are counted, and this
+    /// then resolves to [`AppendError::Results`]. If its last segment could
+    /// not be cut back to a whole line after the failure, the session is
+    /// not sealed either, and this resolves to [`AppendError::Results`]
+    /// with the error that stopped the cut.
     pub fn seal(self) -> Pending<()> {
         self.stop(true)
     }
@@ -442,6 +457,24 @@ struct DropWindow {
     opened: Instant,
 }
 
+/// A result segment. Its writes go through [`Fs`], so the tests can fail
+/// one partway.
+struct Segment {
+    fs: Fs,
+    file: File,
+    path: PathBuf,
+}
+
+impl Write for Segment {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.fs.write(&self.file, &self.path, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The thread's side.
 struct Worker {
     fs: Fs,
@@ -459,15 +492,22 @@ struct Worker {
     next_seq: u64,
     /// Records written and not yet synced, with their acknowledgements.
     waiting: Vec<(u64, Ack<u64>)>,
-    results: Option<BufWriter<File>>,
+    results: Option<BufWriter<Segment>>,
     segment: u32,
+    /// The segment's length, counting lines still in the buffer.
     segment_len: u64,
+    /// The segment's length at its last sync: the end of its last line
+    /// known to be on disk.
+    synced_len: u64,
     results_unsynced: u64,
     /// The results written to the segment since its last sync.
     unsynced: Option<Span>,
     /// Why the result journal failed. Once set, no more results are
     /// written; transition records still are.
     results_error: Option<Arc<io::Error>>,
+    /// Why the segment could not be cut back to a whole line after the
+    /// result journal failed. Once set, the session is not sealed.
+    results_torn: Option<Arc<io::Error>>,
     drops: Vec<DropWindow>,
     last_tick: Instant,
     /// Released when the thread is done with the session.
@@ -660,14 +700,14 @@ impl Worker {
             });
         Span::add(&mut self.unsynced, Span::one(at));
         if let Err(e) = written {
-            self.fail_results(e);
+            self.fail_results(e, len);
             return;
         }
         self.segment_len += len;
         self.results_unsynced += len;
         if self.results_unsynced >= self.limits.result_sync_bytes {
             if let Err(e) = self.sync_results() {
-                self.fail_results(e);
+                self.fail_results(e, 0);
                 return;
             }
             self.check_space();
@@ -679,11 +719,17 @@ impl Worker {
         self.sync_results()?;
         self.results = None;
         let next = self.segment + 1;
-        let file = self.fs.create_new(&self.dir.join(segment_name(next)))?;
+        let path = self.dir.join(segment_name(next));
+        let file = self.fs.create_new(&path)?;
         self.fs.sync_dir(&self.dir)?;
         self.segment = next;
         self.segment_len = 0;
-        self.results = Some(BufWriter::new(file));
+        self.synced_len = 0;
+        self.results = Some(BufWriter::new(Segment {
+            fs: self.fs.clone(),
+            file,
+            path,
+        }));
         self.shared.event(Event::Rotate(next));
         Ok(())
     }
@@ -696,8 +742,9 @@ impl Worker {
             return Ok(());
         };
         results.flush()?;
-        let path = self.dir.join(segment_name(self.segment));
-        self.fs.sync_data(results.get_ref(), &path)?;
+        let segment = results.get_ref();
+        segment.fs.sync_data(&segment.file, &segment.path)?;
+        self.synced_len = self.segment_len;
         self.results_unsynced = 0;
         self.unsynced = None;
         self.shared.event(Event::SyncResults);
@@ -705,13 +752,19 @@ impl Worker {
     }
 
     /// Stops journaling results after a segment could not be created,
-    /// written or synced. The segment's buffer is discarded, not flushed,
-    /// and the results written since its last sync are counted as dropped,
-    /// though some of them may have reached the disk. The first failure
-    /// also writes a `gap` record, if the transition journal still can.
-    fn fail_results(&mut self, e: io::Error) {
-        if let Some(results) = self.results.take() {
-            let _ = results.into_parts();
+    /// written or synced; `pending` is the length of a line that was being
+    /// written and is not yet in `segment_len`. The segment's buffer is
+    /// discarded, not flushed, and the segment is cut back to its last sync
+    /// and synced, so the results written since, which are counted as
+    /// dropped, are not on disk, and no torn line is either. Their bytes
+    /// go back to the cap. The first failure also writes a `gap` record,
+    /// if the transition journal still can, and so does a failed cut.
+    fn fail_results(&mut self, e: io::Error, pending: u64) {
+        let cut = self.cut_back();
+        if cut.is_ok() {
+            let lost = (self.segment_len - self.synced_len).saturating_add(pending);
+            self.shared.results_bytes.fetch_sub(lost, Ordering::Relaxed);
+            self.segment_len = self.synced_len;
         }
         self.results_unsynced = 0;
         if let Some(lost) = self.unsynced.take() {
@@ -726,6 +779,29 @@ impl Worker {
             self.shared.results_failed.store(true, Ordering::Relaxed);
             let _ = self.write_record(wall_clock(), Body::Gap { reason });
         }
+        if let Err(e) = cut {
+            let reason = format!(
+                "{} could not be cut back to its last synced line, so the session is not sealed: {e}",
+                segment_name(self.segment)
+            );
+            self.results_torn = Some(Arc::new(e));
+            let _ = self.write_record(wall_clock(), Body::Gap { reason });
+        }
+    }
+
+    /// Discards the segment's buffer, cuts the segment back to its last
+    /// sync and syncs it. Lines after the last sync may be on disk whole or
+    /// torn, as a failed write or sync leaves them.
+    fn cut_back(&mut self) -> io::Result<()> {
+        let Some(results) = self.results.take() else {
+            // Every segment closed so far was synced before it was.
+            return Ok(());
+        };
+        let (segment, _) = results.into_parts();
+        segment
+            .fs
+            .set_len(&segment.file, &segment.path, self.synced_len)?;
+        segment.fs.sync_data(&segment.file, &segment.path)
     }
 
     fn count_drop(&mut self, span: Span, reason: DropReason) {
@@ -745,7 +821,7 @@ impl Worker {
         // Results first, so the results a failed sync loses are reported,
         // and synced, in this same tick.
         if let Err(e) = self.sync_results() {
-            self.fail_results(e);
+            self.fail_results(e, 0);
         }
         let due = force
             || self
@@ -780,6 +856,9 @@ impl Worker {
 
     fn seal(&mut self) -> Result<(), AppendError> {
         self.transitions_status()?;
+        if let Some(e) = &self.results_torn {
+            return Err(AppendError::Results(Arc::clone(e)));
+        }
         let path = self.dir.join(SEALED);
         File::create(&path)
             .and_then(|file| self.fs.sync_all(&file, &path))

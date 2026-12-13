@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -995,29 +996,31 @@ fn bodies(session: &Session) -> Vec<Body> {
     records(session).into_iter().map(|r| r.body).collect()
 }
 
+fn sync_dirs(dirs: &[&Path]) -> Vec<(Op, PathBuf)> {
+    dirs.iter()
+        .map(|dir| (Op::SyncDir, dir.to_path_buf()))
+        .collect()
+}
+
 #[test]
 fn opening_a_new_spool_syncs_every_directory_it_creates() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_owned();
-    let root = base.join("a").join("b").join("spool");
+    let (a, b) = (base.join("a"), base.join("a/b"));
+    let root = b.join("spool");
+    let sessions = root.join(SESSIONS);
     let hook = Hook::recorder();
     let spool = hooked(&root, &hook);
-    // The parent of each new directory, from the top down: `a`, `b`,
-    // `spool` and `sessions`, so a power loss cannot drop the session that
-    // a durable acknowledgement is about to vouch for.
-    let synced: Vec<PathBuf> = vec![base.clone(), base.join("a"), base.join("a/b"), root.clone()];
-    assert_eq!(
-        hook.take(),
-        synced
-            .into_iter()
-            .map(|path| (Op::SyncDir, path))
-            .collect::<Vec<_>>()
-    );
+    // The parent of each new directory, from the top down, then `sessions/`
+    // itself, so a power loss cannot drop the session that a durable
+    // acknowledgement is about to vouch for.
+    assert_eq!(hook.take(), sync_dirs(&[&base, &a, &b, &root, &sessions]));
 
-    // Opening it again creates nothing, so syncs nothing.
+    // Opening it again syncs the root's parent, the root and `sessions/`
+    // again, in case an earlier open or create crashed before it could.
     drop(spool);
     let spool = hooked(&root, &hook);
-    assert!(hook.take().is_empty());
+    assert_eq!(hook.take(), sync_dirs(&[&b, &root, &sessions]));
 
     // `finish` creates `replayed/`, and syncs the root for it first.
     let header = header(1_000);
@@ -1037,6 +1040,68 @@ fn opening_a_new_spool_syncs_every_directory_it_creates() {
             (Op::SyncDir, root.join(SESSIONS)),
         ]
     );
+}
+
+#[test]
+fn opening_again_syncs_what_a_crashed_open_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_owned();
+    let root = base.join("spool");
+    let sessions = root.join(SESSIONS);
+    // The first open creates every directory and dies before syncing any.
+    let crash = Hook::with(|op, _| {
+        if op == Op::SyncDir {
+            Err(io::Error::other("injected crash"))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(Spool::open_with(root.clone(), Fs::hooked(Arc::clone(&crash))).is_err());
+    assert!(sessions.is_dir());
+
+    // The retry finds them all there, and still syncs the whole chain.
+    let hook = Hook::recorder();
+    let _spool = hooked(&root, &hook);
+    assert_eq!(hook.take(), sync_dirs(&[&base, &root, &sessions]));
+}
+
+#[test]
+fn reopening_syncs_a_session_a_crashed_create_never_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join(SESSIONS);
+    // Fails the sync of `sessions/` that follows the session's rename, as
+    // a crash right after the rename would skip it.
+    let crash = Arc::new(AtomicBool::new(false));
+    let hook = Hook::with({
+        let crash = Arc::clone(&crash);
+        let sessions = sessions.clone();
+        move |op, path| {
+            if op == Op::SyncDir && path == sessions && crash.swap(false, Ordering::Relaxed) {
+                Err(io::Error::other("injected crash"))
+            } else {
+                Ok(())
+            }
+        }
+    });
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    crash.store(true, Ordering::Relaxed);
+    assert!(spool.create(&header, limits(), plenty()).is_err());
+    assert_eq!(
+        spool.pending().unwrap(),
+        std::slice::from_ref(&header.session)
+    );
+
+    hook.take();
+    let writer = spool.reopen(&header.session, limits(), plenty()).unwrap();
+    // `sessions/` is synced before the writer can acknowledge anything.
+    assert_eq!(
+        hook.take().last(),
+        Some(&(Op::SyncDir, sessions)),
+        "reopen syncs the directory holding the session's name"
+    );
+    assert_eq!(writer.append(at(1), incident_open()).wait().unwrap(), 1);
+    writer.seal().wait().unwrap();
 }
 
 #[test]
@@ -1069,15 +1134,17 @@ fn reopening_syncs_lines_a_crashed_writer_never_synced() {
 
     hook.take();
     let writer = spool.reopen(&id, limits(), plenty()).unwrap();
-    // Nothing was cut off, and still both files and the directory are
-    // synced before the writer starts: a seal at once would otherwise find
-    // nothing of its own to sync and vouch for unsynced lines.
+    // Nothing was cut off, and still both files, the session's directory
+    // and `sessions/` are synced before the writer starts: a seal at once
+    // would otherwise find nothing of its own to sync and vouch for
+    // unsynced lines.
     assert_eq!(
         hook.take(),
         [
             (Op::SyncFile, transitions),
             (Op::SyncFile, segment),
             (Op::SyncDir, session),
+            (Op::SyncDir, dir.path().join(SESSIONS)),
         ]
     );
     writer.seal().wait().unwrap();
@@ -1089,8 +1156,10 @@ fn reopening_syncs_lines_a_crashed_writer_never_synced() {
 #[test]
 fn a_failed_result_sync_is_reported_and_transitions_go_on() {
     let dir = tempfile::tempdir().unwrap();
-    let hook = Hook::with(|op, path| {
-        if op == Op::SyncFile && is_segment(path) {
+    // Fails the first sync of a segment; the one after the cut succeeds.
+    let failed = AtomicBool::new(false);
+    let hook = Hook::with(move |op, path| {
+        if op == Op::SyncFile && is_segment(path) && !failed.swap(true, Ordering::Relaxed) {
             Err(io::Error::other("injected sync failure"))
         } else {
             Ok(())
@@ -1117,6 +1186,11 @@ fn a_failed_result_sync_is_reported_and_transitions_go_on() {
         "after the gap and results_dropped records"
     );
     assert_eq!(writer.stats().results_dropped, 3);
+    assert_eq!(
+        writer.stats().results_bytes,
+        0,
+        "the dropped results' bytes are given back"
+    );
     assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
 
     let session = spool.read(&header.session).unwrap();
@@ -1124,6 +1198,11 @@ fn a_failed_result_sync_is_reported_and_transitions_go_on() {
         session.is_sealed(),
         "transitions are whole, so it is sealed"
     );
+    // The two results were flushed before the sync failed, and are cut
+    // off, so they are not both on disk and counted as dropped.
+    let segment = spool.session_dir(&header.session).join(segment_name(1));
+    assert_eq!(fs::metadata(&segment).unwrap().len(), 0);
+    assert!(results(&session).is_empty());
     let read = bodies(&session);
     assert!(matches!(
         &read[0],
@@ -1176,6 +1255,12 @@ fn results_queued_behind_a_failed_segment_are_counted() {
         Err(AppendError::Results(_))
     ));
     assert_eq!(writer.stats().results_dropped, 3);
+    // Result 3 reserved its bytes, then was dropped when its segment could
+    // not be created; 4 and 5 were refused or dropped too.
+    assert_eq!(
+        writer.stats().results_bytes,
+        (0..3).map(result_len).sum::<u64>()
+    );
     assert!(matches!(
         writer.close().wait(),
         Err(AppendError::Results(_))
@@ -1303,4 +1388,155 @@ fn results_queued_before_the_space_ran_low_are_dropped() {
             },
         ]
     );
+}
+
+/// A hook that, once `fail` is set, fails every write to a result segment
+/// partway, and every cut too if `fail_cut` is.
+fn failing_writes(fail: &Arc<AtomicBool>, fail_cut: bool) -> Arc<Hook> {
+    let fail = Arc::clone(fail);
+    Hook::with(move |op, path| {
+        let failing = fail.load(Ordering::Relaxed) && is_segment(path);
+        if failing && (op == Op::Write || (fail_cut && op == Op::SetLen)) {
+            Err(io::Error::other("injected write failure"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[test]
+fn a_partial_result_write_is_cut_off_before_the_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let hook = failing_writes(&fail, false);
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.flush().wait().unwrap();
+
+    // The flush writes half of the buffer holding 2 and 3, then fails.
+    fail.store(true, Ordering::Relaxed);
+    writer.append_result(&result(2)).unwrap();
+    writer.append_result(&result(3)).unwrap();
+    assert!(matches!(
+        writer.flush().wait(),
+        Err(AppendError::Results(_))
+    ));
+    let stats = writer.stats();
+    assert_eq!(stats.results_dropped, 2);
+    assert_eq!(stats.results_bytes, result_len(1));
+    assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
+
+    // The torn line is gone, so the seal vouches only for whole lines.
+    let segment = spool.session_dir(&header.session).join(segment_name(1));
+    assert_eq!(fs::metadata(&segment).unwrap().len(), result_len(1));
+    let session = spool.read(&header.session).unwrap();
+    assert!(session.is_sealed());
+    let mut read = session.results().unwrap();
+    assert_eq!(
+        read.by_ref()
+            .map(|entry| entry.unwrap().result)
+            .collect::<Vec<_>>(),
+        [result(1)]
+    );
+    assert_eq!(read.torn_tail(), None);
+    let read = bodies(&session);
+    assert!(matches!(
+        &read[0],
+        Body::Gap { reason } if reason.contains("injected write failure")
+    ));
+    assert_eq!(
+        read[1..],
+        [Body::ResultsDropped {
+            from: at(2),
+            to: at(3),
+            count: 2,
+            reason: DropReason::Io,
+        }]
+    );
+}
+
+#[test]
+fn a_segment_that_cannot_be_cut_back_is_not_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let hook = failing_writes(&fail, true);
+    let spool = hooked(dir.path(), &hook);
+    let header = header(1_000);
+    let id = header.session.clone();
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.flush().wait().unwrap();
+    fail.store(true, Ordering::Relaxed);
+    writer.append_result(&result(2)).unwrap();
+    assert!(matches!(
+        writer.flush().wait(),
+        Err(AppendError::Results(_))
+    ));
+    assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
+
+    // Unsealed, so the torn line reads as a crash's torn tail.
+    let session = spool.read(&id).unwrap();
+    assert!(!session.is_sealed());
+    let mut read = session.results().unwrap();
+    assert_eq!(read.by_ref().map(Result::unwrap).count(), 1);
+    assert_eq!(read.torn_tail(), Some((1, result_len(1))));
+    let read = bodies(&session);
+    assert!(matches!(&read[0], Body::Gap { .. }));
+    assert!(matches!(
+        &read[1],
+        Body::Gap { reason } if reason.contains("not sealed")
+    ));
+
+    // And a reopen repairs it.
+    fail.store(false, Ordering::Relaxed);
+    spool
+        .reopen(&id, limits(), plenty())
+        .unwrap()
+        .seal()
+        .wait()
+        .unwrap();
+    let mut read = spool.read(&id).unwrap().results().unwrap();
+    assert_eq!(read.by_ref().map(Result::unwrap).count(), 1);
+    assert_eq!(read.torn_tail(), None);
+}
+
+#[test]
+fn a_torn_tail_in_a_sealed_session_is_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let id = header.session.clone();
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    append_now(&writer, at(1), incident_open()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.seal().wait().unwrap();
+
+    let session_dir = spool.session_dir(&id);
+    append_raw(
+        &session_dir.join(TRANSITIONS),
+        b"{\"seq\":2,\"at\":1,\"t\":\"ga",
+    );
+    append_raw(&session_dir.join(segment_name(1)), b"{\"t\":\"result\",");
+
+    // Everything in a sealed session was synced before `SEALED`, so a bad
+    // last line is damage, not a clean end.
+    let session = spool.read(&id).unwrap();
+    let mut transitions = session.transitions().unwrap();
+    assert!(transitions.next().unwrap().is_ok());
+    assert!(matches!(
+        transitions.next(),
+        Some(Err(ReadError::Corrupt { line: 2, .. }))
+    ));
+    assert!(transitions.next().is_none());
+    assert_eq!(transitions.torn_tail(), None);
+    let mut results = session.results().unwrap();
+    assert!(results.next().unwrap().is_ok());
+    assert!(matches!(
+        results.next(),
+        Some(Err(ReadError::Corrupt { line: 2, .. }))
+    ));
+    assert!(results.next().is_none());
+    assert_eq!(results.torn_tail(), None);
 }

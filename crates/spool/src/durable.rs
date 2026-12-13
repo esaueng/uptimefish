@@ -1,12 +1,12 @@
 //! Creating and syncing files and directories.
 //!
-//! Every sync, and the creation of every result segment, goes through
-//! [`Fs`], so the tests can see the syncs a crash depends on, in order, and
-//! fail or hold one. Outside the tests [`Fs`] is empty and calls the
-//! filesystem directly.
+//! Every sync, every cut, and the creation of and every write to a result
+//! segment go through [`Fs`], so the tests can see the syncs a crash
+//! depends on, in order, and fail or hold one. Outside the tests [`Fs`] is
+//! empty and calls the filesystem directly.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -58,10 +58,43 @@ impl Fs {
         self.run(Op::Create, path, || File::create_new(path))
     }
 
+    /// Cuts a file to `len` bytes. The caller syncs it.
+    pub(crate) fn set_len(&self, file: &File, path: &Path, len: u64) -> io::Result<()> {
+        self.run(Op::SetLen, path, || file.set_len(len))
+    }
+
+    /// Writes to a file, as [`Write::write`] does.
+    #[cfg(not(test))]
+    pub(crate) fn write(&self, mut file: &File, _: &Path, buf: &[u8]) -> io::Result<usize> {
+        file.write(buf)
+    }
+
+    /// Writes to a file, as [`Write::write`] does. A write the hook fails
+    /// still writes the first half of `buf`, as a disk that fills up
+    /// mid-write does, so it can leave a torn line.
+    #[cfg(test)]
+    pub(crate) fn write(&self, mut file: &File, path: &Path, buf: &[u8]) -> io::Result<usize> {
+        let Some(hook) = &self.hook else {
+            return file.write(buf);
+        };
+        if let Err(e) = (hook.before)(Op::Write, path) {
+            file.write_all(&buf[..buf.len() / 2])?;
+            return Err(e);
+        }
+        let written = file.write(buf)?;
+        hook.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((Op::Write, path.to_owned()));
+        Ok(written)
+    }
+
     /// Creates a directory and any missing parents (mode 0750), then syncs
     /// the parent of each directory it created, from the top down, so none
     /// of them is lost in a crash. Parents that already existed are left
-    /// alone.
+    /// alone, so a crash between creating a directory and syncing its
+    /// parent leaves that parent unsynced for good: sync the ones that
+    /// matter on every call, as [`Spool::open`](crate::Spool::open) does.
     pub(crate) fn create_dirs(&self, path: &Path) -> io::Result<()> {
         let mut missing = Vec::new();
         let mut next = Some(path);
@@ -120,6 +153,8 @@ pub(crate) enum Op {
     SyncDir,
     SyncFile,
     Create,
+    SetLen,
+    Write,
 }
 
 /// Runs before each operation. An error fails the operation; blocking
