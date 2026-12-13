@@ -563,6 +563,14 @@ pub trait Storage: Send + Sync + 'static {
 
     // The alert outbox (see `OutboxEntry`). Rows are written by the
     // incident writers above.
+    //
+    // Every `ClaimToken` given here, as an engine's raise token
+    // (`NewOutbox::claim`) or as a claim's token, must be freshly generated,
+    // as by `ClaimToken::random`, for that one raising engine or that one
+    // claim. A token is never reused across raises and claims, nor between
+    // two claims; the only reuse supported is a claim's retry with its own
+    // token, described at `claim_outbox`. The store refuses some reuse it
+    // can see, but not all of it: what any other reuse does is unspecified.
 
     /// Takes over unsent alerts for `owner`, a server process, whose engine
     /// runs under the lease `epoch` (`None` without one), as the claim
@@ -592,7 +600,8 @@ pub trait Storage: Send + Sync + 'static {
     /// connection lost during the commit. A claim retried with its token by
     /// the same `owner` and `epoch` changes nothing and returns the rows it
     /// still holds again, with the expiries it reported, so a claim that
-    /// committed is never lost to a retry. A token used before by another
+    /// committed is never lost to a retry, even one that overlaps the
+    /// first attempt while it commits. A token used before by another
     /// owner or epoch, or an engine's ([`NewOutbox::claim`]), is refused
     /// with [`ConflictKind::ClaimToken`](crate::ConflictKind::ClaimToken)
     /// and changes nothing: a job under a new epoch never shares a token
@@ -638,7 +647,9 @@ pub trait Storage: Send + Sync + 'static {
     async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>>;
 
     /// Deletes outbox rows created before `before`, counting those never
-    /// sent. Delivery log entries for them stay, without the link.
+    /// sent. Delivery log entries for them stay, without the link. A claim
+    /// made before `before` is forgotten with the last unsent row it holds,
+    /// so its retry is replayed for as long as it has rows to return.
     async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned>;
 
     // Notification channels.

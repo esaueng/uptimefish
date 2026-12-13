@@ -34,6 +34,7 @@ suite!(
     progress_comes_from_successful_deliveries,
     deliveries_carry_the_outbox_fields,
     pruning_keeps_the_delivery_log,
+    pruning_keeps_a_claim_while_it_holds_rows,
     deleting_a_monitor_deletes_its_rows,
 );
 
@@ -44,6 +45,7 @@ backend_suite!(
     a_claim_skips_a_row_being_marked_sent,
     a_claim_reports_a_row_it_skipped,
     a_fence_waiting_on_a_claim_sees_the_new_owner,
+    an_overlapping_retry_of_a_claim_is_replayed,
 );
 
 fn sender(id: &str) -> SenderId {
@@ -1139,6 +1141,51 @@ async fn pruning_keeps_the_delivery_log(store: Arc<dyn Storage>) {
     );
 }
 
+/// A claim can take rows created after it, as from a server whose clock
+/// runs ahead. Pruning past the claim, but not past its rows, keeps the
+/// claim's record, so its retry still gets the rows back rather than being
+/// refused; once they are sent, the record goes.
+async fn pruning_keeps_a_claim_while_it_holds_rows(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let id = new_monitor(&*store, acme.id, "api").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let now = BASE + HOUR;
+    // Raised by a clock an hour ahead of b's.
+    let (down, up) = outage(&*store, id, &a, Some(1), now + HOUR).await;
+    let token = fresh();
+    let first = store
+        .claim_outbox(&b, Some(2), &token, ts(now), OUTBOX_CLAIM_PAGE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&first.claimed), [down, up]);
+
+    let pruned = store.prune_outbox(ts(now + 1)).await.unwrap();
+    assert_eq!((pruned.deleted, pruned.unsent), (0, 0));
+    let retry = store
+        .claim_outbox(&b, Some(2), &token, ts(now + 2), OUTBOX_CLAIM_PAGE)
+        .await
+        .expect("the claim's record was pruned while it held rows");
+    assert_eq!(retry, first);
+
+    for row in [down, up] {
+        assert!(
+            store
+                .outbox_sent(row, &b, &token, ts(now + 3))
+                .await
+                .unwrap()
+        );
+    }
+    store.prune_outbox(ts(now + 1)).await.unwrap();
+    // The record is gone: the token no longer belongs to b's claim, so
+    // another claimant is not refused it.
+    let after = store
+        .claim_outbox(&sender("c:1"), None, &token, ts(now + 4), OUTBOX_CLAIM_PAGE)
+        .await
+        .expect("the claim's record outlived its rows");
+    assert!(after.claimed.is_empty() && after.expired.is_empty());
+}
+
 async fn deleting_a_monitor_deletes_its_rows(store: Arc<dyn Storage>) {
     let acme = account(&*store, "Acme").await;
     let id = new_monitor(&*store, acme.id, "api").await;
@@ -1395,4 +1442,82 @@ async fn a_fence_waiting_on_a_claim_sees_the_new_owner(backend: &Backend) {
     assert_eq!(found[0].owner, sender("b:1"));
     assert_eq!(found[0].claims, 2);
     assert_eq!(found[0].claimed_at, ts(BASE + MINUTE));
+}
+
+/// A retry of a claim that starts while the first attempt is still
+/// committing: it misses the first's record, then meets it at its own
+/// insert, which waits for the first to commit. It then gets the first's
+/// page back, rows and expiries, and writes nothing. Postgres only: SQLite
+/// runs one write transaction at a time, so there a retry starts after the
+/// first attempt ends and finds its record.
+async fn an_overlapping_retry_of_a_claim_is_replayed(backend: &Backend) {
+    if !backend.is_postgres() {
+        return;
+    }
+    let store = backend.store.clone();
+    let acme = account(&*store, "Acme").await;
+    let a = sender("a:1");
+    let b = sender("b:1");
+    let one = new_monitor(&*store, acme.id, "one").await;
+    let two = new_monitor(&*store, acme.id, "two").await;
+    // Old enough to expire at `now`.
+    let (old_down, old_up) = outage(&*store, one, &a, Some(1), BASE).await;
+    let now = BASE + HOUR + MINUTE;
+    let (down, up) = outage(&*store, two, &a, Some(1), now - MINUTE).await;
+
+    // The first attempt stops just after recording its token, on a row the
+    // test holds, before it takes or expires anything.
+    backend
+        .execute(
+            "CREATE TABLE claim_gate (id BIGINT PRIMARY KEY); \
+             INSERT INTO claim_gate VALUES (1); \
+             CREATE FUNCTION pause_claim() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM 1 FROM claim_gate WHERE id = 1 FOR UPDATE; RETURN NULL; END $$; \
+             CREATE TRIGGER pause_claim AFTER INSERT ON alert_outbox_claims \
+             FOR EACH ROW EXECUTE FUNCTION pause_claim();",
+        )
+        .await
+        .unwrap();
+    let mut gate = backend.hold_row("claim_gate", 1).await;
+    let token = fresh();
+    let attempt = |at: i64| {
+        let store = store.clone();
+        let b = b.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            store
+                .claim_outbox(&b, Some(2), &token, ts(at), OUTBOX_CLAIM_PAGE)
+                .await
+        })
+    };
+    let first = attempt(now);
+    gate.wait_for_waiter().await;
+    // The retry waits at its insert for the first attempt, which waits for
+    // the gate.
+    let retry = attempt(now + 5);
+    gate.wait_for_chain().await;
+    gate.release().await;
+
+    let bound = Duration::from_secs(10);
+    let first = tokio::time::timeout(bound, first)
+        .await
+        .expect("the first attempt did not finish")
+        .unwrap()
+        .unwrap();
+    let retry = tokio::time::timeout(bound, retry)
+        .await
+        .expect("the retry did not finish")
+        .unwrap()
+        .expect("the overlapping retry was refused");
+    assert_eq!(ids(&first.claimed), [down, up]);
+    let expired: Vec<_> = first.expired.iter().map(|e| e.id).collect();
+    assert_eq!(expired, [old_down, old_up]);
+    assert_eq!(retry, first, "the retry changed or missed the claim");
+    let found = rows(&*store, two).await;
+    assert!(
+        found
+            .iter()
+            .all(|e| e.owner == b && e.claim == token && e.claims == 2 && e.claimed_at == ts(now)),
+        "the retry wrote to the rows"
+    );
 }

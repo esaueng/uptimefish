@@ -214,18 +214,8 @@ pub(super) async fn claim(
     let cutoff =
         ms(now).saturating_sub(i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX));
 
-    let made_by: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT owner, owner_epoch FROM alert_outbox_claims WHERE token = $1")
-            .bind(token.as_str())
-            .fetch_optional(&mut *conn)
-            .await?;
-    let (claimed, expired) = match made_by {
-        Some((made_owner, made_epoch)) => {
-            if made_owner != owner.as_str() || made_epoch != epoch {
-                return Err(token_taken());
-            }
-            replay(conn, owner, token).await?
-        }
+    let (claimed, expired) = match made_by(conn, token).await? {
+        Some(made) => replay_own(conn, owner, epoch, token, made).await?,
         None => {
             // An engine's token, which no claim records (see
             // `NewOutbox::claim`).
@@ -250,10 +240,16 @@ pub(super) async fn claim(
             .bind(ms(now))
             .fetch_optional(&mut *conn)
             .await?;
-            if recorded.is_none() {
-                return Err(token_taken());
+            if recorded.is_some() {
+                take(conn, owner, epoch, token, now, cutoff, limit).await?
+            } else {
+                // Another attempt recorded the token after the lookup above.
+                // On Postgres the insert waited for it to commit, so its
+                // record and rows can be read now: a retry of the same
+                // claim that overlapped the first gets its page back.
+                let made = made_by(conn, token).await?.ok_or_else(token_taken)?;
+                replay_own(conn, owner, epoch, token, made).await?
             }
-            take(conn, owner, epoch, token, now, cutoff, limit).await?
         }
     };
 
@@ -279,6 +275,31 @@ pub(super) async fn claim(
 /// A claim token another claim, process, epoch or engine holds.
 fn token_taken() -> StorageError {
     StorageError::Conflict(ConflictKind::ClaimToken)
+}
+
+/// The process and epoch whose claim recorded `token`, if one did.
+async fn made_by(conn: &mut Conn, token: &ClaimToken) -> Result<Option<(String, Option<i64>)>> {
+    Ok(
+        sqlx::query_as("SELECT owner, owner_epoch FROM alert_outbox_claims WHERE token = $1")
+            .bind(token.as_str())
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+/// The replay of the claim `token`, recorded as made by `made`, if that is
+/// `owner` under `epoch`; refused otherwise. Writes nothing.
+async fn replay_own(
+    conn: &mut Conn,
+    owner: &SenderId,
+    epoch: Option<i64>,
+    token: &ClaimToken,
+    (made_owner, made_epoch): (String, Option<i64>),
+) -> Result<(Vec<OutboxEntry>, Vec<ExpiredAlert>)> {
+    if made_owner != owner.as_str() || made_epoch != epoch {
+        return Err(token_taken());
+    }
+    replay(conn, owner, token).await
 }
 
 /// What the claim `token`, recorded as `owner`'s, still holds: the unsent
@@ -481,12 +502,19 @@ pub(super) async fn prune(conn: &mut Conn, before: Timestamp) -> Result<OutboxPr
         .bind(ms(before))
         .execute(&mut *conn)
         .await?;
-    // A claim made before `before` took and expired only rows created
-    // before it, which went above, so no row still holds its token.
-    sqlx::query("DELETE FROM alert_outbox_claims WHERE claimed_at < $1")
-        .bind(ms(before))
-        .execute(&mut *conn)
-        .await?;
+    // A claim's record goes with the last unsent row under its token, which
+    // a retry would replay. That is usually a row created before the claim,
+    // so pruned above, but a claim takes rows created after it too, such as
+    // those of a server whose clock runs ahead: such a claim is kept until
+    // its rows are sent or pruned. Sent rows play no part in a replay.
+    sqlx::query(
+        "DELETE FROM alert_outbox_claims WHERE claimed_at < $1 AND NOT EXISTS \
+         (SELECT 1 FROM alert_outbox WHERE alert_outbox.claim_token = alert_outbox_claims.token \
+         AND alert_outbox.sent_at IS NULL)",
+    )
+    .bind(ms(before))
+    .execute(&mut *conn)
+    .await?;
     Ok(OutboxPruned {
         deleted: done.rows_affected(),
         unsent: super::count(unsent),
