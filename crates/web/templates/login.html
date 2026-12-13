@@ -5,10 +5,21 @@
 <section class="card auth-card">
   <h1>Log in</h1>
   {% if layout.demo() %}
-  <p class="meta">Sign in to the read-only demo as <strong>{{ layout.demo_email() }}</strong> with the password <strong>{{ layout.demo_password() }}</strong>.</p>
+  {#- The demo's login is filled in, every time the page is drawn, so a
+      visitor only selects Log in. autocomplete="off" stops a browser putting
+      back what was typed over it when the page reloads. The address appears
+      only in the field's value: a proxy that hides email addresses in page
+      text, as Cloudflare's Email Obfuscation does, leaves attributes alone. -#}
+  <p class="meta">The demo's login is filled in. Select Log in to look around; nothing you do here changes it.</p>
+  {% call m::form_error(errors) %}{% endcall %}
+  <form class="form" method="post" action="/login" hx-boost="true" hx-push-url="false" autocomplete="off">
+    <input type="hidden" name="next" value="{{ next }}">
+    {% call m::input("email", "Email", layout.demo_email(), "email", "", errors) %}{% endcall %}
+    {% call m::input("password", "Password", layout.demo_password(), "password", "", errors) %}{% endcall %}
+    <button type="submit" class="button primary">Log in</button>
+  </form>
   {% else %}
   <p class="meta">Sign in to see your monitors.</p>
-  {% endif %}
   {% call m::form_error(errors) %}{% endcall %}
   <form class="form" method="post" action="/login" hx-boost="true" hx-push-url="false">
     <input type="hidden" name="next" value="{{ next }}">
@@ -16,6 +27,7 @@
     {% call m::input("password", "Password", "", "password", "", errors) %}{% endcall %}
     <button type="submit" class="button primary">Log in</button>
   </form>
+  {% endif %}
 </section>
 </div>
 {% endblock %}
