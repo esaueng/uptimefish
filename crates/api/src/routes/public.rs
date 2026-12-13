@@ -689,7 +689,19 @@ pub async fn confirm(state: &ApiState, token: &str) -> Result<SubscriptionResult
         return Err(invalid_link());
     };
     if !subscriber.is_confirmed() {
-        room_for_subscriber(state, subscriber.account).await?;
+        Pause::pass(state.email_pauses().before_room_check.as_ref()).await;
+        if let Err(full) = room_for_subscriber(state, subscriber.account).await {
+            // The same link may have been confirmed meanwhile, which then
+            // took the last place; confirming again still succeeds.
+            let now_confirmed = state
+                .storage()
+                .subscriber(subscriber.id)
+                .await?
+                .is_some_and(|s| s.is_confirmed());
+            if !now_confirmed {
+                return Err(full);
+            }
+        }
     }
     let subscriber = state
         .storage()

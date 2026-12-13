@@ -632,6 +632,54 @@ async fn the_subscriber_limit_counts_confirmed_subscribers() {
 }
 
 #[tokio::test]
+async fn a_link_confirmed_twice_at_once_succeeds_twice_at_the_limit() {
+    let before_room_check = Pause::closed();
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.max_subscribers = Some(1),
+        EmailPauses {
+            before_room_check: Some(before_room_check.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    let (id, ..) = page(&app, &owner).await;
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    let link = token(
+        &mail.wait_for(1).await[0],
+        "https://uptime.example/subscriptions/confirm/",
+    );
+    let confirm = || {
+        app.post("/api/v1/public/subscriptions/confirm")
+            .no_csrf()
+            .json(json!({ "token": link.clone() }))
+            .send()
+    };
+    // Both read the subscriber as pending; the first takes the last place
+    // before the second checks the limit.
+    let (first, second, ()) = tokio::join!(confirm(), confirm(), async {
+        before_room_check.arrivals(2).await;
+        before_room_check.release(1);
+        loop {
+            let listed = app
+                .get(&format!("/api/v1/status-pages/{id}/subscribers"))
+                .auth(&owner)
+                .send()
+                .await;
+            if listed.body["items"][0]["confirmed"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        before_room_check.release(1);
+    });
+    first.expect(StatusCode::OK, "");
+    second.expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
 async fn subscribers_are_admin_only_and_stay_in_the_account() {
     let (app, owner, _, id) = mail_app().await;
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
