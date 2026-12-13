@@ -478,7 +478,7 @@ async fn fill(store: &dyn Storage, account: &Account, name: &str) -> MonitorId {
         }])
         .await
         .unwrap();
-    let incident = store
+    let (incident, _) = store
         .open_incident(
             &Incident {
                 monitor: id,
@@ -487,6 +487,7 @@ async fn fill(store: &dyn Storage, account: &Account, name: &str) -> MonitorId {
                 cause: Failure::Connect,
             },
             &MonitorState::new(),
+            None,
         )
         .await
         .unwrap();
