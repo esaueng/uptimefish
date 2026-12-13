@@ -52,6 +52,11 @@ pub struct ApiConfig {
     /// How long a push agent's batch may take to be stored before the
     /// request answers 503 and the agent sends it again. Default 10 s.
     pub agent_results_timeout: Duration,
+    /// Whether failed logins are also limited per email address, besides
+    /// per client address. On by default. A public demo, whose one login
+    /// is published, turns it off: anyone could otherwise lock everyone
+    /// out by guessing wrong five times.
+    pub limit_logins_per_account: bool,
 }
 
 impl ApiConfig {
@@ -73,6 +78,7 @@ impl ApiConfig {
             subscription_confirm_ttl: Duration::from_secs(48 * 3600),
             agents_enabled: false,
             agent_results_timeout: Duration::from_secs(10),
+            limit_logins_per_account: true,
         }
     }
 

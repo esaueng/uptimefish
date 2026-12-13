@@ -41,8 +41,9 @@ enum Command {
     },
     /// Validate the configuration and print it, with secrets hidden.
     CheckConfig,
-    /// Serve a read-only demo with made-up monitors, from memory. It reads
-    /// no config file or database, runs no checks and sends nothing;
+    /// Serve a read-only demo with made-up monitors, from a temporary
+    /// SQLite file. It reads no config file or database, runs no checks and
+    /// sends nothing;
     /// anyone may sign in with the login on its login page, and every
     /// change is refused. Restart it to reset the demo.
     Demo {

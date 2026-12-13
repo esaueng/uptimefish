@@ -1,21 +1,29 @@
 //! `uptimefish demo`: a read-only public demo.
 //!
-//! It serves the API, the dashboard and status pages over an in-memory
-//! store filled by [`uptimefish_web::demo::seed`], behind
+//! It serves the API, the dashboard and status pages over a fresh SQLite
+//! file in a new temporary directory, filled by
+//! [`uptimefish_web::demo::seed`] and removed on exit, behind
 //! [`uptimefish_web::demo::read_only`]: anyone may sign in with the
 //! published demo login and look around, but nothing can be changed. No
 //! config file or database is used, no checks run and nothing is sent:
 //! there is no engine, no SMTP, and notification channels are refused with
 //! every other change. Restart it to reset the demo and bring its history
-//! up to date.
+//! up to date. Expired sessions are pruned every few minutes, as the
+//! engine would, so visitors who never sign out do not pile up.
+//!
+//! A file rather than an in-memory database: an in-memory database lives on
+//! one connection, and if the pool ever dropped it, for a request cut off
+//! while the connection was being checked, its replacement would be empty.
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderName;
 use uptimefish_api::{ApiConfig, ApiState};
+use uptimefish_core::Timestamp;
 use uptimefish_notify::{Dispatcher, Network};
 use uptimefish_storage::{SqliteStore, Storage};
 use uptimefish_web::WebState;
@@ -43,22 +51,33 @@ pub async fn run(
     options: DemoOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("the clock is before 1970: {e}"))?
-        .as_millis();
-    let now = i64::try_from(now).map_err(|e| format!("the clock is out of range: {e}"))?;
+    let dir = TempDir::create()?;
+    let result = serve(options, &dir.0, shutdown).await;
+    drop(dir);
+    result
+}
+
+/// How often expired sessions are pruned.
+const PRUNE_EVERY: Duration = Duration::from_secs(600);
+
+async fn serve(
+    options: DemoOptions,
+    dir: &std::path::Path,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    let now = unix_millis()?;
     let store: Arc<dyn Storage> = Arc::new(
-        SqliteStore::open_in_memory()
+        SqliteStore::open(dir.join("demo.db"))
             .await
-            .map_err(|e| format!("cannot open the in-memory store: {e}"))?,
+            .map_err(|e| format!("cannot open the demo database: {e}"))?,
     );
     uptimefish_web::demo::seed(&store, now)
         .await
         .map_err(|e| format!("cannot seed the demo: {e}"))?;
 
+    let pruner = tokio::spawn(prune_sessions(store.clone()));
     let mut config = ApiConfig::new(options.base_url);
-    config.network = Network::Public;
+    uptimefish_web::demo::configure(&mut config);
     config.client_ip_header = options.client_ip_header;
     let dispatcher = Dispatcher::new(Network::Public, Duration::from_secs(5), None)
         .map_err(|e| format!("cannot build the dispatcher: {e}"))?;
@@ -75,11 +94,72 @@ pub async fn run(
         email = uptimefish_web::demo::EMAIL,
         "serving the read-only demo"
     );
-    axum::serve(
+    let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
-    .map_err(|e| format!("the demo server failed: {e}"))
+    .map_err(|e| format!("the demo server failed: {e}"));
+    pruner.abort();
+    served
+}
+
+/// Deletes expired sessions every [`PRUNE_EVERY`], until aborted.
+async fn prune_sessions(store: Arc<dyn Storage>) {
+    let mut tick = tokio::time::interval(PRUNE_EVERY);
+    loop {
+        tick.tick().await;
+        let Ok(now) = unix_millis() else { continue };
+        match store.prune_sessions(Timestamp::from_unix_millis(now)).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "pruned expired sessions"),
+            Err(error) => tracing::warn!(%error, "could not prune expired sessions"),
+        }
+    }
+}
+
+fn unix_millis() -> Result<i64, String> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("the clock is before 1970: {e}"))?
+        .as_millis();
+    i64::try_from(millis).map_err(|e| format!("the clock is out of range: {e}"))
+}
+
+/// A new directory under the system's temporary directory, readable by
+/// this user alone, removed with everything in it when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        for attempt in 0..16u32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!(
+                "uptimefish-demo-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+            }
+        }
+        Err(format!("cannot create a directory in {}", base.display()))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, path = %self.0.display(), "could not remove the demo database");
+        }
+    }
 }

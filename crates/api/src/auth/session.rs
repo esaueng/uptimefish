@@ -142,17 +142,22 @@ pub async fn verify_login(
     // check made before any of them failed. Success gives it back, so a
     // user who logs in often never locks themselves out, without undoing
     // what concurrent failed guesses took.
-    limiters
-        .login_account
-        .take(&account_key, state.now())
-        .map_err(ApiError::rate_limited)?;
+    let per_account = state.config().limit_logins_per_account;
+    if per_account {
+        limiters
+            .login_account
+            .take(&account_key, state.now())
+            .map_err(ApiError::rate_limited)?;
+    }
 
     let user = state.storage().user_by_email(email.trim()).await?;
     let hash = user.as_ref().map(|user| user.password_hash.clone());
     if verify_password(password.to_owned(), hash).await?
         && let Some(user) = user
     {
-        limiters.login_account.refund(&account_key);
+        if per_account {
+            limiters.login_account.refund(&account_key);
+        }
         return Ok(user);
     }
     Err(invalid_credentials())

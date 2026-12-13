@@ -16,12 +16,13 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use uptimefish_api::ApiError;
+use uptimefish_api::{ApiConfig, ApiError};
 use uptimefish_core::{
     Check, CheckResult, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, HttpCheck, Incident,
     Interval, LocationId, Monitor, MonitorId, MonitorState, Outcome, Status, TcpCheck, Timestamp,
     TlsCheck,
 };
+use uptimefish_notify::Network;
 use uptimefish_storage::{
     AccountId, BarWindow, MaintenanceInput, MonitorGroupId, NewUser, Role, SectionInput,
     StatusPageInput, StatusPageMonitor, Storage, StorageError,
@@ -46,6 +47,16 @@ tokio::task_local! {
 /// shows a banner and the login page the demo's sign-in.
 pub(crate) fn is_read_only() -> bool {
     READ_ONLY.try_with(|()| ()).is_ok()
+}
+
+/// The API settings a public demo needs, on top of [`ApiConfig::new`]:
+/// public destinations only, and failed logins limited per client address
+/// alone, because its one login is published and anyone could otherwise
+/// lock it for everyone. Set `client_ip_header` behind a proxy, or every
+/// visitor shares one client address.
+pub fn configure(config: &mut ApiConfig) {
+    config.network = Network::Public;
+    config.limit_logins_per_account = false;
 }
 
 /// Where a refused change in the dashboard is sent: a page that says the

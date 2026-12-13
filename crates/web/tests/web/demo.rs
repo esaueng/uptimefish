@@ -9,8 +9,14 @@ use crate::harness::{App, app, demo_app};
 
 /// Signs in with the demo's published login, as its login page does.
 async fn sign_in(app: &App) -> String {
+    sign_in_from(app, "198.51.100.1").await
+}
+
+/// Signs in from the client address `ip`, as the proxy reports it.
+async fn sign_in_from(app: &App, ip: &str) -> String {
     let response = app
         .post("/login")
+        .header("cf-connecting-ip", ip)
         .form(&[("email", EMAIL), ("password", PASSWORD), ("next", "/")])
         .send()
         .await;
@@ -128,6 +134,28 @@ async fn heartbeat_pings_are_refused_whatever_their_method() {
         let refused = app.post(path).send().await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
     }
+}
+
+#[tokio::test]
+async fn wrong_passwords_from_one_visitor_never_lock_out_another() {
+    let app = demo_app().await;
+    let mut limited = false;
+    // Past both limits: 5 failures per account, 20 attempts per address.
+    for _ in 0..21 {
+        let wrong = app
+            .post("/login")
+            .header("cf-connecting-ip", "203.0.113.7")
+            .form(&[
+                ("email", EMAIL),
+                ("password", "a wrong guess"),
+                ("next", "/"),
+            ])
+            .send()
+            .await;
+        limited |= wrong.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited, "the guessing visitor is still limited by address");
+    sign_in_from(&app, "198.51.100.2").await;
 }
 
 #[tokio::test]

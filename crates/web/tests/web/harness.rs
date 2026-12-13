@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 use uptimefish_api::{ApiConfig, ApiState, ManualClock};
@@ -102,7 +102,11 @@ pub async fn app() -> App {
 /// The read-only demo, as `uptimefish demo` serves it: the seeded data
 /// behind [`uptimefish_web::demo::read_only`].
 pub async fn demo_app() -> App {
-    let mut app = app().await;
+    let mut app = app_with(|config| {
+        uptimefish_web::demo::configure(config);
+        config.client_ip_header = Some(HeaderName::from_static("cf-connecting-ip"));
+    })
+    .await;
     uptimefish_web::demo::seed(&app.store, START).await.unwrap();
     app.router = uptimefish_web::demo::read_only(app.router);
     app
