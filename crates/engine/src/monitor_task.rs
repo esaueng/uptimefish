@@ -18,12 +18,14 @@ use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord};
+use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord, OUTBOX_REPLAY_WINDOW, Page};
 
+use crate::alert::Alert;
 use crate::clock::instant_at;
 use crate::engine::Shared;
 use crate::handle::{AgentAck, Counters, InFlight};
 use crate::ledger::{Booking, End};
+use crate::outbox::Unconfirmed;
 use crate::pipeline;
 
 /// How long to wait before retrying a reload that storage failed.
@@ -37,6 +39,16 @@ const RELOAD_RETRY: Duration = Duration::from_secs(30);
 /// late.
 pub(crate) const PING_READ_TIMEOUT: Duration =
     ACQUIRE_TIMEOUT.saturating_add(Duration::from_secs(10));
+
+/// How long a transition whose write failed is looked for in the outbox
+/// (see [`MonitorTask::send_unconfirmed`]).
+const UNCONFIRMED_LOOKUP: Duration = Duration::from_secs(60);
+/// How many of a monitor's newest outbox rows that lookup reads. The row
+/// is among the newest: the monitor raises no other until its
+/// transition's write is retried.
+const UNCONFIRMED_ROWS: u32 = 20;
+/// The most such transitions a task remembers; older ones are forgotten.
+const MAX_UNCONFIRMED: usize = 8;
 
 /// Messages from the engine to a monitor's task.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,6 +112,10 @@ pub(crate) struct MonitorTask {
     /// it holds across restarts, then kept up to date here. `None` until
     /// then.
     newest_result: Option<Option<Timestamp>>,
+    /// Transitions whose write failed with an outbox row, which may have
+    /// committed, and when each failed: looked up after each observation
+    /// whose write succeeds (see [`MonitorTask::send_unconfirmed`]).
+    unconfirmed: Vec<(Unconfirmed, Instant)>,
 }
 
 impl MonitorTask {
@@ -128,6 +144,7 @@ impl MonitorTask {
             booking: None,
             active,
             newest_result: None,
+            unconfirmed: Vec::new(),
         }
     }
 
@@ -801,7 +818,8 @@ impl MonitorTask {
         outcome: &Outcome,
         at: Timestamp,
     ) -> Processed {
-        let counters = &self.shared.counters;
+        let shared = self.shared.clone();
+        let counters = &shared.counters;
         // Only this node's active checks count, as only they count in the
         // expectation.
         let counted = &counters.check_results_stored;
@@ -829,17 +847,25 @@ impl MonitorTask {
                 refused,
             };
         }
-        let store = &*self.shared.store;
+        let store = &*shared.store;
         let state = &mut self.state;
-        let raise = self.shared.raiser.as_ref().map(|raiser| pipeline::Raise {
+        let raise = shared.raiser.as_ref().map(|raiser| pipeline::Raise {
             raiser,
-            now: self.shared.clock.now(),
+            now: shared.clock.now(),
         });
         let applied = pipeline::observe(store, raise, record, state, result, outcome, at).await;
         let mut stored = applied.stored;
         let refused = applied.refused;
         if let Some(alert) = applied.alert {
-            self.shared.alerts.dispatch(alert);
+            shared.alerts.dispatch(alert);
+        }
+        if let Some(unconfirmed) = applied.unconfirmed {
+            if self.unconfirmed.len() >= MAX_UNCONFIRMED {
+                self.unconfirmed.remove(0);
+            }
+            self.unconfirmed.push((unconfirmed, Instant::now()));
+        } else if !applied.failed && !self.unconfirmed.is_empty() {
+            self.send_unconfirmed().await;
         }
         if applied.append_result && pipeline::append(store, result).await {
             stored = true;
@@ -852,6 +878,57 @@ impl MonitorTask {
             stored,
             refused,
         }
+    }
+
+    /// Looks up the rows the transitions in `unconfirmed` may have
+    /// committed, once a later write shows storage answering again, and
+    /// sends each this engine still holds and that is within the replay
+    /// window. Each was raised by this engine, whose write failed or lost
+    /// its reply, so it was never sent: sending it now repeats nothing.
+    /// No claim would take it, as claims leave their own process's rows
+    /// alone.
+    ///
+    /// A transition whose row is found, held elsewhere, sent or expired, is
+    /// settled. One whose row is not found is looked for again after later
+    /// writes, until [`UNCONFIRMED_LOOKUP`] after its write failed, in case
+    /// its commit was still under way; then it is taken as rolled back. If
+    /// it committed after all, the row is left to a claim by another
+    /// process, as it is when this engine stops first.
+    async fn send_unconfirmed(&mut self) {
+        let Some(raiser) = self.shared.raiser.as_ref() else {
+            self.unconfirmed.clear();
+            return;
+        };
+        let rows = match self
+            .shared
+            .store
+            .monitor_outbox(self.id, Page::first(UNCONFIRMED_ROWS))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "could not look up an alert whose write may have committed; will retry");
+                return;
+            }
+        };
+        let now = self.shared.clock.now();
+        let window = i64::try_from(OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX);
+        let oldest = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(window));
+        let alerts = &self.shared.alerts;
+        self.unconfirmed.retain(|(unconfirmed, failed_at)| {
+            let Some(row) = rows.iter().find(|row| unconfirmed.matches(row)) else {
+                return failed_at.elapsed() < UNCONFIRMED_LOOKUP;
+            };
+            if raiser.holds(row) && row.created_at >= oldest {
+                tracing::info!(
+                    outbox = %row.id,
+                    event = unconfirmed.event,
+                    "found the alert a write whose reply was lost committed; sending it"
+                );
+                alerts.dispatch(Alert::from_outbox(row, raiser.hold(row.id)));
+            }
+            false
+        });
     }
 
     async fn save_state(&self) {

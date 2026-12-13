@@ -62,11 +62,20 @@
 //! with it. An alert cut off before it is handled, by a crash, the shutdown
 //! deadline, a failed lookup of its channels, or a database outage that
 //! outlasts every check of its row before an attempt, leaves its row
-//! unsent: the alert owed is recorded, though no engine takes over
-//! another's unsent rows yet, so it is not sent, even on a single node and
-//! even after a restart. A crash between a transition's commit and
-//! appending its result loses that result from the history, never the
-//! state that counts it.
+//! unsent, and the next engine of another server process takes it over
+//! (see [Takeover](#takeover)): the other node's, or this node's after a
+//! restart, as a restarted server is a new process. A crash between a
+//! transition's commit and appending its result loses that result from the
+//! history, never the state that counts it.
+//!
+//! A transition whose write committed but whose reply was lost is retried
+//! by the next result, which finds its work done and writes no second row.
+//! The engine that raised it still holds the first row, which no claim of
+//! its own process takes, so its monitor's task looks the row up once a
+//! later write goes through and sends it. A write that never committed
+//! leaves nothing to find, and the lookup gives up a minute after the
+//! failure; if that write did commit later still, its row waits for
+//! another process, as above.
 //!
 //! One alert can be missed at the upgrade to the outbox. An engine of an
 //! earlier release, or one with no sender, writes no outbox row with a
@@ -183,6 +192,39 @@
 //! monitor is deleted. Every attempt is logged with its outbox row and
 //! [`EngineConfig::lease_epoch`].
 //!
+//! # Takeover
+//!
+//! Each engine, as it starts, claims the outbox rows that other server
+//! processes left unsent, up to an hour old, and queues them before it
+//! schedules any monitor, so a replayed "down" still reaches each channel
+//! ahead of the alerts this engine's checks raise. A claim never takes a
+//! row its own process owns, since an older engine of the process may still
+//! be sending it, nor one whose owner runs under a higher alert-lease
+//! epoch; an engine with no epoch, or a row raised without one, may take
+//! any. The holder a row is taken from stops at its next attempt, when its
+//! fence check fails, so at most the attempt already on the wire is sent
+//! twice. A replayed alert gets a fresh retry budget and skips the channels
+//! and subscribers the delivery log shows it already reached; one that
+//! gave up or was skipped there is tried again.
+//!
+//! A claim that fails is tried again with the same claim token, which
+//! finds the rows of a claim that committed but lost its reply, 3 times a
+//! second apart; then the engine starts anyway and keeps trying every
+//! 30 s, and alerts it takes over then may go out after newer ones. While
+//! a claim reports more rows pending, it claims again with a new token: at
+//! once, before scheduling, while pages come back full, then every 5 s.
+//! Rows that nobody sent within the hour are marked expired, never sent,
+//! logged once and counted in [`EngineStats::alerts_expired_unsent`].
+//! Maintenance prunes outbox rows with the delivery log's retention, and
+//! logs those pruned that were never sent.
+//!
+//! What is left: rows stay unsent while only their own process runs, as
+//! when a node's only engine stops its deliveries at the shutdown grace and
+//! the node then runs on without a restart; a single node's alerts wait
+//! for its next start, and a two-node pair's for the other node's next
+//! engine. A row whose engine lost the claim's reply and stopped before it
+//! retried waits the same way.
+//!
 //! # Maintenance windows
 //!
 //! While a maintenance window covers a monitor, its checks still run and
@@ -212,7 +254,8 @@
 //! already under way: checks in flight finish and go through the whole
 //! pipeline, for up to [`HAND_OVER_DRAIN`], and every alert and notice
 //! raised by a committed transition is delivered, with its retries, with no
-//! deadline until shutdown begins. A missed alert is worse than a
+//! deadline until shutdown begins, unless the next engine of another
+//! process takes its row over first. A missed alert is worse than a
 //! duplicate. [`Engine::checks_stopped`] says when the checks are done, so
 //! the next engine can start once they are, while the last notifications
 //! may still be going out. A check still running at [`HAND_OVER_DRAIN`] is
@@ -251,6 +294,7 @@ mod ports;
 mod resync;
 mod retry;
 mod store;
+mod takeover;
 mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};

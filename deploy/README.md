@@ -361,13 +361,17 @@ prunes old data only while it is active:
   duplicate: checks in flight finish and are stored, and every alert and
   subscriber notice of an incident already opened or resolved, or a
   maintenance start already claimed, is still delivered, with its
-  retries, until it succeeds, runs out of attempts, or the server shuts
-  down. So a delivery can go out after the lease is lost, and the other
-  node, which adopts the saved state, does not send it again. The node
+  retries, until it succeeds, runs out of attempts, the server shuts
+  down, or the other node takes it over. So a delivery can go out after
+  the lease is lost. The other node, which adopts the saved state, raises
+  no second alert for it, but its engine takes over, as it starts, every
+  alert under an hour old that this node left unsent (they are kept in
+  the database's alert outbox), and this node's retries of those stop at
+  their next attempt. The node
   becomes active again only once its checks in flight have finished, or
   after 2 minutes, when a check still stuck, as on a database lock, is
   aborted and its monitor logged; a write stuck that long that commits
-  later may lose its alert. The
+  later leaves its alert to the other node's next engine. The
   dashboard, API and status pages keep working from the shared database.
   Edits take effect when the node is next active. Heartbeat pings are
   stored; the active node reads the last stored ping before it counts a

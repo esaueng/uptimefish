@@ -1,13 +1,11 @@
 //! Alerts written to the alert outbox with their transitions and sent from
 //! it: the fake store under paused time, and one restart against SQLite.
 
-use uptimefish_storage::{
-    ChannelInput, OUTBOX_CLAIM_PAGE, OutboxEvent, Page, SqliteStore, Storage,
-};
+use uptimefish_storage::{ChannelInput, OUTBOX_CLAIM_PAGE, SqliteStore, Storage};
+
+const MS: Duration = Duration::from_millis(1);
 
 use super::*;
-use crate::alert::Alert;
-use crate::outbox::OutboxHold;
 use crate::{Engine, SystemClock};
 
 impl FakeStore {
@@ -404,13 +402,13 @@ async fn a_fence_check_that_hangs_times_out_and_is_retried() {
     engine.stop().await;
 }
 
-/// Regression: a recovery whose write committed, with its outbox row, but
-/// whose reply was lost, is retried by the next passing check, which finds
-/// the incident already resolved. Before, that wrote a second recovery
-/// row, with no incident, and sent it, while the first row stayed owed to
-/// a takeover: the recovery went out twice.
+/// A recovery that committed, with its row, but whose reply was lost, is
+/// retried by the next passing check, which finds the incident already
+/// resolved and writes no second row. The engine still holds the first row
+/// (no claim takes its own process's rows), so once that retry shows
+/// storage answering it looks the row up and sends it: once.
 #[tokio::test(start_paused = true)]
-async fn a_recovery_whose_reply_was_lost_is_not_raised_twice() {
+async fn a_recovery_whose_reply_was_lost_is_sent_once_from_its_row() {
     let h = Harness::new();
     down_with_a_hook(&h);
     let engine = h.start();
@@ -425,6 +423,8 @@ async fn a_recovery_whose_reply_was_lost_is_not_raised_twice() {
     let rows = h.store.rows();
     assert_eq!(rows.len(), 2);
     assert!(h.store.with(|s| !s.incidents[0].incident.is_open()));
+    assert_eq!(rows[1].sent_at, None);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
     tokio::time::sleep(60 * SEC).await;
     assert_eq!(h.store.state(1).status, Status::Up);
 
@@ -435,28 +435,35 @@ async fn a_recovery_whose_reply_was_lost_is_not_raised_twice() {
         (rows[1].incident, rows[1].event),
         (Some(incident), "recovered")
     );
-    // Owed to a takeover, and not sent here.
-    assert_eq!(rows[1].sent_at, None);
-    assert_eq!(h.notifier.events("hook"), ["down"]);
+    // Found and sent by the engine that raised it, under its own hold.
+    assert!(rows[1].sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"]);
+    assert_eq!(h.store.delivery_links()[1].0, Some(rows[1].id));
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down", "recovered"], "once");
     engine.stop().await;
 }
 
 /// The same for a down: the retry finds the incident open and adopts it,
-/// with no second row and no alert of its own.
+/// with no second row, and the engine sends the first row once.
 #[tokio::test(start_paused = true)]
-async fn a_down_whose_reply_was_lost_is_not_raised_twice() {
+async fn a_down_whose_reply_was_lost_is_sent_once_from_its_row() {
     let h = Harness::new();
     down_with_a_hook(&h);
     h.store.with(|s| s.lose_open_replies = 1);
     let engine = h.start();
     h.sleep_past(h.first_slot(1, 60)).await;
     settle().await;
+    assert_eq!(h.store.rows()[0].sent_at, None);
+    assert!(h.notifier.events("hook").is_empty());
     tokio::time::sleep(60 * SEC).await;
     assert_eq!(h.store.state(1).status, Status::Down);
     let rows = h.store.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].sent_at, None);
-    assert!(h.notifier.events("hook").is_empty());
+    assert!(rows[0].sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"], "once");
     engine.stop().await;
 }
 
@@ -567,7 +574,593 @@ async fn without_a_sender_alerts_go_out_from_memory() {
 }
 
 // ---------------------------------------------------------------------------
-// Against SQLite, in real time
+// Taking over what other processes left unsent (fake store, paused time)
+
+impl FakeStore {
+    /// Writes a row as another process's engine would have, raised under
+    /// `epoch` at `created_at`, and returns it.
+    fn seed(
+        &self,
+        monitor: u64,
+        kind: OutboxEvent,
+        created_at: Timestamp,
+        owner: &str,
+        epoch: Option<u64>,
+    ) -> OutboxRow {
+        self.with(|s| {
+            let draft = NewOutbox {
+                monitor_name: format!("monitor {monitor}"),
+                monitor_target: "https://example.com/".into(),
+                down_since: created_at,
+                created_at,
+                raised_epoch: epoch,
+                owner: SenderId::new(owner).unwrap(),
+                claim: ClaimToken::random().unwrap(),
+            };
+            let id = s
+                .write_outbox(MonitorId(monitor), None, kind, created_at, Some(&draft))
+                .unwrap();
+            s.outbox[id.get() as usize - 1].clone()
+        })
+    }
+
+    fn row(&self, id: OutboxId) -> OutboxRow {
+        self.with(|s| s.outbox[id.get() as usize - 1].clone())
+    }
+
+    fn claim_calls(&self) -> Vec<ClaimToken> {
+        self.with(|s| s.claim_calls.clone())
+    }
+}
+
+fn down_event() -> OutboxEvent {
+    OutboxEvent::Down {
+        cause: Failure::Status { code: 503 },
+    }
+}
+
+fn recovered_event(at: Timestamp) -> OutboxEvent {
+    OutboxEvent::Recovered { resolved_at: at }
+}
+
+/// Saves monitor `id` as down since `at`, with its incident open.
+fn open_outage(h: &Harness, id: u64, at: Timestamp) {
+    h.store.with(|s| {
+        let mut state = MonitorState::new();
+        state.observe(&down(), at, NonZeroU32::MIN);
+        s.states.insert(MonitorId(id), state);
+        s.incidents.push(IncidentRecord {
+            id: IncidentId(s.incidents.len() as u64 + 1),
+            account: ACCOUNT,
+            incident: Incident {
+                monitor: MonitorId(id),
+                started_at: at,
+                resolved_at: None,
+                cause: Failure::Status { code: 503 },
+            },
+        });
+    });
+}
+
+/// A "down" another process raised and never sent is taken over as the
+/// engine starts, before any check, so it reaches the channel ahead of
+/// the "recovered" the first check raises, even while it waits out a
+/// retry, and even when the claim is slow. The old holder's fence fails
+/// from the claim on.
+#[tokio::test(start_paused = true)]
+async fn an_alert_left_unsent_goes_out_before_any_new_alert() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = Some(2);
+    let me = h.config.sender.clone().unwrap();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    open_outage(&h, 1, ts(T0 - 60_000));
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 30_000), "b:dead", Some(1));
+    h.probe.set(1, up());
+    h.notifier.script(
+        "hook",
+        vec![Err(DeliveryError::RateLimited {
+            retry_after: Some(120 * SEC),
+        })],
+    );
+    // Longer than the first check's slot is away.
+    h.store.with(|s| s.slow_outbox_claim = 30 * SEC);
+    let engine = h.start();
+    tokio::time::sleep(29 * SEC).await;
+    assert!(h.probe.calls(1).is_empty(), "no check while claiming");
+    assert!(h.notifier.events("hook").is_empty());
+    tokio::time::sleep(SEC + Duration::from_millis(10)).await;
+
+    // Claimed, and its first attempt made, before any check.
+    let row = h.store.row(left.id);
+    assert_eq!((&row.owner, row.epoch, row.claims), (&me, Some(2), 2));
+    assert_eq!(h.store.claim_calls(), std::slice::from_ref(&row.token));
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    let old = h
+        .store
+        .fence_outbox(left.id, &left.owner, &left.token, ts(T0))
+        .await
+        .unwrap();
+    assert!(!old, "the old holder's next attempt stops");
+
+    // The first check recovers the monitor while the down still waits.
+    tokio::time::sleep(25 * SEC).await;
+    assert!(!h.probe.calls(1).is_empty());
+    assert_eq!(h.store.rows().len(), 2);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    tokio::time::sleep(130 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down", "down", "recovered"]);
+    let rows = h.store.rows();
+    assert!(rows.iter().all(|row| row.sent_at.is_some()), "{rows:?}");
+    assert_eq!(h.store.delivery_links()[0], (Some(left.id), Some(2), None));
+    assert_eq!(
+        h.notifier.sent("hook")[0].cause,
+        Some(Failure::Status { code: 503 })
+    );
+    assert_eq!(engine.handle.stats().alerts_expired_unsent, 0);
+    engine.stop().await;
+}
+
+/// A claim leaves alone the rows of its own process, which an older engine
+/// of it may still be sending, and those whose owner runs under a higher
+/// epoch. It takes those of a lower epoch or of none.
+#[tokio::test(start_paused = true)]
+async fn a_claim_takes_neither_its_own_process_s_rows_nor_a_higher_epoch_s() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = Some(3);
+    let me = h.config.sender.clone().unwrap();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let at = ts(T0 - 10_000);
+    let own = h.store.seed(1, down_event(), at, me.as_str(), Some(2));
+    let newer = h.store.seed(1, down_event(), at, "b:newer", Some(4));
+    let older = h.store.seed(1, down_event(), at, "b:older", Some(2));
+    let none = h.store.seed(1, down_event(), at, "b:none", None);
+    let engine = h.start();
+    settle().await;
+
+    for (row, owner) in [(&own, me.as_str()), (&newer, "b:newer")] {
+        let now = h.store.row(row.id);
+        assert_eq!((now.owner.as_str(), &now.token), (owner, &row.token));
+        assert_eq!(now.sent_at, None);
+    }
+    for row in [&older, &none] {
+        let now = h.store.row(row.id);
+        assert_eq!((&now.owner, now.epoch), (&me, Some(3)));
+        assert!(now.sent_at.is_some());
+    }
+    assert_eq!(h.notifier.events("hook"), ["down", "down"]);
+    engine.stop().await;
+}
+
+/// An engine started by rule 5, with no epoch, takes rows of any epoch.
+#[tokio::test(start_paused = true)]
+async fn an_engine_without_an_epoch_takes_rows_of_any_epoch() {
+    let mut h = Harness::new();
+    h.config.lease_epoch = None;
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "a:dead", Some(9));
+    let engine = h.start();
+    settle().await;
+    let row = h.store.row(left.id);
+    assert_eq!(row.epoch, None);
+    assert!(row.sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// A claim whose reply was lost had committed: only its token finds those
+/// rows again, so it is retried with that token, a second later, and the
+/// alert goes out once.
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_reply_was_lost_is_retried_with_its_token_and_sent_once() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", None);
+    h.store.with(|s| s.lose_claim_replies = 1);
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.claim_calls().len(), 1);
+    assert!(h.notifier.events("hook").is_empty());
+    tokio::time::sleep(SEC).await;
+    settle().await;
+
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1], "retried with its token");
+    let row = h.store.row(left.id);
+    assert_eq!((&row.token, row.claims), (&calls[0], 2), "claimed once");
+    assert!(row.sent_at.is_some());
+    assert!(h.probe.calls(1).is_empty(), "before any check");
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert_eq!(h.store.claim_calls().len(), 2);
+    engine.stop().await;
+}
+
+/// A claim that fails at every try at startup does not hold up the
+/// checks: the engine starts, and keeps trying from the background every
+/// 30 s, with the same token, until it goes through.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_keeps_failing_is_retried_from_the_background() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", None);
+    h.store.with(|s| s.fail_claims = 5);
+    let engine = h.start();
+    tokio::time::sleep(3 * SEC + Duration::from_millis(10)).await;
+    assert_eq!(h.store.claim_calls().len(), 4, "the first try and 3 more");
+    tokio::time::sleep(25 * SEC).await;
+    assert!(!h.probe.calls(1).is_empty(), "checks run meanwhile");
+    assert!(h.notifier.events("hook").is_empty());
+
+    // 30 s after the last try at startup, and 30 s after that.
+    tokio::time::sleep(5 * SEC).await;
+    assert_eq!(h.store.claim_calls().len(), 5);
+    assert_eq!(h.store.row(left.id).owner.as_str(), "b:dead");
+    tokio::time::sleep(30 * SEC).await;
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|token| token == &calls[0]), "one claim");
+    assert!(h.store.row(left.id).sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    // Nothing is pending, so no further claims.
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.store.claim_calls().len(), 6);
+    engine.stop().await;
+}
+
+/// A full page means more may be due: the engine claims again at once,
+/// with a new token, still before scheduling any check.
+#[tokio::test(start_paused = true)]
+async fn full_pages_are_claimed_one_after_another_before_any_check() {
+    let h = Harness::new();
+    // Over five monitors, as each monitor's lane holds a few hundred.
+    for id in 1..=5 {
+        h.add(http_monitor(id, 60, 1));
+        h.probe.set(id, up());
+    }
+    let rows = OUTBOX_CLAIM_PAGE as usize + 1;
+    for row in 0..rows {
+        let monitor = row as u64 % 5 + 1;
+        h.store
+            .seed(monitor, down_event(), ts(T0 - 10_000), "b:dead", None);
+    }
+    let engine = h.start();
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1], "a new token for each claim");
+    let tokens: Vec<ClaimToken> = h.store.rows().into_iter().map(|row| row.token).collect();
+    assert_eq!(tokens.iter().filter(|t| *t == &calls[0]).count(), rows - 1);
+    assert_eq!(tokens.iter().filter(|t| *t == &calls[1]).count(), 1);
+    assert!(h.store.rows().iter().all(|row| row.sent_at.is_some()));
+    assert!(h.probe.calls(1).is_empty());
+    engine.stop().await;
+}
+
+/// A row held elsewhere, such as by its owner's fence check, is skipped
+/// and reported pending. The engine claims again, with a new token, until
+/// none is pending.
+#[tokio::test(start_paused = true)]
+async fn rows_held_elsewhere_are_claimed_again_while_more_are_pending() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let at = ts(T0 - 10_000);
+    let held = h.store.seed(1, down_event(), at, "b:dead", None);
+    let free = h.store.seed(1, recovered_event(at), at, "b:dead", None);
+    h.store.with(|s| s.locked_rows = vec![held.id]);
+    let engine = h.start();
+    settle().await;
+    assert_eq!(h.store.claim_calls().len(), 1);
+    assert_eq!(h.store.row(held.id).owner.as_str(), "b:dead");
+    assert!(h.store.row(free.id).sent_at.is_some());
+
+    // Still held at the next claim: pending again.
+    tokio::time::sleep(5 * SEC).await;
+    settle().await;
+    assert_eq!(h.store.claim_calls().len(), 2);
+    h.store.with(|s| s.locked_rows.clear());
+    tokio::time::sleep(5 * SEC).await;
+    settle().await;
+    let calls = h.store.claim_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0] != calls[1] && calls[1] != calls[2]);
+    assert!(h.store.row(held.id).sent_at.is_some());
+    assert_eq!(h.notifier.events("hook"), ["recovered", "down"]);
+    tokio::time::sleep(300 * SEC).await;
+    assert_eq!(h.store.claim_calls().len(), 3, "nothing pending");
+    engine.stop().await;
+}
+
+/// A row left unsent past the replay window is never sent. The claim that
+/// expires it counts and logs it, once.
+#[tokio::test(start_paused = true)]
+async fn rows_past_the_window_are_counted_once_and_never_sent() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let old = h
+        .store
+        .seed(1, down_event(), ts(T0 - 2 * 3_600_000), "b:dead", Some(1));
+    let engine = h.start();
+    settle().await;
+    assert_eq!(engine.handle.stats().alerts_expired_unsent, 1);
+    let row = h.store.row(old.id);
+    assert!(row.expired_at.is_some());
+    assert_eq!((row.owner.as_str(), row.sent_at), ("b:dead", None));
+    tokio::time::sleep(300 * SEC).await;
+    assert!(h.notifier.events("hook").is_empty());
+    engine.stop().await;
+
+    let again = h.start();
+    settle().await;
+    assert_eq!(again.handle.stats().alerts_expired_unsent, 0);
+    again.stop().await;
+}
+
+/// An alert taken over skips the channels and subscribers the delivery
+/// log shows it already reached, and goes to the rest.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_skips_who_already_has_the_alert() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.link(1, 11, "webhook", "other");
+    h.subscriber(1, "first@example.com", &[1]);
+    h.subscriber(2, "second@example.com", &[1]);
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", Some(1));
+    for (channel, subscriber) in [(Some(ChannelId(10)), None), (None, Some(SubscriberId(1)))] {
+        let delivery = NewDelivery {
+            account: ACCOUNT,
+            channel,
+            incident: None,
+            channel_kind: if channel.is_some() {
+                "webhook"
+            } else {
+                "email"
+            }
+            .into(),
+            event: "down".into(),
+            at: ts(T0 - 9_000),
+            ok: true,
+            error_code: None,
+            key: None,
+            outbox: Some(left.id),
+            lease_epoch: Some(1),
+            subscriber,
+        };
+        h.store.with(|s| s.deliveries.push(delivery));
+    }
+    let engine = h.start();
+    settle().await;
+    assert!(h.notifier.events("hook").is_empty());
+    assert_eq!(h.notifier.events("other"), ["down"]);
+    let emails = h.notifier.emails();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].0, "second@example.com");
+    assert!(h.store.row(left.id).sent_at.is_some());
+    assert_eq!(h.store.with(|s| s.progress_reads), 1, "read once");
+    engine.stop().await;
+}
+
+/// If who already has the alert cannot be read, it goes to everyone, as a
+/// duplicate is better than a missed alert.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_that_cannot_read_its_progress_sends_to_everyone() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    let left = h
+        .store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", Some(1));
+    h.store.with(|s| {
+        s.deliveries.push(NewDelivery {
+            account: ACCOUNT,
+            channel: Some(ChannelId(10)),
+            incident: None,
+            channel_kind: "webhook".into(),
+            event: "down".into(),
+            at: ts(T0 - 9_000),
+            ok: true,
+            error_code: None,
+            key: None,
+            outbox: Some(left.id),
+            lease_epoch: Some(1),
+            subscriber: None,
+        });
+        s.fail_progress = u32::MAX;
+    });
+    let engine = h.start();
+    tokio::time::sleep(600 * SEC).await;
+    let attempts = h.config.retry.max_attempts;
+    assert_eq!(h.store.with(|s| s.progress_reads), attempts);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    assert!(h.store.row(left.id).sent_at.is_some());
+    engine.stop().await;
+}
+
+/// An engine that writes no outbox takes nothing over.
+#[tokio::test(start_paused = true)]
+async fn without_a_sender_nothing_is_claimed() {
+    let mut h = Harness::new();
+    h.config.sender = None;
+    h.add(http_monitor(1, 60, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, up());
+    h.store
+        .seed(1, down_event(), ts(T0 - 10_000), "b:dead", None);
+    let engine = h.start();
+    tokio::time::sleep(120 * SEC).await;
+    assert!(h.store.claim_calls().is_empty());
+    assert!(h.notifier.events("hook").is_empty());
+    engine.stop().await;
+}
+
+/// A down whose reply was lost, whose row another process takes over
+/// before the retry, is that process's to send: the engine that raised it
+/// sends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_s_row_taken_over_meanwhile_is_not_sent_here() {
+    let h = Harness::new();
+    down_with_a_hook(&h);
+    h.store.with(|s| s.lose_open_replies = 1);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 60)).await;
+    settle().await;
+    h.store.take_over(1);
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.store.with(|s| s.outbox_reads) >= 1, "looked up");
+    assert!(h.notifier.events("hook").is_empty());
+    assert_eq!(h.store.rows()[0].sent_at, None);
+    engine.stop().await;
+}
+
+/// A transition whose write failed without committing leaves nothing to
+/// find. The next check writes it, with a row of its own, sent once; the
+/// lookup stops after a minute.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_that_did_not_commit_is_looked_up_briefly_and_sends_once() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    h.store.with(|s| s.fail_open_incident = 1);
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    settle().await;
+    assert!(h.store.rows().is_empty());
+    tokio::time::sleep(20 * SEC).await;
+    assert_eq!(h.store.rows().len(), 1);
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    tokio::time::sleep(120 * SEC).await;
+    let reads = h.store.with(|s| s.outbox_reads);
+    assert!((1..=4).contains(&reads), "{reads} lookups");
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.store.with(|s| s.outbox_reads), reads, "no more lookups");
+    assert_eq!(h.notifier.events("hook"), ["down"]);
+    engine.stop().await;
+}
+
+/// Outbox rows are pruned with the delivery log, but never inside the
+/// replay window, however short the retention.
+#[tokio::test(start_paused = true)]
+async fn outbox_rows_are_pruned_but_never_inside_the_replay_window() {
+    let mut h = Harness::new();
+    h.config.retention.deliveries = Duration::from_secs(60);
+    h.store
+        .seed(1, down_event(), ts(T0 - 2 * 3_600_000), "b:dead", None);
+    let kept = h
+        .store
+        .seed(1, down_event(), ts(T0 - 30 * 60_000), "b:dead", None);
+    let engine = h.start();
+    settle().await;
+    let cutoff = h.store.with(|s| {
+        s.pruned
+            .iter()
+            .find(|(what, _)| *what == "outbox")
+            .map(|(_, at)| *at)
+    });
+    assert_eq!(cutoff, Some(ts(T0 - 3_600_000)));
+    let rows = h.store.rows();
+    assert_eq!(rows.len(), 1, "the expired row pruned");
+    assert_eq!(rows[0].draft.created_at, kept.draft.created_at);
+    engine.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Against SQLite, and Postgres when `UPTIMEFISH_TEST_POSTGRES_URL` is set,
+// in real time
+
+const POSTGRES_URL: &str = "UPTIMEFISH_TEST_POSTGRES_URL";
+
+/// A database for one test.
+struct Backend {
+    name: &'static str,
+    store: Arc<dyn Storage>,
+    /// For Postgres: the server and the test's own schema, dropped by
+    /// [`Backend::finish`].
+    schema: Option<(String, String)>,
+}
+
+impl Backend {
+    /// SQLite in memory, then Postgres in a fresh schema if a server is
+    /// given. In CI, where one always is, a missing server fails the test.
+    async fn all() -> Vec<Backend> {
+        let sqlite: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        let mut backends = vec![Backend {
+            name: "sqlite",
+            store: sqlite,
+            schema: None,
+        }];
+        let url = std::env::var(POSTGRES_URL).ok();
+        assert!(
+            url.is_some() || std::env::var_os("CI").is_none(),
+            "{POSTGRES_URL} must be set in CI"
+        );
+        if let Some(url) = url {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let schema = format!("uwtest_engine_{}_{nanos}_{n}", std::process::id());
+            Self::execute(&url, format!("CREATE SCHEMA {schema}")).await;
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let scoped = format!("{url}{sep}options[search_path]={schema}");
+            let store = uptimefish_storage::PostgresStore::connect(&scoped)
+                .await
+                .unwrap();
+            backends.push(Backend {
+                name: "postgres",
+                store: Arc::new(store),
+                schema: Some((url, schema)),
+            });
+        }
+        backends
+    }
+
+    async fn execute(url: &str, sql: String) {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn finish(self) {
+        drop(self.store);
+        if let Some((url, schema)) = self.schema {
+            Self::execute(&url, format!("DROP SCHEMA {schema} CASCADE")).await;
+        }
+    }
+}
 
 /// Waits up to ten seconds for `condition`.
 async fn eventually<F, Fut>(what: &str, mut condition: F)
@@ -584,171 +1177,351 @@ where
     panic!("timed out waiting for {what}");
 }
 
-/// An engine over SQLite, its notifier and its config, made by a process
-/// whose alerts' sender is `sender`, under `epoch`.
-fn sqlite_engine(
-    store: &Arc<SqliteStore>,
-    probe: &Arc<FakeProbe>,
-    notifier: &Arc<FakeNotifier>,
-    sender: &SenderId,
-    epoch: u64,
-    clock: MonotonicClock,
-) -> Engine {
-    let mut config = EngineConfig::new(LocationId(1));
-    config.retry.initial_backoff = Duration::from_millis(100);
-    config.shutdown_grace = Duration::from_millis(200);
-    config.sender = Some(sender.clone());
-    config.lease_epoch = Some(epoch);
-    let storage: Arc<dyn Storage> = store.clone();
-    Engine::with_probe(
-        config,
-        storage,
-        probe.clone(),
-        notifier.clone(),
-        Arc::new(clock),
-    )
-    .unwrap()
+/// A monitor that is down at its first check, with one webhook, in the
+/// default account.
+struct Scene {
+    store: Arc<dyn Storage>,
+    account: AccountId,
+    monitor: MonitorId,
+    probe: Arc<FakeProbe>,
+    slot: Timestamp,
+}
+
+impl Scene {
+    async fn new(store: &Arc<dyn Storage>) -> Self {
+        let now = SystemClock.now();
+        let account = store.ensure_default_account(now).await.unwrap().id;
+        let monitor = store
+            .create_monitor(account, &http_monitor(0, 60, 1), None, now)
+            .await
+            .unwrap()
+            .monitor
+            .id;
+        let channel = store
+            .create_channel(
+                account,
+                &ChannelInput {
+                    name: "hook".into(),
+                    kind: "webhook".into(),
+                    config: uptimefish_storage::ChannelConfig::new(
+                        json!({"kind": "webhook", "url": "https://hook/hook"}),
+                    ),
+                    enabled: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .set_monitor_channels(account, monitor, &[channel.id])
+            .await
+            .unwrap();
+        let probe = Arc::new(FakeProbe::default());
+        probe.set(monitor.get(), down());
+        Self {
+            store: store.clone(),
+            account,
+            monitor,
+            probe,
+            slot: first_due(monitor, interval(60), now),
+        }
+    }
+
+    /// An engine of the process whose alerts' sender is `sender`, under
+    /// `epoch`, sending with `notifier` and retrying after `backoff`. Its
+    /// clock starts just before the monitor's first slot.
+    fn engine(
+        &self,
+        notifier: &Arc<FakeNotifier>,
+        sender: &SenderId,
+        epoch: Option<u64>,
+        backoff: Duration,
+    ) -> (Engine, EngineHandle) {
+        let mut config = EngineConfig::new(LocationId(1));
+        config.retry.initial_backoff = backoff;
+        config.retry.max_backoff = backoff;
+        config.shutdown_grace = Duration::from_millis(200);
+        config.sender = Some(sender.clone());
+        config.lease_epoch = epoch;
+        let clock = MonotonicClock::starting_at(ts(self.slot.as_unix_millis() - 200));
+        let engine = Engine::with_probe(
+            config,
+            self.store.clone(),
+            self.probe.clone(),
+            notifier.clone(),
+            Arc::new(clock),
+        )
+        .unwrap();
+        let handle = engine.handle();
+        (engine, handle)
+    }
+
+    async fn rows(&self) -> Vec<uptimefish_storage::OutboxEntry> {
+        self.store
+            .monitor_outbox(self.monitor, Page::first(10))
+            .await
+            .unwrap()
+    }
+
+    async fn log(&self) -> Vec<uptimefish_storage::Delivery> {
+        let mut log = self
+            .store
+            .deliveries(self.account, Page::first(10))
+            .await
+            .unwrap();
+        log.sort_by_key(|d| d.id);
+        log
+    }
+}
+
+/// Runs `engine` until `shutdown`, or until `hand_over` and then
+/// `shutdown`.
+fn run(
+    engine: Engine,
+) -> (
+    CancellationToken,
+    CancellationToken,
+    JoinHandle<std::result::Result<(), EngineError>>,
+) {
+    let (shutdown, hand_over) = (CancellationToken::new(), CancellationToken::new());
+    let task = tokio::spawn(engine.run_with(shutdown.clone(), hand_over.clone()));
+    (shutdown, hand_over, task)
 }
 
 /// The engine stops between committing a down transition and sending its
 /// alert. The row it wrote with the transition is still owed: a restarted
-/// server, a process of its own, takes it over (by the claim an engine
-/// makes as it starts) and sends it once per channel, and marks it sent.
-/// The stopped engine's hold no longer passes the fence, and no later
-/// claim finds the row.
+/// server, a process of its own under a new epoch, claims it as its engine
+/// starts and sends it once, and marks it sent. The stopped engine's hold
+/// no longer passes the fence, and no later claim finds the row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_alert_cut_off_after_its_commit_is_sent_once_from_its_row() {
-    let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
-    let account = store
-        .ensure_default_account(SystemClock.now())
-        .await
-        .unwrap()
-        .id;
-    let monitor = http_monitor(0, 60, 1);
-    let id = store
-        .create_monitor(account, &monitor, None, SystemClock.now())
-        .await
-        .unwrap()
-        .monitor
-        .id;
-    let channel = store
-        .create_channel(
-            account,
-            &ChannelInput {
-                name: "hook".into(),
-                kind: "webhook".into(),
-                config: uptimefish_storage::ChannelConfig::new(
-                    json!({"kind": "webhook", "url": "https://hook/hook"}),
-                ),
-                enabled: true,
-            },
-            SystemClock.now(),
-        )
-        .await
-        .unwrap();
-    store
-        .set_monitor_channels(account, id, &[channel.id])
-        .await
-        .unwrap();
-    let probe = Arc::new(FakeProbe::default());
-    probe.set(id.get(), down());
-    let slot = first_due(id, interval(60), SystemClock.now());
-    let clock = || MonotonicClock::starting_at(ts(slot.as_unix_millis() - 200));
+async fn an_alert_cut_off_after_its_commit_is_sent_once_by_the_next_process() {
+    for backend in Backend::all().await {
+        let name = backend.name;
+        let scene = Scene::new(&backend.store).await;
 
-    // The first process commits the outage and its row, then stops before
-    // the webhook request goes out.
-    let first_sender = SenderId::random("a").unwrap();
-    let stalled = Arc::new(FakeNotifier::default());
-    stalled.held.lock().unwrap().push("hook".into());
-    let first = sqlite_engine(&store, &probe, &stalled, &first_sender, 1, clock());
-    let shutdown = CancellationToken::new();
-    let run = tokio::spawn(first.run(shutdown.clone()));
-    let rows = || async { store.monitor_outbox(id, Page::first(10)).await.unwrap() };
-    eventually("the outbox row", || async { !rows().await.is_empty() }).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    shutdown.cancel();
-    run.await.unwrap().unwrap();
+        // The first process commits the outage and its row, then stops
+        // before the webhook request goes out.
+        let first_sender = SenderId::random("a").unwrap();
+        let stalled = Arc::new(FakeNotifier::default());
+        stalled.held.lock().unwrap().push("hook".into());
+        let (first, _) = scene.engine(&stalled, &first_sender, Some(1), 100 * MS);
+        let (shutdown, _, task) = run(first);
+        eventually("the outbox row", || async {
+            !scene.rows().await.is_empty()
+        })
+        .await;
+        tokio::time::sleep(100 * MS).await;
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
 
-    let row = rows().await.remove(0);
-    assert!(matches!(row.event, OutboxEvent::Down { .. }));
-    assert_eq!(row.owner, first_sender);
-    assert_eq!((row.owner_epoch, row.claims), (Some(1), 1));
-    assert_eq!(row.sent_at, None, "cut off before it was sent");
-    let incidents = store
-        .monitor_incidents(account, id, Page::first(10))
-        .await
-        .unwrap();
-    assert_eq!(row.incident, Some(incidents[0].id));
-    assert!(stalled.sent("hook").is_empty());
-    assert!(
-        store
-            .deliveries(account, Page::first(10))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+        let row = scene.rows().await.remove(0);
+        assert!(matches!(row.event, OutboxEvent::Down { .. }), "{name}");
+        assert_eq!(row.owner, first_sender, "{name}");
+        assert_eq!((row.owner_epoch, row.claims), (Some(1), 1), "{name}");
+        assert_eq!(row.sent_at, None, "{name}: cut off before it was sent");
+        assert!(scene.log().await.is_empty(), "{name}");
 
-    // The restarted server is a new process, under a new epoch.
-    let second_sender = SenderId::random("a").unwrap();
-    let notifier = Arc::new(FakeNotifier::default());
-    let second = sqlite_engine(&store, &probe, &notifier, &second_sender, 2, clock());
-    let token = ClaimToken::random().unwrap();
-    let claim = store
-        .claim_outbox(
-            &second_sender,
-            Some(2),
-            &token,
-            SystemClock.now(),
-            OUTBOX_CLAIM_PAGE,
-        )
-        .await
-        .unwrap();
-    assert_eq!(claim.claimed.len(), 1);
-    let claimed = &claim.claimed[0];
-    let hold = OutboxHold {
-        id: claimed.id,
-        owner: second_sender.clone(),
-        token: token.clone(),
-    };
-    second
-        .shared()
-        .alerts
-        .dispatch(Alert::from_outbox(claimed, hold));
-    eventually("the row marked sent", || async {
-        rows().await[0].sent_at.is_some()
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+        // The restarted server is a new process, under a new epoch.
+        let second_sender = SenderId::random("a").unwrap();
+        let notifier = Arc::new(FakeNotifier::default());
+        let (second, _) = scene.engine(&notifier, &second_sender, Some(2), 100 * MS);
+        let (shutdown, _, task) = run(second);
+        eventually("the row marked sent", || async {
+            scene.rows().await[0].sent_at.is_some()
+        })
+        .await;
+        tokio::time::sleep(300 * MS).await;
 
-    assert_eq!(notifier.events("hook"), ["down"], "sent exactly once");
-    assert_eq!(
-        notifier.sent("hook")[0].cause,
-        Some(Failure::Status { code: 503 })
-    );
-    let log = store.deliveries(account, Page::first(10)).await.unwrap();
-    assert_eq!(log.len(), 1);
-    assert!(log[0].ok);
-    assert_eq!(
-        (log[0].outbox, log[0].lease_epoch, log[0].incident),
-        (Some(row.id), Some(2), row.incident)
-    );
-    // The first engine's hold is gone, and nothing is left to claim.
-    assert!(
-        !store
+        assert_eq!(notifier.events("hook"), ["down"], "{name}: exactly once");
+        assert_eq!(
+            notifier.sent("hook")[0].cause,
+            Some(Failure::Status { code: 503 }),
+            "{name}"
+        );
+        let now = scene.rows().await.remove(0);
+        assert_eq!(
+            (&now.owner, now.owner_epoch, now.claims),
+            (&second_sender, Some(2), 2),
+            "{name}"
+        );
+        let log = scene.log().await;
+        assert_eq!(log.len(), 1, "{name}");
+        assert!(log[0].ok, "{name}");
+        assert_eq!(
+            (log[0].outbox, log[0].lease_epoch, log[0].incident),
+            (Some(row.id), Some(2), row.incident),
+            "{name}"
+        );
+        // The first engine's hold is gone, and nothing is left to claim.
+        let fenced = scene
+            .store
             .fence_outbox(row.id, &first_sender, &row.claim, SystemClock.now())
             .await
-            .unwrap()
-    );
-    let again = store
-        .claim_outbox(
-            &SenderId::random("b").unwrap(),
-            Some(3),
-            &ClaimToken::random().unwrap(),
-            SystemClock.now(),
-            OUTBOX_CLAIM_PAGE,
-        )
-        .await
-        .unwrap();
-    assert!(again.claimed.is_empty());
-    assert!(!again.more_pending);
+            .unwrap();
+        assert!(!fenced, "{name}");
+        let again = scene
+            .store
+            .claim_outbox(
+                &SenderId::random("b").unwrap(),
+                Some(3),
+                &ClaimToken::random().unwrap(),
+                SystemClock.now(),
+                OUTBOX_CLAIM_PAGE,
+            )
+            .await
+            .unwrap();
+        assert!(again.claimed.is_empty(), "{name}");
+        assert!(!again.more_pending, "{name}");
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+        backend.finish().await;
+    }
+}
+
+/// Hand-back from B to A while B still retries: B raised a down whose
+/// webhook keeps answering 503. B hands over, and A, under the next epoch,
+/// claims the row as its engine starts and sends it. B's next retry fails
+/// the fence and stops, without counting a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_back_stops_the_old_holder_s_retries() {
+    for backend in Backend::all().await {
+        let name = backend.name;
+        let scene = Scene::new(&backend.store).await;
+        let b = SenderId::random("b").unwrap();
+        let failing = Arc::new(FakeNotifier::default());
+        failing.script(
+            "hook",
+            vec![Err(DeliveryError::HttpUnavailable { status: 503 }); 10],
+        );
+        let (b_engine, b_handle) = scene.engine(&failing, &b, Some(1), 1500 * MS);
+        let (b_shutdown, b_hand_over, b_task) = run(b_engine);
+        eventually("B's first attempt", || async {
+            !failing.sent("hook").is_empty()
+        })
+        .await;
+        b_hand_over.cancel();
+
+        let a = SenderId::random("a").unwrap();
+        let notifier = Arc::new(FakeNotifier::default());
+        let (a_engine, a_handle) = scene.engine(&notifier, &a, Some(2), 100 * MS);
+        let (a_shutdown, _, a_task) = run(a_engine);
+        eventually("A's delivery", || async {
+            scene.rows().await[0].sent_at.is_some()
+        })
+        .await;
+        // Past B's next retry.
+        tokio::time::sleep(2500 * MS).await;
+
+        assert_eq!(notifier.events("hook"), ["down"], "{name}");
+        assert_eq!(failing.events("hook"), ["down"], "{name}: B stopped");
+        let row = scene.rows().await.remove(0);
+        assert_eq!(
+            (&row.owner, row.owner_epoch, row.claims),
+            (&a, Some(2), 2),
+            "{name}"
+        );
+        let log = scene.log().await;
+        let entries: Vec<_> = log.iter().map(|d| (d.ok, d.lease_epoch)).collect();
+        assert_eq!(entries, [(false, Some(1)), (true, Some(2))], "{name}");
+        assert_eq!(b_handle.stats().notification_failures, 0, "{name}");
+        assert_eq!(a_handle.stats().notifications_sent, 1, "{name}");
+        b_shutdown.cancel();
+        a_shutdown.cancel();
+        b_task.await.unwrap().unwrap();
+        a_task.await.unwrap().unwrap();
+        backend.finish().await;
+    }
+}
+
+/// A new epoch in the same process: the new engine takes nothing its own
+/// process holds, so the old one, still retrying, finishes the alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_engine_leaves_its_own_process_s_rows_to_the_old_one() {
+    for backend in Backend::all().await {
+        let name = backend.name;
+        let scene = Scene::new(&backend.store).await;
+        let me = SenderId::random("a").unwrap();
+        let notifier = Arc::new(FakeNotifier::default());
+        notifier.script(
+            "hook",
+            vec![Err(DeliveryError::HttpUnavailable { status: 503 })],
+        );
+        let (old, _) = scene.engine(&notifier, &me, Some(1), 1500 * MS);
+        let (old_shutdown, old_hand_over, old_task) = run(old);
+        eventually("the first attempt", || async {
+            !notifier.sent("hook").is_empty()
+        })
+        .await;
+        old_hand_over.cancel();
+        let (new, _) = scene.engine(&notifier, &me, Some(2), 100 * MS);
+        let (new_shutdown, _, new_task) = run(new);
+        eventually("the old engine's retry", || async {
+            scene.rows().await[0].sent_at.is_some()
+        })
+        .await;
+        tokio::time::sleep(300 * MS).await;
+
+        assert_eq!(notifier.events("hook"), ["down", "down"], "{name}");
+        let row = scene.rows().await.remove(0);
+        assert_eq!(
+            (&row.owner, row.owner_epoch, row.claims),
+            (&me, Some(1), 1),
+            "{name}"
+        );
+        let epochs: Vec<_> = scene.log().await.iter().map(|d| d.lease_epoch).collect();
+        assert_eq!(epochs, [Some(1), Some(1)], "{name}");
+        old_shutdown.cancel();
+        new_shutdown.cancel();
+        old_task.await.unwrap().unwrap();
+        new_task.await.unwrap().unwrap();
+        backend.finish().await;
+    }
+}
+
+/// A rule-5 engine, without an epoch, takes over a stopped engine's row
+/// raised under one; and an engine under a lower epoch leaves alone a row
+/// whose owner runs under a higher one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epochs_decide_who_may_take_a_row() {
+    for backend in Backend::all().await {
+        let name = backend.name;
+        let scene = Scene::new(&backend.store).await;
+        let stalled = Arc::new(FakeNotifier::default());
+        stalled.held.lock().unwrap().push("hook".into());
+        let (first, _) = scene.engine(&stalled, &SenderId::random("a").unwrap(), Some(5), 100 * MS);
+        let (shutdown, _, task) = run(first);
+        eventually("the outbox row", || async {
+            !scene.rows().await.is_empty()
+        })
+        .await;
+        tokio::time::sleep(100 * MS).await;
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+
+        // A lower epoch takes nothing.
+        let notifier = Arc::new(FakeNotifier::default());
+        let lower = SenderId::random("b").unwrap();
+        let (engine, _) = scene.engine(&notifier, &lower, Some(4), 100 * MS);
+        let (shutdown, _, task) = run(engine);
+        tokio::time::sleep(500 * MS).await;
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+        assert!(notifier.events("hook").is_empty(), "{name}");
+        assert_eq!(scene.rows().await[0].owner_epoch, Some(5), "{name}");
+
+        // No epoch takes it.
+        let rule_5 = SenderId::random("b").unwrap();
+        let (engine, _) = scene.engine(&notifier, &rule_5, None, 100 * MS);
+        let (shutdown, _, task) = run(engine);
+        eventually("the row marked sent", || async {
+            scene.rows().await[0].sent_at.is_some()
+        })
+        .await;
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(notifier.events("hook"), ["down"], "{name}");
+        let row = scene.rows().await.remove(0);
+        assert_eq!((&row.owner, row.owner_epoch), (&rule_5, None), "{name}");
+        backend.finish().await;
+    }
 }

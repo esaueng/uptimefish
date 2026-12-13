@@ -289,6 +289,11 @@ pub struct EngineStats {
     pub emails_sent: u64,
     /// The subset of `notification_failures` that were emails.
     pub email_failures: u64,
+    /// Alerts this engine's claims found never sent and past the replay
+    /// window, since start: each was raised by another engine, which
+    /// stopped before handling it, and is now lost. Each is counted by one
+    /// engine only, and logged.
+    pub alerts_expired_unsent: u64,
     /// When the last check finished, if one has since start.
     pub last_check_at: Option<Timestamp>,
     /// When the last notification was delivered, if one has since start.
@@ -315,6 +320,7 @@ pub(crate) struct Counters {
     pub check_results_stored: AtomicU64,
     pub emails_sent: AtomicU64,
     pub email_failures: AtomicU64,
+    pub alerts_expired_unsent: AtomicU64,
     /// Times as [`Counters::stamp`] keeps them; 0 for never.
     pub last_check_at: AtomicU64,
     pub last_notification_at: AtomicU64,
@@ -341,6 +347,7 @@ impl Counters {
             check_results_stored: get(&self.check_results_stored),
             emails_sent: get(&self.emails_sent),
             email_failures: get(&self.email_failures),
+            alerts_expired_unsent: get(&self.alerts_expired_unsent),
             last_check_at: at(&self.last_check_at),
             last_notification_at: at(&self.last_notification_at),
             last_notification_failure_at: at(&self.last_notification_failure_at),

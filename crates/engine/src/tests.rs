@@ -20,9 +20,10 @@ use uptimefish_core::{
 use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimefish_storage::{
     AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ClaimToken, ConflictKind,
-    DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord, MaintenanceId, MaintenanceWindow,
-    MonitorRecord, NewDelivery, NewOutbox, OutboxId, Result, SenderId, StatusPageId, StorageError,
-    Subscriber, SubscriberId, SubscriberTarget,
+    DELIVERY_LOG_RETRIES, ExpiredAlert, IncidentId, IncidentRecord, MaintenanceId,
+    MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OUTBOX_REPLAY_WINDOW, OutboxClaim,
+    OutboxEntry, OutboxEvent, OutboxId, OutboxProgress, OutboxPruned, Page, Result, SenderId,
+    StatusPageId, StorageError, Subscriber, SubscriberId, SubscriberTarget,
 };
 use url::Url;
 
@@ -165,6 +166,29 @@ struct StoreInner {
     fail_outbox_sent: u32,
     /// Rows are taken over by another process as soon as they commit.
     take_over_rows: bool,
+    /// The process, epoch and time of every claim recorded, by token.
+    claims: HashMap<ClaimToken, (SenderId, Option<u64>)>,
+    /// The token of every `claim_outbox` call, in order.
+    claim_calls: Vec<ClaimToken>,
+    /// Upcoming `claim_outbox` calls to fail with a backend error, writing
+    /// nothing.
+    fail_claims: u32,
+    /// Upcoming `claim_outbox` calls that commit and then fail with a
+    /// backend error, as if the reply were lost.
+    lose_claim_replies: u32,
+    /// The most rows a claim takes, in place of the caller's limit.
+    claim_limit: Option<u32>,
+    /// Rows another transaction holds, so a claim skips them but counts
+    /// them as pending, as on Postgres.
+    locked_rows: Vec<OutboxId>,
+    /// `outbox_progress` reads so far.
+    progress_reads: u32,
+    /// Upcoming `outbox_progress` reads to fail with a backend error.
+    fail_progress: u32,
+    /// `monitor_outbox` reads so far.
+    outbox_reads: u32,
+    /// How long the next `claim_outbox` call takes.
+    slow_outbox_claim: Duration,
 }
 
 /// An alert outbox row, as storage keeps it.
@@ -174,11 +198,42 @@ struct OutboxRow {
     monitor: MonitorId,
     incident: Option<IncidentId>,
     event: &'static str,
+    /// What it announces, and from when.
+    kind: OutboxEvent,
+    started_at: Timestamp,
     draft: NewOutbox,
     /// The current hold, as a claim would change it.
     owner: SenderId,
+    epoch: Option<u64>,
     token: ClaimToken,
+    claims: u32,
     sent_at: Option<Timestamp>,
+    expired_at: Option<Timestamp>,
+}
+
+impl OutboxRow {
+    /// As storage returns it.
+    fn entry(&self) -> OutboxEntry {
+        OutboxEntry {
+            id: self.id,
+            account: ACCOUNT,
+            monitor: self.monitor,
+            incident: self.incident,
+            event: self.kind,
+            monitor_name: self.draft.monitor_name.clone(),
+            monitor_target: self.draft.monitor_target.clone(),
+            started_at: self.started_at,
+            created_at: self.draft.created_at,
+            raised_epoch: self.draft.raised_epoch,
+            owner: self.owner.clone(),
+            owner_epoch: self.epoch,
+            claim: self.token.clone(),
+            claimed_at: self.draft.created_at,
+            claims: self.claims,
+            sent_at: self.sent_at,
+            expired_at: self.expired_at,
+        }
+    }
 }
 
 impl StoreInner {
@@ -188,10 +243,12 @@ impl StoreInner {
         &mut self,
         monitor: MonitorId,
         incident: Option<IncidentId>,
-        event: &'static str,
+        kind: OutboxEvent,
+        started_at: Timestamp,
         draft: Option<&NewOutbox>,
     ) -> Option<OutboxId> {
         let draft = draft?;
+        let event = kind.name();
         let id = OutboxId(self.outbox.len() as u64 + 1);
         let (owner, token) = if self.take_over_rows {
             (
@@ -206,15 +263,104 @@ impl StoreInner {
             monitor,
             incident,
             event,
+            kind,
+            started_at,
             draft: draft.clone(),
             owner,
+            epoch: draft.raised_epoch,
             token,
+            claims: 1,
             sent_at: None,
+            expired_at: None,
         });
         Some(id)
     }
 
-    /// The row, if `owner` holds it under `token` and it is unsent.
+    /// A claim, as storage makes it (see `Storage::claim_outbox`), without
+    /// its locks: rows in `locked_rows` are skipped and left pending.
+    fn claim(
+        &mut self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim> {
+        let window = OUTBOX_REPLAY_WINDOW.as_millis() as i64;
+        let cutoff = Timestamp::from_unix_millis(now.as_unix_millis() - window);
+        let ours = |row: &OutboxRow| &row.owner == owner;
+        let open = |row: &OutboxRow| row.sent_at.is_none() && row.expired_at.is_none();
+        let may_take = |row: &OutboxRow| match (epoch, row.epoch) {
+            (Some(mine), Some(theirs)) => theirs < mine,
+            _ => true,
+        };
+        if let Some(made) = self.claims.get(token) {
+            if made != &(owner.clone(), epoch) {
+                return Err(StorageError::Conflict(ConflictKind::ClaimToken));
+            }
+            // A retry: what the claim still holds, unchanged.
+            let held: Vec<&OutboxRow> = self
+                .outbox
+                .iter()
+                .filter(|r| &r.token == token && r.sent_at.is_none())
+                .collect();
+            return Ok(OutboxClaim {
+                claimed: held
+                    .iter()
+                    .filter(|r| r.expired_at.is_none() && ours(r))
+                    .map(|r| r.entry())
+                    .collect(),
+                expired: held
+                    .iter()
+                    .filter(|r| r.expired_at.is_some())
+                    .map(|r| ExpiredAlert {
+                        id: r.id,
+                        monitor: r.monitor,
+                        event: r.event,
+                        created_at: r.draft.created_at,
+                    })
+                    .collect(),
+                more_pending: false,
+            });
+        }
+        self.claims.insert(token.clone(), (owner.clone(), epoch));
+        let locked = self.locked_rows.clone();
+        let mut claim = OutboxClaim::default();
+        for row in &mut self.outbox {
+            if open(row) && !ours(row) && row.draft.created_at < cutoff && !locked.contains(&row.id)
+            {
+                row.expired_at = Some(now);
+                row.token = token.clone();
+                claim.expired.push(ExpiredAlert {
+                    id: row.id,
+                    monitor: row.monitor,
+                    event: row.event,
+                    created_at: row.draft.created_at,
+                });
+            }
+        }
+        let limit = self.claim_limit.unwrap_or(limit) as usize;
+        for row in &mut self.outbox {
+            if claim.claimed.len() == limit {
+                break;
+            }
+            if open(row) && !ours(row) && may_take(row) && !locked.contains(&row.id) {
+                row.owner = owner.clone();
+                row.epoch = epoch;
+                row.token = token.clone();
+                row.claims += 1;
+                claim.claimed.push(row.entry());
+            }
+        }
+        claim.more_pending = self
+            .outbox
+            .iter()
+            .any(|row| open(row) && !ours(row) && (row.draft.created_at < cutoff || may_take(row)));
+        Ok(claim)
+    }
+
+    /// The row, if `owner` holds it under `token` and it is unsent and
+    /// unexpired.
     fn held(
         &mut self,
         id: OutboxId,
@@ -224,7 +370,7 @@ impl StoreInner {
         self.outbox
             .iter_mut()
             .find(|row| row.id == id && &row.owner == owner && &row.token == token)
-            .filter(|row| row.sent_at.is_none())
+            .filter(|row| row.sent_at.is_none() && row.expired_at.is_none())
     }
 }
 
@@ -493,7 +639,15 @@ impl Store for FakeStore {
                 incident: *incident,
             };
             s.incidents.push(record);
-            let row = s.write_outbox(incident.monitor, Some(record.id), "down", outbox);
+            let row = s.write_outbox(
+                incident.monitor,
+                Some(record.id),
+                OutboxEvent::Down {
+                    cause: incident.cause,
+                },
+                incident.started_at,
+                outbox,
+            );
             Self::save(s, incident.monitor, state);
             Self::moved_after_transition(s, incident.monitor, on);
             if s.lose_open_replies > 0 {
@@ -535,7 +689,13 @@ impl Store for FakeStore {
                 });
             // Like storage, a recovery row only with an incident resolved.
             let row = match resolved {
-                Some(r) => s.write_outbox(id, Some(r.id), "recovered", outbox),
+                Some(r) => s.write_outbox(
+                    id,
+                    Some(r.id),
+                    OutboxEvent::Recovered { resolved_at: at },
+                    r.incident.started_at,
+                    outbox,
+                ),
                 None => None,
             };
             if s.lose_resolve_replies > 0 {
@@ -591,6 +751,77 @@ impl Store for FakeStore {
                 }
                 None => false,
             })
+        })
+    }
+
+    async fn claim_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim> {
+        let slow = self.with(|s| std::mem::take(&mut s.slow_outbox_claim));
+        tokio::time::sleep(slow).await;
+        self.with(|s| {
+            s.claim_calls.push(token.clone());
+            if s.fail_claims > 0 {
+                s.fail_claims -= 1;
+                return Err(backend());
+            }
+            let claim = s.claim(owner, epoch, token, now, limit)?;
+            if s.lose_claim_replies > 0 {
+                s.lose_claim_replies -= 1;
+                return Err(backend());
+            }
+            Ok(claim)
+        })
+    }
+
+    async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {
+        self.with(|s| {
+            s.progress_reads += 1;
+            if s.fail_progress > 0 {
+                s.fail_progress -= 1;
+                return Err(backend());
+            }
+            let mut progress = OutboxProgress::default();
+            for delivery in s.deliveries.iter().filter(|d| d.outbox == Some(id) && d.ok) {
+                progress.channels.extend(delivery.channel);
+                progress.subscribers.extend(delivery.subscriber);
+            }
+            Ok(progress)
+        })
+    }
+
+    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
+        self.with(|s| {
+            s.outbox_reads += 1;
+            Ok(s.outbox
+                .iter()
+                .rev()
+                .filter(|row| row.monitor == monitor)
+                .take(page.limit as usize)
+                .map(OutboxRow::entry)
+                .collect())
+        })
+    }
+
+    async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned> {
+        self.with(|s| {
+            s.pruned.push(("outbox", before));
+            let old = |row: &OutboxRow| row.draft.created_at < before;
+            let pruned = OutboxPruned {
+                deleted: s.outbox.iter().filter(|r| old(r)).count() as u64,
+                unsent: s
+                    .outbox
+                    .iter()
+                    .filter(|r| old(r) && r.sent_at.is_none())
+                    .count() as u64,
+            };
+            s.outbox.retain(|r| !old(r));
+            Ok(pruned)
         })
     }
 
@@ -2308,6 +2539,7 @@ async fn maintenance_prunes_by_retention_at_startup() {
     assert_eq!(
         pruned,
         vec![
+            ("outbox", before(retention.deliveries)),
             ("results", before(retention.results)),
             ("rollups", before(retention.rollups)),
             ("deliveries", before(retention.deliveries)),
@@ -2320,7 +2552,7 @@ async fn maintenance_prunes_by_retention_at_startup() {
         ]
     );
     tokio::time::sleep(h.config.maintenance_interval).await;
-    assert_eq!(h.store.with(|s| s.pruned.len()), 12);
+    assert_eq!(h.store.with(|s| s.pruned.len()), 14);
     engine.stop().await;
 }
 

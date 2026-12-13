@@ -30,6 +30,7 @@ use crate::outbox::Raiser;
 use crate::ports::Probe;
 use crate::resync::{Plan, Resync};
 use crate::store::{StorageStore, Store};
+use crate::takeover::{Claimer, Next};
 use crate::windows::{self, Windows};
 
 /// The longest a hand-over waits for the checks in flight to go through the
@@ -41,9 +42,11 @@ use crate::windows::{self, Windows};
 ///
 /// Aborting one has a residual risk: a write stalled past this bound that
 /// commits after its task was aborted, such as an incident whose
-/// transaction the database completes anyway, has lost the alert that
-/// would have followed it. The next engine loads that state and adopts the
-/// transition without alerting.
+/// transaction the database completes anyway, never has its alert sent by
+/// this engine. The next engine loads that state and adopts the transition
+/// without alerting; the alert's outbox row, owned by this process, is left
+/// to the next engine of another process, which takes it over if it starts
+/// within the hour.
 pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
 
 /// The engine could not run.
@@ -215,7 +218,8 @@ impl Engine {
     /// already under way is not lost: checks in flight finish and go
     /// through the whole pipeline, storage writes included, and every alert
     /// and notice raised by a committed transition or claim is delivered,
-    /// with its retries. Checks still in flight
+    /// with its retries, unless another process's engine takes its outbox
+    /// row over, when it stops at its next attempt. Checks still in flight
     /// [`HAND_OVER_DRAIN`] after the hand-over are aborted, and their
     /// monitors logged. Notifications are not cut short until `shutdown` is
     /// cancelled too, which gives them, and the checks if sooner,
@@ -277,6 +281,20 @@ impl Engine {
             () = hand_over.cancelled() => None,
             started = starting => Some(started?),
         };
+        // Alerts other processes left unsent are taken over and queued
+        // before any monitor is scheduled, so each goes out ahead of what
+        // this engine's checks raise. Out of the select above: a claim
+        // under way finishes, so the rows it took are not dropped unsent.
+        let mut claims = None;
+        if started.is_some()
+            && let Some(mut claimer) = Claimer::new(&shared)
+        {
+            claims = match claimer.at_startup(&stop, &hand_over).await {
+                Next::Done => None,
+                Next::After(wait) => Some((claimer, wait)),
+            };
+        }
+        let started = started.filter(|_| !stop.is_cancelled() && !hand_over.is_cancelled());
         match started {
             Some((monitors, loaded)) => {
                 let mut resync = Resync::new(
@@ -291,7 +309,7 @@ impl Engine {
                     tasks.spawn(id, Some(Loaded { record, state }));
                 }
                 shared.ledger.start();
-                let mut background = Background::spawn(&shared, &stop, loaded);
+                let mut background = Background::spawn(&shared, &stop, loaded, claims);
                 let mut commands_open = true;
                 loop {
                     tokio::select! {
@@ -332,7 +350,7 @@ impl Engine {
                 background.stop_pruning_and_agents().await;
                 let limit = DrainLimit::new(&grace, &hand_over);
                 tasks.drain(&limit).await;
-                background.finish_windows(&limit).await;
+                background.finish_windows_and_claims(&limit).await;
             }
             None => {
                 tracing::info!("engine stopped before it started");
@@ -351,6 +369,8 @@ struct Background {
     maintenance: JoinHandle<()>,
     windows: JoinHandle<()>,
     agents: Option<JoinHandle<()>>,
+    /// Claims of unsent alerts still to make after startup.
+    claims: Option<JoinHandle<()>>,
 }
 
 impl Background {
@@ -358,8 +378,12 @@ impl Background {
         shared: &Arc<Shared>,
         stop: &CancellationToken,
         loaded: Option<Vec<MaintenanceWindow>>,
+        claims: Option<(Claimer, Duration)>,
     ) -> Self {
         Self {
+            claims: claims.map(|(claimer, wait)| {
+                tokio::spawn(claimer.run(wait, stop.clone()).in_current_span())
+            }),
             maintenance: tokio::spawn(
                 maintenance::run(shared.clone(), stop.clone()).in_current_span(),
             ),
@@ -384,17 +408,20 @@ impl Background {
         }
     }
 
-    /// Waits for the windows task, already told to stop, until `limit`
-    /// expires.
-    async fn finish_windows(mut self, limit: &DrainLimit<'_>) {
-        let finished = tokio::select! {
-            biased;
-            _ = &mut self.windows => true,
-            () = limit.expired() => false,
-        };
-        if !finished {
-            self.windows.abort();
-            let _ = self.windows.await;
+    /// Waits for the windows and claim tasks, already told to stop, until
+    /// `limit` expires. A claim under way finishes, and its alerts are
+    /// queued, unless the limit cuts it short.
+    async fn finish_windows_and_claims(mut self, limit: &DrainLimit<'_>) {
+        for task in std::iter::once(&mut self.windows).chain(self.claims.as_mut()) {
+            let finished = tokio::select! {
+                biased;
+                _ = &mut *task => true,
+                () = limit.expired() => false,
+            };
+            if !finished {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }

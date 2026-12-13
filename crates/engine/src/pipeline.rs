@@ -22,9 +22,12 @@
 //! A transition whose write committed but whose reply was lost is retried
 //! by the next result, and finds its own work done: the down finds the
 //! incident open and adopts it, and the recovery finds none open. Neither
-//! writes a second outbox row or sends a second alert; the row the first
-//! write committed is still owed, and stays in the outbox for an engine
-//! that takes it over. A recovery committed without the outbox, as by an
+//! writes a second outbox row or sends a second alert. The row the first
+//! write committed is still owed, and no claim takes it, as claims leave a
+//! process's own rows alone, so the failed write is reported to the
+//! monitor's task as [`Unconfirmed`]: the task looks the row up once
+//! storage answers again, and sends it if this engine still holds it (see
+//! `MonitorTask::send_unconfirmed`). A recovery committed without the outbox, as by an
 //! engine of an earlier release, left no row, and nothing here can tell it
 //! from one already sent, so it is not sent either: the one alert the
 //! upgrade can miss (see the crate docs).
@@ -38,7 +41,7 @@ use uptimefish_core::{
 use uptimefish_storage::{ConflictKind, MonitorRecord, NewOutbox, OutboxId, Result, StorageError};
 
 use crate::alert::{Alert, AlertKind};
-use crate::outbox::{OutboxHold, Raiser};
+use crate::outbox::{OutboxHold, Raiser, Unconfirmed};
 use crate::store::Store;
 
 /// What applying one observation leaves for the caller to do.
@@ -55,6 +58,11 @@ pub(crate) struct Applied {
     /// longer runs from that agent. Nothing was written and the state is
     /// as it was; the result is dropped, as sending it again cannot help.
     pub refused: bool,
+    /// Whether the write failed, so storage may not be answering.
+    pub failed: bool,
+    /// A transition whose write failed with an outbox draft, and so may
+    /// have committed a row this engine never got the id of.
+    pub unconfirmed: Option<Unconfirmed>,
 }
 
 impl Applied {
@@ -63,13 +71,35 @@ impl Applied {
         append_result: false,
         stored: false,
         refused: false,
+        failed: false,
+        unconfirmed: None,
     };
 
     /// What a failed write leaves: nothing, or a refusal to note.
     fn failed(error: &StorageError) -> Self {
         Self {
             refused: is_refusal(error),
+            failed: true,
             ..Self::NOTHING
+        }
+    }
+
+    /// What a failed transition write with `draft` leaves: as
+    /// [`failed`](Self::failed), and the row it may have committed. A
+    /// refusal committed nothing.
+    fn failed_transition(
+        error: &StorageError,
+        event: &'static str,
+        draft: Option<&NewOutbox>,
+    ) -> Self {
+        Self {
+            unconfirmed: draft
+                .filter(|_| !is_refusal(error))
+                .map(|draft| Unconfirmed {
+                    event,
+                    created_at: draft.created_at,
+                }),
+            ..Self::failed(error)
         }
     }
 }
@@ -163,8 +193,7 @@ pub(crate) async fn observe(
                             hold(raise, row),
                         )),
                         append_result: result.is_some(),
-                        stored: false,
-                        refused: false,
+                        ..Applied::NOTHING
                     }
                 }
                 Err(StorageError::Conflict(ConflictKind::OpenIncident)) => {
@@ -187,7 +216,7 @@ pub(crate) async fn observe(
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not open an incident; will retry");
-                    Applied::failed(&error)
+                    Applied::failed_transition(&error, "down", draft.as_ref())
                 }
             }
         }
@@ -236,13 +265,12 @@ pub(crate) async fn observe(
                             hold(raise, row),
                         )),
                         append_result: result.is_some(),
-                        stored: false,
-                        refused: false,
+                        ..Applied::NOTHING
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not resolve the incident; will retry");
-                    Applied::failed(&error)
+                    Applied::failed_transition(&error, "recovered", draft.as_ref())
                 }
             }
         }

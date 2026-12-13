@@ -32,7 +32,11 @@
 //!   later, as a check stuck longer is aborted, so a
 //!   grant that arrives during a hand-over starts the next engine only
 //!   then, and two engines never check at once. The old engine's last
-//!   deliveries may still be going out as the next one starts.
+//!   deliveries may still be going out as the next one starts. The next
+//!   engine on this node leaves them to it, as an engine never takes over
+//!   its own process's outbox rows; the other node's next engine takes
+//!   over those still unsent, and they stop at their next attempt (see the
+//!   engine crate's docs on takeover).
 //!
 //!   It also hands the engine over when the lease is granted under an
 //!   epoch other than the one the engine started under, including a first

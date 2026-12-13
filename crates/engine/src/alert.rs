@@ -34,6 +34,14 @@
 //! attempt is logged with its outbox row, the engine's lease epoch and, for
 //! a notice, its subscriber.
 //!
+//! An alert taken over from another holder ([`OutboxHold::replayed`]) goes
+//! the same way, with a fresh retry budget, except that the channels and
+//! subscribers the delivery log already shows as delivered for its row are
+//! skipped ([`Store::outbox_progress`]). One that gave up or was skipped
+//! before is tried again. If that log cannot be read, the alert goes to
+//! every channel and subscriber, as a duplicate is better than a missed
+//! alert.
+//!
 //! # Subscriber notices
 //!
 //! Down and recovery alerts also go to the confirmed email subscribers of
@@ -62,7 +70,7 @@ use uptimefish_notify::{
 use uptimefish_storage::{
     AccountId, Channel, ChannelId, DELIVERY_LOG_RETRIES, DeliveryKey, EMAIL_KIND, EmailBook,
     IncidentId, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, OutboxId,
-    StorageError, SubscriberId, SubscriberTarget, record_delivery_with_retries,
+    OutboxProgress, StorageError, SubscriberId, SubscriberTarget, record_delivery_with_retries,
 };
 use url::Url;
 
@@ -147,9 +155,10 @@ impl Alert {
         }
     }
 
-    /// The alert a row of the outbox announces, sent under `hold`, as for
-    /// a row claimed from another engine.
-    #[cfg(test)]
+    /// The alert a row of the outbox announces, sent under `hold`: a row
+    /// claimed from another holder, or one this engine raised whose id the
+    /// commit's lost reply never gave it. It says what the row says, as
+    /// fixed when the alert was raised.
     pub fn from_outbox(entry: &uptimefish_storage::OutboxEntry, hold: OutboxHold) -> Self {
         use uptimefish_storage::OutboxEvent;
         let kind = match entry.event {
@@ -361,7 +370,16 @@ impl Alerts {
             self.counters.failed(false, self.clock.now());
             return;
         };
-        let channels: Vec<Channel> = channels.into_iter().filter(|c| c.enabled).collect();
+        let mut channels: Vec<Channel> = channels.into_iter().filter(|c| c.enabled).collect();
+        if let Some(progress) = self.progress(pending.as_deref()).await {
+            channels.retain(|channel| {
+                let done = progress.channels.contains(&channel.id);
+                if done {
+                    tracing::info!(channel = %channel.id, "already delivered before the takeover; skipping");
+                }
+                !done
+            });
+        }
         if let Some(pending) = &pending {
             pending.add(channels.len());
         }
@@ -432,6 +450,37 @@ impl Alerts {
             tracing::warn!(%error, outbox = %hold.id, attempt, "could not check the alert's outbox row; giving up, and leaving it unsent for an engine that takes it over");
             Fence::Stop
         }
+    }
+
+    /// For an alert taken over from another holder, the channels and
+    /// subscribers already sent it, read once per alert. The read is
+    /// retried as a channel lookup is; if it still fails, nobody is
+    /// skipped. `None` for any other alert.
+    async fn progress<'p>(&self, pending: Option<&'p Pending>) -> Option<&'p OutboxProgress> {
+        let pending = pending.filter(|pending| pending.hold.replayed)?;
+        let id = pending.hold.id;
+        let progress = pending
+            .progress
+            .get_or_init(|| async {
+                let mut attempt = 1;
+                loop {
+                    match self.store.outbox_progress(id).await {
+                        Ok(progress) => return progress,
+                        Err(error) if attempt < self.config.retry.max_attempts => {
+                            let delay = self.config.retry.backoff(attempt, jitter());
+                            tracing::warn!(%error, outbox = %id, attempt, ?delay, "could not read who already has the alert; will retry");
+                            tokio::time::sleep(delay).await;
+                            attempt += 1;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, outbox = %id, attempt, "could not read who already has the alert; sending it to everyone, which may repeat it");
+                            return OutboxProgress::default();
+                        }
+                    }
+                }
+            })
+            .await;
+        Some(progress)
     }
 
     /// One part of the alert has a final outcome. The last one marks the
@@ -885,8 +934,13 @@ impl Alerts {
         let Some(signer) = self.signer().await else {
             return false;
         };
+        let progress = self.progress(run.pending).await;
         for target in run.targets {
             let subscriber = &target.subscriber;
+            if progress.is_some_and(|progress| progress.subscribers.contains(&subscriber.id)) {
+                tracing::info!(subscriber = %subscriber.id, "notice already sent before the takeover; skipping");
+                continue;
+            }
             let token = signer.sign(
                 LinkPurpose::Unsubscribe,
                 subscriber.id.0,

@@ -27,4 +27,5 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

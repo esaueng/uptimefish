@@ -22,13 +22,13 @@ cut.
   than the notification timeout, that attempt is not made, as another
   engine may hold the row: the check is tried again on the usual retry
   backoff, with no failure logged or counted, and once the attempts run
-  out the delivery stops the same way and the row stays unsent. On a
-  single node this is a change: a database outage that outlasts every
-  attempt now leaves the alert unsent, and restarting the server does not
-  send it either, until engines take over unsent rows. A transition whose
-  write committed but whose reply was lost writes no second row and sends
-  no second alert when the next result retries it. One limit remains at
-  the upgrade: an engine of an earlier release, or one with no sender,
+  out the delivery stops the same way and the row stays unsent, for the
+  next engine of another process to take over (see below). A transition
+  whose write committed but whose reply was lost writes no second row and
+  sends no second alert when the next result retries it; the engine looks
+  the first row up once storage answers again, and sends it. One limit
+  remains at the upgrade: an engine of an earlier release, or one with no
+  sender,
   writes no outbox row with a recovery. So on the first upgrade to an
   outbox release, a node that lost the database's reply while saving a
   recovery just before it was upgraded may miss that one "recovered"
@@ -38,9 +38,27 @@ cut.
   The row is marked sent once every channel and subscriber has a
   final outcome: delivered, given up, or skipped. Delivery log entries now
   record their outbox row, the engine's alert-lease epoch and, for a
-  notice, the subscriber. Engines do not yet take over rows that another
-  left unsent, so an alert cut off by a crash or a shutdown is still not
-  sent, but its row records it.
+  notice, the subscriber.
+- Engines take over the alerts other server processes left unsent. As it
+  starts, before it schedules any check, an engine claims the outbox rows
+  under an hour old that another process left unsent, and sends them
+  ahead of any new alert, so a "down" still reaches each channel before
+  its "recovered". An alert cut off by a crash, a deploy, the shutdown
+  grace or a hand-over is so sent by the other node's next engine, or by
+  this node's after a restart. It never takes a row its own process owns,
+  as an older engine of the process may still be sending it, nor one whose
+  owner runs under a higher alert-lease epoch. The holder a row is taken
+  from stops at its next attempt, so after a hand-back a node no longer
+  retries for its whole lifetime what the other node has taken over. A
+  replayed alert skips the channels and subscribers the delivery log
+  shows it already reached. A claim that fails is retried 3 times, a
+  second apart; then the engine starts anyway and keeps trying every 30 s,
+  and alerts it takes over then may go out after newer ones.
+- Alerts nobody sent within the hour are never sent. The claim that finds
+  each logs it once, and counts it in the new `alerts_expired_unsent`
+  engine stat, also shown in `/readyz`.
+- Maintenance prunes alert outbox rows with the delivery log's retention
+  (never inside the hour), and logs how many it pruned were never sent.
 - `EngineConfig::sender` names the server process that owns its engines'
   outbox rows: `a:` or `b:` after the witness's `node`, otherwise `n:`,
   then 32 random hex digits, made once per process. `EngineConfig::lease_epoch`
@@ -56,7 +74,19 @@ cut.
   none open they save the state and return no row. `NewOutbox::down_since`
   is no longer read.
 - Each delivery attempt makes one more database round trip, to check the
-  outbox row, and each alert one more, to mark it sent.
+  outbox row, and each alert one more, to mark it sent. Each engine start
+  makes one more transaction, to claim unsent alerts, and each alert taken
+  over one more read, of who already has it.
+- Delivery is at least once. A duplicate is possible for the attempt
+  already on its way when another engine takes the row over, and a
+  channel or subscriber that gave up, or was skipped, before a takeover is
+  tried again. If who already has a taken-over alert cannot be read, it
+  goes to everyone.
+- What is left on a single node: an alert whose delivery stopped unsent,
+  at the shutdown grace or after a database outage that outlasted every
+  attempt, is sent only at the server's next start, as an engine never
+  takes over its own process's rows, and not at all if that start is more
+  than an hour later; it is then counted in `alerts_expired_unsent`.
 
 ## 0.9.0 - 2026-12-13
 

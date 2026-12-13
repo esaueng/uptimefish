@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use uptimefish_core::{CheckResult, Incident, LocationId, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
     AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, EMAIL_KIND, IncidentRecord,
-    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OutboxId, Result,
-    SenderId, Storage, StorageError, SubscriberTarget,
+    MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox, OutboxClaim,
+    OutboxEntry, OutboxId, OutboxProgress, OutboxPruned, Page, Result, SenderId, Storage,
+    StorageError, SubscriberTarget,
 };
 
 /// Writes that go with an agent's result (its `location` is an agent) are
@@ -58,8 +59,8 @@ pub(crate) trait Store: Send + Sync + 'static {
     ) -> Result<(IncidentRecord, Option<OutboxId>)>;
     /// Resolves the open incident, if any, and saves the state together,
     /// for a result of the agent `on`, if any. With `outbox`, writes the
-    /// recovery alert to the alert outbox in the same transaction, even
-    /// when no incident was open, and returns its row.
+    /// recovery alert to the alert outbox in the same transaction, if it
+    /// resolved an incident, and returns its row.
     async fn resolve_incident(
         &self,
         id: MonitorId,
@@ -85,6 +86,21 @@ pub(crate) trait Store: Send + Sync + 'static {
         token: &ClaimToken,
         now: Timestamp,
     ) -> Result<bool>;
+    /// Takes over unsent outbox rows other processes left, as the claim
+    /// `token` (see [`Storage::claim_outbox`]).
+    async fn claim_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim>;
+    /// The channels and subscribers already sent the row's alert.
+    async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress>;
+    /// A monitor's outbox rows, newest first.
+    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>>;
+    async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned>;
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>>;
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<()>;
     /// Email alerts delivered this calendar month.
@@ -235,6 +251,29 @@ impl Store for StorageStore {
         now: Timestamp,
     ) -> Result<bool> {
         self.0.outbox_sent(id, owner, token, now).await
+    }
+
+    async fn claim_outbox(
+        &self,
+        owner: &SenderId,
+        epoch: Option<u64>,
+        token: &ClaimToken,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<OutboxClaim> {
+        self.0.claim_outbox(owner, epoch, token, now, limit).await
+    }
+
+    async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress> {
+        self.0.outbox_progress(id).await
+    }
+
+    async fn monitor_outbox(&self, monitor: MonitorId, page: Page) -> Result<Vec<OutboxEntry>> {
+        self.0.monitor_outbox(monitor, page).await
+    }
+
+    async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned> {
+        self.0.prune_outbox(before).await
     }
 
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>> {
