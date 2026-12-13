@@ -36,14 +36,15 @@ cut.
   published login gets a copy of the demo of their own, deleted after two
   hours, to change as they like: at most 40 monitors, checked every minute
   at most, 30 copies at once and 5 an hour from one address (an IPv6 /64
-  counts as one), 120 changes an hour, and request bodies of 16 KiB. The
-  made-up monitors keep making up results, and their story goes on (the
-  Orders API recovers 12 minutes in); monitors visitors add are checked for
-  real, at public addresses only, DNS monitors through 1.1.1.1. Nothing is
-  ever sent: alerts, test notifications and status-page emails land in the
-  copy's new Inbox page, with working links, so subscribing to its status
-  page works end to end. The demo runs an engine, so it now needs outbound
-  network access.
+  counts as one), 120 changes an hour (signing out is never refused), with
+  signed-out subscriptions and pings budgeted across the demo, and request
+  bodies of 16 KiB. The made-up monitors keep making up results, and their
+  story goes on (the Orders API recovers 12 minutes in); monitors visitors
+  add are checked for real, at public addresses only, DNS monitors through
+  1.1.1.1. Nothing is ever sent: alerts, test notifications and status-page
+  emails land in the copy's new Inbox page, with working links, so
+  subscribing to its status page works end to end. The demo runs an engine,
+  so it now needs outbound network access.
 - Dashboard, status and subscription pages ask proxies not to hide email
   addresses (`<!--email_off-->`): Cloudflare's Email Obfuscation showed
   them as "[email protected]", because the Content-Security-Policy blocks

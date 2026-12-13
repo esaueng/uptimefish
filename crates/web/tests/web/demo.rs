@@ -633,3 +633,80 @@ async fn a_sandbox_writes_a_limited_amount() {
         .await;
     assert_eq!(large.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+/// A visitor who used up their writes can still sign out.
+#[tokio::test]
+async fn signing_out_is_never_refused() {
+    let app = demo_app_with(DemoSettings {
+        writes_per_hour: 1,
+        ..DemoSettings::default()
+    })
+    .await;
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let id = running_monitor(&app, account).await;
+    for _ in 0..2 {
+        app.post(&format!("/monitors/{id}/pause"))
+            .cookie(&session)
+            .send()
+            .await;
+    }
+    let out = app.post("/logout").cookie(&session).send().await;
+    assert_ne!(out.status, StatusCode::TOO_MANY_REQUESTS);
+    let home = app.get("/").cookie(&session).send().await;
+    assert!(
+        home.status.is_redirection(),
+        "still signed in: {}",
+        home.status
+    );
+}
+
+/// Anyone may subscribe to a sandbox's status page or ping its cron jobs,
+/// signed out, so those writes have a budget across the whole demo.
+#[tokio::test]
+async fn signed_out_writes_have_a_budget_across_the_demo() {
+    let app = demo_app_with(DemoSettings {
+        subscriptions_per_hour: 1,
+        pings_per_hour: 1,
+        ..DemoSettings::default()
+    })
+    .await;
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let slug = slug(&app, account).await;
+    let subscribe = |ip: &'static str, email: &'static str| {
+        app.post(&format!("/status/{slug}/subscribe"))
+            .plain()
+            .header("cf-connecting-ip", ip)
+            .form(&[("email", email)])
+            .send()
+    };
+    assert_ne!(
+        subscribe("198.51.100.20", "a@example.net").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        subscribe("198.51.100.21", "b@example.net").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let ping = |ip: &'static str| {
+        app.get("/ping/not-a-token")
+            .header("cf-connecting-ip", ip)
+            .send()
+    };
+    assert_ne!(
+        ping("198.51.100.20").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        ping("198.51.100.21").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    app.clock.advance(Duration::from_secs(61 * 60));
+    assert_ne!(
+        subscribe("198.51.100.22", "c@example.net").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}

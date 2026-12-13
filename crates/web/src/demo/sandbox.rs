@@ -45,8 +45,16 @@ pub struct DemoSettings {
     pub starts_per_hour: usize,
     /// Most writes (anything but GET, HEAD and OPTIONS) a sandbox's visitor
     /// may make in an hour, which with the body limit bounds how much of
-    /// the database one sandbox can fill.
+    /// the database one sandbox can fill. Signing out is never refused.
     pub writes_per_hour: usize,
+    /// Most status-page subscription requests, from anyone, signed out,
+    /// across the whole demo in an hour. Each can add a row to a sandbox
+    /// that its visitor's budget does not count.
+    pub subscriptions_per_hour: usize,
+    /// Most heartbeat pings, from anyone, across the whole demo in an hour,
+    /// for the same reason: enough for every sandbox's cron jobs to report
+    /// every minute.
+    pub pings_per_hour: usize,
     /// What each sandbox may use: [`DemoSettings::default`] allows ten
     /// monitors of the visitor's own besides the made-up ones, checked
     /// every minute at most.
@@ -64,6 +72,8 @@ impl Default for DemoSettings {
             max_sandboxes: 30,
             starts_per_hour: 5,
             writes_per_hour: 120,
+            subscriptions_per_hour: 600,
+            pings_per_hour: 30_000,
             limits: Limits {
                 max_monitors: Some(40),
                 min_interval: Interval::from_secs(60).expect("a valid interval"),
@@ -143,7 +153,39 @@ struct State {
     starts: HashMap<IpAddr, VecDeque<Timestamp>>,
     simulated: HashMap<MonitorId, Simulated>,
     inboxes: HashMap<AccountId, VecDeque<Message>>,
+    open_writes: OpenWrites,
 }
+
+/// Signed-out writes this hour: when it began, and how many of each.
+#[derive(Default)]
+struct OpenWrites {
+    began: Option<Timestamp>,
+    subscriptions: usize,
+    pings: usize,
+}
+
+/// A write anyone may make, signed out, into some sandbox.
+#[derive(Clone, Copy)]
+enum OpenWrite {
+    Subscription,
+    Ping,
+}
+
+impl OpenWrite {
+    fn of(method: &Method, path: &str) -> Option<Self> {
+        if path.starts_with("/ping/") {
+            // Any method: a GET pings as well as a POST.
+            Some(Self::Ping)
+        } else if *method == Method::POST && path.ends_with("/subscribe") {
+            Some(Self::Subscription)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where a session ends, which is never refused or made to wait.
+const SIGN_OUT: [&str; 2] = ["/logout", "/api/v1/auth/logout"];
 
 struct Sandbox {
     expires_at: Timestamp,
@@ -238,10 +280,17 @@ impl Demo {
     }
 
     async fn guard(&self, api: &ApiState, request: Request, next: Next) -> Response {
+        if let Some(kind) = OpenWrite::of(request.method(), request.uri().path()) {
+            if !self.take_open_write(kind) {
+                return ApiError::rate_limited(Duration::from_secs(5 * 60)).into_response();
+            }
+            return next.run(request).await;
+        }
         if matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
-        ) {
+        ) || SIGN_OUT.contains(&request.uri().path())
+        {
             return next.run(request).await;
         }
         // Cached in the request, so the handler does not authenticate again.
@@ -253,8 +302,10 @@ impl Demo {
         let request = Request::from_parts(parts, body);
         let account = match user {
             Ok(Some(user)) => user.account(),
-            // Signed out, or a failure the handler reports in its own way.
-            _ => return next.run(request).await,
+            Ok(None) => return next.run(request).await,
+            // Refused, not passed on: the handler would authenticate again,
+            // and might succeed past the lock and the budget.
+            Err(error) => return error.into_response(),
         };
         let gate = {
             let now = self.inner.clock.now();
@@ -284,6 +335,33 @@ impl Demo {
                 next.run(request).await
             }
         }
+    }
+
+    /// Counts a signed-out write of `kind` against this hour's, unless
+    /// they are used up.
+    fn take_open_write(&self, kind: OpenWrite) -> bool {
+        let now = self.inner.clock.now();
+        let settings = &self.inner.settings;
+        let mut state = self.state();
+        let writes = &mut state.open_writes;
+        if writes
+            .began
+            .is_none_or(|began| now.as_unix_millis() - began.as_unix_millis() >= 60 * MINUTE)
+        {
+            *writes = OpenWrites {
+                began: Some(now),
+                ..OpenWrites::default()
+            };
+        }
+        let (count, budget) = match kind {
+            OpenWrite::Subscription => (&mut writes.subscriptions, settings.subscriptions_per_hour),
+            OpenWrite::Ping => (&mut writes.pings, settings.pings_per_hour),
+        };
+        if *count >= budget {
+            return false;
+        }
+        *count += 1;
+        true
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
