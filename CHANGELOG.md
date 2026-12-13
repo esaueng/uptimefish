@@ -11,6 +11,23 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- `uptimefish demo` serves a read-only public demo: about 30 made-up
+  monitors with 30 days of history, groups, tags, maintenance and a status
+  page at `/status/acme`, in a fresh SQLite file in a new temporary
+  directory that is removed on exit. It needs no config file or database,
+  runs no checks and sends nothing. Failed logins are limited per client
+  address only, so one visitor's wrong guesses cannot lock the published
+  login for everyone, and expired sessions are pruned every 10 minutes. Anyone may sign in with the login its login
+  page shows (`demo@acme.test`, `demo-password`) and look around; every
+  change, in the dashboard and the API, and every heartbeat ping is
+  refused, and the dashboard explains why. `--listen` (default
+  `127.0.0.1:8081`), `--base-url` and `--trusted-proxy-header` set where it
+  is served. Restart it to reset the demo and bring its history up to date.
+- `ApiConfig::limit_logins_per_account` (on by default) can turn off the
+  per-email limit on failed logins; only the demo does.
+
 ## 0.7.0 - 2026-12-12
 
 ### Added

@@ -1,0 +1,706 @@
+//! The demo: made-up monitors with 30 days of history, and a guard that
+//! makes a deployment read-only.
+//!
+//! [`seed`] fills an empty store; nothing runs checks, so the data stays as
+//! seeded. `uptimefish demo` serves it with [`read_only`] around the API and
+//! web routers, for a public demo anyone may sign in to. The
+//! `examples/demo.rs` example serves the same data without the guard, for
+//! screenshots and design work.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use uptimefish_api::{ApiConfig, ApiError};
+use uptimefish_core::{
+    Check, CheckResult, DnsCheck, DnsRecordType, Failure, HeartbeatCheck, HttpCheck, Incident,
+    Interval, LocationId, Monitor, MonitorId, MonitorState, Outcome, Status, TcpCheck, Timestamp,
+    TlsCheck,
+};
+use uptimefish_notify::Network;
+use uptimefish_storage::{
+    AccountId, BarWindow, MaintenanceInput, MonitorGroupId, NewUser, Role, SectionInput,
+    StatusPageInput, StatusPageMonitor, Storage, StorageError,
+};
+use url::Url;
+
+/// Why the demo could not be seeded.
+#[derive(Debug, thiserror::Error)]
+pub enum SeedError {
+    #[error("storage: {0}")]
+    Storage(#[from] StorageError),
+    #[error("password: {0}")]
+    Password(#[from] ApiError),
+}
+
+tokio::task_local! {
+    /// Set while [`read_only`] handles a request, so pages can say so.
+    static READ_ONLY: ();
+}
+
+/// Whether the request being handled is in a read-only demo: the frame
+/// shows a banner and the login page the demo's sign-in.
+pub(crate) fn is_read_only() -> bool {
+    READ_ONLY.try_with(|()| ()).is_ok()
+}
+
+/// The API settings a public demo needs, on top of [`ApiConfig::new`]:
+/// public destinations only, and failed logins limited per client address
+/// alone, because its one login is published and anyone could otherwise
+/// lock it for everyone. Set `client_ip_header` behind a proxy, or every
+/// visitor shares one client address.
+pub fn configure(config: &mut ApiConfig) {
+    config.network = Network::Public;
+    config.limit_logins_per_account = false;
+}
+
+/// Where a refused change in the dashboard is sent: a page that says the
+/// demo is read-only.
+pub(crate) const READ_ONLY_PAGE: &str = "/demo";
+
+/// Requests that change something and are still allowed: signing in and
+/// out, in the dashboard and the API.
+const ALLOWED_CHANGES: [&str; 4] = [
+    "/login",
+    "/logout",
+    "/api/v1/auth/login",
+    "/api/v1/auth/logout",
+];
+
+/// Heartbeat pings record a result whatever their method, and a heartbeat
+/// monitor's page shows its ping URL, so they are refused outright.
+const PING: &str = "/ping/";
+
+/// Makes `app` read-only: requests that only read (GET, HEAD and OPTIONS)
+/// and signing in and out pass; every other request, and every heartbeat
+/// ping, is refused before it reaches a handler. The API answers 403 with the code `read_only_demo`;
+/// the dashboard sends the browser to a page that explains, with
+/// `HX-Redirect` for htmx requests and a 303 otherwise.
+pub fn read_only(app: Router) -> Router {
+    app.layer(axum::middleware::from_fn(guard))
+}
+
+async fn guard(request: Request, next: Next) -> Response {
+    let method = request.method();
+    let path = request.uri().path();
+    let reads = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if (reads && !path.starts_with(PING)) || ALLOWED_CHANGES.contains(&path) {
+        return READ_ONLY.scope((), next.run(request)).await;
+    }
+    refuse(&request)
+}
+
+fn refuse(request: &Request) -> Response {
+    let path = request.uri().path();
+    if path.starts_with("/api/") || path.starts_with(PING) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read_only_demo",
+            "this is a read-only demo: changes are switched off",
+        )
+        .into_response();
+    }
+    let to = HeaderValue::from_static(READ_ONLY_PAGE);
+    if request.headers().contains_key("hx-request") {
+        // htmx follows HX-Redirect whatever the status, and would otherwise
+        // swap a whole page into the button or row that made the request.
+        return (StatusCode::FORBIDDEN, [("hx-redirect", to)]).into_response();
+    }
+    (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()
+}
+
+/// Fills an empty store with the demo: one account with an owner signed in
+/// as [`EMAIL`], about 30 monitors with 30 days of results up to `now`
+/// (Unix milliseconds), groups, tags, a status page at `/status/acme` and
+/// two maintenance windows.
+pub async fn seed(store: &Arc<dyn Storage>, now: i64) -> Result<(), SeedError> {
+    let account = store
+        .ensure_default_account(Timestamp::from_unix_millis(now))
+        .await?
+        .id;
+    let hash = uptimefish_api::auth::hash_password(PASSWORD.into()).await?;
+    store
+        .create_user(
+            account,
+            &NewUser {
+                email: EMAIL.into(),
+                password_hash: hash,
+                role: Role::Owner,
+            },
+            Timestamp::from_unix_millis(now),
+        )
+        .await?;
+    let monitors = seed_monitors(store, account, now).await?;
+
+    let page = store
+        .create_status_page(
+            account,
+            &StatusPageInput {
+                slug: "acme".into(),
+                title: "Acme Status".into(),
+                description: String::new(),
+                published: true,
+                custom_hostname: None,
+                bar_window: Some(BarWindow::Hours24),
+                // The owner opted this page into the fish look.
+                look: Some(uptimefish_storage::PageLook::Fish),
+                subscriptions_enabled: Some(true),
+            },
+            Timestamp::from_unix_millis(now),
+        )
+        .await?;
+    // Dashboard groups, in the demo's order, and a few tags.
+    let mut groups: Vec<(String, MonitorGroupId)> = Vec::new();
+    for (_, group) in &monitors {
+        if groups.iter().any(|(name, _)| name == group) {
+            continue;
+        }
+        let made = store
+            .create_group(account, group, Timestamp::from_unix_millis(now))
+            .await?;
+        groups.push((group.clone(), made.id));
+    }
+    for (name, id) in &groups {
+        let members: Vec<MonitorId> = monitors
+            .iter()
+            .filter(|(_, group)| group == name)
+            .map(|(id, _)| *id)
+            .collect();
+        store
+            .set_monitors_group(
+                account,
+                &members,
+                Some(*id),
+                Timestamp::from_unix_millis(now),
+            )
+            .await?;
+    }
+    let prod = store
+        .create_tag(account, "prod", Timestamp::from_unix_millis(now))
+        .await?;
+    let eu = store
+        .create_tag(account, "eu", Timestamp::from_unix_millis(now))
+        .await?;
+    let ids: Vec<MonitorId> = monitors.iter().map(|(id, _)| *id).collect();
+    store.tag_monitors(account, &ids[..8], prod.id).await?;
+    store.tag_monitors(account, &ids[2..5], eu.id).await?;
+
+    // Status-page sections from the groups, leaving some monitors off.
+    let sections: Vec<SectionInput> = groups
+        .iter()
+        .filter(|(name, _)| name != "Jobs")
+        .map(|(name, _)| SectionInput {
+            name: name.clone(),
+            monitors: monitors
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, group))| group == name && i % 4 != 3)
+                .map(|(_, (id, _))| StatusPageMonitor {
+                    monitor: *id,
+                    display_name: None,
+                })
+                .collect(),
+        })
+        .collect();
+    store
+        .set_status_page_sections(account, page.id, &sections)
+        .await?;
+
+    // One window in progress and one planned.
+    let in_maintenance: Vec<MonitorId> = monitors
+        .iter()
+        .zip(demos())
+        .filter(|(_, demo)| demo.name == IN_MAINTENANCE)
+        .map(|((id, _), _)| *id)
+        .collect();
+    store
+        .create_maintenance(
+            account,
+            &MaintenanceInput {
+                title: "Cache node replacement".into(),
+                description: "Replacing a cache node. Requests may be slower.".into(),
+                starts_at: Timestamp::from_unix_millis(now - MAINTENANCE_AGO),
+                ends_at: Timestamp::from_unix_millis(now + 40 * MINUTE),
+                monitors: in_maintenance,
+            },
+            Timestamp::from_unix_millis(now),
+        )
+        .await?;
+    let hour = 3_600_000;
+    let next = (now / hour + 26) * hour;
+    store
+        .create_maintenance(
+            account,
+            &MaintenanceInput {
+                title: "Database upgrade".into(),
+                description: "Upgrading the primary database. Writes pause for a few minutes."
+                    .into(),
+                starts_at: Timestamp::from_unix_millis(next),
+                ends_at: Timestamp::from_unix_millis(next + 2 * hour),
+                monitors: ids[..4].to_vec(),
+            },
+            Timestamp::from_unix_millis(now),
+        )
+        .await?;
+
+    Ok(())
+}
+
+/// The demo's sign-in, shown on its login page.
+pub const EMAIL: &str = "demo@acme.test";
+pub const PASSWORD: &str = "demo-password";
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+/// The monitor in a maintenance window, and how long ago the window began.
+const IN_MAINTENANCE: &str = "Redis cache";
+const MAINTENANCE_AGO: i64 = 20 * MINUTE;
+
+/// How a demo monitor behaves.
+#[derive(Clone, Copy, PartialEq)]
+enum Pattern {
+    Steady,
+    /// A few slow checks.
+    Spiky,
+    /// Some failed checks in the last day, recovered.
+    Flaky,
+    /// Failing for the last few minutes, with an open incident.
+    Down,
+    Paused,
+    /// Created a moment ago, never checked.
+    New,
+}
+
+struct Demo {
+    group: &'static str,
+    name: &'static str,
+    check: Check,
+    base_ms: u64,
+    pattern: Pattern,
+}
+
+fn http(url: &str) -> Check {
+    Check::Http(HttpCheck::get(Url::parse(url).expect("a valid demo URL")))
+}
+
+fn tcp(host: &str, port: u16) -> Check {
+    Check::Tcp(TcpCheck {
+        host: host.into(),
+        port,
+    })
+}
+
+fn tls(host: &str) -> Check {
+    Check::Tls(TlsCheck {
+        host: host.into(),
+        port: 443,
+        sni: None,
+        min_days_remaining: 14,
+    })
+}
+
+fn dns(name: &str, record_type: DnsRecordType) -> Check {
+    Check::Dns(DnsCheck {
+        name: name.into(),
+        record_type,
+        expected_values: Vec::new(),
+    })
+}
+
+fn heartbeat() -> Check {
+    Check::Heartbeat(HeartbeatCheck {
+        grace: Duration::from_secs(300),
+    })
+}
+
+fn demos() -> Vec<Demo> {
+    use Pattern::*;
+    let d = |group, name, check, base_ms, pattern| Demo {
+        group,
+        name,
+        check,
+        base_ms,
+        pattern,
+    };
+    vec![
+        d(
+            "Core services",
+            "API gateway",
+            http("https://api.acme.test/health"),
+            84,
+            Steady,
+        ),
+        d(
+            "Core services",
+            "Auth service",
+            http("https://auth.acme.test/health"),
+            61,
+            Steady,
+        ),
+        d(
+            "Core services",
+            "Billing API",
+            http("https://billing.acme.test/health"),
+            212,
+            Flaky,
+        ),
+        d(
+            "Core services",
+            "Search API",
+            http("https://search.acme.test/health"),
+            347,
+            Spiky,
+        ),
+        d(
+            "Core services",
+            "Orders API",
+            http("https://orders.acme.test/health"),
+            128,
+            Down,
+        ),
+        d(
+            "Core services",
+            "Inventory API",
+            http("https://inventory.acme.test/health"),
+            96,
+            Steady,
+        ),
+        d(
+            "Core services",
+            "GraphQL edge",
+            http("https://gql.acme.test/health"),
+            143,
+            Steady,
+        ),
+        d(
+            "Core services",
+            "Notifications worker",
+            heartbeat(),
+            0,
+            Steady,
+        ),
+        d(
+            "Websites",
+            "Marketing site",
+            http("https://www.acme.test/"),
+            233,
+            Steady,
+        ),
+        d(
+            "Websites",
+            "Docs",
+            http("https://docs.acme.test/"),
+            118,
+            Steady,
+        ),
+        d(
+            "Websites",
+            "Blog",
+            http("https://blog.acme.test/"),
+            402,
+            Spiky,
+        ),
+        d(
+            "Websites",
+            "Help center",
+            http("https://help.acme.test/"),
+            187,
+            Paused,
+        ),
+        d(
+            "Websites",
+            "Careers",
+            http("https://careers.acme.test/"),
+            156,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "Postgres primary",
+            tcp("db1.acme.test", 5432),
+            3,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "Postgres replica",
+            tcp("db2.acme.test", 5432),
+            4,
+            Spiky,
+        ),
+        d(
+            "Infrastructure",
+            "Redis cache",
+            tcp("cache.acme.test", 6379),
+            2,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "DNS apex",
+            dns("acme.test", DnsRecordType::A),
+            21,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "Mail exchangers",
+            dns("acme.test", DnsRecordType::Mx),
+            24,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "Certificate www",
+            tls("www.acme.test"),
+            48,
+            Steady,
+        ),
+        d(
+            "Infrastructure",
+            "Certificate api",
+            tls("api.acme.test"),
+            51,
+            Steady,
+        ),
+        d(
+            "External services",
+            "Payments provider",
+            http("https://status.payments.example/api"),
+            291,
+            Flaky,
+        ),
+        d(
+            "External services",
+            "Email delivery",
+            http("https://api.mail.example/v1/ping"),
+            176,
+            Steady,
+        ),
+        d(
+            "External services",
+            "CDN edge",
+            http("https://cdn.acme.test/ping"),
+            18,
+            Steady,
+        ),
+        d(
+            "External services",
+            "Object storage",
+            http("https://files.acme.test/health"),
+            64,
+            Steady,
+        ),
+        d(
+            "External services",
+            "Maps API",
+            http("https://maps.example/api/status"),
+            225,
+            Steady,
+        ),
+        d("Jobs", "Nightly backup", heartbeat(), 0, Steady),
+        d("Jobs", "Invoice run", heartbeat(), 0, Steady),
+        d("Jobs", "Data export", heartbeat(), 0, New),
+        d("Jobs", "Cache warmer", heartbeat(), 0, Steady),
+        d("Jobs", "Report mailer", heartbeat(), 0, Paused),
+    ]
+}
+
+/// A small deterministic random number generator, so every run looks the
+/// same.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() % 10_000) as f64 / 10_000.0
+    }
+}
+
+fn results_for(id: MonitorId, demo: &Demo, now: i64, rng: &mut Rng) -> Vec<CheckResult> {
+    let mut times = Vec::new();
+    // Every 20 minutes for 30 days, then every minute for the last 26 hours.
+    let mut at = now - 30 * DAY;
+    while at < now - 26 * HOUR {
+        times.push(at);
+        at += 20 * MINUTE;
+    }
+    while at < now {
+        times.push(at);
+        at += MINUTE;
+    }
+    let base = demo.base_ms.max(1) as f64;
+    times
+        .into_iter()
+        .map(|at| {
+            let age = now - at;
+            let jitter = 0.85 + rng.unit() * 0.3;
+            let mut ms = base * jitter;
+            let mut up = true;
+            match demo.pattern {
+                Pattern::Spiky if rng.unit() < 0.04 => ms *= 4.0 + rng.unit() * 6.0,
+                Pattern::Spiky if age < 20 * HOUR && rng.unit() < 0.004 => up = false,
+                Pattern::Flaky if (5 * HOUR..5 * HOUR + 9 * MINUTE).contains(&age) => up = false,
+                Pattern::Flaky if (14 * HOUR..14 * HOUR + 3 * MINUTE).contains(&age) => up = false,
+                Pattern::Flaky if age > DAY && rng.unit() < 0.002 => up = false,
+                Pattern::Down if age < 7 * MINUTE => up = false,
+                Pattern::Down if (9 * HOUR..9 * HOUR + 4 * MINUTE).contains(&age) => up = false,
+                _ => {}
+            }
+            if demo.pattern != Pattern::Steady && rng.unit() < 0.0005 {
+                up = false;
+            }
+            CheckResult {
+                monitor: id,
+                location: LocationId(1),
+                started_at: Timestamp::from_unix_millis(at),
+                elapsed: Duration::from_millis(if up { ms as u64 } else { 10_000 }),
+                outcome: if up {
+                    Outcome::Up {
+                        status: demo.check.http().map(|_| 200),
+                    }
+                } else if demo.check.http().is_some() {
+                    Outcome::Down {
+                        failure: Failure::Status { code: 503 },
+                    }
+                } else {
+                    Outcome::Down {
+                        failure: Failure::Timeout,
+                    }
+                },
+                tls_days_remaining: matches!(demo.check, Check::Tls(_)).then_some(64),
+            }
+        })
+        .collect()
+}
+
+async fn seed_monitors(
+    store: &Arc<dyn Storage>,
+    account: AccountId,
+    now: i64,
+) -> Result<Vec<(MonitorId, String)>, SeedError> {
+    let mut rng = Rng(0x5eed_cafe_f00d_1234);
+    let mut made = Vec::new();
+    for demo in demos() {
+        let monitor = Monitor {
+            id: MonitorId(0),
+            name: demo.name.into(),
+            check: demo.check.clone(),
+            interval: Interval::from_secs(60).expect("a valid interval"),
+            timeout: Duration::from_secs(10),
+            failure_threshold: NonZeroU32::new(2).expect("non-zero"),
+            paused: demo.pattern == Pattern::Paused,
+        };
+        let created = Timestamp::from_unix_millis(now - 31 * DAY);
+        let id = store
+            .create_monitor(account, &monitor, None, created)
+            .await?
+            .monitor
+            .id;
+        made.push((id, demo.group.to_owned()));
+        if demo.pattern == Pattern::New {
+            continue;
+        }
+        let results = results_for(id, &demo, now, &mut rng);
+        // Checks in the active maintenance window are stored as such.
+        let (during, outside): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| {
+            demo.name == IN_MAINTENANCE && r.started_at.as_unix_millis() >= now - MAINTENANCE_AGO
+        });
+        for chunk in outside.chunks(2_000) {
+            store.append_results(chunk).await?;
+        }
+        if !during.is_empty() {
+            store.append_maintenance_results(&during).await?;
+        }
+        // Past incidents for failures longer than a check.
+        for (start, minutes) in match demo.pattern {
+            Pattern::Flaky => vec![(5 * HOUR + 9 * MINUTE, 9), (14 * HOUR + 3 * MINUTE, 3)],
+            Pattern::Down => vec![(9 * HOUR + 4 * MINUTE, 4)],
+            _ => vec![],
+        } {
+            let started = Timestamp::from_unix_millis(now - start);
+            let incident = Incident {
+                monitor: id,
+                started_at: started,
+                resolved_at: None,
+                cause: Failure::Status { code: 503 },
+            };
+            let down = MonitorState {
+                status: Status::Down,
+                consecutive_failures: 2,
+                since: Some(started),
+                outage_since: Some(started),
+                last_failure_at: Some(started),
+            };
+            store.open_incident(&incident, &down).await?;
+            let resolved = Timestamp::from_unix_millis(now - start + minutes * MINUTE);
+            let up = MonitorState {
+                status: Status::Up,
+                consecutive_failures: 0,
+                since: Some(resolved),
+                outage_since: None,
+                last_failure_at: Some(started),
+            };
+            store.resolve_incident(id, resolved, &up).await?;
+        }
+        let state = match demo.pattern {
+            Pattern::Down => {
+                let started = Timestamp::from_unix_millis(now - 7 * MINUTE);
+                let state = MonitorState {
+                    status: Status::Down,
+                    consecutive_failures: 7,
+                    since: Some(started),
+                    outage_since: Some(started),
+                    last_failure_at: Some(Timestamp::from_unix_millis(now - MINUTE)),
+                };
+                let incident = store
+                    .open_incident(
+                        &Incident {
+                            monitor: id,
+                            started_at: started,
+                            resolved_at: None,
+                            cause: Failure::Status { code: 503 },
+                        },
+                        &state,
+                    )
+                    .await?;
+                store
+                    .add_incident_note(
+                        account,
+                        incident.id,
+                        Timestamp::from_unix_millis(now - 4 * MINUTE),
+                        "Investigating elevated errors from the orders service. Checkout may fail.",
+                    )
+                    .await?;
+                continue;
+            }
+            Pattern::Flaky => MonitorState {
+                status: Status::Up,
+                consecutive_failures: 0,
+                since: Some(Timestamp::from_unix_millis(now - 5 * HOUR)),
+                outage_since: None,
+                last_failure_at: None,
+            },
+            _ => MonitorState {
+                status: Status::Up,
+                consecutive_failures: 0,
+                since: Some(Timestamp::from_unix_millis(now - 30 * DAY)),
+                outage_since: None,
+                last_failure_at: None,
+            },
+        };
+        store.save_state(id, &state).await?;
+    }
+    Ok(made)
+}

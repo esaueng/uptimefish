@@ -124,6 +124,22 @@ impl Layout {
         assets::url(name)
     }
 
+    /// Whether this is a read-only demo (`uptimefish demo`): every page
+    /// says so, and the login page shows the demo's sign-in.
+    pub(crate) fn demo(&self) -> bool {
+        crate::demo::is_read_only()
+    }
+
+    /// The demo's email address, for its login page.
+    pub(crate) fn demo_email(&self) -> &'static str {
+        crate::demo::EMAIL
+    }
+
+    /// The demo's password, for its login page.
+    pub(crate) fn demo_password(&self) -> &'static str {
+        crate::demo::PASSWORD
+    }
+
     /// Whether the user may change data, so edit controls are shown.
     pub(crate) fn can_edit(&self) -> bool {
         self.user.as_ref().is_some_and(|user| user.can_edit)

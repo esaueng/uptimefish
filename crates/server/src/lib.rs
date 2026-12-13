@@ -50,6 +50,7 @@ pub mod app;
 pub mod commands;
 pub mod config;
 pub mod database;
+pub mod demo;
 pub mod events;
 pub mod logging;
 mod secret;

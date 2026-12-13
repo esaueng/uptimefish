@@ -8,6 +8,7 @@ use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
+use uptimefish_api::auth::CurrentUser;
 use uptimefish_core::{Status, Timestamp};
 use uptimefish_storage::{MonitorRecord, Page, SearchKind};
 
@@ -23,6 +24,26 @@ use crate::state::WebState;
 const RECENT: u32 = 8;
 /// Results per kind in the palette.
 const PER_KIND: usize = 8;
+
+#[derive(Template)]
+#[template(path = "demo.html")]
+struct ReadOnlyPage {
+    layout: Layout,
+}
+
+/// `GET /demo`: where a read-only demo sends a refused change. Not found
+/// anywhere else.
+pub(crate) async fn read_only(user: Option<CurrentUser>) -> Result<Response, WebError> {
+    if !crate::demo::is_read_only() {
+        return Err(WebError::not_found());
+    }
+    let title = "Read-only demo";
+    let layout = match &user {
+        Some(user) => Layout::signed_in(title, "", user),
+        None => Layout::bare(title),
+    };
+    html(&ReadOnlyPage { layout })
+}
 
 /// `GET /settings`: the first settings page.
 pub(crate) async fn settings(_user: SignedIn) -> Response {

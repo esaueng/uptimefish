@@ -6,6 +6,7 @@ mod harness;
 mod agents;
 mod assets;
 mod auth;
+mod demo;
 mod design;
 mod features;
 mod forms;

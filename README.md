@@ -183,7 +183,10 @@ cargo test --workspace --locked
 
 To browse the dashboard with made-up data, run
 `cargo run -p uptimefish-web --example demo -- 4100` and log in at
-<http://localhost:4100> as `demo@acme.test` with `demo-password`.
+<http://localhost:4100> as `demo@acme.test` with `demo-password`. The
+release binary serves the same data as a read-only public demo with
+`uptimefish demo --base-url https://demo.example.com`: sign-in works, every
+change is refused, and nothing is checked or sent.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for Postgres tests, the benchmark and
 the commit rules.
