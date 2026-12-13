@@ -214,9 +214,16 @@ impl Subscriptions {
     }
 }
 
+/// Whether the API refused a subscription request, storing nothing: a
+/// client error. A server error may follow a stored subscriber, as when
+/// the link that confirms it cannot be signed, so it keeps its slot.
+fn refused(status: axum::http::StatusCode) -> bool {
+    status.is_client_error()
+}
+
 /// A subscription slot held while its request is handled. The slot is
 /// used unless [`SubscriptionHold::give_back`] returns it, which the guard
-/// does when the API refuses the request. A request cancelled midway keeps
+/// does when the API refuses the request ([`refused`]). A request cancelled midway keeps
 /// it: its subscriber may already be stored, and a client that cancels
 /// uses no more than one whose subscriptions are taken.
 struct SubscriptionHold {
@@ -351,7 +358,7 @@ impl Demo {
                 Err(retry_after) => return ApiError::rate_limited(retry_after).into_response(),
             };
             let response = next.run(request).await;
-            if !(response.status().is_success() || response.status().is_redirection()) {
+            if refused(response.status()) {
                 hold.give_back();
             }
             return response;
@@ -793,6 +800,29 @@ mod tests {
         let hour = subscriptions.hour;
         subscriptions.give_back(B, hour);
         assert!(!subscriptions.by_client.contains_key(&B));
+    }
+
+    #[test]
+    fn only_a_refusal_gives_a_slot_back() {
+        use axum::http::StatusCode;
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(refused(status), "{status}");
+        }
+        // A subscriber may be stored before any of these.
+        for status in [
+            StatusCode::OK,
+            StatusCode::ACCEPTED,
+            StatusCode::SEE_OTHER,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!refused(status), "{status}");
+        }
     }
 
     #[test]
