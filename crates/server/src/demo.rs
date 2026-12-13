@@ -15,7 +15,6 @@
 //! one connection, and if the pool ever dropped it, for a request cut off
 //! while the connection was being checked, its replacement would be empty.
 
-use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderName;
+use tokio_util::sync::CancellationToken;
 use uptimefish_api::{ApiConfig, ApiState};
 use uptimefish_core::Timestamp;
 use uptimefish_notify::{Dispatcher, Network};
@@ -50,9 +50,9 @@ pub struct DemoOptions {
 /// Seeds the demo and serves it until `shutdown` resolves.
 ///
 /// The address is bound before anything else, so a demo that cannot listen
-/// starts nothing. The session pruner runs inside the serving future rather
-/// than as a task of its own, so it stops when serving does, and the
-/// database is closed before its directory is removed.
+/// starts nothing. The session pruner runs alongside the server rather than
+/// as a task of its own, and stops when serving does, after any prune in
+/// progress; the database is then closed before its directory is removed.
 pub async fn run(
     options: DemoOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -109,24 +109,46 @@ async fn serve(
     )
     .with_graceful_shutdown(shutdown)
     .into_future();
-    tokio::select! {
-        served = served => served.map_err(|e| format!("the demo server failed: {e}")),
-        never = prune_sessions(store) => match never {},
+    let stop = CancellationToken::new();
+    let server = async {
+        let served = served.await;
+        stop.cancel();
+        served.map_err(|e| format!("the demo server failed: {e}"))
+    };
+    let pruner = repeat_until(PRUNE_EVERY, stop.clone().cancelled_owned(), move || {
+        prune_sessions(store.clone())
+    });
+    let (served, ()) = tokio::join!(server, pruner);
+    served
+}
+
+/// Deletes expired sessions once.
+async fn prune_sessions(store: Arc<dyn Storage>) {
+    let Ok(now) = unix_millis() else { return };
+    match store.prune_sessions(Timestamp::from_unix_millis(now)).await {
+        Ok(0) => {}
+        Ok(deleted) => tracing::info!(deleted, "pruned expired sessions"),
+        Err(error) => tracing::warn!(%error, "could not prune expired sessions"),
     }
 }
 
-/// Deletes expired sessions every [`PRUNE_EVERY`], for as long as it is
-/// polled.
-async fn prune_sessions(store: Arc<dyn Storage>) -> Infallible {
-    let mut tick = tokio::time::interval(PRUNE_EVERY);
+/// Runs `job` now and every `period` after until `stop` resolves. A run in
+/// progress when `stop` resolves is finished rather than dropped, so a
+/// query is never cut off with its connection still open.
+async fn repeat_until<F, Fut>(period: Duration, stop: impl Future<Output = ()>, mut job: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut stop = std::pin::pin!(stop);
+    let mut tick = tokio::time::interval(period);
     loop {
-        tick.tick().await;
-        let Ok(now) = unix_millis() else { continue };
-        match store.prune_sessions(Timestamp::from_unix_millis(now)).await {
-            Ok(0) => {}
-            Ok(deleted) => tracing::info!(deleted, "pruned expired sessions"),
-            Err(error) => tracing::warn!(%error, "could not prune expired sessions"),
+        tokio::select! {
+            biased;
+            () = &mut stop => return,
+            _ = tick.tick() => {}
         }
+        job().await;
     }
 }
 
@@ -210,6 +232,47 @@ mod tests {
         tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks()
+    }
+
+    #[tokio::test]
+    async fn stopping_the_pruner_lets_a_prune_in_progress_finish() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        let stop = CancellationToken::new();
+        let (started, started_rx) = oneshot::channel::<()>();
+        let (release, release_rx) = oneshot::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut first = Some((started, release_rx));
+        let job = {
+            let finished = finished.clone();
+            move || {
+                let first = first.take();
+                let finished = finished.clone();
+                async move {
+                    if let Some((started, release)) = first {
+                        started.send(()).unwrap();
+                        release.await.unwrap();
+                    }
+                    finished.store(true, Ordering::SeqCst);
+                }
+            }
+        };
+        let pruner = tokio::spawn(repeat_until(
+            PRUNE_EVERY,
+            stop.clone().cancelled_owned(),
+            job,
+        ));
+
+        started_rx.await.unwrap();
+        stop.cancel();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!pruner.is_finished(), "stopped in the middle of a prune");
+        release.send(()).unwrap();
+        pruner.await.unwrap();
+        assert!(finished.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
