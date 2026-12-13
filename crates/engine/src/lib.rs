@@ -42,9 +42,10 @@
 //! 1. Apply the [`CheckResult`](uptimefish_core::CheckResult) to a copy of
 //!    the [`MonitorState`](uptimefish_core::MonitorState).
 //! 2. On `Down`, open an incident; on `Recovered`, resolve the open one.
-//!    Either way, storage saves the new state in the same transaction, and
-//!    allows at most one open incident per monitor. The result is appended
-//!    once that commits and the alert is handed off.
+//!    Either way, storage saves the new state and writes the alert to the
+//!    alert outbox in the same transaction, and allows at most one open
+//!    incident per monitor. The result is appended once that commits and
+//!    the alert is handed off.
 //! 3. Otherwise, store the result and the new state in one transaction.
 //! 4. Notify, in the background.
 //!
@@ -57,10 +58,13 @@
 //! second incident or alert, and a recovery always finds the incident it
 //! closes.
 //!
-//! Alerts go out after the write commits, so a crash between the two loses
-//! that alert rather than sending it twice. Likewise, a crash between a
-//! transition's commit and appending its result loses that result from the
-//! history, never the state that counts it.
+//! An alert goes out after the write commits, from the outbox row written
+//! with it. An alert cut off before it is handled, by a crash, the shutdown
+//! deadline or a failed lookup of its channels, leaves its row unsent: the
+//! alert owed is recorded, though no engine takes over another's unsent rows
+//! yet, so it is not sent. A crash between a transition's commit and
+//! appending its result loses that result from the history, never the
+//! state that counts it.
 //!
 //! # Heartbeats
 //!
@@ -158,6 +162,14 @@
 //! Status-page subscribers get down and recovery notices by email too, as
 //! described in the `alert` module, counted against the same limit.
 //!
+//! Each attempt first checks that this engine still holds the alert's
+//! outbox row, and the row is marked sent once every channel and subscriber
+//! has a final outcome. A row is held by the process that raised it, named
+//! by [`EngineConfig::sender`], under a token of the raising engine's own,
+//! so a delivery stops once another engine takes its row over, or the
+//! monitor is deleted. Every attempt is logged with its outbox row and
+//! [`EngineConfig::lease_epoch`].
+//!
 //! # Maintenance windows
 //!
 //! While a maintenance window covers a monitor, its checks still run and
@@ -220,6 +232,7 @@ mod lanes;
 mod ledger;
 mod maintenance;
 mod monitor_task;
+mod outbox;
 mod pipeline;
 mod ports;
 mod resync;

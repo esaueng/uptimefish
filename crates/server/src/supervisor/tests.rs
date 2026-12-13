@@ -24,6 +24,8 @@ struct Log {
     running: usize,
     graceful: usize,
     handed_over: usize,
+    /// The epoch each engine started under, in order.
+    epochs: Vec<Option<u64>>,
 }
 
 /// Engines that check until told to stop, then take a while to stop: as
@@ -60,9 +62,15 @@ impl Fake {
 }
 
 impl Engines for Fake {
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started {
         {
             let mut log = self.log.lock().unwrap();
+            log.epochs.push(epoch);
             log.starts += 1;
             log.checking += 1;
             log.running += 1;
@@ -377,6 +385,8 @@ async fn a_grant_under_a_new_epoch_restarts_the_engine() {
     h.set(granted(2, 55 * SEC));
     settle().await;
     assert_eq!(h.log().starts, 2);
+    // Each engine was started under the epoch of its grant.
+    assert_eq!(h.log().epochs, [Some(1), Some(2)]);
     h.shut_down().await;
 }
 
@@ -548,6 +558,8 @@ async fn a_node_without_the_lease_takes_over_after_two_minutes_unreachable() {
             (2, 0, 2),
             "{log:?}"
         );
+        // Rule 5's engine ran without an epoch; the grant's, under it.
+        assert_eq!(log.epochs, [None, Some(4)], "{before:?}");
         h.shut_down().await;
     }
 }

@@ -19,10 +19,10 @@ use uptimefish_core::{
 };
 use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
 use uptimefish_storage::{
-    AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ConflictKind,
+    AccountId, Agent, AgentLiveness, AgentMark, Channel, ChannelId, ClaimToken, ConflictKind,
     DELIVERY_LOG_RETRIES, IncidentId, IncidentRecord, MaintenanceId, MaintenanceWindow,
-    MonitorRecord, NewDelivery, Result, StatusPageId, StorageError, Subscriber, SubscriberId,
-    SubscriberTarget,
+    MonitorRecord, NewDelivery, NewOutbox, OutboxId, Result, SenderId, StatusPageId, StorageError,
+    Subscriber, SubscriberId, SubscriberTarget,
 };
 use url::Url;
 
@@ -144,6 +144,79 @@ struct StoreInner {
     /// How long a read of every active monitor takes to return after it
     /// takes its snapshot.
     read_lag: Duration,
+    /// Alert outbox rows, by id from 1.
+    outbox: Vec<OutboxRow>,
+    /// Fence checks so far.
+    fences: u32,
+    /// Upcoming fence checks to fail with a backend error.
+    fail_fences: u32,
+    /// `outbox_sent` calls so far.
+    sent_calls: u32,
+    /// Upcoming `outbox_sent` calls to fail with a backend error.
+    fail_outbox_sent: u32,
+    /// Rows are taken over by another process as soon as they commit.
+    take_over_rows: bool,
+}
+
+/// An alert outbox row, as storage keeps it.
+#[derive(Debug, Clone)]
+struct OutboxRow {
+    id: OutboxId,
+    monitor: MonitorId,
+    incident: Option<IncidentId>,
+    event: &'static str,
+    draft: NewOutbox,
+    /// The current hold, as a claim would change it.
+    owner: SenderId,
+    token: ClaimToken,
+    sent_at: Option<Timestamp>,
+}
+
+impl StoreInner {
+    /// Writes `draft`, if any, as storage does in the transition's
+    /// transaction.
+    fn write_outbox(
+        &mut self,
+        monitor: MonitorId,
+        incident: Option<IncidentId>,
+        event: &'static str,
+        draft: Option<&NewOutbox>,
+    ) -> Option<OutboxId> {
+        let draft = draft?;
+        let id = OutboxId(self.outbox.len() as u64 + 1);
+        let (owner, token) = if self.take_over_rows {
+            (
+                SenderId::new("b:other").unwrap(),
+                ClaimToken::new("c:other").unwrap(),
+            )
+        } else {
+            (draft.owner.clone(), draft.claim.clone())
+        };
+        self.outbox.push(OutboxRow {
+            id,
+            monitor,
+            incident,
+            event,
+            draft: draft.clone(),
+            owner,
+            token,
+            sent_at: None,
+        });
+        Some(id)
+    }
+
+    /// The row, if `owner` holds it under `token` and it is unsent.
+    fn held(
+        &mut self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+    ) -> Option<&mut OutboxRow> {
+        self.outbox
+            .iter_mut()
+            .find(|row| row.id == id && &row.owner == owner && &row.token == token)
+            .filter(|row| row.sent_at.is_none())
+    }
 }
 
 /// Whether `results` already holds this agent result, which storage keeps
@@ -385,7 +458,8 @@ impl Store for FakeStore {
         incident: &Incident,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<IncidentRecord> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(IncidentRecord, Option<OutboxId>)> {
         if self.with(|s| s.hang_open_incident) {
             std::future::pending::<()>().await;
         }
@@ -410,9 +484,10 @@ impl Store for FakeStore {
                 incident: *incident,
             };
             s.incidents.push(record);
+            let row = s.write_outbox(incident.monitor, Some(record.id), "down", outbox);
             Self::save(s, incident.monitor, state);
             Self::moved_after_transition(s, incident.monitor, on);
-            Ok(record)
+            Ok((record, row))
         })
     }
 
@@ -422,7 +497,8 @@ impl Store for FakeStore {
         at: Timestamp,
         state: &MonitorState,
         on: Option<LocationId>,
-    ) -> Result<Option<IncidentRecord>> {
+        outbox: Option<&NewOutbox>,
+    ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
         self.with(|s| {
             if s.fail_resolve > 0 {
                 s.fail_resolve -= 1;
@@ -433,18 +509,59 @@ impl Store for FakeStore {
             }
             Self::save(s, id, state);
             Self::moved_after_transition(s, id, on);
-            let Some(open) = s
+            let resolved = s
                 .incidents
                 .iter_mut()
                 .find(|r| r.incident.monitor == id && r.incident.is_open())
-            else {
-                return Ok(None);
-            };
-            // Like storage, a resolution before the start, from clock
-            // skew, is moved up to the start.
-            let started_at = open.incident.started_at;
-            open.incident.resolve(at.max(started_at));
-            Ok(Some(*open))
+                .map(|open| {
+                    // Like storage, a resolution before the start, from
+                    // clock skew, is moved up to the start.
+                    let started_at = open.incident.started_at;
+                    open.incident.resolve(at.max(started_at));
+                    *open
+                });
+            let row = s.write_outbox(id, resolved.map(|r| r.id), "recovered", outbox);
+            Ok((resolved, row))
+        })
+    }
+
+    async fn fence_outbox(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        _now: Timestamp,
+    ) -> Result<bool> {
+        self.with(|s| {
+            s.fences += 1;
+            if s.fail_fences > 0 {
+                s.fail_fences -= 1;
+                return Err(backend());
+            }
+            Ok(s.held(id, owner, token).is_some())
+        })
+    }
+
+    async fn outbox_sent(
+        &self,
+        id: OutboxId,
+        owner: &SenderId,
+        token: &ClaimToken,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.with(|s| {
+            s.sent_calls += 1;
+            if s.fail_outbox_sent > 0 {
+                s.fail_outbox_sent -= 1;
+                return Err(backend());
+            }
+            Ok(match s.held(id, owner, token) {
+                Some(row) => {
+                    row.sent_at = Some(now);
+                    true
+                }
+                None => false,
+            })
         })
     }
 
@@ -781,6 +898,9 @@ struct FakeNotifier {
     email_accounts: Mutex<Vec<u64>>,
     /// Whether SMTP is unset.
     no_smtp: std::sync::atomic::AtomicBool,
+    /// Channels whose sends never return and never reach the provider,
+    /// as when the engine stops before the request goes out.
+    held: Mutex<Vec<String>>,
 }
 
 impl FakeNotifier {
@@ -833,6 +953,9 @@ impl Notifier for FakeNotifier {
         event: &Event,
     ) -> std::result::Result<(), DeliveryError> {
         let key = channel_key(channel);
+        if self.held.lock().unwrap().contains(&key) {
+            std::future::pending::<()>().await;
+        }
         let (name, cause) = match &event.kind {
             EventKind::Down { cause, .. } => ("down", Some(*cause)),
             EventKind::Recovered { .. } => ("recovered", None),
@@ -3163,6 +3286,7 @@ async fn alerts_carry_the_dashboard_link() {
             cause: Failure::Timeout,
             started_at: ts(T0),
         },
+        outbox: None,
     };
     let alerts = crate::alert::Alerts::new(
         h.store.clone(),
@@ -5299,3 +5423,5 @@ async fn a_task_first_run_after_a_stop_or_hand_over_applies_nothing() {
         assert!(tasks.set.is_empty(), "{stopping}");
     }
 }
+
+mod outbox;

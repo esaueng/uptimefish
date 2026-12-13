@@ -112,12 +112,21 @@ pub(crate) struct Started {
 pub(crate) trait Engines: Send + 'static {
     /// A new engine, which loads every monitor and its saved state as it
     /// starts, and runs until `shutdown` is cancelled, or is handed over
-    /// once `hand_over` is.
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started;
+    /// once `hand_over` is. It runs under the lease `epoch`, `None` when
+    /// it runs without a grant, which it records on the alerts it raises
+    /// and the deliveries it logs.
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started;
 }
 
 /// Builds the server's engines over its storage, checker and dispatcher.
 pub(crate) struct Builder {
+    /// Every engine's settings, the process's one
+    /// [`sender`](EngineConfig::sender) included, apart from the epoch.
     pub config: EngineConfig,
     pub storage: Arc<dyn Storage>,
     pub checker: Checker,
@@ -127,9 +136,16 @@ pub(crate) struct Builder {
 }
 
 impl Engines for Builder {
-    fn start(&mut self, shutdown: CancellationToken, hand_over: CancellationToken) -> Started {
+    fn start(
+        &mut self,
+        shutdown: CancellationToken,
+        hand_over: CancellationToken,
+        epoch: Option<u64>,
+    ) -> Started {
+        let mut config = self.config.clone();
+        config.lease_epoch = epoch;
         let engine = Engine::new(
-            self.config.clone(),
+            config,
             self.storage.clone(),
             self.checker.clone(),
             self.dispatcher.clone(),
@@ -209,7 +225,7 @@ pub(crate) async fn supervise(
         let Started {
             mut run,
             mut checks_stopped,
-        } = engines.start(shutdown.clone(), hand_over.clone());
+        } = engines.start(shutdown.clone(), hand_over.clone(), epoch);
         let ended = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();

@@ -11,6 +11,33 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- The engine writes each down and recovery alert to the alert outbox in
+  the same transaction that opens or resolves its incident, and sends the
+  alert from that row. Before every attempt, to a channel or a status-page
+  subscriber, it checks that it still holds the row; if it no longer does,
+  that delivery stops, without counting a failure, and an email
+  reservation is given back. If the check itself fails, the attempt goes
+  ahead. The row is marked sent once every channel and subscriber has a
+  final outcome: delivered, given up, or skipped. Delivery log entries now
+  record their outbox row, the engine's alert-lease epoch and, for a
+  notice, the subscriber. Engines do not yet take over rows that another
+  left unsent, so an alert cut off by a crash or a shutdown is still not
+  sent, but its row records it.
+- `EngineConfig::sender` names the server process that owns its engines'
+  outbox rows: `a:` or `b:` after the witness's `node`, otherwise `n:`,
+  then 32 random hex digits, made once per process. `EngineConfig::lease_epoch`
+  is the alert-lease epoch an engine runs under, which the server sets
+  for each engine it starts.
+
+### Changed
+
+- Deleting a monitor stops the retries of its alerts still under way, as
+  its outbox rows go with it.
+- Each delivery attempt makes one more database round trip, to check the
+  outbox row, and each alert one more, to mark it sent.
+
 ## 0.9.0 - 2026-12-13
 
 ### Breaking

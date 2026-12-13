@@ -14,9 +14,10 @@
 //!   count and time), so every heartbeat miss goes this way. A passing
 //!   result that leaves the state as it was is appended on its own, since
 //!   there is nothing to keep in step.
-//! - A transition writes the incident and the state in one transaction, and
-//!   the result is appended once that commits, after its alert is handed
-//!   off, so a slow or stuck append never holds back the alert.
+//! - A transition writes the incident and the state in one transaction,
+//!   with the alert it raises in the alert outbox, and the result is
+//!   appended once that commits, after its alert is handed off, so a slow
+//!   or stuck append never holds back the alert.
 //!
 //! So the saved state always counts every stored failure, and loading a
 //! monitor can trust it alone.
@@ -24,9 +25,10 @@
 use uptimefish_core::{
     CheckResult, Incident, MonitorId, MonitorState, Outcome, Timestamp, Transition,
 };
-use uptimefish_storage::{ConflictKind, MonitorRecord, Result, StorageError};
+use uptimefish_storage::{ConflictKind, MonitorRecord, NewOutbox, OutboxId, Result, StorageError};
 
 use crate::alert::{Alert, AlertKind};
+use crate::outbox::{OutboxHold, Raiser};
 use crate::store::Store;
 
 /// What applying one observation leaves for the caller to do.
@@ -68,10 +70,26 @@ pub(crate) fn is_refusal(error: &StorageError) -> bool {
     matches!(error, StorageError::Conflict(ConflictKind::NotAssigned))
 }
 
+/// How a transition's alert is written to the outbox: as `raiser`, at
+/// `now`.
+#[derive(Clone, Copy)]
+pub(crate) struct Raise<'a> {
+    pub raiser: &'a Raiser,
+    pub now: Timestamp,
+}
+
+impl Raise<'_> {
+    fn draft(self, record: &MonitorRecord, down_since: Timestamp) -> NewOutbox {
+        self.raiser.draft(record, down_since, self.now)
+    }
+}
+
 /// Applies `outcome`, observed at `at`, to `state` and persists the change
-/// along with `result`, the check result to store, if any.
+/// along with `result`, the check result to store, if any. A transition
+/// writes its alert to the outbox with `raise`, if given.
 pub(crate) async fn observe(
     store: &dyn Store,
+    raise: Option<Raise<'_>>,
     record: &MonitorRecord,
     state: &mut MonitorState,
     result: Option<&CheckResult>,
@@ -116,10 +134,14 @@ pub(crate) async fn observe(
                 resolved_at: None,
                 cause,
             };
-            match store.open_incident(&incident, &next, on).await {
-                Ok(opened) => {
+            let draft = raise.map(|raise| raise.draft(record, at));
+            match store
+                .open_incident(&incident, &next, on, draft.as_ref())
+                .await
+            {
+                Ok((opened, row)) => {
                     *state = next;
-                    tracing::info!(incident = %opened.id, cause = %cause, "monitor down");
+                    tracing::info!(incident = %opened.id, cause = %cause, outbox = ?row.map(|id| id.get()), "monitor down");
                     Applied {
                         alert: Some(Alert::new(
                             record,
@@ -128,6 +150,7 @@ pub(crate) async fn observe(
                                 cause,
                                 started_at: at,
                             },
+                            hold(raise, row),
                         )),
                         append_result: result.is_some(),
                         stored: false,
@@ -159,8 +182,12 @@ pub(crate) async fn observe(
             }
         }
         Some(Transition::Recovered { at, down_since }) => {
-            match store.resolve_incident(monitor.id, at, &next, on).await {
-                Ok(resolved) => {
+            let draft = raise.map(|raise| raise.draft(record, down_since));
+            match store
+                .resolve_incident(monitor.id, at, &next, on, draft.as_ref())
+                .await
+            {
+                Ok((resolved, row)) => {
                     *state = next;
                     let started_at = resolved.map_or(down_since, |r| r.incident.started_at);
                     match &resolved {
@@ -175,6 +202,7 @@ pub(crate) async fn observe(
                                 started_at,
                                 resolved_at: at,
                             },
+                            hold(raise, row),
                         )),
                         append_result: result.is_some(),
                         stored: false,
@@ -188,6 +216,11 @@ pub(crate) async fn observe(
             }
         }
     }
+}
+
+/// The hold on the outbox row a transition wrote, if it wrote one.
+fn hold(raise: Option<Raise<'_>>, row: Option<OutboxId>) -> Option<OutboxHold> {
+    Some(raise?.raiser.hold(row?))
 }
 
 /// Saves `state`, with `result` in the same transaction if there is one.

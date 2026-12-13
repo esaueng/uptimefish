@@ -831,7 +831,11 @@ impl MonitorTask {
         }
         let store = &*self.shared.store;
         let state = &mut self.state;
-        let applied = pipeline::observe(store, record, state, result, outcome, at).await;
+        let raise = self.shared.raiser.as_ref().map(|raiser| pipeline::Raise {
+            raiser,
+            now: self.shared.clock.now(),
+        });
+        let applied = pipeline::observe(store, raise, record, state, result, outcome, at).await;
         let mut stored = applied.stored;
         let refused = applied.refused;
         if let Some(alert) = applied.alert {

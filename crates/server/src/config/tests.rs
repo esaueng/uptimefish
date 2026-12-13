@@ -910,9 +910,23 @@ fn without_peer_keys_there_is_no_peer() {
         &[("/token", WITNESS_TOKEN)],
     )
     .unwrap();
+    let engine = config.engine_config();
     let witness = config.witness.unwrap();
     assert!(witness.peer.is_none());
     assert_eq!(witness.node, Some(Node::B));
+    // The alerts' sender is named for the node.
+    let sender = engine.sender.unwrap();
+    assert!(sender.as_str().starts_with("b:"), "{sender}");
+}
+
+#[test]
+fn each_process_s_alerts_have_a_sender_of_their_own() {
+    let config = load_with(None, &[], &[]).unwrap();
+    let (one, two) = (config.engine_config(), config.engine_config());
+    let sender = one.sender.clone().unwrap();
+    assert!(sender.as_str().starts_with("n:"), "{sender}");
+    assert_ne!(one.sender, two.sender);
+    assert_eq!(one.lease_epoch, None);
 }
 
 #[test]

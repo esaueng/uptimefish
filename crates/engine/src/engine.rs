@@ -26,6 +26,7 @@ use crate::handle::{Command, Counters, EngineHandle};
 use crate::ledger::Ledger;
 use crate::maintenance;
 use crate::monitor_task::{Loaded, MonitorTask, Msg};
+use crate::outbox::Raiser;
 use crate::ports::Probe;
 use crate::resync::{Plan, Resync};
 use crate::store::{StorageStore, Store};
@@ -64,6 +65,9 @@ pub(crate) struct Shared {
     pub permits: Arc<Semaphore>,
     pub alerts: Arc<Alerts>,
     pub windows: Arc<Windows>,
+    /// Who this engine's alerts are written to the outbox as; `None` sends
+    /// them from memory only.
+    pub raiser: Option<Raiser>,
 }
 
 /// Runs checks, tracks state, raises incidents and sends alerts.
@@ -128,6 +132,13 @@ impl Engine {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
+        let raiser = Raiser::new(&config);
+        if raiser.is_none() {
+            tracing::warn!(
+                "no sender id or no randomness for the alert outbox; alerts are sent from memory, \
+                 and one whose engine stops before it goes out is lost"
+            );
+        }
         let counters = Arc::new(Counters::default());
         let ledger = Arc::new(Ledger::new(clock.clone()));
         let alerts = Arc::new(Alerts::new(
@@ -148,6 +159,7 @@ impl Engine {
             ledger: ledger.clone(),
             alerts,
             windows: Arc::new(Windows::default()),
+            raiser,
         });
         Ok(Self {
             shared,
