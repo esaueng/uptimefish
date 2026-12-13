@@ -45,8 +45,8 @@ use uptimefish_notify::{
     LinkError, LinkPurpose, LinkToken, MAX_LINK_TOKEN_BYTES, confirm_url, confirmation_email,
 };
 use uptimefish_storage::{
-    BarStatus, BarWindow, DeliveryKey, EMAIL_KIND, MaintenanceWindow, NewDelivery, RollupBucket,
-    StatusPage, Subscriber, Subscription, Uptime,
+    AccountId, BarStatus, BarWindow, DeliveryKey, EMAIL_KIND, MaintenanceWindow, NewDelivery,
+    RollupBucket, StatusPage, Subscriber, Subscription, Uptime,
 };
 
 use super::dashboard::MonitorStatus;
@@ -427,8 +427,8 @@ pub(super) async fn subscribe_handler(
 /// a confirmation email, when due, is sent in the background.
 ///
 /// 403 `subscriptions_unavailable` when the page does not offer
-/// subscriptions, 422 for an implausible address, 429 past the rate
-/// limits.
+/// subscriptions, 403 `subscriptions_full` at the account's subscriber
+/// limit, 422 for an implausible address, 429 past the rate limits.
 pub async fn subscribe(
     state: &ApiState,
     page: &StatusPage,
@@ -455,6 +455,10 @@ pub async fn subscribe(
         .subscribe_page
         .take(&page.id.0, now)
         .map_err(ApiError::rate_limited)?;
+    // Refused alike for every address, so a full page reveals nothing
+    // about who is subscribed, and no confirmation goes out for a
+    // subscription that could not be confirmed.
+    room_for_subscriber(state, page.account).await?;
 
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| ApiError::log("no randomness", error))?;
@@ -658,12 +662,47 @@ async fn page_ref(state: &ApiState, subscriber: &Subscriber) -> Result<PageRef, 
     })
 }
 
+/// 403 `subscriptions_full` when the account has as many confirmed
+/// subscribers as its limits allow. The visitor is not told the limit,
+/// which is the page owner's business.
+async fn room_for_subscriber(state: &ApiState, account: AccountId) -> Result<(), ApiError> {
+    let limits = &state.config().limits;
+    if limits.max_subscribers.is_none() {
+        return Ok(());
+    }
+    let existing = state.storage().count_subscribers(account).await?;
+    limits.allow_new_subscriber(existing).map_err(|_| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "subscriptions_full",
+            "this status page is not taking new subscribers right now",
+        )
+    })
+}
+
 /// Confirms the subscription a confirmation link names. A link whose
-/// subscriber is gone is 400 `invalid_link`.
+/// subscriber is gone is 400 `invalid_link`; one that would take the
+/// account past its subscriber limit is 403 `subscriptions_full`, and
+/// stays usable once there is room. Confirming again succeeds.
 pub async fn confirm(state: &ApiState, token: &str) -> Result<SubscriptionResult, ApiError> {
     let Some(subscriber) = linked(state, token, LinkPurpose::Confirm).await? else {
         return Err(invalid_link());
     };
+    if !subscriber.is_confirmed() {
+        Pause::pass(state.email_pauses().before_room_check.as_ref()).await;
+        if let Err(full) = room_for_subscriber(state, subscriber.account).await {
+            // The same link may have been confirmed meanwhile, which then
+            // took the last place; confirming again still succeeds.
+            let now_confirmed = state
+                .storage()
+                .subscriber(subscriber.id)
+                .await?
+                .is_some_and(|s| s.is_confirmed());
+            if !now_confirmed {
+                return Err(full);
+            }
+        }
+    }
     let subscriber = state
         .storage()
         .confirm_subscriber(subscriber.id, state.now())

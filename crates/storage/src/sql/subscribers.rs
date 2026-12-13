@@ -209,6 +209,18 @@ pub(super) async fn delete(pool: &Pool, id: SubscriberId) -> Result<bool> {
     Ok(done.rows_affected() > 0)
 }
 
+/// Confirmed subscribers of all the account's pages.
+pub(super) async fn count(pool: &Pool, account: AccountId) -> Result<u32> {
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM status_page_subscribers s JOIN status_pages p ON p.id = s.page_id \
+         WHERE p.account_id = $1 AND s.confirmed_at IS NOT NULL",
+    )
+    .bind(sql_id(account.get()))
+    .fetch_one(pool)
+    .await?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// The caller has checked the page is in the account.
 pub(super) async fn for_page(
     conn: &mut Conn,

@@ -74,7 +74,7 @@ Every error has this shape and an HTTP status to match:
 |--------|-------|
 | 400 | `bad_request`, `invalid_json`, `invalid_query`, `invalid_link`, `invalid_gzip` |
 | 401 | `unauthorized`, `invalid_credentials` (login) |
-| 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change), `subscriptions_unavailable` |
+| 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change), `subscriptions_unavailable`, `subscriptions_full` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done`, `in_use`, `too_many_tokens` |
@@ -649,6 +649,15 @@ are limited to 10 per IP address and 100 per page per hour (429). 403
 `subscriptions_unavailable` when the page has subscriptions off or the
 server has no SMTP settings; 404 for an unpublished page. Unconfirmed
 addresses are deleted after 7 days.
+
+`Limits::max_subscribers` caps the confirmed subscribers across all of an
+account's pages; addresses waiting to confirm are not counted. At the cap,
+subscribing is 403 `subscriptions_full` for every address, and confirming a
+pending one is 403 `subscriptions_full` too; its link keeps working until
+it expires, so it can be followed again once there is room. The response
+does not say what the limit is. The check counts before it writes, so
+simultaneous confirmations can go past the cap by a few, as the monitor
+and agent limits can.
 
 Confirmed subscribers are emailed when a listed monitor goes down or
 recovers, and when a maintenance window covering one starts, counted

@@ -1275,6 +1275,10 @@ impl Storage for Store {
         subscribers::for_page(&mut conn, page, paging).await
     }
 
+    async fn count_subscribers(&self, account: AccountId) -> Result<u32> {
+        subscribers::count(&self.pool, account).await
+    }
+
     async fn remove_page_subscriber(
         &self,
         account: AccountId,

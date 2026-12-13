@@ -567,6 +567,120 @@ async fn confirmation_emails_count_toward_the_monthly_limit() {
 }
 
 #[tokio::test]
+async fn the_subscriber_limit_counts_confirmed_subscribers() {
+    let (app, mail) = app_with_mail(|config| config.limits.max_subscribers = Some(1)).await;
+    let owner = app.setup_owner().await;
+    let (id, ..) = page(&app, &owner).await;
+    let confirm = |token: String| {
+        app.post("/api/v1/public/subscriptions/confirm")
+            .no_csrf()
+            .json(json!({ "token": token }))
+            .send()
+    };
+    let link = "https://uptime.example/subscriptions/confirm/";
+
+    // Pending addresses do not count, so both get a link.
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    let first = token(&mail.wait_for(1).await[0], link);
+    subscribe(&app, "b@example.com", "198.51.100.2")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    let second = token(&mail.wait_for(2).await[1], link);
+    confirm(first.clone()).await.expect(StatusCode::OK, "");
+
+    // Full: every address is refused alike, the subscribed one too, and no
+    // email goes out.
+    for (email, ip) in [
+        ("c@example.com", "198.51.100.3"),
+        ("a@example.com", "198.51.100.4"),
+    ] {
+        let refused = subscribe(&app, email, ip).await;
+        refused.expect(StatusCode::FORBIDDEN, "subscriptions_full");
+        assert!(!refused.text.contains("limit of"), "the limit is not shown");
+    }
+    let full = confirm(second.clone()).await;
+    full.expect(StatusCode::FORBIDDEN, "subscriptions_full");
+    // Confirming again still works.
+    confirm(first).await.expect(StatusCode::OK, "");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mail.messages().len(), 2);
+
+    // Room again: the waiting link now works.
+    let listed = app
+        .get(&format!("/api/v1/status-pages/{id}/subscribers"))
+        .auth(&owner)
+        .send()
+        .await;
+    let confirmed = listed.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["confirmed"] == true)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.delete(&format!(
+        "/api/v1/status-pages/{id}/subscribers/{confirmed}"
+    ))
+    .auth(&owner)
+    .send()
+    .await
+    .expect(StatusCode::NO_CONTENT, "");
+    confirm(second).await.expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
+async fn a_link_confirmed_twice_at_once_succeeds_twice_at_the_limit() {
+    let before_room_check = Pause::closed();
+    let (app, mail) = app_with_pauses(
+        |config| config.limits.max_subscribers = Some(1),
+        EmailPauses {
+            before_room_check: Some(before_room_check.clone()),
+            ..EmailPauses::default()
+        },
+    )
+    .await;
+    let owner = app.setup_owner().await;
+    let (id, ..) = page(&app, &owner).await;
+    subscribe(&app, "a@example.com", "198.51.100.1")
+        .await
+        .expect(StatusCode::ACCEPTED, "");
+    let link = token(
+        &mail.wait_for(1).await[0],
+        "https://uptime.example/subscriptions/confirm/",
+    );
+    let confirm = || {
+        app.post("/api/v1/public/subscriptions/confirm")
+            .no_csrf()
+            .json(json!({ "token": link.clone() }))
+            .send()
+    };
+    // Both read the subscriber as pending; the first takes the last place
+    // before the second checks the limit.
+    let (first, second, ()) = tokio::join!(confirm(), confirm(), async {
+        before_room_check.arrivals(2).await;
+        before_room_check.release(1);
+        for tries in 0.. {
+            let listed = app
+                .get(&format!("/api/v1/status-pages/{id}/subscribers"))
+                .auth(&owner)
+                .send()
+                .await;
+            if listed.body["items"][0]["confirmed"] == true {
+                break;
+            }
+            assert!(tries < 500, "the first confirmation never committed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        before_room_check.release(1);
+    });
+    first.expect(StatusCode::OK, "");
+    second.expect(StatusCode::OK, "");
+}
+
+#[tokio::test]
 async fn subscribers_are_admin_only_and_stay_in_the_account() {
     let (app, owner, _, id) = mail_app().await;
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;

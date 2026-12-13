@@ -954,6 +954,10 @@ pub trait Storage: Send + Sync + 'static {
         paging: Page,
     ) -> Result<Vec<Subscriber>>;
 
+    /// The account's confirmed subscribers across all its pages, for
+    /// [`Limits::allow_new_subscriber`](uptimefish_core::Limits::allow_new_subscriber).
+    async fn count_subscribers(&self, account: AccountId) -> Result<u32>;
+
     /// Removes one subscriber from a page of the account.
     async fn remove_page_subscriber(
         &self,
