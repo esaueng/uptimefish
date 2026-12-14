@@ -72,6 +72,8 @@ pub(crate) struct MonitorTask {
     id: MonitorId,
     shared: Arc<Shared>,
     record: Option<MonitorRecord>,
+    /// Unlike deletion, suspension still owes any probe in flight to history.
+    suspended: bool,
     state: MonitorState,
     /// Whether `state` came from storage, rather than being the default.
     state_loaded: bool,
@@ -117,6 +119,7 @@ impl MonitorTask {
             id,
             shared,
             record,
+            suspended: false,
             state,
             state_loaded,
             next: None,
@@ -155,6 +158,11 @@ impl MonitorTask {
                 }
                 continue;
             }
+            // Finish any probe and process edits queued while storing its
+            // result before retiring. A later edit can spawn a fresh task.
+            if self.suspended && self.retry_reload.is_none() && messages.is_empty() {
+                return;
+            }
             let wake = self.wake_at();
             tokio::select! {
                 biased;
@@ -189,7 +197,7 @@ impl MonitorTask {
             Some(Msg::Gone) => {
                 tracing::debug!("monitor no longer active in storage; reloading it");
                 self.reload_with_state().await;
-                if self.record.is_none() && self.retry_reload.is_none() {
+                if self.record.is_none() && !self.suspended && self.retry_reload.is_none() {
                     // Deleted: end as on a reported removal.
                     tracing::debug!("monitor removed");
                     self.set_next(None);
@@ -243,6 +251,7 @@ impl MonitorTask {
             Ok(None) => {
                 tracing::debug!("monitor not found or not active; not scheduling it");
                 self.record = None;
+                self.suspended = false;
                 self.active.store(false, Ordering::Relaxed);
                 self.set_next(None);
                 return;
@@ -289,7 +298,8 @@ impl MonitorTask {
     async fn apply(&mut self, record: MonitorRecord) {
         // A local edit or the last-ping read can change the kind or
         // assignment between bulk reads. Leave the saved state untouched.
-        if self.shared.config.suspend.includes(&record) {
+        self.suspended = self.shared.config.suspend.includes(&record);
+        if self.suspended {
             self.active.store(false, Ordering::Relaxed);
             self.set_next(None);
             self.record = None;
@@ -522,16 +532,17 @@ impl MonitorTask {
                 return;
             }
         }
-        let Some(current) = self.record.as_ref() else {
-            return;
-        };
-        let stored = if switched_kind(&record, current) {
-            tracing::debug!("check finished after a change of check kind; not applied");
-            self.store_unapplied(&result).await
-        } else {
-            self.process(&record, Some(&result), &result.outcome, started_at)
-                .await
-                .stored
+        let stored = match self.record.as_ref() {
+            None if !self.suspended => return,
+            Some(current) if !switched_kind(&record, current) => {
+                self.process(&record, Some(&result), &result.outcome, started_at)
+                    .await
+                    .stored
+            }
+            _ => {
+                tracing::debug!("check finished after suspension or a change of kind; not applied");
+                self.store_unapplied(&result).await
+            }
         };
         if stored {
             shared.ledger.credit(self.id, due);
