@@ -1,0 +1,4 @@
+//! Node B's observations during primary outages. This module never grants
+//! permission to run an engine or changes the witness state.
+
+pub(crate) mod detect;

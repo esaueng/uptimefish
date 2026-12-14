@@ -195,6 +195,16 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         );
     }
 
+    let probes = match (&config.database, &config.standby_url) {
+        (
+            crate::config::DatabaseUrl::Postgres(primary),
+            Some(crate::config::DatabaseUrl::Postgres(standby)),
+        ) => Some(
+            crate::degraded::detect::Databases::new(primary.expose(), standby.expose())
+                .map_err(StartError::Database)?,
+        ),
+        _ => None,
+    };
     let database = if config.standby_url.is_some() {
         database.close().await;
         let crate::config::DatabaseUrl::Postgres(primary) = &config.database else {
@@ -382,11 +392,30 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .into_future()
     });
+    let observer = probes.zip(witness.as_ref()).and_then(|(db, client)| {
+        Some(crate::degraded::detect::observe(
+            db,
+            client.peer_client.clone()?,
+            client.state(),
+            current.contact.clone(),
+            hooks.witness_timing.unwrap_or_default(),
+        ))
+    });
     // Either listener failing stops the server.
     let http = async move {
         match peer_http {
             Some(peer_http) => tokio::try_join!(http, peer_http).map(|_| ()),
             None => http.await,
+        }
+    };
+    let http = async move {
+        if let Some(observer) = observer {
+            tokio::select! {
+                result = http => result,
+                () = observer => Err(io::Error::other("outage observer stopped")),
+            }
+        } else {
+            http.await
         }
     };
     let engine_task = match lease {

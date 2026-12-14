@@ -468,6 +468,7 @@ impl Default for Timing {
 
 /// A running witness client.
 pub struct Witness {
+    pub(crate) peer_client: Option<PeerClient>,
     url: Url,
     state: watch::Receiver<WitnessState>,
     stop: CancellationToken,
@@ -535,7 +536,8 @@ impl Witness {
             Some(peer) => Some((peer.node, PeerClient::new(peer, &timing)?)),
             None => None,
         };
-        Ok(Self::spawn_parts(
+        let peer_client = peer.as_ref().map(|(_, client)| client.clone());
+        let mut witness = Self::spawn_parts(
             config.url.clone(),
             client,
             peer,
@@ -544,7 +546,9 @@ impl Witness {
             tx,
             checking,
             stopping,
-        ))
+        );
+        witness.peer_client = peer_client;
+        Ok(witness)
     }
 
     /// Starts the client over `lease`, and with `peer`, the poller that
@@ -593,6 +597,7 @@ impl Witness {
         let state = tx.subscribe();
         let task = tokio::spawn(run(lease, figures, tx, stop.clone(), timing, side));
         Self {
+            peer_client: None,
             url,
             state,
             stop,
