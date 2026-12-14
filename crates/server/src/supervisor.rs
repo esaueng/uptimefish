@@ -241,7 +241,14 @@ impl Engines for Builder {
                         .engine(config, probe, notifier)
                         .expect("engine settings were checked at startup");
                     current.set(engine.handle());
-                    let result = engine.run_with(shutdown, hand_over).await;
+                    let result = {
+                        let run = engine.run_with(shutdown, hand_over);
+                        tokio::pin!(run);
+                        tokio::select! {
+                            result = &mut run => result,
+                            () = store.watch_results() => run.await,
+                        }
+                    };
                     // A failed load can retry the same unsealed session.
                     if result.is_ok() {
                         let store = Arc::try_unwrap(store)

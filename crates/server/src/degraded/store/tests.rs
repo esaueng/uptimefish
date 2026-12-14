@@ -2151,3 +2151,77 @@ async fn reopening_uses_the_new_budget_and_preserves_existing_history() {
         }
     )));
 }
+
+#[tokio::test]
+async fn result_worker_failure_is_reported_once_without_another_probe() {
+    let scene = Scene::new().await;
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), TestSpace(8 << 30))
+        .unwrap();
+    // Fail segment creation on the writer thread after enqueue succeeds.
+    std::fs::create_dir(writer.dir().join("results-000001.jsonl")).unwrap();
+    let store = scene.load_writer(writer).await;
+    let result = CheckResult {
+        monitor: scene.id,
+        location: LocationId(2),
+        started_at: AT,
+        elapsed: Duration::ZERO,
+        outcome: Outcome::Up { status: None },
+        tls_days_remaining: None,
+    };
+    store.append_result(&result).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), store.watch_results())
+        .await
+        .unwrap();
+    assert_eq!(store.inner.lock().await.errors, 1);
+    store.watch_results().await;
+    assert_eq!(store.inner.lock().await.errors, 1);
+    assert!(store.seal().await.is_err());
+}
+
+#[tokio::test]
+async fn damaged_history_does_not_block_standby_alerts_on_restart() {
+    use crate::degraded::activation::open_writer_on;
+    let scene = Scene::new().await;
+    scene.load(false).await.close().await.unwrap();
+    let path = scene
+        .spool
+        .session_dir(&scene.header.session)
+        .join("results-000001.jsonl");
+    let damaged = b"corrupt line\nmore data\n";
+    std::fs::write(&path, damaged).unwrap();
+    let writer = open_writer_on(
+        &scene.spool,
+        &scene.header,
+        Limits::default(),
+        TestSpace(8 << 30),
+    )
+    .unwrap();
+    let store = Arc::new(scene.load_writer(writer).await);
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    let engine = store
+        .engine(
+            EngineConfig::new(LocationId(2)),
+            Arc::new(Timeout),
+            sink.clone(),
+        )
+        .unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), sink.1.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert!(Arc::into_inner(store).unwrap().seal().await.is_err());
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let snapshot = Recovery::read(&session, AT).unwrap();
+    assert_eq!(snapshot.deliveries.len(), 1);
+    assert!(snapshot.pending.is_empty());
+    assert!(!session.is_sealed());
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+}

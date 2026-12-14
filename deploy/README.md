@@ -308,8 +308,14 @@ is higher. The transition journal records dropped counts and reasons.
 Checks and alerts continue when results are dropped. Result segments rotate
 at 64 MiB and sync every second or 4 MiB. A crash can lose unsynced results.
 
-A crash can reopen an unsealed session for the same cluster. Shutdown or
-lease loss seals it. A pending journal blocks the API, normal engine starts
+After a crash, B can reopen an unsealed session for the same cluster.
+If B cannot recover the last result segment, it logs the failure and
+continues monitoring with the transition journal alone. It leaves the
+session unsealed for repair. Preserve the spool, including the damaged
+segment. Damage to the transition journal still blocks activation.
+
+Shutdown or lease loss normally seals the session. A pending journal blocks
+the API, normal engine starts
 and voluntary hand-back until replay. Automatic replay is not yet available.
 Keep this mode out of production until replay and failover testing are complete.
 

@@ -375,6 +375,8 @@ impl Spool {
             limits,
             disk: Box::new(disk),
             results_bytes,
+            result_file: None,
+            result_error: None,
             next_seq: 1,
             segment: 0,
             segment_len: 0,
@@ -397,6 +399,30 @@ impl Spool {
         limits: Limits,
         disk: impl DiskSpace,
     ) -> Result<Writer, SpoolError> {
+        self.resume(id, limits, disk, false)
+    }
+
+    /// As with [`Self::reopen`], but if only the result segments cannot
+    /// be resumed, keep monitoring with the transition journal alone.
+    /// The writer reports a result failure, counts dropped checks and
+    /// refuses to seal until a later reopen can verify the segment.
+    /// Header, transition and directory durability checks remain mandatory.
+    pub fn reopen_for_monitoring(
+        &self,
+        id: &SessionId,
+        limits: Limits,
+        disk: impl DiskSpace,
+    ) -> Result<Writer, SpoolError> {
+        self.resume(id, limits, disk, true)
+    }
+
+    fn resume(
+        &self,
+        id: &SessionId,
+        limits: Limits,
+        disk: impl DiskSpace,
+        monitoring: bool,
+    ) -> Result<Writer, SpoolError> {
         let fs = &self.shared.fs;
         let guard = self.claim(id, true)?;
         let session = self.read(id)?;
@@ -409,19 +435,37 @@ impl Spool {
         let (last_seq, end) = crate::reader::scan_transitions(&path)?;
         repair(fs, &path, end)?;
 
-        let (segment, segment_len) = match segments(&dir)?.pop() {
-            Some((n, path, _)) => {
-                let end = crate::reader::scan_results(&path)?;
-                repair(fs, &path, end)?;
-                (n, end)
-            }
-            None => (0, 0),
+        let resume_results = || -> Result<_, SpoolError> {
+            let (segment, len, file) = match segments(&dir)?.pop() {
+                Some((n, path, _)) => {
+                    let end = crate::reader::scan_results(&path)?;
+                    repair(fs, &path, end)?;
+                    let file = OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .map_err(SpoolError::io("opening", &path))?;
+                    (n, end, Some(file))
+                }
+                None => (0, 0, None),
+            };
+            Ok((segment, len, file, self.results_bytes()?, None))
         };
+        let (segment, segment_len, result_file, results_bytes, result_error) =
+            match resume_results() {
+                Ok(state) => state,
+                Err(e) if monitoring => (
+                    0,
+                    0,
+                    None,
+                    self.results_bytes().unwrap_or_default(),
+                    Some(io::Error::other(e)),
+                ),
+                Err(e) => return Err(e),
+            };
         fs.sync_dir(&dir).map_err(SpoolError::io("syncing", &dir))?;
         let sessions = self.shared.root.join(SESSIONS);
         fs.sync_dir(&sessions)
             .map_err(SpoolError::io("syncing", &sessions))?;
-        let results_bytes = self.results_bytes()?;
         Writer::start(Start {
             fs: fs.clone(),
             dir,
@@ -429,6 +473,8 @@ impl Spool {
             limits,
             disk: Box::new(disk),
             results_bytes,
+            result_file,
+            result_error,
             next_seq: last_seq + 1,
             segment,
             segment_len,

@@ -68,6 +68,8 @@ pub(crate) struct Start {
     /// Result bytes already in the spool's pending sessions. No other
     /// writer adds to them while this one is open.
     pub results_bytes: u64,
+    pub result_file: Option<File>,
+    pub result_error: Option<io::Error>,
     pub next_seq: u64,
     /// The last result segment, or 0 for none.
     pub segment: u32,
@@ -183,6 +185,8 @@ impl Writer {
             limits,
             disk,
             results_bytes,
+            result_file,
+            result_error,
             next_seq,
             segment,
             segment_len,
@@ -196,20 +200,13 @@ impl Writer {
             .metadata()
             .map_err(SpoolError::io("reading the size of", &path))?
             .len();
-        let results = if segment > 0 {
-            let path = dir.join(segment_name(segment));
-            let file = OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .map_err(SpoolError::io("opening", &path))?;
-            Some(BufWriter::new(Segment {
+        let results = result_file.map(|file| {
+            BufWriter::new(Segment {
                 fs: fs.clone(),
                 file,
-                path,
-            }))
-        } else {
-            None
-        };
+                path: dir.join(segment_name(segment)),
+            })
+        });
 
         let shared = Arc::new(Shared::default());
         shared
@@ -244,6 +241,12 @@ impl Writer {
             last_tick: Instant::now(),
             guard: Some(guard),
         };
+        if let Some(error) = result_error {
+            // No result handle was opened. Never cut back or certify the
+            // unverified segment, even if a later transition sync succeeds.
+            worker.fail_results(error, 0);
+            worker.results_torn.clone_from(&worker.results_error);
+        }
         // Judge the first results by the space there is now.
         worker.check_space();
 

@@ -1699,3 +1699,60 @@ fn full_journal_records_each_lost_counter_reset_once_even_without_a_waiter() {
         );
     }
 }
+
+#[test]
+fn monitoring_reopen_keeps_damaged_results_and_requires_valid_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    let path = writer.dir().join(segment_name(1));
+    writer.append_result(&result(1)).unwrap();
+    writer.close().wait().unwrap();
+    append_raw(&path, b"bad checksum\nmore data\n");
+    let damaged = fs::read(&path).unwrap();
+    assert!(matches!(
+        spool.reopen(&header.session, limits(), plenty()),
+        Err(SpoolError::Read(_))
+    ));
+    for cap in [0, limits().max_result_bytes] {
+        let writer = spool
+            .reopen_for_monitoring(
+                &header.session,
+                Limits {
+                    max_result_bytes: cap,
+                    ..limits()
+                },
+                plenty(),
+            )
+            .unwrap();
+        assert!(writer.stats().results_failed);
+        assert_eq!(writer.append_result(&result(2)), Err(DropReason::Io));
+        writer.append(at(3), incident_open()).wait().unwrap();
+        assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        let session = spool.read(&header.session).unwrap();
+        assert!(!session.is_sealed());
+        let rows = records(&session);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r.body, Body::IncidentOpen { .. }))
+        );
+        assert!(rows.iter().any(|r| matches!(
+            r.body,
+            Body::ResultsDropped {
+                count: 1,
+                reason: DropReason::Io,
+                ..
+            }
+        )));
+    }
+    append_raw(
+        &spool.session_dir(&header.session).join(TRANSITIONS),
+        b"bad checksum\nmore data\n",
+    );
+    assert!(matches!(
+        spool.reopen_for_monitoring(&header.session, limits(), plenty()),
+        Err(SpoolError::Read(_))
+    ));
+}

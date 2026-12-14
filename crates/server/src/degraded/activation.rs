@@ -240,7 +240,9 @@ pub(super) fn open_writer_on(
             if session.is_sealed() {
                 return Err(StorageError::Invalid("sealed journal awaits replay"));
             }
-            spool.reopen(id, limits, disk).map_err(backend)
+            spool
+                .reopen_for_monitoring(id, limits, disk)
+                .map_err(backend)
         }
         _ => Err(StorageError::Invalid(
             "multiple pending journals await replay",
