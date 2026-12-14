@@ -781,13 +781,17 @@ async fn idle_b_waits_for_loss_of_contact_in_both_directions() {
     // extends the wait, even after the first deadline passes.
     h.contact.note();
     h.set(expired);
-    for _ in 0..3 {
-        tokio::time::sleep(2 * SEC).await;
-        assert!(!h.checking());
+    // A receives B's reply after 2.8 s, then its next request takes
+    // another 2.8 s to reach B. Both calls fit their 3 s timeouts.
+    for gap_ms in [5600, 2000, 5990] {
+        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        assert!(!h.checking(), "B restarted during a {gap_ms} ms gap");
         h.contact.note();
     }
     // Once both directions fail, wake even without another state change.
-    tokio::time::sleep(6 * SEC).await;
+    tokio::time::sleep(Duration::from_millis(7900)).await;
+    assert!(!h.checking());
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(h.checking());
     assert_eq!(h.shut_down().await.epochs, [Some(1), None]);
 }

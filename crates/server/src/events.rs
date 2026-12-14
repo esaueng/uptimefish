@@ -17,15 +17,16 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// An authenticated request proves the peer can still reach us even
-/// when we cannot poll it. Allow a full poll interval and request timeout
-/// before treating silence in both directions as loss of the peer.
+/// when we cannot poll it. The previous reply and the next request can
+/// each spend nearly a full timeout in transit. Reserve the poll interval
+/// as well, so starting the next request need not be instantaneous.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerContact(Arc<RwLock<Option<Instant>>>);
 
 impl PeerContact {
     pub fn note(&self) {
         let mut deadline = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        *deadline = Some(Instant::now() + PEER_POLL_EVERY + PEER_REQUEST_TIMEOUT);
+        *deadline = Some(Instant::now() + PEER_POLL_EVERY + 2 * PEER_REQUEST_TIMEOUT);
     }
 
     pub fn until(&self, now: Instant) -> Option<Instant> {

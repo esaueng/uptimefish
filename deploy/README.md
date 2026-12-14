@@ -1476,8 +1476,10 @@ deadline has passed before the next grant, whether or not the witness
 answers; a node whose lease lapsed while the witness could not be reached
 can continue an existing engine as `active_without_lease`. An idle B
 stays passive while A answers or polls it. If B cannot get an answer
-from A, it waits until five seconds after the last authenticated peer
-request before starting without a grant. A live grant takes precedence.
+from A, it waits eight seconds after the last authenticated peer contact
+before starting without a grant. This allows three seconds for the last
+reply, two for the poll interval and three for the next request. A live
+grant takes precedence.
 The lease is `not_held` when the
 witness refused, because another node holds the lease, because a grant
 whose reply was lost has yet to expire, or because it does not accept the
