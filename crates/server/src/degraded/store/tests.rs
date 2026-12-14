@@ -1051,3 +1051,109 @@ async fn a_pause_during_a_probe_keeps_the_result_without_opening_an_incident() {
             .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
     );
 }
+
+#[tokio::test]
+async fn verification_publishes_the_target_that_produced_the_newer_state() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.check = Check::Tcp(TcpCheck {
+        host: "new.example.com".into(),
+        port: 8443,
+    });
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let changed = scene
+        .db
+        .update_monitor(scene.account, &monitor, later)
+        .await
+        .unwrap();
+    let state = MonitorState {
+        consecutive_failures: 2,
+        last_failure_at: Some(later),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    let rows = store.resync_from(before, 0).await.unwrap();
+    assert_eq!(rows, vec![(changed.clone(), Some(state))]);
+    assert_eq!(store.monitor(None, scene.id).await.unwrap(), Some(changed));
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_return_from_an_agent_keeps_the_agents_outage() {
+    let scene = Scene::new().await;
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    let store = scene.load(false).await;
+    store.save_state(scene.id, &up).await.unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (opened, _) = scene
+        .db
+        .open_agent_incident(agent.id, &scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let record = store
+        .monitor(Some(scene.account), scene.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.monitor.paused);
+    let mut state = store.state(scene.account, scene.id).await.unwrap().unwrap();
+    state.pause(AT);
+    assert_eq!(state.outage_since, Some(opened.incident.started_at));
+    store.save_state(scene.id, &state).await.unwrap();
+    store.seal().await.unwrap();
+    let snapshot = Recovery::read(&scene.spool.read(&scene.header.session).unwrap(), AT).unwrap();
+    assert_eq!(snapshot.states[&scene.id].outage_since, Some(AT));
+}

@@ -217,23 +217,24 @@ impl JournalStore {
             let changed = {
                 let inner = self.inner.lock().await;
                 rows.iter()
-                    .filter_map(|(record, state)| {
+                    .enumerate()
+                    .filter_map(|(position, (record, state))| {
                         let id = record.monitor.id;
                         // Match the engine's resync plan. A running task
                         // keeps its state until a reload or reassignment.
                         (inner.active.get(&id).map(|r| r.updated_at) != Some(record.updated_at))
-                            .then_some((id, record.account, *state))
+                            .then_some((position, id, record.account, *state))
                     })
                     .collect::<Vec<_>>()
             };
             let mut additions = Vec::with_capacity(changed.len());
             let mut verify = HashMap::new();
-            for (id, account, state) in changed {
+            for (position, id, account, state) in changed {
                 let incident = if state.is_some_and(|s| {
                     s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
                 }) {
                     let open = self.standby.open_incident_for(account, id).await?;
-                    verify.insert(id, additions.len());
+                    verify.insert(id, (position, additions.len()));
                     open
                 } else {
                     None
@@ -247,7 +248,7 @@ impl JournalStore {
                 let after = self.standby.active_monitors_with_states().await?;
                 for (record, state) in &after {
                     let id = record.monitor.id;
-                    let Some(&index) = verify.get(&id) else {
+                    let Some(&(position, index)) = verify.get(&id) else {
                         continue;
                     };
                     let (_, account, before, incident) = &mut additions[index];
@@ -259,6 +260,10 @@ impl JournalStore {
                         && old.since == new.since
                         && old.outage_since == new.outage_since
                     {
+                        // The verification read may also have advanced
+                        // the check target. Publish its settings and state
+                        // as one snapshot.
+                        rows[position] = (record.clone(), Some(new));
                         *before = Some(new);
                         verify.remove(&id);
                     }
@@ -385,12 +390,47 @@ impl EngineStore for JournalStore {
         if inner.accounts.get(&id) != Some(&account) {
             return Ok(None);
         }
-        Ok(inner
+        let cached = inner
             .overlay
             .states
             .get(&id)
             .or_else(|| inner.baseline.get(&id))
-            .copied())
+            .copied();
+        if inner.active.contains_key(&id)
+            || matches!(inner.overlay.open.get(&id), Some((Ref::Journal(_), _, _)))
+        {
+            return Ok(cached);
+        }
+        // A paused row may have returned from an agent since the last
+        // bulk read. Preserve the agent's outage across pause, unless
+        // this journal already resolved that exact database incident.
+        drop(inner);
+        let saved = self
+            .standby
+            .account_states(account)
+            .await?
+            .into_iter()
+            .find_map(|(monitor, state)| (monitor == id).then_some(state));
+        if saved
+            .is_some_and(|s| s.outage_since.is_some() || s.status == uptimefish_core::Status::Down)
+        {
+            let Some(open) = self.standby.open_incident_for(account, id).await? else {
+                return Err(StorageError::Backend(
+                    "standby outage changed during pause".into(),
+                ));
+            };
+            if self
+                .inner
+                .lock()
+                .await
+                .overlay
+                .resolved
+                .contains(&Ref::Db(open.id.get()))
+            {
+                return Ok(cached);
+            }
+        }
+        Ok(saved)
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {
