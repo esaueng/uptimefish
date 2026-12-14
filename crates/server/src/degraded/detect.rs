@@ -12,7 +12,7 @@ use uptimefish_storage::StorageError;
 use crate::events::PeerContact;
 use crate::witness::{
     Timing, WitnessState,
-    peer::{PeerApi, PeerClient, poll_every},
+    peer::{PeerClient, Poller, poll_every},
 };
 
 const PERIOD: Duration = Duration::from_secs(5);
@@ -56,21 +56,33 @@ impl Window {
     }
 }
 
+#[derive(Default)]
+struct PeerHistory {
+    window: Window,
+    last_poller: Option<Poller>,
+}
+
 /// Every HTTP response breaks the silence, even a 401 or invalid body.
 /// Keep the history here so a brief reply between database samples counts.
 #[derive(Clone, Default)]
-pub(crate) struct Silence(Arc<Mutex<Window>>);
+pub(crate) struct Silence(Arc<Mutex<PeerHistory>>);
 
 impl Silence {
-    pub(crate) fn observe(&self, answered: bool) {
-        let mut window = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        window.sample(Instant::now(), !answered, HANDOFF_GAP);
+    pub(crate) fn observe(&self, poller: Poller, answered: bool) {
+        let mut history = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let gap = match (history.last_poller, poller) {
+            (Some(Poller::Regular), Poller::Passive) => HANDOFF_GAP,
+            _ => SAMPLE_GAP,
+        };
+        history.window.sample(Instant::now(), !answered, gap);
+        history.last_poller = Some(poller);
     }
 
     fn sustained(&self, now: Instant) -> bool {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .window
             .sustained(now)
     }
 }
@@ -193,7 +205,7 @@ pub(crate) async fn observe(
             // Only supplement the regular poller when it has no work.
             // Never feed passive samples into lease or hand-back decisions.
             if idle {
-                let _ = peer.status().await;
+                let _ = peer.status_from(Poller::Passive).await;
             }
         });
         let ready = eligible_now(
@@ -251,11 +263,11 @@ mod tests {
         let contact = PeerContact::default();
         let mut window = Window::default();
         for _ in 0..18 {
-            silence.observe(false);
+            silence.observe(Poller::Regular, false);
             assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
             tokio::time::advance(PERIOD).await;
         }
-        silence.observe(false);
+        silence.observe(Poller::Regular, false);
         assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
         tx.send_replace(granted());
         assert!(eligible_now(&mut window, true, &silence, &rx, &contact));
@@ -286,7 +298,7 @@ mod tests {
         let contact = PeerContact::default();
         let mut window = Window::default();
         for i in 0..=18 {
-            silence.observe(false);
+            silence.observe(Poller::Regular, false);
             assert_eq!(
                 eligible_now(&mut window, true, &silence, &rx, &contact),
                 i == 18
@@ -294,9 +306,9 @@ mod tests {
             tokio::time::advance(PERIOD).await;
         }
         // A reply between samples must not be overwritten by a failed poll.
-        silence.observe(true);
+        silence.observe(Poller::Regular, true);
         for i in 0..=18 {
-            silence.observe(false);
+            silence.observe(Poller::Regular, false);
             assert_eq!(
                 eligible_now(&mut window, true, &silence, &rx, &contact),
                 i == 18
@@ -305,7 +317,7 @@ mod tests {
         }
         assert!(!eligible_now(&mut window, false, &silence, &rx, &contact));
         for i in 0..=18 {
-            silence.observe(false);
+            silence.observe(Poller::Regular, false);
             assert_eq!(
                 eligible_now(&mut window, true, &silence, &rx, &contact),
                 i == 18
@@ -315,7 +327,7 @@ mod tests {
         contact.note();
         assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
         tokio::time::advance(ENTER_AFTER).await;
-        silence.observe(false);
+        silence.observe(Poller::Regular, false);
         assert!(!silence.sustained(Instant::now()));
         assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
     }
@@ -362,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn peer_http_errors_reset_silence_across_client_clones() {
         use crate::config::PeerConfig;
-        use crate::witness::peer::PeerError;
+        use crate::witness::peer::{PeerApi, PeerError};
         use axum::{Router, http::StatusCode};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -377,7 +389,7 @@ mod tests {
         let peer = PeerClient::new(&config, &Timing::DEFAULT).unwrap();
         let observer = peer.clone();
         let now = Instant::now();
-        *observer.silence.0.lock().unwrap() = Window {
+        observer.silence.0.lock().unwrap().window = Window {
             first: Some(now - ENTER_AFTER),
             last: Some(now),
         };
@@ -407,24 +419,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lease_lapse_between_pollers_keeps_peer_silence_but_not_stale_evidence() {
         let silence = Silence::default();
+        let state = WitnessState {
+            lease: Lease::Held {
+                epoch: 1,
+                until: Instant::now() + Duration::from_secs(81),
+            },
+            ..granted()
+        };
         for _ in 0..15 {
-            silence.observe(false);
+            silence.observe(Poller::Regular, false);
             tokio::time::advance(PERIOD).await;
         }
         // A regular poll ended at 78.5 s. B held its grant at the 80 s
         // tick but lost it before the next poll. The passive probe starts
         // at 85 s and uses its entire timeout.
-        silence.observe(false);
+        silence.observe(Poller::Regular, false);
         tokio::time::advance(Duration::from_millis(3500)).await;
-        silence.observe(false);
-        tokio::time::advance(Duration::from_millis(9500)).await;
-        silence.observe(false);
+        silence.observe(Poller::Regular, false);
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        assert!(poll_every(&state, Instant::now(), &Timing::DEFAULT).is_some());
         tokio::time::advance(PERIOD).await;
-        silence.observe(false);
+        assert!(poll_every(&state, Instant::now(), &Timing::DEFAULT).is_none());
+        tokio::time::advance(TIMEOUT).await;
+        silence.observe(Poller::Passive, false);
+        tokio::time::advance(PERIOD).await;
+        silence.observe(Poller::Passive, false);
         assert!(silence.sustained(Instant::now()));
-        tokio::time::advance(3 * PERIOD).await;
-        silence.observe(false);
+        tokio::time::advance(2 * PERIOD).await;
+        silence.observe(Poller::Passive, false);
         assert!(!silence.sustained(Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regular_poller_delay_restarts_silence_while_the_lease_is_held() {
+        let (_tx, rx) = watch::channel(granted());
+        let silence = Silence::default();
+        let contact = PeerContact::default();
+        let mut outage = Window::default();
+        for tick in 0..=18 {
+            assert!(poll_every(&rx.borrow(), Instant::now(), &Timing::DEFAULT).is_some());
+            // Database samples continue. Only the regular peer poll at 85 s is missed.
+            if tick != 17 {
+                silence.observe(Poller::Regular, false);
+            }
+            assert!(!eligible_now(&mut outage, true, &silence, &rx, &contact));
+            tokio::time::advance(PERIOD).await;
+        }
     }
 
     // A loopback PostgreSQL stub that reads only the startup packet.
