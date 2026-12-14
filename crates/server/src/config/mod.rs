@@ -577,22 +577,8 @@ impl Config {
                 let key = "database.standby_url";
                 let standby =
                     DatabaseUrl::parse(url.expose()).map_err(|reason| invalid(key, reason))?;
-                if migrate
-                    || !matches!(standby, DatabaseUrl::Postgres(_))
-                    || witness
-                        .as_ref()
-                        .and_then(|w| w.peer.as_ref())
-                        .map(|p| p.node)
-                        != Some(Node::B)
-                {
-                    return Err(invalid(
-                        key,
-                        "requires Postgres, migrate = false and a witness peer on node b",
-                    ));
-                }
-                if standby == database {
-                    return Err(invalid(key, "must differ from database.url"));
-                }
+                validate_standby(&database, &standby, migrate, witness.as_ref())
+                    .map_err(|reason| invalid(key, reason))?;
                 Ok(standby)
             })
             .transpose()?;
@@ -797,6 +783,28 @@ fn validate_smtp(raw: raw::RawSmtp) -> Result<SmtpConfig, ConfigError> {
         credentials,
         from,
     })
+}
+
+/// Validate both parsed settings and Config values built by Rust callers.
+pub(crate) fn validate_standby(
+    primary: &DatabaseUrl,
+    standby: &DatabaseUrl,
+    migrate: bool,
+    witness: Option<&WitnessConfig>,
+) -> Result<(), &'static str> {
+    if migrate
+        || !matches!(primary, DatabaseUrl::Postgres(_))
+        || !matches!(standby, DatabaseUrl::Postgres(_))
+        || !witness.is_some_and(|w| {
+            w.node == Some(Node::B) && w.peer.as_ref().is_some_and(|peer| peer.node == Node::B)
+        })
+    {
+        return Err("requires Postgres, migrate = false and a witness peer on node b");
+    }
+    if standby == primary {
+        return Err("must differ from database.url");
+    }
+    Ok(())
 }
 
 fn validate_witness(raw: raw::RawWitness) -> Result<WitnessConfig, ConfigError> {

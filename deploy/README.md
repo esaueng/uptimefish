@@ -279,7 +279,8 @@ When configured, the standby is required at startup. The server verifies
 its schema and reads its default account, then closes that connection.
 The witness client and peer listener can start while the primary is
 unavailable. Each new primary connection must pass schema and account
-checks before entering the pool. Until the first verified primary read,
+checks, be outside recovery and accept read-write transactions before
+entering the pool. Until the first verified primary read,
 the dashboard and API return HTTP 503. The liveness probe stays available
 and `/readyz` reports storage availability. The standby never receives
 application writes. This setting alone does not run checks or send alerts

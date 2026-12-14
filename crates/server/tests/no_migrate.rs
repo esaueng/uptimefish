@@ -219,9 +219,38 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
     let status = client.get(&home).send().await.unwrap().status();
     assert!(status.is_success() || status.is_redirection(), "{status}");
     running.shutdown().await.unwrap();
+    // A primary in read-only mode can answer every schema and account
+    // query. It must still keep the API closed.
+    let read_only = paired(&url_for(&url, &primary, true), &standby);
+    let running = server::start(&read_only, Hooks::default()).await.unwrap();
+    let home = format!("http://{}/", running.local_addr());
+    assert_eq!(client.get(home).send().await.unwrap().status(), 503);
+    running.shutdown().await.unwrap();
     writer.close().await;
     source.close().await;
     for schema in [&replica, &primary] {
         run(&url, format!("DROP SCHEMA {schema} CASCADE")).await;
     }
+}
+
+#[tokio::test]
+async fn direct_config_cannot_enable_standby_on_a() {
+    let mut config = paired(
+        "postgres://127.0.0.1:1/db",
+        "postgres://127.0.0.1:1/replica",
+    );
+    let witness = config.witness.as_mut().unwrap();
+    witness.node = Some(uptimefish_server::config::Node::A);
+    witness.peer.as_mut().unwrap().node = uptimefish_server::config::Node::A;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        server::start(&config, Hooks::default()),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Ok(Err(StartError::Database(
+            uptimefish_storage::StorageError::Invalid(_)
+        )))
+    ));
 }

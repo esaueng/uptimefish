@@ -151,10 +151,14 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
 
     // Only the initial read uses the standby. The API, peer and engine
     // must never write to it, even if the primary is still down.
-    if config.standby_url.is_some() && config.migrate {
-        return Err(StartError::Database(StorageError::Invalid(
-            "a standby cannot migrate",
-        )));
+    if let Some(standby) = &config.standby_url {
+        crate::config::validate_standby(
+            &config.database,
+            standby,
+            config.migrate,
+            config.witness.as_ref(),
+        )
+        .map_err(|reason| StartError::Database(StorageError::Invalid(reason)))?;
     }
     let bootstrap = config.standby_url.as_ref().unwrap_or(&config.database);
     let database = Database::open(bootstrap, config.migrate)

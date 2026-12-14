@@ -13,7 +13,9 @@
 //! ```
 //!
 //! - `sending`: whether the node checks and sends alerts now, by its
-//!   [role](super::Role);
+//!   [role](super::Role). Without a live grant, B reports false if its
+//!   engine is not scheduling and its storage probe fails. This lets A
+//!   take over under rule 5 during a database outage on B;
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
 //!   answer. A node that holds a grant drops it as lost on an answer that
@@ -404,7 +406,11 @@ impl PeerStatus {
             };
         Self {
             node,
-            sending: role.may_send(),
+            sending: role.may_send()
+                && !(node == Node::B
+                    && role == Role::ActiveWithoutLease
+                    && !health.engine_scheduling
+                    && !health.storage_ok),
             role: role.as_str(),
             holds_lease: matches!(state.lease, super::Lease::Held { until, .. } if now < until),
             epoch: state.held_epoch(),

@@ -145,8 +145,8 @@ impl PostgresStore {
     }
 
     /// A non-migrating primary pool that can be built during an outage.
-    /// No connection enters the pool until its schema and default account
-    /// are present. Recheck replacements too, including after a restore.
+    /// No connection enters the pool until it is writable, its schema matches
+    /// and a default account exists. Recheck replacements too, including after a restore.
     pub fn connect_lazy_verified(url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(MAX_CONNECTIONS)
@@ -156,6 +156,13 @@ impl PostgresStore {
                     verify_connection(conn)
                         .await
                         .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+                    // Run outside verification's read-only transaction.
+                    let writable: bool = sqlx::query_scalar(
+                        "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean"
+                    ).fetch_one(&mut *conn).await?;
+                    if !writable {
+                        return Err(sqlx::Error::Protocol("primary is read-only".into()));
+                    }
                     let initialized: bool =
                         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts)")
                             .fetch_one(conn)

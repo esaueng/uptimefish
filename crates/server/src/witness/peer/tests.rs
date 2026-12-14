@@ -2350,3 +2350,43 @@ async fn a_renewal_refused_naming_nobody_after_the_lease_was_given_up_acquires_a
     assert_eq!(state.borrow().role(Instant::now()), Role::Active);
     witness.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn b_without_storage_or_checks_does_not_block_rule_five_after_expiry() {
+    let now = Instant::now();
+    let held = WitnessState {
+        lease: Lease::Held {
+            epoch: 10,
+            until: now + MIN,
+        },
+        peer: Some(PeerState::new(Node::B)),
+        reachable: Some(false),
+        takeover_at: Some(now + 2 * MIN),
+        rejected: false,
+    };
+    let offline = Health {
+        engine_scheduling: false,
+        storage_ok: false,
+        stopping: false,
+        client_running: true,
+    };
+    let live = PeerStatus::of(Node::B, &held, now, offline);
+    assert!(live.sending && live.holds_lease);
+    let later = now + 3 * MIN;
+    let b = PeerStatus::of(Node::B, &held, later, offline);
+    assert!(!b.holds_lease && !b.ready);
+    let a = WitnessState {
+        lease: Lease::NotHeld,
+        peer: Some(PeerState {
+            seen: answer(b.sending, b.holds_lease),
+            ..PeerState::new(Node::A)
+        }),
+        ..held
+    };
+    assert_eq!(a.role(later), Role::ActiveWithoutLease);
+    let checking = Health {
+        engine_scheduling: true,
+        ..offline
+    };
+    assert!(PeerStatus::of(Node::B, &held, later, checking).sending);
+}
