@@ -4,7 +4,7 @@
 //! then hold the lock through sync so a delivery cannot overtake its commit.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -43,6 +43,7 @@ pub(crate) struct JournalStore {
     writer: Writer,
     clock: Arc<dyn Clock>,
     subscriber_links: Option<Vec<u8>>,
+    progress_attempts: OnceLock<u32>,
     inner: Mutex<Inner>,
 }
 
@@ -52,6 +53,7 @@ struct Inner {
     baseline: BTreeMap<MonitorId, MonitorState>,
     next_incident: u64,
     outbox: Outbox,
+    progress_failures: HashMap<OutboxId, u32>,
     errors: u64,
 }
 
@@ -90,38 +92,21 @@ impl JournalStore {
         .await
         .map_err(backend)?
         .map_err(backend)?;
-        let mut accounts = HashMap::new();
-        let mut baseline = BTreeMap::new();
-        for (record, state) in standby.active_monitors_with_states().await? {
-            if !runnable(&record) {
-                continue;
-            }
-            let id = record.monitor.id;
-            accounts.insert(id, record.account);
-            if let Some(state) = state {
-                baseline.insert(id, state);
-            }
-            if !overlay.open.contains_key(&id)
-                && state.is_some_and(|s| {
-                    s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
-                })
-                && let Some(row) = standby.open_incident_for(record.account, id).await?
-            {
-                let target = Ref::Db(row.id.get());
-                if !overlay.resolved.contains(&target) {
-                    overlay
-                        .open
-                        .insert(id, (target, row.id.get(), row.incident));
+        // WAL replay can remove an incident after the outbox snapshot.
+        // Discard only that stale row. Backend failures remain retryable.
+        let mut current = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(id) = row.incident {
+                let incident = match standby.incident(row.account, id).await {
+                    Ok(record) => record.incident,
+                    Err(StorageError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if !incident.is_open() {
+                    overlay.resolved.insert(Ref::Db(id.get()));
                 }
             }
-        }
-        for row in &rows {
-            if let Some(id) = row.incident
-                && matches!(row.event, uptimefish_storage::OutboxEvent::Down { .. })
-                && !standby.incident(row.account, id).await?.incident.is_open()
-            {
-                overlay.resolved.insert(Ref::Db(id.get()));
-            }
+            current.push(row);
         }
         let next_incident = overlay
             .local_ids
@@ -130,7 +115,7 @@ impl JournalStore {
             .max()
             .unwrap_or(LOCAL)
             .max(LOCAL);
-        let outbox = Outbox::load(&mut overlay, rows, now)?;
+        let outbox = Outbox::load(&mut overlay, current, now)?;
         let mut errors = 0;
         for (at, body) in outbox.standby_alerts(&overlay) {
             if let Err(error) = writer.append(at, body).await {
@@ -139,20 +124,24 @@ impl JournalStore {
                 break;
             }
         }
-        Ok(Self {
+        let store = Self {
             standby,
             writer,
             clock,
             subscriber_links,
+            progress_attempts: OnceLock::new(),
             inner: Mutex::new(Inner {
                 overlay,
-                accounts,
-                baseline,
+                accounts: HashMap::new(),
+                baseline: BTreeMap::new(),
                 next_incident,
                 outbox,
+                progress_failures: HashMap::new(),
                 errors,
             }),
-        })
+        };
+        store.active_monitors_with_states().await?;
+        Ok(store)
     }
 
     pub(crate) fn engine(
@@ -166,7 +155,10 @@ impl JournalStore {
             heartbeats: true,
         };
         config.agents_enabled = false;
-        Engine::with_store(config, self.clone(), probe, notifier, self.clock.clone())
+        let attempts = config.retry.max_attempts;
+        let engine = Engine::with_store(config, self.clone(), probe, notifier, self.clock.clone())?;
+        self.progress_attempts.get_or_init(|| attempts);
+        Ok(engine)
     }
 
     pub(crate) async fn seal(self) -> Result<()> {
@@ -216,11 +208,54 @@ impl EngineStore for JournalStore {
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
         let mut rows = self.standby.active_monitors_with_states().await?;
-        let inner = self.inner.lock().await;
-        rows.retain(|(r, _)| runnable(r) && inner.accounts.get(&r.monitor.id) == Some(&r.account));
+        rows.retain(|(r, _)| runnable(r));
+        // Replication can make more monitors runnable after entry. Load
+        // their baseline and incident together before exposing them to the
+        // engine. Never hold the journal lock during a standby read.
+        let new = {
+            let inner = self.inner.lock().await;
+            rows.iter()
+                .filter_map(|(record, state)| {
+                    let id = record.monitor.id;
+                    (!inner.accounts.contains_key(&id)).then_some((id, record.account, *state))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut additions = Vec::with_capacity(new.len());
+        for (id, account, state) in new {
+            let incident = if state.is_some_and(|s| {
+                s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
+            }) {
+                self.standby.open_incident_for(account, id).await?
+            } else {
+                None
+            };
+            additions.push((id, account, state, incident));
+        }
+        let mut inner = self.inner.lock().await;
+        for (id, account, state, incident) in additions {
+            if inner.accounts.contains_key(&id) {
+                continue;
+            }
+            inner.accounts.insert(id, account);
+            if let Some(state) = state {
+                inner.baseline.insert(id, state);
+            }
+            if let Some(row) = incident {
+                let target = Ref::Db(row.id.get());
+                if !inner.overlay.resolved.contains(&target) {
+                    inner
+                        .overlay
+                        .open
+                        .entry(id)
+                        .or_insert((target, row.id.get(), row.incident));
+                }
+            }
+        }
+        rows.retain(|(r, _)| inner.accounts.get(&r.monitor.id) == Some(&r.account));
         for (r, state) in &mut rows {
             // Refresh configuration, but keep the state and incident
-            // pair loaded at entry until this engine changes it.
+            // pair loaded on first observation until this engine changes it.
             *state = inner
                 .overlay
                 .states
@@ -417,10 +452,30 @@ impl EngineStore for JournalStore {
             .unwrap_or_default();
         drop(inner);
         if let Ref::Db(db) = reference {
-            let saved = self.standby.outbox_progress(OutboxId(db)).await?;
-            progress.channels.extend(saved.channels);
-            progress.subscribers.extend(saved.subscribers);
+            match self.standby.outbox_progress(OutboxId(db)).await {
+                Ok(saved) => {
+                    progress.channels.extend(saved.channels);
+                    progress.subscribers.extend(saved.subscribers);
+                }
+                Err(e) if progress.channels.is_empty() && progress.subscribers.is_empty() => {
+                    return Err(e);
+                }
+                Err(error) => {
+                    // The engine retries this lookup once per attempt and
+                    // caches the result for the whole alert. Let it retry
+                    // transient failures, but on the last attempt retain
+                    // the recipients the journal already proves.
+                    let mut inner = self.inner.lock().await;
+                    let failures = inner.progress_failures.entry(id).or_default();
+                    *failures += 1;
+                    if *failures < self.progress_attempts.get().copied().unwrap_or(1) {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, outbox = db, "standby delivery history unavailable, using journal progress");
+                }
+            }
         }
+        self.inner.lock().await.progress_failures.remove(&id);
         Ok(progress)
     }
 

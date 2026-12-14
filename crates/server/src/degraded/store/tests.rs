@@ -382,11 +382,15 @@ async fn resolving_a_standby_incident_suppresses_its_down_without_mutating_the_r
             Some(8),
             &ClaimToken::new("new").unwrap(),
             AT,
-            10,
+            1,
         )
         .await
         .unwrap();
     assert_eq!(claim.superseded.len(), 1);
+    assert!(
+        !claim.more_pending,
+        "recovery must be taken before probes start"
+    );
     assert_eq!(claim.claimed.len(), 1);
     assert!(matches!(
         claim.claimed[0].event,
@@ -453,7 +457,7 @@ async fn standby_claim_retries_keep_progress_and_completion_survives_a_restart()
     };
     store.record_delivery(&delivery).await.unwrap();
     store.writer.close().await.unwrap();
-    let store = scene.load(true).await;
+    let mut store = scene.load(true).await;
     let token = ClaimToken::new("second").unwrap();
     let claim = store
         .claim_outbox(&owner, Some(9), &token, AT, 1)
@@ -465,8 +469,32 @@ async fn standby_claim_retries_keep_progress_and_completion_survives_a_restart()
         store.outbox_progress(id).await.unwrap().channels,
         [ChannelId(1)].into()
     );
+    let offline = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    offline.close().await;
+    store.standby = offline;
+    let store = Arc::new(store);
+    let mut config = EngineConfig::new(LocationId(2));
+    config.retry.max_attempts = 2;
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    drop(store.engine(config, Arc::new(Timeout), sink).unwrap());
+    assert!(matches!(
+        store.outbox_progress(id).await,
+        Err(StorageError::Backend(_))
+    ));
+    assert_eq!(
+        store.outbox_progress(id).await.unwrap().channels,
+        [ChannelId(1)].into()
+    );
     assert!(store.outbox_sent(id, &owner, &token, AT).await.unwrap());
-    store.writer.close().await.unwrap();
+    Arc::into_inner(store)
+        .unwrap()
+        .writer
+        .close()
+        .await
+        .unwrap();
     let store = scene.load(true).await;
     assert!(
         store
@@ -589,4 +617,112 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         .execute(&db)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_incident_does_not_block_startup_or_send_a_stale_alert() {
+    let scene = Scene::new().await;
+    let draft = scene.draft();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&draft))
+        .await
+        .unwrap();
+    let rows = scene
+        .db
+        .monitor_outbox(scene.id, Page::first(10))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut other = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    other.name = "other".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &other, None, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .delete_monitor(scene.account, scene.id)
+        .await
+        .unwrap();
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), SystemDisk)
+        .unwrap();
+    let store = JournalStore::load(scene.db.clone(), writer, Arc::new(Fixed(AT)), None, rows)
+        .await
+        .unwrap();
+    let active = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0.monitor.id, other.monitor.id);
+    assert!(
+        store
+            .claim_outbox(&draft.owner, Some(8), &draft.claim, AT, 1)
+            .await
+            .unwrap()
+            .claimed
+            .is_empty()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpause_on_resync_imports_the_standby_incident_once() {
+    let scene = Scene::new().await;
+    let (incident, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.monitor.id, scene.id);
+    assert!(store.monitor(None, scene.id).await.unwrap().is_some());
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, incident.id);
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(up)
+    );
+    assert!(
+        store
+            .resolve_incident(scene.id, AT, &up, None, None)
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    );
+    store.seal().await.unwrap();
 }

@@ -244,7 +244,9 @@ impl Outbox {
             return Err(StorageError::Conflict(ConflictKind::ClaimToken));
         }
         let mut claim = OutboxClaim::default();
-        for _ in 0..limit {
+        // The engine drains full pages before starting probes. A short
+        // page defers the remainder, so count only alerts it can send.
+        while claim.claimed.len() < limit as usize {
             let Some((id, candidate)) = self.waiting.pop_first() else {
                 break;
             };
