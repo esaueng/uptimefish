@@ -197,6 +197,17 @@ mod tests {
         .await
         .unwrap();
         assert!(root.join("discarded").join(second.as_str()).is_dir());
+        let discard = |force| SpoolCommand::Discard {
+            session: second.clone(),
+            force,
+        };
+        assert!(run(&url, &root, discard(false)).await.is_err());
+        assert!(
+            run(&url, &root, discard(true))
+                .await
+                .unwrap()
+                .contains("already discarded")
+        );
         let dir = root.join("sessions").join(first.as_str());
         let dry = run(&url, &root, replay(true, false)).await.unwrap();
         assert!(dry.contains("1001 results"));
@@ -240,7 +251,7 @@ mod tests {
             &url,
             &root,
             SpoolCommand::Replay {
-                session: Some(first),
+                session: Some(first.clone()),
                 dry_run: false,
                 skip_corrupt: false,
                 force: false,
@@ -250,6 +261,25 @@ mod tests {
         .unwrap();
         assert!(retry.contains("already replayed"));
         assert_eq!(db.heartbeats_resume_at().await.unwrap(), Some(resume));
+        // Simulate a restore that kept the cluster ID but predates this receipt.
+        sqlx::query("DELETE FROM spool_applied WHERE kind='finished'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = run(
+            &url,
+            &root,
+            SpoolCommand::Replay {
+                session: Some(first),
+                dry_run: false,
+                skip_corrupt: false,
+                force: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no completion receipt"));
+        assert!(archive.join("SEALED").exists());
     }
 
     #[tokio::test]
@@ -310,6 +340,25 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(path).unwrap(), before);
         assert_eq!(fs::read(wal).unwrap(), pages);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sealed_replay_accepts_read_only_segments() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("spool");
+        let path = tmp.path().join("test.db");
+        let db = SqliteStore::open(&path).await.unwrap();
+        let id = seed(&root, &db.spool_cluster_id().await.unwrap(), 1000).await;
+        let dir = root.join("sessions").join(id.as_str());
+        for name in ["transitions.jsonl", "results-000001.jsonl"] {
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        run(&DatabaseUrl::Sqlite(path), &root, replay(false, false))
+            .await
+            .unwrap();
+        assert!(db.replay_finished(&id).await.unwrap());
     }
 
     #[cfg(unix)]

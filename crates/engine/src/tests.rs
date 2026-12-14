@@ -6010,3 +6010,19 @@ async fn running_engine_observes_replay_before_counting_a_miss() {
     );
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn expired_replay_grace_does_not_rearm_a_future_saved_miss() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 60, Duration::ZERO, 2));
+    h.store.with(|s| {
+        s.resume_at = Some(ts(T0 - 120_000));
+        let state = s.states.entry(MonitorId(1)).or_default();
+        state.consecutive_failures = 1;
+        state.last_failure_at = Some(ts(T0 + 300_000));
+    });
+    let engine = h.start();
+    tokio::time::sleep(61 * SEC).await;
+    assert_eq!(h.store.incidents()[0].started_at, ts(T0 + 60_000));
+    engine.stop().await;
+}

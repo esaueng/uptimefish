@@ -697,11 +697,15 @@ impl MonitorTask {
             .await
         {
             Ok(Ok(Some(at))) => {
-                self.resumed_at = self.resumed_at.max(Some(at));
-                let now = self.shared.clock.now();
-                let next = self.schedule(Some(&record), now);
-                if matches!(next, Some(Next::Deadline(at)) if at > now) {
-                    self.set_next(next);
+                // Only a live replay floor may move this deadline. Re-running
+                // schedule would clamp a future saved miss to now on every wake.
+                let Check::Heartbeat(heartbeat) = &record.monitor.check else {
+                    return;
+                };
+                let deadline = heartbeat.overdue_at(record.monitor.interval, at, None);
+                if deadline > self.shared.clock.now() {
+                    self.resumed_at = self.resumed_at.max(Some(at));
+                    self.set_next(Some(Next::Deadline(deadline)));
                     return;
                 }
             }

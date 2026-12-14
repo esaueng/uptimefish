@@ -361,6 +361,12 @@ checks for replay completion before counting a heartbeat miss. Both running
 and newly started engines allow a full interval plus grace from completion.
 Replay records no synthetic pings.
 
+After an archive error, retry with the same session ID. Replay confirms
+completion against the target database's receipt for that session. If the
+archive exists but the receipt is missing, check the target and its restore
+history before proceeding. Even `--force` requires the receipt to report
+an archived session as complete.
+
 If a line is corrupt, preserve the original files before considering
 `--skip-corrupt`. This logs and omits damaged lines. Unreadable files and
 inconsistent transition references can still prevent recovery.

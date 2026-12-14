@@ -20,6 +20,8 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     #[error("session {0} is not pending")]
     Missing(SessionId),
+    #[error("session {0} is archived but the target database has no completion receipt")]
+    MissingReceipt(SessionId),
     #[error("session {0} belongs to a different database")]
     Foreign(SessionId),
 }
@@ -72,6 +74,17 @@ pub(crate) async fn discard(
     force: bool,
 ) -> Result<String, Error> {
     if !spool.pending()?.contains(id) {
+        let archived = spool.root().join("discarded").join(id.as_str());
+        if archived.try_exists()? {
+            target(
+                &Session::open(&archived)?,
+                &storage.spool_cluster_id().await?,
+                force,
+            )?;
+            return Ok(format!(
+                "{id} already discarded. Previously committed database changes remain."
+            ));
+        }
         return Err(Error::Missing(id.clone()));
     }
     target(&spool.read(id)?, &storage.spool_cluster_id().await?, force)?;
@@ -143,6 +156,10 @@ pub(crate) async fn run(
             let archived = spool.root().join("replayed").join(id.as_str());
             if !dry_run && archived.join(REPLAYING).try_exists()? {
                 target(&Session::open(&archived)?, &cluster, force)?;
+                // A restored backup can have the right lineage but lack this session.
+                if !storage.replay_finished(id).await? {
+                    return Err(Error::MissingReceipt(id.clone()));
+                }
                 return Ok(format!("{id} already replayed"));
             }
             return Err(Error::Missing(id.clone()));
@@ -173,10 +190,13 @@ pub(crate) async fn run(
             // its first receipt. An interrupted replay can only be retried.
             // A dead writer may have left complete records in the OS
             // cache. Persist every segment before committing any receipt.
-            for entry in fs::read_dir(session.dir())? {
-                let entry = entry?;
-                if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
-                    File::options().write(true).open(entry.path())?.sync_all()?;
+            // Sealing already synced the files, which may now be read-only.
+            if !session.is_sealed() {
+                for entry in fs::read_dir(session.dir())? {
+                    let entry = entry?;
+                    if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                        File::options().write(true).open(entry.path())?.sync_all()?;
+                    }
                 }
             }
             File::options()

@@ -635,6 +635,7 @@ async fn replay_finish_is_idempotent_across_restart(backend: &crate::harness::Ba
     foreign.cluster_id.clear();
     assert!(store.finish_replay(&foreign, ts(BASE)).await.is_err());
     assert_eq!(store.heartbeats_resume_at().await.unwrap(), None);
+    assert!(!store.replay_finished(&header.session).await.unwrap());
     store.finish_replay(&header, ts(BASE)).await.unwrap();
     let second = backend.reopen().await;
     second
@@ -642,7 +643,9 @@ async fn replay_finish_is_idempotent_across_restart(backend: &crate::harness::Ba
         .await
         .unwrap();
     assert_eq!(second.heartbeats_resume_at().await.unwrap(), Some(ts(BASE)));
+    assert!(second.replay_finished(&header.session).await.unwrap());
     header.session = uptimefish_spool::SessionId::new("b", Some(9), ts(BASE + 1)).unwrap();
+    assert!(!second.replay_finished(&header.session).await.unwrap());
     second
         .finish_replay(&header, ts(BASE + MINUTE))
         .await
