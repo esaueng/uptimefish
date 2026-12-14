@@ -63,11 +63,57 @@ pub struct Health {
 
 /// The whole application.
 pub fn router(api: ApiState, health: Health) -> Router {
+    server_router(api, health, false)
+}
+
+pub(crate) fn server_router(api: ApiState, health: Health, wait_for_primary: bool) -> Router {
+    let storage = health.storage.clone();
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
     let web = uptimefish_web::router(WebState::new(api.clone()));
-    with_middleware(uptimefish_api::router(api).merge(web).merge(readyz))
+    let routes = uptimefish_api::router(api).merge(web).merge(readyz);
+    with_middleware(if wait_for_primary {
+        until_primary_ready(routes, storage)
+    } else {
+        routes
+    })
+}
+
+/// Before the first verified primary read, even routes that do not
+/// normally touch storage must not advertise a working application.
+/// Keep liveness and the detailed readiness probe available throughout.
+fn until_primary_ready(app: Router, storage: Arc<dyn Storage>) -> Router {
+    let ready = Arc::new(tokio::sync::OnceCell::new());
+    app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let ready = ready.clone();
+            let storage = storage.clone();
+            async move {
+                if !matches!(request.uri().path(), "/healthz" | "/readyz") && ready.get().is_none()
+                {
+                    let probe = ready.get_or_try_init(|| async {
+                        storage
+                            .default_account()
+                            .await?
+                            .map(|_| ())
+                            .ok_or(uptimefish_storage::StorageError::NotFound)
+                    });
+                    if !matches!(
+                        tokio::time::timeout(STORAGE_PROBE_TIMEOUT, probe).await,
+                        Ok(Ok(_))
+                    ) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(header::CACHE_CONTROL, "no-store")],
+                        )
+                            .into_response();
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ))
 }
 
 /// Request ids, request spans, panic recovery and asset compression around
@@ -98,7 +144,15 @@ async fn readyz(State(health): State<Health>) -> Response {
         storage_ok.then(|| u64::try_from(probe.elapsed().as_millis()).unwrap_or(u64::MAX));
     let engine_running = health.engine.scheduling();
     let stopping = health.shutdown.is_cancelled();
-    let role = role(health.witness.as_ref(), Instant::now());
+    let role = health.witness.as_ref().map_or(Role::Active, |rx| {
+        let state = rx.borrow();
+        let now = Instant::now();
+        state.engine_role(
+            now,
+            health.engine.checking(),
+            health.engine.contact.until(now).is_some(),
+        )
+    });
     let doing_its_part = match role {
         Role::Active | Role::ActiveWithoutLease => engine_running,
         // The witness client stops only at shutdown, or if it fails.
@@ -141,11 +195,6 @@ async fn readyz(State(health): State<Health>) -> Response {
         Json(body),
     )
         .into_response()
-}
-
-/// The node's role: always active without a witness.
-fn role(witness: Option<&watch::Receiver<WitnessState>>, now: Instant) -> Role {
-    witness.map_or(Role::Active, |witness| witness.borrow().role(now))
 }
 
 /// The witness section of `/readyz`. `lease` is `held` while this node may
@@ -355,7 +404,8 @@ mod tests {
             .unwrap();
         let (tx, rx) = watch::channel(witness.unwrap_or(WitnessState::START));
         let engine = crate::events::test_engine().await;
-        let current = CurrentEngine::default();
+        let (_checking, rx_checking) = watch::channel(engine_running);
+        let current = CurrentEngine::supervised(rx_checking);
         current.set(engine.handle());
         let stop = CancellationToken::new();
         let run = engine_running.then(|| tokio::spawn(engine.run(stop.clone())));
@@ -439,6 +489,32 @@ mod tests {
         assert_eq!(body["role"], "passive");
         assert_eq!(body["engine"]["running"], false);
         assert_eq!(body["witness"]["lease"], "not_held");
+
+        // After losing its grant, idle B yields while A still answers.
+        let idle_b = WitnessState {
+            lease: Lease::Held {
+                epoch: 3,
+                until: Instant::now(),
+            },
+            reachable: Some(false),
+            peer: Some(crate::witness::PeerState {
+                seen: crate::witness::Seen::Answered(crate::witness::peer::Answer {
+                    sending: false,
+                    holds_lease: false,
+                    epoch: None,
+                    ready: false,
+                    witness_reachable: false,
+                }),
+                ..crate::witness::PeerState::new(crate::witness::Node::B)
+            }),
+            ..WitnessState::START
+        };
+        let (status, body) = probe(Some(idle_b), false).await;
+        assert_eq!(body["role"], "passive");
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = probe(Some(idle_b), true).await;
+        assert_eq!(body["role"], "active_without_lease");
+        assert_eq!(status, StatusCode::OK);
 
         // Starting: not ready yet.
         let (status, body) = probe(Some(WitnessState::START), false).await;

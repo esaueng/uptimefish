@@ -39,6 +39,7 @@ pub(super) struct RawServer {
 pub(super) struct RawDatabase {
     pub url: Option<Secret>,
     pub migrate: Option<Flag>,
+    pub standby_url: Option<Secret>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -182,6 +182,7 @@ pub(crate) async fn supervise(
     mut engines: impl Engines,
     shutdown: CancellationToken,
     checking: watch::Sender<bool>,
+    contact: crate::events::PeerContact,
 ) -> Result<(), EngineError> {
     // Engines handed over, still delivering their last notifications.
     let mut delivering = JoinSet::new();
@@ -192,14 +193,16 @@ pub(crate) async fn supervise(
         let (role, epoch) = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();
-            let role = state.role(now);
+            let until = contact.until(now);
+            let role = state.engine_role(now, false, until.is_some());
             if role.may_send() {
                 // Set before a last look at the role, so that a witness
                 // client that hands the lease back, and then finds no
                 // engine checking, never has one start behind it.
                 checking.send_replace(true);
                 let state = *witness.borrow_and_update();
-                let role = state.role(Instant::now());
+                let now = Instant::now();
+                let role = state.engine_role(now, false, contact.until(now).is_some());
                 if role.may_send() {
                     break (role, current_epoch(role, &state));
                 }
@@ -221,6 +224,7 @@ pub(crate) async fn supervise(
                     witness_open = changed.is_ok();
                 }
                 () = sleep_until(state.next_change(now)) => {}
+                () = sleep_until(until) => {}
             }
         };
         if shutdown.is_cancelled() {

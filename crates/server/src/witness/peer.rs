@@ -13,7 +13,8 @@
 //! ```
 //!
 //! - `sending`: whether the node checks and sends alerts now, by its
-//!   [role](super::Role);
+//!   [role](super::Role). Without a live grant, idle B yields to A
+//!   until contact with A is lost in both directions. An engine still loading counts as busy;
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
 //!   answer. A node that holds a grant drops it as lost on an answer that
@@ -377,6 +378,8 @@ pub struct PeerStatus {
 /// How the node is doing, beyond its witness state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Health {
+    /// From before loading begins through the end of checking.
+    pub checking: bool,
     /// Its engine schedules checks.
     pub engine_scheduling: bool,
     /// Its witness client still runs.
@@ -390,7 +393,8 @@ pub(crate) struct Health {
 impl PeerStatus {
     /// What `node` answers at `now`.
     pub(crate) fn of(node: Node, state: &WitnessState, now: Instant, health: Health) -> Self {
-        let role = state.role(now);
+        // This response is itself evidence of inbound contact.
+        let role = state.engine_role(now, health.checking, true);
         let reachable = state.reachable == Some(true);
         let handing_back = state.peer.is_some_and(|p| p.handing_back);
         let ready = !health.stopping
@@ -717,19 +721,27 @@ async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Res
     if !authorized(&headers, &endpoint.token) {
         return (StatusCode::UNAUTHORIZED, no_store).into_response();
     }
+    // Record before probing, then refresh before replying so a slow
+    // probe cannot shorten the period after we advertise idle.
+    endpoint.engine.contact.note();
     let storage_ok = matches!(
         tokio::time::timeout(STORAGE_PROBE_TIMEOUT, endpoint.storage.count_users()).await,
         Ok(Ok(_))
     );
-    let state = *endpoint.witness.borrow();
+    // Sample the deadline before the supervisor flag. A start that
+    // sets the flag later must recheck its permission at a later time.
+    endpoint.engine.contact.note();
+    let state = endpoint.witness.borrow();
+    let now = Instant::now();
     let health = Health {
+        checking: endpoint.engine.checking(),
         engine_scheduling: endpoint.engine.scheduling(),
         // The witness client stops only at shutdown, or if it fails.
         client_running: endpoint.witness.has_changed().is_ok(),
         stopping: endpoint.shutdown.is_cancelled(),
         storage_ok,
     };
-    let status = PeerStatus::of(endpoint.node, &state, Instant::now(), health);
+    let status = PeerStatus::of(endpoint.node, &state, now, health);
     (StatusCode::OK, no_store, Json(status)).into_response()
 }
 

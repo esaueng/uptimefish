@@ -61,6 +61,8 @@ pub const MIN_PEER_TOKEN: usize = 32;
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseUrl,
+    /// Read-only startup source on a paired, non-migrating Node B.
+    pub standby_url: Option<DatabaseUrl>,
     /// `[database] migrate`: whether opening the database runs pending
     /// migrations. Default true. When false, the server only checks that
     /// the database's applied migrations are exactly this build's, with
@@ -323,9 +325,9 @@ impl Config {
         let skip_witness = purpose == Purpose::Admin;
         // Before reading any `_FILE` variable, so an unreadable token file
         // does not matter either.
-        let vars = vars
-            .into_iter()
-            .filter(|(name, _)| !(skip_witness && env::is_witness_var(name)));
+        let vars = vars.into_iter().filter(|(name, _)| {
+            !(skip_witness && (env::is_witness_var(name) || env::is_standby_var(name)))
+        });
         let mut table = match file {
             Some((path, text)) => text.parse::<toml::Table>().map_err(|error| {
                 let line = error
@@ -341,6 +343,12 @@ impl Config {
         };
         if skip_witness {
             table.remove("witness");
+            if let Some(db) = table
+                .get_mut("database")
+                .and_then(toml::Value::as_table_mut)
+            {
+                db.remove("standby_url");
+            }
         }
         let file_name = file.map_or_else(|| "config".to_owned(), |(p, _)| p.display().to_string());
 
@@ -562,6 +570,18 @@ impl Config {
 
         let smtp = raw.smtp.map(validate_smtp).transpose()?;
         let witness = raw.witness.map(validate_witness).transpose()?;
+        let standby_url = raw
+            .database
+            .standby_url
+            .map(|url| {
+                let key = "database.standby_url";
+                let standby =
+                    DatabaseUrl::parse(url.expose()).map_err(|reason| invalid(key, reason))?;
+                validate_standby(&database, &standby, migrate, witness.as_ref())
+                    .map_err(|reason| invalid(key, reason))?;
+                Ok(standby)
+            })
+            .transpose()?;
 
         let auth = AuthConfig {
             allow_signup: raw.auth.allow_signup.is_some_and(|f| f.0),
@@ -607,6 +627,7 @@ impl Config {
         Ok(Self {
             server,
             database,
+            standby_url,
             migrate,
             checks,
             retention,
@@ -764,6 +785,28 @@ fn validate_smtp(raw: raw::RawSmtp) -> Result<SmtpConfig, ConfigError> {
     })
 }
 
+/// Validate both parsed settings and Config values built by Rust callers.
+pub(crate) fn validate_standby(
+    primary: &DatabaseUrl,
+    standby: &DatabaseUrl,
+    migrate: bool,
+    witness: Option<&WitnessConfig>,
+) -> Result<(), &'static str> {
+    if migrate
+        || !matches!(primary, DatabaseUrl::Postgres(_))
+        || !matches!(standby, DatabaseUrl::Postgres(_))
+        || !witness.is_some_and(|w| {
+            w.node == Some(Node::B) && w.peer.as_ref().is_some_and(|peer| peer.node == Node::B)
+        })
+    {
+        return Err("requires Postgres, migrate = false and a witness peer on node b");
+    }
+    if standby == primary {
+        return Err("must differ from database.url");
+    }
+    Ok(())
+}
+
 fn validate_witness(raw: raw::RawWitness) -> Result<WitnessConfig, ConfigError> {
     const URL_KEY: &str = "witness.url";
     const TOKEN_KEY: &str = "witness.token";
@@ -911,6 +954,9 @@ impl fmt::Display for Redacted<'_> {
         writeln!(f, "\n[database]")?;
         writeln!(f, "url = {}", quote(&c.database.to_string()))?;
         writeln!(f, "migrate = {}", c.migrate)?;
+        if let Some(url) = &c.standby_url {
+            writeln!(f, "standby_url = {}", quote(&url.to_string()))?;
+        }
         writeln!(f, "\n[checks]")?;
         let network = match c.checks.network {
             Network::Any => "any",

@@ -42,6 +42,27 @@ pub(super) const SECTIONS: [&str; 9] = [
 /// Prefixed variables that are not settings.
 const NOT_SETTINGS: [&str; 3] = ["CONFIG", "PASSWORD", "PASSWORD_FILE"];
 
+// The deployment credential uses STANDBY_DATABASE_URL. Accept the
+// regular DATABASE_STANDBY_URL spelling too, with the same duplicate check.
+fn canonical(rest: &str) -> &str {
+    match rest {
+        "standby_database_url" => "database_standby_url",
+        "standby_database_url_file" => "database_standby_url_file",
+        other => other,
+    }
+}
+
+pub(super) fn is_standby_var(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(PREFIX))
+        .is_some_and(|s| {
+            matches!(
+                canonical(&s.to_ascii_lowercase()),
+                "database_standby_url" | "database_standby_url_file"
+            )
+        })
+}
+
 /// Whether `name` sets something in `[witness]`.
 pub(super) fn is_witness_var(name: &std::ffi::OsStr) -> bool {
     name.to_str()
@@ -84,7 +105,7 @@ pub(super) fn overrides(
             continue;
         }
         let rest = rest.to_ascii_lowercase();
-        let (section, key) = rest
+        let (section, key) = canonical(&rest)
             .split_once('_')
             .filter(|(section, key)| SECTIONS.contains(section) && !key.is_empty())
             .ok_or_else(|| ConfigError::Env {

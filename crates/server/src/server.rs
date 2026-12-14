@@ -149,14 +149,26 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .engine_clock
         .unwrap_or_else(|| Arc::new(MonotonicClock::new()));
 
-    let database = Database::open(&config.database, config.migrate)
+    // Only the initial read uses the standby. The API, peer and engine
+    // must never write to it, even if the primary is still down.
+    if let Some(standby) = &config.standby_url {
+        crate::config::validate_standby(
+            &config.database,
+            standby,
+            config.migrate,
+            config.witness.as_ref(),
+        )
+        .map_err(|reason| StartError::Database(StorageError::Invalid(reason)))?;
+    }
+    let bootstrap = config.standby_url.as_ref().unwrap_or(&config.database);
+    let database = Database::open(bootstrap, config.migrate)
         .await
         .map_err(StartError::Database)?;
     if config.migrate {
         tracing::info!(database = %config.database, "database open and migrated");
     } else {
         tracing::info!(
-            database = %config.database,
+            database = %bootstrap,
             "database open; not migrating, and its migrations match this build"
         );
     }
@@ -183,6 +195,21 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         );
     }
 
+    let database = if config.standby_url.is_some() {
+        database.close().await;
+        let crate::config::DatabaseUrl::Postgres(primary) = &config.database else {
+            return Err(StartError::Database(StorageError::Invalid(
+                "standby needs a Postgres primary",
+            )));
+        };
+        Database::Postgres(
+            uptimefish_storage::PostgresStore::connect_lazy_verified(primary.expose())
+                .map_err(StartError::Database)?,
+        )
+    } else {
+        database
+    };
+    let storage = database.storage();
     let checker = Checker::new(config.checker_config())?;
     let dispatcher = Arc::new(Dispatcher::new(
         config.checks.network.clone(),
@@ -191,7 +218,8 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?);
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
-    let current = CurrentEngine::default();
+    let (checking, checking_rx) = watch::channel(false);
+    let current = CurrentEngine::supervised(checking_rx.clone());
     // With a witness, the lease decides when an engine runs.
     let lease = config
         .witness
@@ -271,9 +299,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         None => None,
     };
 
-    // Whether an engine checks, which the supervisor sets and node B's
-    // witness client reads to hand the lease back.
-    let (checking, checking_rx) = watch::channel(false);
     let (witness, lease) = match (&config.witness, lease) {
         (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
@@ -307,7 +332,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         _ => None,
     };
 
-    let app = app::router(
+    let app = app::server_router(
         api,
         Health {
             storage: storage.clone(),
@@ -318,6 +343,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             started: tokio::time::Instant::now(),
             witness: witness_state.clone(),
         },
+        config.standby_url.is_some(),
     );
 
     // Started once nothing else can fail, so a failed start leaves no
@@ -383,6 +409,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 builder,
                 shutdown.clone(),
                 checking,
+                current.contact.clone(),
             ))
         }
     };

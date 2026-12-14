@@ -1114,3 +1114,67 @@ fn admin_commands_skip_the_peer_too() {
     .unwrap();
     assert!(config.witness.is_none());
 }
+
+fn paired_standby() -> String {
+    format!(
+        r#"[database]
+url = "postgres://primary/db"
+migrate = false
+{WITNESS}
+token = "{WITNESS_TOKEN}"
+node = "b"
+peer_listen = "127.0.0.1:0"
+peer_url = "http://127.0.0.1:8081"
+peer_token = "{PEER_TOKEN}"
+"#
+    )
+}
+
+#[test]
+fn standby_requires_a_non_migrating_postgres_peer_on_b() {
+    let file = paired_standby();
+    let vars = [("UPTIMEFISH_STANDBY_DATABASE_URL_FILE", "/standby")];
+    let files = [("/standby", "postgres://role:hidden@replica/db\n")];
+    let c = load_with(Some(&file), &vars, &files).unwrap();
+    assert!(matches!(c.standby_url, Some(DatabaseUrl::Postgres(_))));
+    assert!(c.to_redacted_toml().contains("standby_url"));
+    assert!(!c.to_redacted_toml().contains("hidden"));
+    assert!(!format!("{c:?}").contains("hidden"));
+    for invalid in [
+        file.replace("migrate = false", "migrate = true"),
+        file.replace("node = \"b\"", "node = \"a\""),
+        file.split("[witness]").next().unwrap().to_owned(),
+    ] {
+        assert!(load_with(Some(&invalid), &vars, &files).is_err());
+    }
+    for url in ["sqlite::memory:", "postgres://primary/db", "invalid-hidden"] {
+        let e = load_with(Some(&file), &vars, &[("/standby", url)]).unwrap_err();
+        assert!(!e.to_string().contains("hidden"));
+    }
+    let both = [
+        vars[0],
+        ("UPTIMEFISH_DATABASE_STANDBY_URL", "postgres://other/db"),
+    ];
+    assert!(load_with(Some(&file), &both, &files).is_err());
+}
+
+#[test]
+fn admin_commands_never_read_standby_credentials() {
+    let file = paired_standby().replace(
+        "[database]",
+        "[database]\nstandby_url = \"postgres://replica/db\"",
+    );
+    let config = Config::from_sources_for(
+        Purpose::Admin,
+        Some((Path::new(FILE), &file)),
+        [(
+            "UPTIMEFISH_STANDBY_DATABASE_URL_FILE".into(),
+            "/unavailable".into(),
+        )],
+        |_| panic!("admin command read standby credentials"),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap();
+    assert!(config.standby_url.is_none());
+    assert_eq!(config.database.to_string(), "postgres://primary/db");
+}

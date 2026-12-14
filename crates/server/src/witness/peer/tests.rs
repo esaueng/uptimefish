@@ -157,6 +157,7 @@ async fn the_role_follows_the_peer_while_the_witness_cannot_be_reached() {
 async fn the_status_says_whether_the_node_could_take_over_at_once() {
     let now = Instant::now();
     let healthy = Health {
+        checking: false,
         engine_scheduling: false,
         client_running: true,
         stopping: false,
@@ -299,23 +300,24 @@ async fn the_peer_is_asked_only_while_it_matters() {
 // The listener and its client, over loopback.
 
 /// A peer listener for node A in `state`, with an empty database.
-async fn listener(state: WitnessState) -> (SocketAddr, watch::Sender<WitnessState>) {
+async fn listener(state: WitnessState) -> (SocketAddr, watch::Sender<WitnessState>, CurrentEngine) {
     let store = uptimefish_storage::SqliteStore::open_in_memory()
         .await
         .unwrap();
     let (tx, rx) = watch::channel(state);
+    let engine = CurrentEngine::default();
     let app = router(PeerEndpoint {
         node: Node::A,
         token: Secret::new(TOKEN),
         witness: rx,
-        engine: CurrentEngine::default(),
+        engine: engine.clone(),
         shutdown: CancellationToken::new(),
         storage: crate::database::Database::Sqlite(store).storage(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (addr, tx)
+    (addr, tx, engine)
 }
 
 fn passive() -> WitnessState {
@@ -328,7 +330,7 @@ fn passive() -> WitnessState {
 
 #[tokio::test]
 async fn the_status_needs_the_peer_token() {
-    let (addr, _tx) = listener(passive()).await;
+    let (addr, _tx, engine) = listener(passive()).await;
     let http = reqwest::Client::new();
     let url = format!("http://{addr}{STATUS_PATH}");
     for authorization in [
@@ -351,7 +353,9 @@ async fn the_status_needs_the_peer_token() {
         assert_eq!(response.text().await.unwrap(), "");
     }
 
+    assert!(engine.contact.until(Instant::now()).is_none());
     let response = http.get(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert!(engine.contact.until(Instant::now()).is_some());
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["cache-control"], "no-store");
     let body: serde_json::Value = response.json().await.unwrap();
@@ -393,7 +397,7 @@ fn client_config(addr: SocketAddr, token: &str) -> PeerConfig {
 
 #[tokio::test]
 async fn the_client_reads_the_status_and_takes_anything_else_as_no_answer() {
-    let (addr, tx) = listener(passive()).await;
+    let (addr, tx, _) = listener(passive()).await;
     let timing = Timing {
         peer_request_timeout: Duration::from_millis(300),
         ..Timing::DEFAULT
@@ -850,8 +854,10 @@ impl PeerApi for SimPeer {
             return Err(PeerError::NoAnswer("connection reset".into()));
         }
         let state = *self.state.borrow();
+        let engine = self.engine.lock().unwrap();
         let health = Health {
-            engine_scheduling: self.engine.lock().unwrap().scheduling,
+            checking: engine.checking > 0,
+            engine_scheduling: engine.scheduling,
             client_running: true,
             stopping: false,
             storage_ok: true,
@@ -961,6 +967,7 @@ impl Cluster {
             engines,
             stopping.clone(),
             checking,
+            Default::default(),
         ));
         SimNode {
             state: client.state(),
@@ -2349,4 +2356,64 @@ async fn a_renewal_refused_naming_nobody_after_the_lease_was_given_up_acquires_a
     assert_eq!(state.borrow().held_epoch(), Some(7));
     assert_eq!(state.borrow().role(Instant::now()), Role::Active);
     witness.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn b_without_storage_or_checks_does_not_block_rule_five_after_expiry() {
+    let now = Instant::now();
+    let held = WitnessState {
+        lease: Lease::Held {
+            epoch: 10,
+            until: now + MIN,
+        },
+        peer: Some(PeerState::new(Node::B)),
+        reachable: Some(false),
+        takeover_at: Some(now + 2 * MIN),
+        rejected: false,
+    };
+    let offline = Health {
+        checking: false,
+        engine_scheduling: false,
+        storage_ok: false,
+        stopping: false,
+        client_running: true,
+    };
+    let live = PeerStatus::of(Node::B, &held, now, offline);
+    assert!(live.sending && live.holds_lease);
+    let later = now + 3 * MIN;
+    // A can ask B, but B's own requests to A time out.
+    let held = WitnessState {
+        peer: Some(PeerState {
+            seen: Seen::NoAnswer,
+            ..PeerState::new(Node::B)
+        }),
+        ..held
+    };
+    let b = PeerStatus::of(Node::B, &held, later, offline);
+    assert!(!b.holds_lease && !b.ready);
+    let a = WitnessState {
+        lease: Lease::NotHeld,
+        peer: Some(PeerState {
+            seen: answer(b.sending, b.holds_lease),
+            ..PeerState::new(Node::A)
+        }),
+        ..held
+    };
+    assert_eq!(a.role(later), Role::ActiveWithoutLease);
+    let recovered = Health {
+        storage_ok: true,
+        ..offline
+    };
+    assert!(!PeerStatus::of(Node::B, &held, later, recovered).sending);
+    let loading = Health {
+        checking: true,
+        ..offline
+    };
+    assert!(PeerStatus::of(Node::B, &held, later, loading).sending);
+    let checking = Health {
+        checking: true,
+        engine_scheduling: true,
+        ..offline
+    };
+    assert!(PeerStatus::of(Node::B, &held, later, checking).sending);
 }

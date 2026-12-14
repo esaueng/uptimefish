@@ -269,6 +269,23 @@ migrate` still migrates, so run it only against the primary. SQLite refuses
 that shares a database its own `checks.location_id`, so their results stay
 apart; ids from 4294967296 up belong to push agents.
 
+A paired witness node B with `migrate = false` may set
+`[database] standby_url` to a second PostgreSQL URL. Supply the URL
+through `UPTIMEFISH_STANDBY_DATABASE_URL_FILE` or the equivalent
+`UPTIMEFISH_DATABASE_STANDBY_URL_FILE`. Choose only one. Admin commands
+ignore this setting and continue to use the primary.
+
+When configured, the standby is required at startup. The server verifies
+its schema and reads its default account, then closes that connection.
+The witness client and peer listener can start while the primary is
+unavailable. Each new primary connection must pass schema and account
+checks, be outside recovery and accept read-write transactions before
+entering the pool. Until the first verified primary read,
+the dashboard and API return HTTP 503. The liveness probe stays available
+and `/readyz` reports storage availability. The standby never receives
+application writes. This setting alone does not run checks or send alerts
+during a primary outage.
+
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from
 `UPTIMEFISH_CONFIG`, and `UPTIMEFISH_PASSWORD` and
@@ -1445,7 +1462,7 @@ means alert emails are failing, and `email.configured` is false when no
 which is always the case without a `[witness]` section;
 `active_without_lease` when it does so while the witness cannot be
 reached; `passive` when it checks nothing because the witness refused it
-the lease; and `starting` before the witness first answers (see
+the lease or it yields to its peer; and `starting` before the witness first answers (see
 [Alert-lease witness](#alert-lease-witness)). The engine's counters count
 from when the engine last started, which with a witness is when the node
 last became active. `engine.running` is true once the engine has loaded
@@ -1457,7 +1474,13 @@ last active spell.
 while the node may send alerts under its grant, and `lapsed` once that
 deadline has passed before the next grant, whether or not the witness
 answers; a node whose lease lapsed while the witness could not be reached
-keeps sending, as `active_without_lease`. It is `not_held` when the
+can continue an existing engine as `active_without_lease`. An idle B
+stays passive while A answers or polls it. If B cannot get an answer
+from A, it waits eight seconds after the last authenticated peer contact
+before starting without a grant. This allows three seconds for the last
+reply, two for the poll interval and three for the next request. A live
+grant takes precedence.
+The lease is `not_held` when the
 witness refused, because another node holds the lease, because a grant
 whose reply was lost has yet to expire, or because it does not accept the
 node's token. It is `unknown` until the witness

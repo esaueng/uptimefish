@@ -105,3 +105,152 @@ async fn without_an_account_it_refuses_to_start_and_creates_none() {
 
     run(&url, format!("DROP SCHEMA {schema} CASCADE")).await;
 }
+
+fn paired(primary: &str, standby: &str) -> Config {
+    let vars = [
+        ("SERVER_LISTEN", "127.0.0.1:0"),
+        ("DATABASE_URL", primary),
+        ("DATABASE_MIGRATE", "false"),
+        ("STANDBY_DATABASE_URL", standby),
+        ("WITNESS_URL", "https://127.0.0.1:1"),
+        ("WITNESS_TOKEN", "witness-0123456789abcdef0123456789abcdef"),
+        ("WITNESS_NODE", "b"),
+        ("WITNESS_PEER_LISTEN", "127.0.0.1:0"),
+        ("WITNESS_PEER_URL", "http://127.0.0.1:1"),
+        (
+            "WITNESS_PEER_TOKEN",
+            "peer-0123456789abcdef0123456789abcdef",
+        ),
+    ];
+    Config::from_sources(
+        None,
+        vars.into_iter()
+            .map(|(k, v)| (format!("UPTIMEFISH_{k}").into(), OsString::from(v))),
+        |_| unreachable!(),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
+    let Some(url) = postgres_url() else { return };
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let replica = format!("replica_{id}");
+    let primary = format!("primary_{id}");
+    for schema in [&replica, &primary] {
+        run(&url, format!("CREATE SCHEMA {schema}")).await;
+    }
+    let standby = url_for(&url, &replica, true);
+    let primary_url = url_for(&url, &primary, false);
+    let config = paired(&primary_url, &standby);
+    // Empty standby cannot be used as proof of a valid installation.
+    assert!(matches!(
+        server::start(&config, Hooks::default()).await,
+        Err(StartError::Database(_))
+    ));
+    let source = PostgresStore::connect(&url_for(&url, &replica, false))
+        .await
+        .unwrap();
+    assert!(matches!(
+        server::start(&config, Hooks::default()).await,
+        Err(StartError::NoAccount)
+    ));
+    source
+        .ensure_default_account(Timestamp::from_unix_millis(0))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .unwrap();
+    // A listener that cannot complete a Postgres handshake must not delay startup.
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = paired(
+        &format!("postgres://{}/db", offline.local_addr().unwrap()),
+        &standby,
+    );
+    let running = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server::start(&unavailable, Hooks::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(running.witness().is_some() && running.peer_addr().is_some());
+    let base = format!("http://{}", running.local_addr());
+    assert_eq!(
+        client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for path in ["/readyz", "/api/v1/monitors", "/"] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert!(response.headers().contains_key("x-request-id"));
+        if path != "/readyz" {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+    running.shutdown().await.unwrap();
+    drop(offline);
+
+    // An answering primary with missing migrations, then a migrated one
+    // without an account. Neither should open the first-user setup page.
+    let running = server::start(&config, Hooks::default()).await.unwrap();
+    let home = format!("http://{}/", running.local_addr());
+    assert_eq!(client.get(&home).send().await.unwrap().status(), 503);
+    let writer = PostgresStore::connect(&primary_url).await.unwrap();
+    assert_eq!(client.get(&home).send().await.unwrap().status(), 503);
+    assert!(writer.default_account().await.unwrap().is_none());
+    writer
+        .ensure_default_account(Timestamp::from_unix_millis(0))
+        .await
+        .unwrap();
+    let status = client.get(&home).send().await.unwrap().status();
+    assert!(status.is_success() || status.is_redirection(), "{status}");
+    running.shutdown().await.unwrap();
+    // A primary in read-only mode can answer every schema and account
+    // query. It must still keep the API closed.
+    let read_only = paired(&url_for(&url, &primary, true), &standby);
+    let running = server::start(&read_only, Hooks::default()).await.unwrap();
+    let home = format!("http://{}/", running.local_addr());
+    assert_eq!(client.get(home).send().await.unwrap().status(), 503);
+    running.shutdown().await.unwrap();
+    writer.close().await;
+    source.close().await;
+    for schema in [&replica, &primary] {
+        run(&url, format!("DROP SCHEMA {schema} CASCADE")).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_config_cannot_enable_standby_on_a() {
+    let mut config = paired(
+        "postgres://127.0.0.1:1/db",
+        "postgres://127.0.0.1:1/replica",
+    );
+    let witness = config.witness.as_mut().unwrap();
+    witness.node = Some(uptimefish_server::config::Node::A);
+    witness.peer.as_mut().unwrap().node = uptimefish_server::config::Node::A;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        server::start(&config, Hooks::default()),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Ok(Err(StartError::Database(
+            uptimefish_storage::StorageError::Invalid(_)
+        )))
+    ));
+}

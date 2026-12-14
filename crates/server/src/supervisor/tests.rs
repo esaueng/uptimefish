@@ -144,6 +144,7 @@ impl Engines for Fake {
 }
 
 struct Harness {
+    contact: crate::events::PeerContact,
     fake: Fake,
     witness: watch::Sender<WitnessState>,
     shutdown: CancellationToken,
@@ -157,8 +158,16 @@ impl Harness {
         let (witness, state) = watch::channel(WitnessState::START);
         let shutdown = CancellationToken::new();
         let (checking, says_checking) = watch::channel(false);
-        let task = tokio::spawn(supervise(state, fake.clone(), shutdown.clone(), checking));
+        let contact = crate::events::PeerContact::default();
+        let task = tokio::spawn(supervise(
+            state,
+            fake.clone(),
+            shutdown.clone(),
+            checking,
+            contact.clone(),
+        ));
         Self {
+            contact,
             fake,
             witness,
             shutdown,
@@ -717,4 +726,72 @@ async fn it_says_while_an_engine_checks() {
     tokio::time::sleep(60 * SEC).await;
     assert!(!says.has_changed().unwrap());
     h.shut_down().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_b_does_not_restart_between_a_taking_over_and_the_next_peer_poll() {
+    use crate::witness::{Node, PeerState, Seen, peer::Answer};
+    let h = offline();
+    settle().await;
+    assert_eq!(h.log().starts, 1);
+    let mut expired = WitnessState {
+        reachable: Some(false),
+        peer: Some(PeerState {
+            seen: Seen::Answered(Answer {
+                sending: false,
+                holds_lease: false,
+                ready: false,
+                witness_reachable: false,
+                epoch: None,
+            }),
+            ..PeerState::new(Node::B)
+        }),
+        ..granted(1, Duration::ZERO)
+    };
+    h.set(expired);
+    // A sees idle B and takes over. Storage recovers just before B's
+    // retry, but B still has the earlier answer from passive A.
+    h.fake.backend_down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(6 * SEC).await;
+    assert_eq!(h.log().starts, 1);
+    assert!(!h.checking());
+    // Without inbound contact, losing A permits an immediate start.
+    expired.peer.as_mut().unwrap().seen = Seen::NoAnswer;
+    h.set(expired);
+    settle().await;
+    assert!(h.checking());
+    assert_eq!(h.shut_down().await.epochs, [Some(1), None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_b_waits_for_loss_of_contact_in_both_directions() {
+    use crate::witness::{Node, PeerState, Seen};
+    let h = offline();
+    settle().await;
+    let expired = WitnessState {
+        reachable: Some(false),
+        peer: Some(PeerState {
+            seen: Seen::NoAnswer,
+            ..PeerState::new(Node::B)
+        }),
+        ..granted(1, Duration::ZERO)
+    };
+    h.fake.backend_down.store(false, Ordering::SeqCst);
+    // Outgoing polls fail but A still polls B. Each inbound request
+    // extends the wait, even after the first deadline passes.
+    h.contact.note();
+    h.set(expired);
+    // A receives B's reply after 2.8 s, then its next request takes
+    // another 2.8 s to reach B. Both calls fit their 3 s timeouts.
+    for gap_ms in [5600, 2000, 5990] {
+        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        assert!(!h.checking(), "B restarted during a {gap_ms} ms gap");
+        h.contact.note();
+    }
+    // Once both directions fail, wake even without another state change.
+    tokio::time::sleep(Duration::from_millis(7900)).await;
+    assert!(!h.checking());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(h.checking());
+    assert_eq!(h.shut_down().await.epochs, [Some(1), None]);
 }

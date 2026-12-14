@@ -11,12 +11,25 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- A paired Node B with `database.migrate = false` can set
+  `database.standby_url` to start its witness and peer listeners while
+  the primary is offline. The standby must have matching migrations
+  and a default account. Checks and the dashboard still need the primary.
+
+### Breaking
+
+- Rust callers constructing the server's `Config` directly must supply
+  `standby_url`. Use `None` for existing behavior. Existing TOML files
+  need no changes.
+
 ### Fixed
 
 - A server using a witness stays up when the engine cannot load monitors
   because of a storage backend error during takeover. It retries after
   five seconds if it may still send alerts. Checks wait for a successful
-  load. Starting the server itself still requires a database connection.
+  load. Starting the server requires either the primary or a configured standby.
 
 ## 0.10.0 - 2026-12-13
 
