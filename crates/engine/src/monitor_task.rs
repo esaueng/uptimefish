@@ -522,6 +522,10 @@ impl MonitorTask {
             Check::Heartbeat(heartbeat) => {
                 let last = record.last_ping_at.max(self.resumed_at);
                 let deadline = heartbeat.overdue_at(monitor.interval, record.created_at, last);
+                let deadline = match self.shared.heartbeats_resume_at.get() {
+                    Some(&at) => deadline.max(heartbeat.overdue_at(monitor.interval, at, None)),
+                    None => deadline,
+                };
                 let after_miss = self
                     .last_miss(now)
                     .map(|missed| missed.saturating_add(monitor.interval.duration()));
@@ -686,6 +690,29 @@ impl MonitorTask {
         let Some(record) = self.record.clone() else {
             return;
         };
+        // Another node can finish replay while this engine is running.
+        // As for the last ping, bound the read so storage trouble cannot
+        // indefinitely suppress a missed heartbeat.
+        match tokio::time::timeout(PING_READ_TIMEOUT, self.shared.store.heartbeats_resume_at())
+            .await
+        {
+            Ok(Ok(Some(at))) => {
+                // Only a live replay floor may move this deadline. Re-running
+                // schedule would clamp a future saved miss to now on every wake.
+                let Check::Heartbeat(heartbeat) = &record.monitor.check else {
+                    return;
+                };
+                let deadline = heartbeat.overdue_at(record.monitor.interval, at, None);
+                if deadline > self.shared.clock.now() {
+                    self.resumed_at = self.resumed_at.max(Some(at));
+                    self.set_next(Some(Next::Deadline(deadline)));
+                    return;
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not refresh heartbeat grace"),
+            Err(_) => tracing::warn!("heartbeat grace read timed out"),
+        }
         let now = self.shared.clock.now();
         let result = CheckResult {
             monitor: self.id,

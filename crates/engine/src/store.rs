@@ -26,6 +26,11 @@ pub(crate) use EngineStore as Store;
 /// before.
 #[async_trait]
 pub trait EngineStore: Send + Sync + 'static {
+    /// A prior journal replay can delay missed heartbeat checks.
+    async fn heartbeats_resume_at(&self) -> Result<Option<Timestamp>> {
+        Ok(None)
+    }
+
     /// Monitors that are not paused, each with its saved state if it has
     /// one, read together, for startup.
     async fn active_monitors_with_states(
@@ -143,6 +148,10 @@ pub(crate) struct StorageStore(pub Arc<dyn Storage>);
 
 #[async_trait]
 impl Store for StorageStore {
+    async fn heartbeats_resume_at(&self) -> Result<Option<Timestamp>> {
+        self.0.heartbeats_resume_at().await
+    }
+
     async fn active_monitors_with_states(
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {

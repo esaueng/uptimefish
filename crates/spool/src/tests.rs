@@ -1812,3 +1812,37 @@ fn maintenance_results_round_trip_alongside_original_v1_lines() {
     assert!(entries[1].maintenance);
     assert_eq!(entries[1].result, result(2));
 }
+
+#[test]
+fn reopening_retries_directory_sync_after_archive_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let archive = root.join("replayed");
+    let hook = Hook::with({
+        let archive = archive.clone();
+        move |op, path| {
+            if op == Op::SyncDir && path == archive {
+                return Err(io::Error::other("archive sync failed"));
+            }
+            Ok(())
+        }
+    });
+    let spool = hooked(root, &hook);
+    let header = header(1_000);
+    spool
+        .create(&header, limits(), plenty())
+        .unwrap()
+        .seal()
+        .wait()
+        .unwrap();
+    assert!(spool.finish(&header.session, Finish::Replayed).is_err());
+    assert!(archive.join(header.session.as_str()).is_dir());
+    drop(spool);
+    let hook = Hook::with(|_, _| Ok(()));
+    let reopened = hooked(root, &hook);
+    assert!(reopened.pending().unwrap().is_empty());
+    assert!(
+        hook.take()
+            .ends_with(&sync_dirs(&[&archive, &root.join(SESSIONS)]))
+    );
+}

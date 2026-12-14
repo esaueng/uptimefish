@@ -86,6 +86,37 @@ pub(super) async fn results(
     Ok(fresh.len() as u64)
 }
 
+// Publish the global deadline floor and its per-session receipt together.
+// An interrupted archive retries the receipt without moving the floor.
+pub(super) async fn finish(store: &Store, header: &Header, at: Timestamp) -> Result<()> {
+    let mut tx = store.begin_write().await?;
+    if cluster(&mut tx).await? != header.cluster_id {
+        return Err(StorageError::Invalid(
+            "journal belongs to a different database",
+        ));
+    }
+    let session = header.session.as_str();
+    let done = sqlx::query(
+        "INSERT INTO spool_applied (key,session,kind,applied_at)
+         VALUES ($1,$2,'finished',$3) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(format!("{session}:finished"))
+    .bind(session)
+    .bind(ms(at))
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 1 {
+        sqlx::query(
+            "INSERT INTO spool_applied (key,session,kind,applied_at)
+             VALUES ('heartbeats_resume_at',$1,'resume',$2)
+             ON CONFLICT (key) DO UPDATE SET session=excluded.session, applied_at=excluded.applied_at
+             WHERE spool_applied.applied_at < excluded.applied_at"
+        ).bind(session).bind(ms(at)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 struct Replay<'a> {
     header: &'a Header,
     plan: &'a Plan<'a>,

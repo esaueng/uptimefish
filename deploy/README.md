@@ -301,7 +301,7 @@ identity to an unrelated database.
 
 **Standby outage detection remains observation-only in this build.** Even
 with `standby_url` and migration 0008, Node B creates no journal. A pending
-journal prevents startup. Preserve it for a replay-capable build.
+journal prevents startup. Use the recovery commands below before restarting.
 
 The following describes the standby engine under test. When activated, B drains
 the primary engine, then runs local checks and alerts using a read-only
@@ -331,6 +331,53 @@ starting with `UPTIMEFISH_` must name a setting, apart from
 `UPTIMEFISH_CONFIG`, and `UPTIMEFISH_PASSWORD` and
 `UPTIMEFISH_PASSWORD_FILE`, which `create-user` reads. An empty variable counts
 as unset.
+
+### Recovering a standby journal
+
+Run these commands as the service user on the node holding
+`/var/lib/uptimefish/spool`. Use the same configuration as the service.
+`spool status` reads pending session headers without taking the writer lock
+or loading database credentials.
+
+```sh
+uptimefish spool status
+uptimefish spool replay --dry-run
+uptimefish spool replay
+```
+
+Stop the service on the journal node before replay or discard. Point the
+configured database URL at the intended writable primary. Both commands
+check the existing schema and cluster identity and never migrate the database.
+A dry run checks the selected journals, including checksums and transition
+ordering. It does not simulate database writes or predict state conflicts.
+
+Replay processes pending sessions oldest first. Use `--session ID` to select
+one session. Each monitor commits separately and results commit in batches
+of up to 1,000. If interrupted, retry against the same database with the
+same journal files. The `REPLAYING` marker prevents the standby engine from
+appending to a partly applied session. Successful sessions move to
+`replayed/`. Keep the archives for recovery. An already running engine
+checks for replay completion before counting a heartbeat miss. Both running
+and newly started engines allow a full interval plus grace from completion.
+Replay records no synthetic pings.
+
+After an archive error, retry with the same session ID. Replay confirms
+completion against the target database's receipt for that session. If the
+archive exists but the receipt is missing, check the target and its restore
+history before proceeding. Even `--force` requires the receipt to report
+an archived session as complete.
+
+If a line is corrupt, preserve the original files before considering
+`--skip-corrupt`. This logs and omits damaged lines. Unreadable files and
+inconsistent transition references can still prevent recovery.
+`--force` overrides the database identity check for replay or discard.
+Using it against an unrelated database risks associating incidents and
+deliveries with the wrong monitors.
+
+To abandon a session, use `uptimefish spool discard --session ID`.
+This moves the files to `discarded/` without importing remaining history.
+It cannot undo committed batches. Missing delivery history can cause
+duplicate alerts.
 
 ### Secrets
 

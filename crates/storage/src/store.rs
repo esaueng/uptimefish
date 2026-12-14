@@ -90,6 +90,26 @@ pub trait Storage: Send + Sync + 'static {
         Err(crate::StorageError::Invalid("spool replay is unsupported"))
     }
 
+    /// Record the end of an immutable journal once, after every replay
+    /// batch committed. A retry cannot extend the heartbeat grace period.
+    async fn finish_replay(
+        &self,
+        _header: &uptimefish_spool::Header,
+        _at: Timestamp,
+    ) -> Result<()> {
+        Err(crate::StorageError::Invalid("spool replay is unsupported"))
+    }
+
+    /// Whether this database committed the final receipt for this session.
+    async fn replay_finished(&self, _session: &uptimefish_spool::SessionId) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The last successful replay, used only as a heartbeat deadline floor.
+    async fn heartbeats_resume_at(&self) -> Result<Option<Timestamp>> {
+        Ok(None)
+    }
+
     // Accounts.
 
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account>;

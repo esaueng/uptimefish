@@ -61,6 +61,7 @@ pub enum EngineError {
 
 /// What every monitor task shares.
 pub(crate) struct Shared {
+    pub heartbeats_resume_at: std::sync::OnceLock<uptimefish_core::Timestamp>,
     pub config: EngineConfig,
     pub store: Arc<dyn Store>,
     pub probe: Arc<dyn Probe>,
@@ -158,6 +159,7 @@ impl Engine {
         let suspend = config.suspend;
         let (tx, commands) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            heartbeats_resume_at: std::sync::OnceLock::new(),
             permits: Arc::new(Semaphore::new(config.max_concurrent_checks)),
             config,
             store,
@@ -272,6 +274,15 @@ impl Engine {
                 .active_monitors_with_states()
                 .await
                 .map_err(EngineError::Startup)?;
+            if !shared.config.suspend.heartbeats
+                && let Some(at) = shared
+                    .store
+                    .heartbeats_resume_at()
+                    .await
+                    .map_err(EngineError::Startup)?
+            {
+                shared.heartbeats_resume_at.get_or_init(|| at);
+            }
             monitors.retain(|(record, _)| !shared.config.suspend.includes(record));
             tracing::info!(monitors = monitors.len(), "engine starting");
             // Read before any check, so none runs outside a window it is

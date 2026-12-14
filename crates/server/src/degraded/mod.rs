@@ -3,6 +3,7 @@
 
 pub(crate) mod detect;
 mod journal;
+pub(crate) mod replay;
 
 pub(crate) mod activation;
 pub(crate) mod store;

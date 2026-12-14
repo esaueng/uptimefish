@@ -178,6 +178,30 @@ impl Storage for Store {
         replay::transitions(self, header, records, now).await
     }
 
+    async fn finish_replay(&self, header: &uptimefish_spool::Header, at: Timestamp) -> Result<()> {
+        replay::finish(self, header, at).await
+    }
+
+    async fn replay_finished(&self, session: &uptimefish_spool::SessionId) -> Result<bool> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM spool_applied WHERE key=$1 AND session=$2 AND kind='finished'",
+        )
+        .bind(format!("{session}:finished"))
+        .bind(session.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    async fn heartbeats_resume_at(&self) -> Result<Option<Timestamp>> {
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT applied_at FROM spool_applied WHERE key = 'heartbeats_resume_at'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(at.map(time))
+    }
+
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account> {
         accounts::create_account(&self.pool, name, now).await
     }
