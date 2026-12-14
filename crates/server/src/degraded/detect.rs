@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{ConnectOptions, PgConnection, postgres::PgConnectOptions};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uptimefish_storage::StorageError;
@@ -19,7 +19,12 @@ const PERIOD: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(3);
 const ENTER_AFTER: Duration = Duration::from_secs(90);
 
-/// A gap longer than a poll plus its timeout is missing evidence.
+// When a lease lapses, the regular poller can stop just before its
+// next request. Allow one additional tick for the passive poller to
+// take over, but still require a fresh sample to report eligibility.
+const SAMPLE_GAP: Duration = PERIOD.saturating_add(TIMEOUT);
+const HANDOFF_GAP: Duration = SAMPLE_GAP.saturating_add(PERIOD);
+
 #[derive(Default)]
 struct Window {
     first: Option<Instant>,
@@ -27,24 +32,24 @@ struct Window {
 }
 
 impl Window {
-    fn sample(&mut self, now: Instant, holds: bool) {
+    fn sample(&mut self, now: Instant, holds: bool, max_gap: Duration) {
         if !holds {
             *self = Self::default();
             return;
         }
-        if !self.fresh(now) {
+        if !self.fresh(now, max_gap) {
             self.first = Some(now);
         }
         self.last = Some(now);
     }
 
-    fn fresh(&self, now: Instant) -> bool {
+    fn fresh(&self, now: Instant, max_gap: Duration) -> bool {
         self.last
-            .is_some_and(|last| now.duration_since(last) <= PERIOD + TIMEOUT)
+            .is_some_and(|last| now.duration_since(last) <= max_gap)
     }
 
     fn sustained(&self, now: Instant) -> bool {
-        self.fresh(now)
+        self.fresh(now, SAMPLE_GAP)
             && self
                 .first
                 .is_some_and(|first| now.duration_since(first) >= ENTER_AFTER)
@@ -59,7 +64,7 @@ pub(crate) struct Silence(Arc<Mutex<Window>>);
 impl Silence {
     pub(crate) fn observe(&self, answered: bool) {
         let mut window = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        window.sample(Instant::now(), !answered);
+        window.sample(Instant::now(), !answered, HANDOFF_GAP);
     }
 
     fn sustained(&self, now: Instant) -> bool {
@@ -81,46 +86,78 @@ trait Probes: Sync {
     async fn standby(&self) -> Option<Replay>;
 }
 
+/// One connection per endpoint. A probe owns its socket until the query
+/// succeeds, so cancellation drops it without a background health check.
+/// Connecting directly also preserves server replies such as SQLSTATE
+/// 53300 that a pool could retry until the probe deadline.
+struct Endpoint {
+    options: PgConnectOptions,
+    idle: Mutex<Option<PgConnection>>,
+}
+
+impl Endpoint {
+    fn new(url: &str) -> Result<Self, StorageError> {
+        Ok(Self {
+            options: url.parse::<PgConnectOptions>()?,
+            idle: Mutex::new(None),
+        })
+    }
+
+    async fn take(&self) -> Result<PgConnection, sqlx::Error> {
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match idle {
+            Some(connection) => Ok(connection),
+            None => self.options.connect().await,
+        }
+    }
+
+    fn reuse(&self, connection: PgConnection) {
+        *self.idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(connection);
+    }
+}
+
 pub(crate) struct Databases {
-    primary: PgPool,
-    standby: PgPool,
+    primary: Endpoint,
+    standby: Endpoint,
 }
 
 impl Databases {
-    /// Isolate probes from the application's pools. A saturated pool or
-    /// failed schema verification does not mean that the primary is down.
     pub(crate) fn new(primary: &str, standby: &str) -> Result<Self, StorageError> {
-        let pool = |url: &str| {
-            PgPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(TIMEOUT)
-                .connect_lazy(url)
-        };
         Ok(Self {
-            primary: pool(primary)?,
-            standby: pool(standby)?,
+            primary: Endpoint::new(primary)?,
+            standby: Endpoint::new(standby)?,
         })
+    }
+
+    async fn ping(&self) -> Result<(), sqlx::Error> {
+        let mut connection = self.primary.take().await?;
+        sqlx::query("SELECT 1").execute(&mut connection).await?;
+        self.primary.reuse(connection);
+        Ok(())
     }
 }
 
 impl Probes for Databases {
     async fn primary_down(&self) -> bool {
-        // An explicit database error is a reply, not proof of an outage.
-        matches!(
-            sqlx::query("SELECT 1").execute(&self.primary).await,
-            Err(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut)
-        )
+        matches!(self.ping().await, Err(sqlx::Error::Io(_)))
     }
 
     async fn standby(&self) -> Option<Replay> {
-        let (lsn, at_ms) = sqlx::query_as::<_, (Option<String>, Option<i64>)>(
+        let mut connection = self.standby.take().await.ok()?;
+        let replay = sqlx::query_as::<_, (Option<String>, Option<i64>)>(
             "SELECT pg_last_wal_replay_lsn()::text,
                     (EXTRACT(EPOCH FROM pg_last_xact_replay_timestamp()) * 1000)::bigint
              WHERE pg_is_in_recovery()",
         )
-        .fetch_optional(&self.standby)
+        .fetch_optional(&mut connection)
         .await
-        .ok()??;
+        .ok()?;
+        self.standby.reuse(connection);
+        let (lsn, at_ms) = replay?;
         Some(Replay { lsn, at_ms })
     }
 }
@@ -183,7 +220,7 @@ fn eligible_now(
     let now = Instant::now();
     let state = *witness.borrow();
     let inbound = contact.until(now).is_some();
-    outage.sample(now, standby_only && !inbound);
+    outage.sample(now, standby_only && !inbound, SAMPLE_GAP);
     outage.sustained(now)
         && silence.sustained(now)
         && witness.has_changed().is_ok()
@@ -364,6 +401,98 @@ mod tests {
             assert!(sample(&db).await.is_none());
             let db = Databases::new("postgres://127.0.0.1:1/db", &replica).unwrap();
             assert!(sample(&db).await.is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_lapse_between_pollers_keeps_peer_silence_but_not_stale_evidence() {
+        let silence = Silence::default();
+        for _ in 0..15 {
+            silence.observe(false);
+            tokio::time::advance(PERIOD).await;
+        }
+        // A regular poll ended at 78.5 s. B held its grant at the 80 s
+        // tick but lost it before the next poll. The passive probe starts
+        // at 85 s and uses its entire timeout.
+        silence.observe(false);
+        tokio::time::advance(Duration::from_millis(3500)).await;
+        silence.observe(false);
+        tokio::time::advance(Duration::from_millis(9500)).await;
+        silence.observe(false);
+        tokio::time::advance(PERIOD).await;
+        silence.observe(false);
+        assert!(silence.sustained(Instant::now()));
+        tokio::time::advance(3 * PERIOD).await;
+        silence.observe(false);
+        assert!(!silence.sustained(Instant::now()));
+    }
+
+    // A loopback PostgreSQL stub that reads only the startup packet.
+    async fn startup(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let length = socket.read_u32().await.unwrap();
+        assert!((8..4096).contains(&length));
+        socket
+            .read_exact(&mut vec![0; length as usize - 4])
+            .await
+            .unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn a_full_primary_is_still_answering() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgres://probe@{}/db?sslmode=disable",
+            listener.local_addr().unwrap()
+        );
+        let db = Databases::new(&url, &url).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let mut socket = startup(&listener).await;
+                let error = b"SFATAL\0C53300\0Mtoo many connections\0\0";
+                socket.write_u8(b'E').await.unwrap();
+                socket.write_u32(4 + error.len() as u32).await.unwrap();
+                socket.write_all(error).await.unwrap();
+            }
+        });
+        let result = timeout(TIMEOUT, db.primary_down()).await;
+        server.abort();
+        assert_eq!(result.ok(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_query_cannot_hold_the_next_probe_hostage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgres://probe@{}/db?sslmode=disable",
+            listener.local_addr().unwrap()
+        );
+        let db = Databases::new(&url, &url).unwrap();
+        let mut first = Box::pin(db.primary_down());
+        let accepted = async {
+            let mut socket = startup(&listener).await;
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            socket.read_u8().await.unwrap();
+            socket
+        };
+        let _stalled = tokio::select! {
+            socket = accepted => socket,
+            result = &mut first => panic!("probe ended before query: {result}"),
+            () = tokio::time::sleep(TIMEOUT) => panic!("no query received"),
+        };
+        // Cancel after checkout, leaving the first server connection open.
+        drop(first);
+        tokio::select! {
+            _ = startup(&listener) => (),
+            result = db.primary_down() => panic!("no fresh connection: {result}"),
+            () = tokio::time::sleep(TIMEOUT) => panic!("next probe stuck"),
         }
     }
 }
