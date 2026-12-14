@@ -676,10 +676,23 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     use crate::degraded::activation::{Gate, Replica};
     let root = scene._tmp.path().join("activation");
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
-        .await
-        .unwrap()
-        .unwrap();
+    // Normal startup stays observation-only even after 0008 has replicated.
+    assert!(
+        Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!root.exists());
+    let local = Replica::configure_for_monitoring(
+        &scoped(&standby),
+        root.clone(),
+        &gate,
+        Limits::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!gate.pending());
     let cancelled = local.prepare(Some(6), Arc::new(Fixed(AT))).await.unwrap();
     assert!(
@@ -692,10 +705,15 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(!gate.pending());
     drop(local);
     assert!(Spool::open(&root).unwrap().pending().unwrap().is_empty());
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let local = Replica::configure_for_monitoring(
+        &scoped(&standby),
+        root.clone(),
+        &gate,
+        Limits::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let store = local
         .load(Some(7), Arc::new(Fixed(AT)), &gate)
         .await
@@ -709,10 +727,11 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     store.writer.close().await.unwrap();
     drop(local);
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root, &gate, Limits::default())
-        .await
-        .unwrap()
-        .unwrap();
+    let local =
+        Replica::configure_for_monitoring(&scoped(&standby), root, &gate, Limits::default())
+            .await
+            .unwrap()
+            .unwrap();
     assert!(gate.pending());
     let store = local
         .load(Some(8), Arc::new(Fixed(AT)), &gate)
@@ -730,7 +749,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     );
     drop(local);
     let gate = Gate::default();
-    let local = Replica::configure(
+    let local = Replica::configure_for_monitoring(
         &scoped(&standby),
         scene._tmp.path().join("interrupted"),
         &gate,
