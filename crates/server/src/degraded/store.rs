@@ -203,6 +203,17 @@ impl JournalStore {
         Ok(outbox)
     }
 
+    fn journal_state(&self, inner: &mut Inner, id: MonitorId, state: &MonitorState) {
+        inner.overlay.states.insert(id, *state);
+        drop(self.writer.append(
+            self.clock.now(),
+            Body::State {
+                monitor: id,
+                state: *state,
+            },
+        ));
+    }
+
     async fn resync_from(
         &self,
         mut rows: Vec<(MonitorRecord, Option<MonitorState>)>,
@@ -430,6 +441,21 @@ impl EngineStore for JournalStore {
                 return Ok(cached);
             }
         }
+        // An already paused standby state makes the engine skip its
+        // pause write. Supersede any pre-pause journal counters here so
+        // they cannot win on resume, even after reopening the spool.
+        if let Some(paused) = saved.filter(|s| s.status == uptimefish_core::Status::Paused) {
+            let mut inner = self.inner.lock().await;
+            if !inner.active.contains_key(&id)
+                && inner
+                    .overlay
+                    .states
+                    .get(&id)
+                    .is_some_and(|s| Some(*s) == cached && *s != paused)
+            {
+                self.journal_state(&mut inner, id, &paused);
+            }
+        }
         Ok(saved)
     }
 
@@ -453,14 +479,7 @@ impl EngineStore for JournalStore {
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         let mut inner = self.inner.lock().await;
         inner.account(id)?;
-        inner.overlay.states.insert(id, *state);
-        drop(self.writer.append(
-            self.clock.now(),
-            Body::State {
-                monitor: id,
-                state: *state,
-            },
-        ));
+        self.journal_state(&mut inner, id, state);
         Ok(())
     }
 

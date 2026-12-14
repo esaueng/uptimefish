@@ -1157,3 +1157,68 @@ async fn paused_return_from_an_agent_keeps_the_agents_outage() {
     let snapshot = Recovery::read(&scene.spool.read(&scene.header.session).unwrap(), AT).unwrap();
     assert_eq!(snapshot.states[&scene.id].outage_since, Some(AT));
 }
+
+#[tokio::test]
+async fn replayed_pause_resets_journal_failures_across_resume_and_restart() {
+    for restart in [false, true] {
+        let scene = Scene::new().await;
+        let store = scene.load(false).await;
+        let threshold = NonZeroU32::new(2).unwrap();
+        let failure = Outcome::Down {
+            failure: Failure::Timeout,
+        };
+        let mut state = MonitorState::new();
+        assert!(state.observe(&failure, AT, threshold).is_none());
+        store.save_state(scene.id, &state).await.unwrap();
+
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        let mut paused = MonitorState::new();
+        paused.pause(AT);
+        scene.db.save_state(scene.id, &paused).await.unwrap();
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .monitor(Some(scene.account), scene.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .monitor
+                .paused
+        );
+        // The engine sees an already paused state and skips its own write.
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(paused)
+        );
+        let store = if restart {
+            store.writer.close().await.unwrap();
+            scene.load(true).await
+        } else {
+            store
+        };
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], false, AT)
+            .await
+            .unwrap();
+        paused.resume(AT);
+        scene.db.save_state(scene.id, &paused).await.unwrap();
+        let mut resumed = store.active_monitors_with_states().await.unwrap()[0]
+            .1
+            .unwrap();
+        resumed.resume(AT);
+        assert!(resumed.observe(&failure, AT, threshold).is_none());
+        assert!(resumed.observe(&failure, AT, threshold).is_some());
+        store.seal().await.unwrap();
+    }
+}
