@@ -718,3 +718,38 @@ async fn it_says_while_an_engine_checks() {
     assert!(!says.has_changed().unwrap());
     h.shut_down().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_b_does_not_restart_between_a_taking_over_and_the_next_peer_poll() {
+    use crate::witness::{Node, PeerState, Seen, peer::Answer};
+    let h = offline();
+    settle().await;
+    assert_eq!(h.log().starts, 1);
+    let mut expired = WitnessState {
+        reachable: Some(false),
+        peer: Some(PeerState {
+            seen: Seen::Answered(Answer {
+                sending: false,
+                holds_lease: false,
+                ready: false,
+                witness_reachable: false,
+                epoch: None,
+            }),
+            ..PeerState::new(Node::B)
+        }),
+        ..granted(1, Duration::ZERO)
+    };
+    h.set(expired);
+    // A sees idle B and takes over. Storage recovers just before B's
+    // retry, but B still has the earlier answer from passive A.
+    h.fake.backend_down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(6 * SEC).await;
+    assert_eq!(h.log().starts, 1);
+    assert!(!h.checking());
+    // A subsequently stops answering. Rule 5 must still allow a start.
+    expired.peer.as_mut().unwrap().seen = Seen::NoAnswer;
+    h.set(expired);
+    settle().await;
+    assert!(h.checking());
+    assert_eq!(h.shut_down().await.epochs, [Some(1), None]);
+}

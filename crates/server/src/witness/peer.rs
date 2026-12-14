@@ -13,9 +13,8 @@
 //! ```
 //!
 //! - `sending`: whether the node checks and sends alerts now, by its
-//!   [role](super::Role). Without a live grant, B reports false if its
-//!   engine is not scheduling and its storage probe fails. This lets A
-//!   take over under rule 5 during a database outage on B;
+//!   [role](super::Role). Without a live grant, idle B yields to A
+//!   until A fails to answer. An engine still loading counts as busy;
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
 //!   answer. A node that holds a grant drops it as lost on an answer that
@@ -379,6 +378,8 @@ pub struct PeerStatus {
 /// How the node is doing, beyond its witness state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Health {
+    /// From before loading begins through the end of checking.
+    pub checking: bool,
     /// Its engine schedules checks.
     pub engine_scheduling: bool,
     /// Its witness client still runs.
@@ -392,7 +393,7 @@ pub(crate) struct Health {
 impl PeerStatus {
     /// What `node` answers at `now`.
     pub(crate) fn of(node: Node, state: &WitnessState, now: Instant, health: Health) -> Self {
-        let role = state.role(now);
+        let role = state.engine_role(now, health.checking);
         let reachable = state.reachable == Some(true);
         let handing_back = state.peer.is_some_and(|p| p.handing_back);
         let ready = !health.stopping
@@ -406,11 +407,7 @@ impl PeerStatus {
             };
         Self {
             node,
-            sending: role.may_send()
-                && !(node == Node::B
-                    && role == Role::ActiveWithoutLease
-                    && !health.engine_scheduling
-                    && !health.storage_ok),
+            sending: role.may_send(),
             role: role.as_str(),
             holds_lease: matches!(state.lease, super::Lease::Held { until, .. } if now < until),
             epoch: state.held_epoch(),
@@ -712,13 +709,23 @@ pub struct PeerEndpoint {
 /// The peer listener's application: `GET /v1/peer/status` and nothing
 /// else.
 pub fn router(endpoint: PeerEndpoint) -> Router {
+    router_with_checking(endpoint, None)
+}
+
+pub(crate) fn router_with_checking(
+    endpoint: PeerEndpoint,
+    checking: Option<watch::Receiver<bool>>,
+) -> Router {
     Router::new()
         .route(STATUS_PATH, get(status))
-        .with_state(endpoint)
+        .with_state((endpoint, checking))
 }
 
 /// `GET /v1/peer/status`: this node's [`PeerStatus`], with the peer token.
-async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Response {
+async fn status(
+    State((endpoint, checking)): State<(PeerEndpoint, Option<watch::Receiver<bool>>)>,
+    headers: HeaderMap,
+) -> Response {
     let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
     if !authorized(&headers, &endpoint.token) {
         return (StatusCode::UNAUTHORIZED, no_store).into_response();
@@ -727,15 +734,21 @@ async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Res
         tokio::time::timeout(STORAGE_PROBE_TIMEOUT, endpoint.storage.count_users()).await,
         Ok(Ok(_))
     );
-    let state = *endpoint.witness.borrow();
+    // Sample the deadline before the supervisor flag. A start that
+    // sets the flag later must recheck its permission at a later time.
+    let state = endpoint.witness.borrow();
+    let now = Instant::now();
     let health = Health {
+        // Without a supervisor signal, never advertise an idle engine
+        // based on scheduling alone. It could still be loading.
+        checking: checking.is_none_or(|rx| *rx.borrow()),
         engine_scheduling: endpoint.engine.scheduling(),
         // The witness client stops only at shutdown, or if it fails.
         client_running: endpoint.witness.has_changed().is_ok(),
         stopping: endpoint.shutdown.is_cancelled(),
         storage_ok,
     };
-    let status = PeerStatus::of(endpoint.node, &state, Instant::now(), health);
+    let status = PeerStatus::of(endpoint.node, &state, now, health);
     (StatusCode::OK, no_store, Json(status)).into_response()
 }
 

@@ -309,7 +309,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 Arc::new(current.clone()),
                 hooks.witness_timing.unwrap_or_default(),
                 publish,
-                checking_rx,
+                checking_rx.clone(),
                 // A hand-back stops at once when the service starts
                 // shutting down, not once the engine has drained.
                 shutdown.clone(),
@@ -321,14 +321,17 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let witness_state = witness.as_ref().map(Witness::state);
     let peer = match (peer, &witness_state) {
         (Some((listener, addr, peer)), Some(state)) => {
-            let app = witness::peer::router(PeerEndpoint {
-                node: peer.node,
-                token: peer.token.clone(),
-                witness: state.clone(),
-                engine: current.clone(),
-                shutdown: shutdown.clone(),
-                storage: storage.clone(),
-            });
+            let app = witness::peer::router_with_checking(
+                PeerEndpoint {
+                    node: peer.node,
+                    token: peer.token.clone(),
+                    witness: state.clone(),
+                    engine: current.clone(),
+                    shutdown: shutdown.clone(),
+                    storage: storage.clone(),
+                },
+                Some(checking_rx),
+            );
             Some((listener, addr, app))
         }
         _ => None,

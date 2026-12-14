@@ -192,14 +192,14 @@ pub(crate) async fn supervise(
         let (role, epoch) = loop {
             let now = Instant::now();
             let state = *witness.borrow_and_update();
-            let role = state.role(now);
+            let role = state.engine_role(now, false);
             if role.may_send() {
                 // Set before a last look at the role, so that a witness
                 // client that hands the lease back, and then finds no
                 // engine checking, never has one start behind it.
                 checking.send_replace(true);
                 let state = *witness.borrow_and_update();
-                let role = state.role(Instant::now());
+                let role = state.engine_role(Instant::now(), false);
                 if role.may_send() {
                     break (role, current_epoch(role, &state));
                 }

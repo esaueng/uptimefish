@@ -157,6 +157,7 @@ async fn the_role_follows_the_peer_while_the_witness_cannot_be_reached() {
 async fn the_status_says_whether_the_node_could_take_over_at_once() {
     let now = Instant::now();
     let healthy = Health {
+        checking: false,
         engine_scheduling: false,
         client_running: true,
         stopping: false,
@@ -850,8 +851,10 @@ impl PeerApi for SimPeer {
             return Err(PeerError::NoAnswer("connection reset".into()));
         }
         let state = *self.state.borrow();
+        let engine = self.engine.lock().unwrap();
         let health = Health {
-            engine_scheduling: self.engine.lock().unwrap().scheduling,
+            checking: engine.checking > 0,
+            engine_scheduling: engine.scheduling,
             client_running: true,
             stopping: false,
             storage_ok: true,
@@ -2365,6 +2368,7 @@ async fn b_without_storage_or_checks_does_not_block_rule_five_after_expiry() {
         rejected: false,
     };
     let offline = Health {
+        checking: false,
         engine_scheduling: false,
         storage_ok: false,
         stopping: false,
@@ -2384,7 +2388,18 @@ async fn b_without_storage_or_checks_does_not_block_rule_five_after_expiry() {
         ..held
     };
     assert_eq!(a.role(later), Role::ActiveWithoutLease);
+    let recovered = Health {
+        storage_ok: true,
+        ..offline
+    };
+    assert!(!PeerStatus::of(Node::B, &held, later, recovered).sending);
+    let loading = Health {
+        checking: true,
+        ..offline
+    };
+    assert!(PeerStatus::of(Node::B, &held, later, loading).sending);
     let checking = Health {
+        checking: true,
         engine_scheduling: true,
         ..offline
     };
