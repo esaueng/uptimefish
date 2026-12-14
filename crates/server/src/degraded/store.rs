@@ -206,12 +206,12 @@ impl JournalStore {
     async fn resync_from(
         &self,
         mut rows: Vec<(MonitorRecord, Option<MonitorState>)>,
+        mut retries: usize,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
         // The state and incident queries run in separate snapshots. WAL
         // replay may resolve or replace an outage between them. Retry the
         // whole sample before publishing any changes, bounded so a moving
         // replica cannot keep a resync alive indefinitely.
-        let mut retries = 2;
         let additions = 'sample: loop {
             rows.retain(|(r, _)| runnable(r));
             let changed = {
@@ -233,7 +233,7 @@ impl JournalStore {
                     s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
                 }) {
                     let open = self.standby.open_incident_for(account, id).await?;
-                    verify.insert(id, (account, state, open.is_some()));
+                    verify.insert(id, additions.len());
                     open
                 } else {
                     None
@@ -241,14 +241,25 @@ impl JournalStore {
                 additions.push((id, account, state, incident));
             }
             if !verify.is_empty() {
-                // Adoption leaves the incident's original start time intact
-                // and saves the adopting check's time in the state. Verify
-                // the state across the lookup instead of comparing times.
+                // An adopted incident can predate the Down observation.
+                // Compare outage identity across reads, not incident time
+                // or counters that advance with every failed check.
                 let after = self.standby.active_monitors_with_states().await?;
                 for (record, state) in &after {
                     let id = record.monitor.id;
-                    if runnable(record) && verify.get(&id) == Some(&(record.account, *state, true))
+                    let Some(&index) = verify.get(&id) else {
+                        continue;
+                    };
+                    let (_, account, before, incident) = &mut additions[index];
+                    if runnable(record)
+                        && record.account == *account
+                        && incident.is_some()
+                        && let (Some(old), Some(new)) = (*before, *state)
+                        && old.status == new.status
+                        && old.since == new.since
+                        && old.outage_since == new.outage_since
                     {
+                        *before = Some(new);
                         verify.remove(&id);
                     }
                 }
@@ -338,7 +349,7 @@ impl EngineStore for JournalStore {
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
         let rows = self.standby.active_monitors_with_states().await?;
-        self.resync_from(rows).await
+        self.resync_from(rows, 2).await
     }
 
     async fn monitor(
@@ -348,12 +359,25 @@ impl EngineStore for JournalStore {
     ) -> Result<Option<MonitorRecord>> {
         // A task handling Gone must not see an assignment that returned
         // after the bulk read until its state and incident are installed too.
-        let inner = self.inner.lock().await;
-        Ok(inner
-            .active
-            .get(&id)
-            .filter(|r| account.is_none_or(|a| a == r.account))
-            .cloned())
+        {
+            let inner = self.inner.lock().await;
+            if let Some(record) = inner.active.get(&id) {
+                return Ok(account
+                    .is_none_or(|a| a == record.account)
+                    .then(|| record.clone()));
+            }
+        }
+        // Paused monitors are absent from the active snapshot. A task with
+        // an in-flight result needs to distinguish a pause from deletion.
+        // Never admit a newly active assignment through this lookup.
+        let Some(owner) = account else {
+            return Ok(None);
+        };
+        match self.standby.monitor(owner, id).await {
+            Ok(record) if record.monitor.paused && runnable(&record) => Ok(Some(record)),
+            Ok(_) | Err(StorageError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>> {

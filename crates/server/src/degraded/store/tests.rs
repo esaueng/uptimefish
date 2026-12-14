@@ -757,7 +757,7 @@ async fn resync_retries_when_replay_resolves_between_the_state_and_incident_read
         .resolve_incident(scene.id, AT, &up, None)
         .await
         .unwrap();
-    let rows = store.resync_from(before).await.unwrap();
+    let rows = store.resync_from(before, 2).await.unwrap();
     assert_eq!(rows[0].1, Some(up));
     assert_eq!(
         store.state(scene.account, scene.id).await.unwrap(),
@@ -933,4 +933,121 @@ async fn adopted_incident_may_predate_the_down_observation() {
         .unwrap();
     assert_eq!(resolved.unwrap().id, opened.id);
     store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_observations_during_replay_do_not_consume_a_resync_retry() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let (opened, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene.db.save_state(scene.id, &scene.down()).await.unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let later = MonitorState {
+        consecutive_failures: 4,
+        last_failure_at: Some(AT.saturating_add(Duration::from_secs(60))),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &later).await.unwrap();
+    // Even the final allowed sample must succeed for the same outage.
+    let rows = store.resync_from(before, 0).await.unwrap();
+    assert_eq!(rows[0].1, Some(later));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[derive(Default)]
+struct HeldProbe {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Probe for HeldProbe {
+    fn can_run(&self, _: &Check) -> bool {
+        true
+    }
+    async fn check(&self, m: &Monitor, at: Timestamp) -> CheckResult {
+        self.started.notify_one();
+        self.release.notified().await;
+        Timeout.check(m, at).await
+    }
+}
+
+#[tokio::test]
+async fn a_pause_during_a_probe_keeps_the_result_without_opening_an_incident() {
+    let scene = Scene::new().await;
+    let store = Arc::new(scene.load(false).await);
+    let probe = Arc::new(HeldProbe::default());
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    let mut config = EngineConfig::new(LocationId(2));
+    config.monitor_resync = Duration::from_millis(50);
+    let engine = store.engine(config, probe.clone(), sink).unwrap();
+    let handle = engine.handle();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        probe.started.notified().await;
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        while store.inner.lock().await.active.contains_key(&scene.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        probe.release.notify_one();
+        while handle.stats().monitors_scheduled != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(handle.stats().checks_completed, 1);
+    assert_eq!(handle.stats().check_results_stored, 1);
+    Arc::into_inner(store).unwrap().seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let snapshot = Recovery::read(&session, AT).unwrap();
+    assert!(snapshot.open.is_empty() && snapshot.pending.is_empty());
+    assert_eq!(snapshot.states[&scene.id].status, Status::Paused);
+    assert!(
+        session
+            .transitions()
+            .unwrap()
+            .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
+    );
 }
