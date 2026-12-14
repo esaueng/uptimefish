@@ -95,7 +95,7 @@ impl TryFrom<OutboxRow> for OutboxEntry {
 
 /// Writes the row a transition owes, in the transition's transaction, and
 /// returns its id. The account is the monitor's.
-async fn insert(
+pub(super) async fn insert(
     conn: &mut Conn,
     monitor: MonitorId,
     incident: Option<IncidentId>,

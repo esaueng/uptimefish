@@ -1,0 +1,397 @@
+use super::*;
+use uptimefish_spool::{Body, Header, Key, Record, Ref, Standby};
+
+suite!(
+    replay_preserves_newer_live_outage,
+    replay_deleted_monitor_keeps_delivery_without_links,
+    replay_standalone_completion_is_idempotent,
+    replay_reset_preserves_standby_status_and_since,
+    replay_adopts_overlap_without_extending_resolution,
+    replay_commits_history_and_recipient_progress_once,
+    replay_skips_changed_state_but_retains_delivery,
+    replay_adopts_primary_incident_and_alert,
+    replay_ignores_torn_preparations,
+    replay_expires_old_alerts,
+    replay_handles_legacy_order_and_database_completion,
+);
+backend_suite!(replay_rolls_back_on_delivery_failure);
+
+fn key(n: u8) -> Key {
+    Key::from_bytes([n; 16])
+}
+
+async fn journal(store: &dyn Storage) -> (Header, AccountId, MonitorId, Vec<Record>) {
+    let account = account(store, "replay").await.id;
+    let id = new_monitor(store, account, "api").await;
+    let header = Header::new(
+        "b",
+        Some(8),
+        ts(BASE),
+        "test",
+        store.spool_cluster_id().await.unwrap(),
+        Standby {
+            replay_lsn: "0/1".into(),
+            replay_at: ts(BASE),
+        },
+    )
+    .unwrap();
+    let reference = Ref::Journal(key(1));
+    let records = [
+        Body::Alert {
+            key: key(2),
+            monitor: id,
+            event: "down".into(),
+            incident: Some(reference),
+            outbox: reference,
+            account: account.get(),
+            name: "api".into(),
+            target: "https://example.com".into(),
+            started_at: ts(BASE),
+            resolved_at: None,
+            cause: Some(Failure::Timeout),
+        },
+        Body::IncidentOpen {
+            key: key(1),
+            monitor: id,
+            started_at: ts(BASE),
+            cause: Failure::Timeout,
+            local_id: 42,
+            state: state(Status::Down, BASE),
+        },
+        Body::Delivery {
+            key: key(3),
+            alert: reference,
+            channel: None,
+            subscriber: Some(5),
+            kind: EMAIL_KIND.into(),
+            event: "down".into(),
+            ok: true,
+            error_code: None,
+            epoch: Some(8),
+        },
+        Body::AlertDone { alert: key(2) },
+        Body::Alert {
+            key: key(4),
+            monitor: id,
+            event: "recovered".into(),
+            incident: Some(reference),
+            outbox: Ref::Journal(key(5)),
+            account: account.get(),
+            name: "api".into(),
+            target: "https://example.com".into(),
+            started_at: ts(BASE),
+            resolved_at: Some(ts(BASE + 5)),
+            cause: None,
+        },
+        Body::IncidentResolve {
+            key: key(5),
+            monitor: id,
+            target: reference,
+            resolved_at: ts(BASE + 5),
+            state: state(Status::Up, BASE + 5),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, body)| Record {
+        seq: n as u64 + 1,
+        at: ts(BASE + n as i64),
+        body,
+    })
+    .collect();
+    (header, account, id, records)
+}
+
+async fn replay_commits_history_and_recipient_progress_once(store: Arc<dyn Storage>) {
+    let (header, account, id, records) = journal(&*store).await;
+    let run = || store.replay_transitions(&header, &records, ts(BASE + 10));
+    let (first, retry) = tokio::join!(run(), run());
+    assert!(first.unwrap().is_empty());
+    assert!(retry.unwrap().is_empty());
+    let history = store.incidents(account, Page::first(10)).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].incident.resolved_at, Some(ts(BASE + 5)));
+    assert_eq!(
+        store.states().await.unwrap(),
+        [(id, state(Status::Up, BASE + 5))]
+    );
+    let alerts = store.monitor_outbox(id, Page::first(10)).await.unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].sent_at, Some(ts(BASE + 3)));
+    assert_eq!(alerts[0].sent_at, None);
+    assert_eq!(alerts[0].expired_at, None);
+    assert_eq!(alerts[0].incident, Some(history[0].id));
+    let deliveries = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].outbox, Some(alerts[1].id));
+    assert_eq!(deliveries[0].incident, Some(history[0].id));
+    assert_eq!(deliveries[0].lease_epoch, Some(8));
+    assert!(
+        store
+            .outbox_progress(alerts[1].id)
+            .await
+            .unwrap()
+            .subscribers
+            .contains(&SubscriberId(5))
+    );
+}
+
+async fn replay_skips_changed_state_but_retains_delivery(store: Arc<dyn Storage>) {
+    let (header, account, id, records) = journal(&*store).await;
+    let live = state(Status::Up, BASE + 99);
+    store.save_state(id, &live).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .replay_transitions(&header, &records, ts(BASE + 100))
+                .await
+                .unwrap(),
+            [id]
+        );
+    }
+    assert_eq!(store.states().await.unwrap(), [(id, live)]);
+    assert!(
+        store
+            .incidents(account, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rows(&*store, id).await.is_empty());
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].outbox, None);
+}
+
+async fn replay_adopts_primary_incident_and_alert(store: Arc<dyn Storage>) {
+    let (mut header, account, id, records) = journal(&*store).await;
+    let existing = opened(&*store, id, &sender("a"), Some(7), BASE - 1).await;
+    header.base_states.insert(id, state(Status::Down, BASE - 1));
+    assert!(
+        store
+            .replay_transitions(&header, &records, ts(BASE + 10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let history = store.incidents(account, Page::first(10)).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].incident.started_at, ts(BASE - 1));
+    assert_eq!(history[0].incident.resolved_at, Some(ts(BASE + 5)));
+    let alerts = rows(&*store, id).await;
+    assert_eq!(alerts.len(), 2);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.id == existing && a.sent_at == Some(ts(BASE + 3)))
+    );
+}
+
+async fn replay_ignores_torn_preparations(store: Arc<dyn Storage>) {
+    let (header, _, id, records) = journal(&*store).await;
+    let at = ts(BASE + HOUR + 1);
+    store
+        .replay_transitions(&header, &records[..5], at)
+        .await
+        .unwrap();
+    let alerts = rows(&*store, id).await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].sent_at, Some(ts(BASE + 3)));
+}
+
+async fn replay_expires_old_alerts(store: Arc<dyn Storage>) {
+    let at = ts(BASE + HOUR + 1);
+    let (header, _, id, records) = journal(&*store).await;
+    store
+        .replay_transitions(&header, &records[..2], at)
+        .await
+        .unwrap();
+    assert_eq!(rows(&*store, id).await[0].expired_at, Some(at));
+}
+
+async fn replay_handles_legacy_order_and_database_completion(store: Arc<dyn Storage>) {
+    let (header, _, id, mut records) = journal(&*store).await;
+    records.swap(0, 1);
+    records[0].seq = 1;
+    records[1].seq = 2;
+    if let Body::Alert { outbox, .. } = &mut records[1].body {
+        *outbox = Ref::Journal(key(2));
+    }
+    store
+        .replay_transitions(&header, &records[..2], ts(BASE + HOUR))
+        .await
+        .unwrap();
+    let alert = rows(&*store, id).await.remove(0);
+    assert_eq!(alert.expired_at, None);
+    let mut other = header.clone();
+    other.session = uptimefish_spool::SessionId::new("b", Some(9), ts(BASE + 11)).unwrap();
+    if let Body::Alert {
+        key: alert_key,
+        outbox,
+        incident,
+        ..
+    } = &mut records[1].body
+    {
+        *alert_key = key(10);
+        *outbox = Ref::Db(alert.id.get());
+        *incident = Some(Ref::Db(alert.incident.unwrap().get()));
+    }
+    records[2].body = Body::OutboxSent {
+        outbox_id: alert.id.get(),
+    };
+    store
+        .replay_transitions(&other, &records[1..3], ts(BASE + 12))
+        .await
+        .unwrap();
+    assert_eq!(rows(&*store, id).await[0].sent_at, Some(records[2].at));
+}
+
+async fn replay_rolls_back_on_delivery_failure(backend: &Backend) {
+    let store = &backend.store;
+    let (header, account, id, records) = journal(&**store).await;
+    backend.fail_writes_to("deliveries").await;
+    assert!(
+        store
+            .replay_transitions(&header, &records, now())
+            .await
+            .is_err()
+    );
+    assert!(store.states().await.unwrap().is_empty());
+    assert!(
+        store
+            .incidents(account, Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rows(&**store, id).await.is_empty());
+    backend
+        .execute(if backend.is_postgres() {
+            "DROP TRIGGER fail_write_deliveries ON deliveries"
+        } else {
+            "DROP TRIGGER fail_INSERT_deliveries; DROP TRIGGER fail_UPDATE_deliveries"
+        })
+        .await
+        .unwrap();
+    store
+        .replay_transitions(&header, &records, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .deliveries(account, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+async fn replay_preserves_newer_live_outage(store: Arc<dyn Storage>) {
+    let (header, _, id, records) = journal(&*store).await;
+    let existing = opened(&*store, id, &sender("a"), Some(9), BASE + 20).await;
+    assert_eq!(
+        store
+            .replay_transitions(&header, &records, ts(BASE + 25))
+            .await
+            .unwrap(),
+        [id]
+    );
+    let alerts = rows(&*store, id).await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].id, existing);
+    assert_eq!(alerts[0].sent_at, None);
+    assert_eq!(
+        store.states().await.unwrap(),
+        [(id, state(Status::Down, BASE + 20))]
+    );
+}
+
+async fn replay_deleted_monitor_keeps_delivery_without_links(store: Arc<dyn Storage>) {
+    let (header, account, id, records) = journal(&*store).await;
+    store.delete_monitor(account, id).await.unwrap();
+    assert_eq!(
+        store
+            .replay_transitions(&header, &records, ts(BASE + 25))
+            .await
+            .unwrap(),
+        [id]
+    );
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].incident, None);
+    assert_eq!(log[0].outbox, None);
+    assert!(store.states().await.unwrap().is_empty());
+}
+
+async fn replay_standalone_completion_is_idempotent(store: Arc<dyn Storage>) {
+    let (header, _, id, _) = journal(&*store).await;
+    let existing = opened(&*store, id, &sender("a"), Some(7), BASE).await;
+    let records = [Record {
+        seq: 1,
+        at: ts(BASE + 3),
+        body: Body::OutboxSent {
+            outbox_id: existing.get(),
+        },
+    }];
+    let mut foreign = header.clone();
+    foreign.cluster_id.clear();
+    assert!(
+        store
+            .replay_transitions(&foreign, &records, now())
+            .await
+            .is_err()
+    );
+    assert_eq!(rows(&*store, id).await[0].sent_at, None);
+    for _ in 0..2 {
+        store
+            .replay_transitions(&header, &records, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(rows(&*store, id).await[0].sent_at, Some(ts(BASE + 3)));
+}
+
+async fn replay_reset_preserves_standby_status_and_since(store: Arc<dyn Storage>) {
+    let (mut header, _, id, _) = journal(&*store).await;
+    let mut saved = state(Status::Up, BASE);
+    saved.consecutive_failures = 1;
+    saved.last_failure_at = Some(ts(BASE + 4));
+    header.base_states.insert(id, saved);
+    store.save_state(id, &saved).await.unwrap();
+    let records = [Record {
+        seq: 1,
+        at: ts(BASE + 5),
+        body: Body::Gap {
+            reason: format!("dropped failure reset for monitor {}", id.get()),
+        },
+    }];
+    store
+        .replay_transitions(&header, &records, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.states().await.unwrap(),
+        [(id, state(Status::Up, BASE))]
+    );
+    store.save_state(id, &saved).await.unwrap();
+    store
+        .replay_transitions(&header, &records, now())
+        .await
+        .unwrap();
+    assert_eq!(store.states().await.unwrap(), [(id, saved)]);
+}
+
+async fn replay_adopts_overlap_without_extending_resolution(store: Arc<dyn Storage>) {
+    let (mut header, account, id, records) = journal(&*store).await;
+    outage(&*store, id, &sender("a"), Some(7), BASE + 1).await;
+    header.base_states.insert(id, state(Status::Up, BASE + 2));
+    store
+        .replay_transitions(&header, &records, now())
+        .await
+        .unwrap();
+    let history = store.incidents(account, Page::first(10)).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].incident.resolved_at, Some(ts(BASE + 2)));
+    assert_eq!(rows(&*store, id).await.len(), 2);
+}
