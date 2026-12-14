@@ -286,11 +286,12 @@ pub(crate) async fn supervise(
             None => {
                 delivering.spawn(run.in_current_span());
             }
-            Some(Err(EngineError::Startup(StorageError::Backend(_)))) => {
+            Some(Err(EngineError::Startup(StorageError::Backend(cause)))) => {
                 // A reboot of the primary can coincide with taking the lease.
                 // Keep the witness client alive. Never reuse this attempt's
                 // role or epoch, and do not let renewals reset the delay.
                 tracing::warn!(
+                    error = %crate::report(cause.as_ref()),
                     "could not load monitors from storage; retrying in five seconds if still active"
                 );
                 let retry = Instant::now() + std::time::Duration::from_secs(5);
