@@ -253,23 +253,31 @@ impl Replay<'_> {
                 } => {
                     let reference = Ref::Journal(key);
                     let end = group.ends.get(&reference).copied();
-                    // Divergence is not permission to mark an unrelated live alert sent.
-                    // Only associate a skipped outage with overlapping history.
-                    let mut target: Option<i64> = sqlx::query_scalar(
+                    // With an unchanged base, adopt the open incident before
+                    // writing state. On divergence we only map history: prefer
+                    // a completed match over a newer open outage whose clock
+                    // stepped backwards. Match exact boundaries when possible.
+                    //
+                    // At most adopted.len() candidates can be in use. Read
+                    // one more so filtering never hides an unused match.
+                    let candidates: Vec<i64> = sqlx::query_scalar(
                         "SELECT id FROM incidents WHERE monitor_id=$1 AND
                          ((resolved_at IS NULL AND ($4 OR started_at < $3)) OR
                           (resolved_at > $2 AND started_at < $3))
-                         ORDER BY (resolved_at IS NULL) DESC, started_at DESC, id DESC LIMIT 1",
+                         ORDER BY ((resolved_at IS NULL) = $5) DESC,
+                                  (started_at = $2) DESC,
+                                  CASE WHEN resolved_at = $3 THEN 1 ELSE 0 END DESC,
+                                  started_at DESC, id ASC LIMIT $6",
                     )
                     .bind(mid)
                     .bind(ms(started_at))
                     .bind(end.map(ms).unwrap_or(i64::MAX))
                     .bind(apply)
-                    .fetch_optional(&mut *conn)
+                    .bind(apply || end.is_none())
+                    .bind(adopted.len() as i64 + 1)
+                    .fetch_all(&mut *conn)
                     .await?;
-                    // Journal order distinguishes successive outages even
-                    // when the clock went backwards between them.
-                    target = target.filter(|row| !adopted.contains(row));
+                    let mut target = candidates.into_iter().find(|row| !adopted.contains(row));
                     if apply && target.is_none() {
                         let row = incidents::open(
                             conn,

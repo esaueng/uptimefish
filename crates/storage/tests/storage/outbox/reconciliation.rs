@@ -2,6 +2,9 @@ use super::*;
 use uptimefish_spool::{Body, Header, Key, Record, Ref, Standby};
 
 suite!(
+    replay_overlap_keeps_newer_down_pending,
+    replay_overlap_finds_unused_recovery,
+    replay_overlap_searches_past_already_mapped_row,
     replay_unfinished_alert_is_claimable_once_in_the_raising_epoch,
     replay_links_progress_for_overlapping_observations,
     replay_clock_regression_keeps_distinct_outages,
@@ -537,5 +540,135 @@ async fn replay_clock_regression_after_standby_recovery(store: Arc<dyn Storage>)
             .unwrap()
             .len(),
         2
+    );
+}
+
+async fn primary_outage(
+    store: &dyn Storage,
+    id: MonitorId,
+    start: i64,
+    end: i64,
+) -> (OutboxId, OutboxId) {
+    let owner = sender("primary");
+    let down = opened(store, id, &owner, Some(7), start).await;
+    let (_, recovery) = store
+        .resolve_incident(
+            id,
+            ts(end),
+            &state(Status::Up, end),
+            Some(&draft(&owner, Some(7), end)),
+        )
+        .await
+        .unwrap();
+    (down, recovery.unwrap())
+}
+
+async fn replay_overlap_keeps_newer_down_pending(store: Arc<dyn Storage>) {
+    let (header, account, id, records) = journal(&*store).await;
+    let (old, _) = primary_outage(&*store, id, BASE, BASE + 5).await;
+    let new = opened(&*store, id, &sender("primary"), Some(9), BASE + 2).await;
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .replay_transitions(&header, &records, ts(BASE + 10))
+                .await
+                .unwrap(),
+            [id]
+        );
+    }
+    let alerts = rows(&*store, id).await;
+    assert_eq!(alerts.iter().find(|a| a.id == new).unwrap().sent_at, None);
+    assert_eq!(
+        alerts.iter().find(|a| a.id == old).unwrap().sent_at,
+        Some(ts(BASE + 3))
+    );
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log[0].outbox, Some(old));
+}
+
+async fn replay_overlap_finds_unused_recovery(store: Arc<dyn Storage>) {
+    check_second_recovery(store, BASE - 5).await;
+}
+
+async fn replay_overlap_searches_past_already_mapped_row(store: Arc<dyn Storage>) {
+    // Both observations differ from the second database interval.
+    // The higher-ranked first incident is already in use.
+    check_second_recovery(store, BASE - 4).await;
+}
+
+async fn check_second_recovery(store: Arc<dyn Storage>, start: i64) {
+    let (header, account, id, mut records) = journal(&*store).await;
+    let (first, _) = primary_outage(&*store, id, BASE, BASE + 5).await;
+    let (_, second) = primary_outage(&*store, id, BASE - 5, BASE - 1).await;
+    // After a backwards clock step, both database rows overlap the
+    // second journal interval. Its recovery was observed later on B.
+    let end = BASE + 2;
+    let target = Ref::Journal(key(6));
+    let alert = Ref::Journal(key(8));
+    for body in [
+        Body::IncidentOpen {
+            key: key(6),
+            monitor: id,
+            started_at: ts(start),
+            cause: Failure::Timeout,
+            local_id: 43,
+            state: state(Status::Down, start),
+        },
+        Body::Alert {
+            key: key(7),
+            monitor: id,
+            event: "recovered".into(),
+            incident: Some(target),
+            outbox: alert,
+            account: account.get(),
+            name: "api".into(),
+            target: "https://example.com".into(),
+            started_at: ts(start),
+            resolved_at: Some(ts(end)),
+            cause: None,
+        },
+        Body::IncidentResolve {
+            key: key(8),
+            monitor: id,
+            target,
+            resolved_at: ts(end),
+            state: state(Status::Up, end),
+        },
+        Body::Delivery {
+            key: key(9),
+            alert,
+            channel: None,
+            subscriber: Some(6),
+            kind: EMAIL_KIND.into(),
+            event: "recovered".into(),
+            ok: true,
+            error_code: None,
+            epoch: Some(8),
+        },
+    ] {
+        records.push(Record {
+            seq: records.len() as u64 + 1,
+            at: ts(end),
+            body,
+        });
+    }
+    assert_eq!(
+        store
+            .replay_transitions(&header, &records, ts(BASE + 10))
+            .await
+            .unwrap(),
+        [id]
+    );
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().any(|d| d.outbox == Some(first)));
+    assert!(log.iter().any(|d| d.outbox == Some(second)));
+    assert!(
+        store
+            .outbox_progress(second)
+            .await
+            .unwrap()
+            .subscribers
+            .contains(&SubscriberId(6))
     );
 }
