@@ -13,12 +13,19 @@ cut.
 
 ### Added
 
+- Rust callers can run an engine over an `EngineStore` with
+  `Engine::with_store` and suspend heartbeat or agent monitoring while
+  those inputs are unavailable.
+
 - A paired Node B with `database.migrate = false` can set
   `database.standby_url` to start its witness and peer listeners while
   the primary is offline. The standby must have matching migrations
   and a default account. Checks and the dashboard still need the primary.
 
 ### Breaking
+
+- Rust callers listing every `EngineConfig` field must add
+  `suspend: Default::default()`. `EngineConfig::new` leaves both suspension flags off.
 
 - Rust callers constructing the server's `Config` directly must supply
   `standby_url`. Use `None` for existing behavior. Existing TOML files

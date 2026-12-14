@@ -19,6 +19,23 @@ use crate::retry::RetryPolicy;
 /// read takes.
 pub const MONITOR_RESYNC: Duration = Duration::from_secs(30);
 
+/// Monitor inputs unavailable for the lifetime of this engine.
+/// Both flags default to false. Suspension never pauses monitors in storage.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Suspend {
+    /// Ignore stored and incoming pings and skip heartbeat deadlines.
+    pub heartbeats: bool,
+    /// Skip agent monitors and liveness checks. Refuse pushed results for retry.
+    pub agents: bool,
+}
+
+impl Suspend {
+    pub(crate) fn includes(self, record: &uptimefish_storage::MonitorRecord) -> bool {
+        (self.heartbeats && matches!(record.monitor.check, uptimefish_core::Check::Heartbeat(_)))
+            || (self.agents && record.location.is_some())
+    }
+}
+
 /// How the engine runs. [`EngineConfig::new`] gives self-hosting defaults.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -58,6 +75,8 @@ pub struct EngineConfig {
     /// are online. Monitors assigned to an agent are never checked here,
     /// whatever this says.
     pub agents_enabled: bool,
+    /// Inputs to suspend. Agent suspension takes precedence over `agents_enabled`.
+    pub suspend: Suspend,
     /// This server process, as the owner of the alerts its engines write
     /// to the alert outbox. Make one per process and give every engine the
     /// process builds the same one: an engine never takes over what an
@@ -89,6 +108,7 @@ impl EngineConfig {
             maintenance_refresh: Duration::from_secs(60),
             monitor_resync: MONITOR_RESYNC,
             agents_enabled: false,
+            suspend: Suspend::default(),
             sender: SenderId::random("n"),
             lease_epoch: None,
         }
@@ -150,6 +170,7 @@ impl fmt::Debug for EngineConfig {
             .field("shutdown_grace", &self.shutdown_grace)
             .field("maintenance_refresh", &self.maintenance_refresh)
             .field("monitor_resync", &self.monitor_resync)
+            .field("suspend", &self.suspend)
             .field("agents_enabled", &self.agents_enabled)
             .field("sender", &self.sender)
             .field("lease_epoch", &self.lease_epoch)

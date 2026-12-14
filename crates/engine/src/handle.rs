@@ -123,6 +123,7 @@ impl Drop for BatchAck {
 /// implements it by forwarding.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
+    suspend: crate::Suspend,
     commands: mpsc::UnboundedSender<Command>,
     counters: Arc<Counters>,
     ledger: Arc<Ledger>,
@@ -136,8 +137,10 @@ impl EngineHandle {
         commands: mpsc::UnboundedSender<Command>,
         counters: Arc<Counters>,
         ledger: Arc<Ledger>,
+        suspend: crate::Suspend,
     ) -> Self {
         Self {
+            suspend,
             commands,
             counters,
             ledger,
@@ -159,7 +162,9 @@ impl EngineHandle {
     /// A heartbeat ping arrived at `at` and is already stored. The engine
     /// moves the monitor's deadline and observes it up.
     pub fn heartbeat(&self, id: MonitorId, at: Timestamp) {
-        self.send(Command::Heartbeat(id, at));
+        if !self.suspend.heartbeats {
+            self.send(Command::Heartbeat(id, at));
+        }
     }
 
     /// A maintenance window was created, changed or deleted. The engine
@@ -182,6 +187,7 @@ impl EngineHandle {
     /// agent's result, and a result no newer than one applied changes no
     /// state.
     ///
+    /// Suspended agents receive `false` for every nonempty batch without queuing it.
     /// If taking the results would leave more than
     /// [`MAX_QUEUED_AGENT_RESULTS`] queued or in progress, none is queued
     /// and the future resolves to `false` at once.
@@ -191,7 +197,9 @@ impl EngineHandle {
     ) -> impl Future<Output = bool> + Send + 'static {
         let results: Vec<CheckResult> = results.into_iter().collect();
         let (reply, handled) = oneshot::channel();
-        if self.reserve_agent_results(results.len()) {
+        if self.suspend.agents && !results.is_empty() {
+            drop(reply);
+        } else if self.reserve_agent_results(results.len()) {
             let batch = Arc::new(BatchAck {
                 failed: AtomicBool::new(false),
                 failed_monitors: Mutex::default(),
@@ -429,7 +437,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let counters = Arc::new(Counters::default());
         let ledger = Arc::new(Ledger::new(Arc::new(crate::SystemClock)));
-        let handle = EngineHandle::new(tx, counters.clone(), ledger.clone());
+        let handle = EngineHandle::new(tx, counters.clone(), ledger.clone(), Default::default());
         handle.monitor_changed(MonitorId(1));
         handle.monitor_removed(MonitorId(2));
         handle.heartbeat(MonitorId(3), Timestamp::from_unix_millis(5));
@@ -507,7 +515,7 @@ mod tests {
     fn agent_results_past_the_queue_cap_are_refused_before_queuing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ledger = Arc::new(Ledger::new(Arc::new(crate::SystemClock)));
-        let handle = EngineHandle::new(tx, Arc::default(), ledger);
+        let handle = EngineHandle::new(tx, Arc::default(), ledger, Default::default());
         let pushed = |at| uptimefish_core::CheckResult {
             monitor: MonitorId(1),
             location: uptimefish_core::LocationId(uptimefish_core::AGENT_LOCATION_MIN),

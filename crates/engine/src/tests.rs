@@ -1365,8 +1365,8 @@ impl Clock for TestClock {
     }
 }
 
-struct Harness {
-    store: Arc<FakeStore>,
+struct Harness<S = FakeStore> {
+    store: Arc<S>,
     probe: Arc<FakeProbe>,
     notifier: Arc<FakeNotifier>,
     config: EngineConfig,
@@ -1386,6 +1386,31 @@ impl Running {
     async fn stop(self) {
         self.shutdown.cancel();
         self.task.await.unwrap().unwrap();
+    }
+}
+
+impl<S: crate::EngineStore> Harness<S> {
+    fn start(&self) -> Running {
+        let engine = Engine::with_store(
+            self.config.clone(),
+            self.store.clone(),
+            self.probe.clone(),
+            self.notifier.clone(),
+            self.clock.clone(),
+        )
+        .unwrap();
+        let handle = engine.handle();
+        let checks_stopped = tokio::spawn(engine.checks_stopped());
+        let shutdown = CancellationToken::new();
+        let hand_over = CancellationToken::new();
+        let task = tokio::spawn(engine.run_with(shutdown.clone(), hand_over.clone()));
+        Running {
+            handle,
+            shutdown,
+            hand_over,
+            checks_stopped,
+            task,
+        }
     }
 }
 
@@ -1489,29 +1514,6 @@ impl Harness {
                 .or_default()
                 .push(channel)
         });
-    }
-
-    fn start(&self) -> Running {
-        let engine = Engine::from_parts(
-            self.config.clone(),
-            self.store.clone(),
-            self.probe.clone(),
-            self.notifier.clone(),
-            self.clock.clone(),
-        )
-        .unwrap();
-        let handle = engine.handle();
-        let checks_stopped = tokio::spawn(engine.checks_stopped());
-        let shutdown = CancellationToken::new();
-        let hand_over = CancellationToken::new();
-        let task = tokio::spawn(engine.run_with(shutdown.clone(), hand_over.clone()));
-        Running {
-            handle,
-            shutdown,
-            hand_over,
-            checks_stopped,
-            task,
-        }
     }
 
     /// The engine time of monitor `id`'s first slot after the start.
@@ -5660,7 +5662,7 @@ async fn a_panicked_task_reaped_after_its_replacement_is_not_restarted() {
     let h = Harness::new();
     h.add(http_monitor(1, 20, 1));
     h.probe.panics.lock().unwrap().push(MonitorId(1));
-    let engine = Engine::from_parts(
+    let engine = Engine::with_store(
         h.config.clone(),
         h.store.clone(),
         h.probe.clone(),
@@ -5708,7 +5710,7 @@ async fn a_task_first_run_after_a_stop_or_hand_over_applies_nothing() {
             s.states.insert(MonitorId(1), state);
             s.monitors.get_mut(&MonitorId(1)).unwrap().last_ping_at = Some(ts(T0));
         });
-        let engine = Engine::from_parts(
+        let engine = Engine::with_store(
             h.config.clone(),
             h.store.clone(),
             h.probe.clone(),
@@ -5742,3 +5744,91 @@ async fn a_task_first_run_after_a_stop_or_hand_over_applies_nothing() {
 }
 
 mod outbox;
+
+#[tokio::test(start_paused = true)]
+async fn suspended_inputs_leave_state_alone_at_startup_and_reconciliation() {
+    let mut h = Harness::new();
+    h.config.suspend = crate::Suspend {
+        heartbeats: true,
+        agents: true,
+    };
+    h.config.agents_enabled = true;
+    h.add(http_monitor(1, 20, 1));
+    h.add(heartbeat_monitor(2, 20, SEC, 1));
+    h.add_on_agent(http_monitor(3, 20, 1), AGENT);
+    h.store.with(|s| {
+        s.agents = vec![liveness(AGENT, Some(ts(T0)), Some(20))];
+        s.monitors.get_mut(&MonitorId(2)).unwrap().last_ping_at = Some(ts(T0));
+    });
+    let engine = h.start();
+    settle().await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    h.add(heartbeat_monitor(4, 20, SEC, 1));
+    h.add_on_agent(http_monitor(5, 20, 1), AGENT);
+    tokio::time::sleep(200 * SEC).await;
+    engine.handle.heartbeat(MonitorId(2), h.clock.now());
+    assert!(
+        !engine
+            .handle
+            .agent_results([pushed(3, h.clock.now(), down())])
+            .await
+    );
+    settle().await;
+    assert_eq!(h.store.reads().1, 0);
+    assert_eq!(engine.handle.stats().monitors_scheduled, 1);
+    assert_near(rate(&engine), 3.0, 1e-6);
+    assert!(!h.store.results(1).is_empty());
+    assert!(h.store.with(|s| s.agent_marks.is_empty()));
+    for id in 2..=5 {
+        assert!(h.store.results(id).is_empty());
+        assert!(h.store.with(|s| !s.states.contains_key(&MonitorId(id))));
+    }
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_suspension_follows_local_and_remote_edits_without_suspending_agents() {
+    let mut h = Harness::new();
+    h.config.suspend.heartbeats = true;
+    h.add(http_monitor(1, 20, 1));
+    h.add_on_agent(http_monitor(2, 20, 1), AGENT);
+    let engine = h.start();
+    settle().await;
+    h.store
+        .edit(1, |m| m.check = heartbeat_monitor(1, 20, SEC, 1).check);
+    engine.handle.monitor_changed(MonitorId(1));
+    settle().await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    assert!(
+        engine
+            .handle
+            .agent_results([pushed(2, h.clock.now(), up())])
+            .await
+    );
+    assert_eq!(h.store.results(2).len(), 1);
+    tokio::time::sleep(60 * SEC).await;
+    assert!(h.store.results(1).is_empty());
+    h.store
+        .edit_elsewhere(1, |m| m.check = http_monitor(1, 20, 1).check);
+    tokio::time::sleep(MONITOR_RESYNC + 21 * SEC).await;
+    assert!(!h.store.results(1).is_empty());
+    h.store
+        .edit_elsewhere(1, |m| m.check = heartbeat_monitor(1, 20, SEC, 1).check);
+    tokio::time::sleep(MONITOR_RESYNC + SEC).await;
+    assert_eq!(engine.handle.stats().monitors_scheduled, 0);
+    assert!(h.store.incidents().is_empty());
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_suspension_still_counts_overdue_heartbeats() {
+    let mut h = Harness::new();
+    h.config.suspend.agents = true;
+    h.add(heartbeat_monitor(1, 20, SEC, 1));
+    let engine = h.start();
+    tokio::time::sleep(45 * SEC).await;
+    assert_eq!(h.store.state(1).status, Status::Down);
+    assert_eq!(h.store.incidents().len(), 1);
+    engine.stop().await;
+}

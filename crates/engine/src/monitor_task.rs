@@ -249,7 +249,7 @@ impl MonitorTask {
             }
             Err(error) => return self.reload_failed(error),
         };
-        if !self.state_loaded {
+        if !self.state_loaded && !self.shared.config.suspend.includes(&record) {
             match self.shared.store.state(record.account, self.id).await {
                 Ok(state) => {
                     let state = state.unwrap_or_default();
@@ -287,6 +287,18 @@ impl MonitorTask {
 
     /// Takes on `record`'s settings: pauses, resumes and reschedules.
     async fn apply(&mut self, record: MonitorRecord) {
+        // A local edit or the last-ping read can change the kind or
+        // assignment between bulk reads. Leave the saved state untouched.
+        if self.shared.config.suspend.includes(&record) {
+            self.active.store(false, Ordering::Relaxed);
+            self.set_next(None);
+            self.record = None;
+            self.state_loaded = false;
+            self.missed_at = None;
+            self.resumed_at = None;
+            self.newest_result = None;
+            return;
+        }
         self.active.store(!record.monitor.paused, Ordering::Relaxed);
         let now = self.shared.clock.now();
         if self.record.as_ref().map(|old| old.location) != Some(record.location) {

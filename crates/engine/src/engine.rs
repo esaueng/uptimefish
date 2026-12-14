@@ -120,7 +120,7 @@ impl Engine {
         notifier: Arc<dyn Notifier>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
-        Self::from_parts(
+        Self::with_store(
             config,
             Arc::new(StorageStore(storage)),
             probe,
@@ -129,9 +129,11 @@ impl Engine {
         )
     }
 
-    pub(crate) fn from_parts(
+    /// Build an engine with a custom [`crate::EngineStore`] and [`Probe`].
+    /// Pass an `Arc<Checker>` for the normal network checks.
+    pub fn with_store(
         config: EngineConfig,
-        store: Arc<dyn Store>,
+        store: Arc<dyn crate::EngineStore>,
         probe: Arc<dyn Probe>,
         notifier: Arc<dyn Notifier>,
         clock: Arc<dyn Clock>,
@@ -153,6 +155,7 @@ impl Engine {
             config.clone(),
             counters.clone(),
         ));
+        let suspend = config.suspend;
         let (tx, commands) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             permits: Arc::new(Semaphore::new(config.max_concurrent_checks)),
@@ -169,7 +172,7 @@ impl Engine {
         Ok(Self {
             shared,
             commands,
-            handle: EngineHandle::new(tx, counters, ledger),
+            handle: EngineHandle::new(tx, counters, ledger, suspend),
             checks_stopped: CancellationToken::new(),
         })
     }
@@ -264,11 +267,12 @@ impl Engine {
             // Settings and states are read together: a monitor's settings
             // read with a state from before or after them could pair a
             // heartbeat with the failures of the check it replaced.
-            let monitors = shared
+            let mut monitors = shared
                 .store
                 .active_monitors_with_states()
                 .await
                 .map_err(EngineError::Startup)?;
+            monitors.retain(|(record, _)| !shared.config.suspend.includes(record));
             tracing::info!(monitors = monitors.len(), "engine starting");
             // Read before any check, so none runs outside a window it is
             // in; whether a monitor is in maintenance comes from this read
@@ -328,12 +332,13 @@ impl Engine {
                             None => commands_open = false,
                         },
                         Some(joined) = tasks.set.join_next_with_id() => tasks.reap(joined),
-                        monitors = resync.read() => {
+                        mut monitors = resync.read() => {
                             // Checked again, so a hand-over that began
                             // while the read ran starts nothing.
                             if stop.is_cancelled() || hand_over.is_cancelled() {
                                 break;
                             }
+                            monitors.retain(|(record, _)| !shared.config.suspend.includes(record));
                             let plan =
                                 resync.plan(monitors, |id| tasks.has_task(id), tasks.active());
                             tasks.resync(plan);
@@ -396,9 +401,7 @@ impl Background {
             windows: tokio::spawn(
                 windows::run(shared.clone(), stop.clone(), loaded).in_current_span(),
             ),
-            agents: shared
-                .config
-                .agents_enabled
+            agents: (shared.config.agents_enabled && !shared.config.suspend.agents)
                 .then(|| tokio::spawn(agents::run(shared.clone(), stop.clone()).in_current_span())),
         }
     }
