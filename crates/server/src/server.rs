@@ -218,7 +218,8 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     )?);
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
-    let current = CurrentEngine::default();
+    let (checking, checking_rx) = watch::channel(false);
+    let current = CurrentEngine::supervised(checking_rx.clone());
     // With a witness, the lease decides when an engine runs.
     let lease = config
         .witness
@@ -298,9 +299,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         None => None,
     };
 
-    // Whether an engine checks, which the supervisor sets and node B's
-    // witness client reads to hand the lease back.
-    let (checking, checking_rx) = watch::channel(false);
     let (witness, lease) = match (&config.witness, lease) {
         (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
@@ -309,7 +307,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 Arc::new(current.clone()),
                 hooks.witness_timing.unwrap_or_default(),
                 publish,
-                checking_rx.clone(),
+                checking_rx,
                 // A hand-back stops at once when the service starts
                 // shutting down, not once the engine has drained.
                 shutdown.clone(),
@@ -321,17 +319,14 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let witness_state = witness.as_ref().map(Witness::state);
     let peer = match (peer, &witness_state) {
         (Some((listener, addr, peer)), Some(state)) => {
-            let app = witness::peer::router_with_checking(
-                PeerEndpoint {
-                    node: peer.node,
-                    token: peer.token.clone(),
-                    witness: state.clone(),
-                    engine: current.clone(),
-                    shutdown: shutdown.clone(),
-                    storage: storage.clone(),
-                },
-                Some(checking_rx),
-            );
+            let app = witness::peer::router(PeerEndpoint {
+                node: peer.node,
+                token: peer.token.clone(),
+                witness: state.clone(),
+                engine: current.clone(),
+                shutdown: shutdown.clone(),
+                storage: storage.clone(),
+            });
             Some((listener, addr, app))
         }
         _ => None,
@@ -414,6 +409,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 builder,
                 shutdown.clone(),
                 checking,
+                current.contact.clone(),
             ))
         }
     };

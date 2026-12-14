@@ -1462,7 +1462,7 @@ means alert emails are failing, and `email.configured` is false when no
 which is always the case without a `[witness]` section;
 `active_without_lease` when it does so while the witness cannot be
 reached; `passive` when it checks nothing because the witness refused it
-the lease; and `starting` before the witness first answers (see
+the lease or it yields to its peer; and `starting` before the witness first answers (see
 [Alert-lease witness](#alert-lease-witness)). The engine's counters count
 from when the engine last started, which with a witness is when the node
 last became active. `engine.running` is true once the engine has loaded
@@ -1474,7 +1474,11 @@ last active spell.
 while the node may send alerts under its grant, and `lapsed` once that
 deadline has passed before the next grant, whether or not the witness
 answers; a node whose lease lapsed while the witness could not be reached
-keeps sending, as `active_without_lease`. It is `not_held` when the
+can continue an existing engine as `active_without_lease`. An idle B
+stays passive while A answers or polls it. If B cannot get an answer
+from A, it waits until five seconds after the last authenticated peer
+request before starting without a grant. A live grant takes precedence.
+The lease is `not_held` when the
 witness refused, because another node holds the lease, because a grant
 whose reply was lost has yet to expire, or because it does not accept the
 node's token. It is `unknown` until the witness

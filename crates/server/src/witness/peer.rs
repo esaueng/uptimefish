@@ -14,7 +14,7 @@
 //!
 //! - `sending`: whether the node checks and sends alerts now, by its
 //!   [role](super::Role). Without a live grant, idle B yields to A
-//!   until A fails to answer. An engine still loading counts as busy;
+//!   until contact with A is lost in both directions. An engine still loading counts as busy;
 //! - `holds_lease`: whether it holds a grant whose deadline has not passed,
 //!   and `epoch` the lease it holds, or held at the witness's last definite
 //!   answer. A node that holds a grant drops it as lost on an answer that
@@ -393,7 +393,8 @@ pub(crate) struct Health {
 impl PeerStatus {
     /// What `node` answers at `now`.
     pub(crate) fn of(node: Node, state: &WitnessState, now: Instant, health: Health) -> Self {
-        let role = state.engine_role(now, health.checking);
+        // This response is itself evidence of inbound contact.
+        let role = state.engine_role(now, health.checking, true);
         let reachable = state.reachable == Some(true);
         let handing_back = state.peer.is_some_and(|p| p.handing_back);
         let ready = !health.stopping
@@ -709,39 +710,31 @@ pub struct PeerEndpoint {
 /// The peer listener's application: `GET /v1/peer/status` and nothing
 /// else.
 pub fn router(endpoint: PeerEndpoint) -> Router {
-    router_with_checking(endpoint, None)
-}
-
-pub(crate) fn router_with_checking(
-    endpoint: PeerEndpoint,
-    checking: Option<watch::Receiver<bool>>,
-) -> Router {
     Router::new()
         .route(STATUS_PATH, get(status))
-        .with_state((endpoint, checking))
+        .with_state(endpoint)
 }
 
 /// `GET /v1/peer/status`: this node's [`PeerStatus`], with the peer token.
-async fn status(
-    State((endpoint, checking)): State<(PeerEndpoint, Option<watch::Receiver<bool>>)>,
-    headers: HeaderMap,
-) -> Response {
+async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Response {
     let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
     if !authorized(&headers, &endpoint.token) {
         return (StatusCode::UNAUTHORIZED, no_store).into_response();
     }
+    // Record before probing, then refresh before replying so a slow
+    // probe cannot shorten the period after we advertise idle.
+    endpoint.engine.contact.note();
     let storage_ok = matches!(
         tokio::time::timeout(STORAGE_PROBE_TIMEOUT, endpoint.storage.count_users()).await,
         Ok(Ok(_))
     );
     // Sample the deadline before the supervisor flag. A start that
     // sets the flag later must recheck its permission at a later time.
+    endpoint.engine.contact.note();
     let state = endpoint.witness.borrow();
     let now = Instant::now();
     let health = Health {
-        // Without a supervisor signal, never advertise an idle engine
-        // based on scheduling alone. It could still be loading.
-        checking: checking.is_none_or(|rx| *rx.borrow()),
+        checking: endpoint.engine.checking(),
         engine_scheduling: endpoint.engine.scheduling(),
         // The witness client stops only at shutdown, or if it fails.
         client_running: endpoint.witness.has_changed().is_ok(),

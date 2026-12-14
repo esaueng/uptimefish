@@ -12,24 +12,62 @@ use uptimefish_api::{AgentResultsHandled, MonitorEvents};
 use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_engine::{EngineHandle, EngineStats, Throughput};
 
-use crate::witness::Figures;
+use crate::witness::{Figures, PEER_POLL_EVERY, PEER_REQUEST_TIMEOUT};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// An authenticated request proves the peer can still reach us even
+/// when we cannot poll it. Allow a full poll interval and request timeout
+/// before treating silence in both directions as loss of the peer.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PeerContact(Arc<RwLock<Option<Instant>>>);
+
+impl PeerContact {
+    pub fn note(&self) {
+        let mut deadline = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *deadline = Some(Instant::now() + PEER_POLL_EVERY + PEER_REQUEST_TIMEOUT);
+    }
+
+    pub fn until(&self, now: Instant) -> Option<Instant> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filter(|&at| at > now)
+    }
+}
 
 /// The engine that runs now, or ran last. Cheap to clone.
 #[derive(Debug, Clone, Default)]
-pub struct CurrentEngine(Arc<RwLock<Option<EngineHandle>>>);
+pub struct CurrentEngine {
+    handle: Arc<RwLock<Option<EngineHandle>>>,
+    checking: Option<watch::Receiver<bool>>,
+    pub(crate) contact: PeerContact,
+}
 
 impl CurrentEngine {
+    pub(crate) fn supervised(checking: watch::Receiver<bool>) -> Self {
+        Self {
+            checking: Some(checking),
+            ..Self::default()
+        }
+    }
+
+    /// Without a supervisor signal, do not infer idleness while loading.
+    pub(crate) fn checking(&self) -> bool {
+        self.checking.as_ref().is_none_or(|rx| *rx.borrow())
+    }
+
     /// The handle of the engine that runs now or ran last; `None` before
     /// the first one starts.
     pub fn get(&self) -> Option<EngineHandle> {
-        self.0
+        self.handle
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn set(&self, handle: EngineHandle) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        *self.handle.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
     /// Whether the current engine schedules checks: it has loaded its

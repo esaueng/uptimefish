@@ -335,14 +335,14 @@ impl WitnessState {
     /// A former lease holder can continue an existing engine under rule 5.
     /// An idle B has no work to continue. Once it advertises that fact,
     /// A can take over before B's next poll, so even a recovered B must
-    /// wait for a live grant or a failed peer poll before starting.
-    pub(crate) fn engine_role(&self, now: Instant, checking: bool) -> Role {
+    /// wait for a grant or loss of contact in both directions.
+    pub(crate) fn engine_role(&self, now: Instant, checking: bool, peer_contact: bool) -> Role {
         let role = self.role(now);
         if !checking
             && role == Role::ActiveWithoutLease
-            && self
-                .peer
-                .is_some_and(|p| p.node == Node::B && !matches!(p.seen, Seen::NoAnswer))
+            && self.peer.is_some_and(|p| {
+                p.node == Node::B && (peer_contact || !matches!(p.seen, Seen::NoAnswer))
+            })
         {
             Role::Passive
         } else {
