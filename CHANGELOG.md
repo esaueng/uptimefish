@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-14
+
 ### Added
 
 - Node B automatically replays standby journals after 30 seconds of
@@ -21,7 +23,16 @@ cut.
 - Node B logs when a configured PostgreSQL standby meets the conditions
   for continuing checks during a primary outage. On databases with a
   replicated cluster identity, B can run local checks and journal alerts.
-  During this mode `/readyz` reports `degraded` and HTTP 503.
+  During standby monitoring, `/readyz` returns HTTP 503 with
+  `"role": "degraded"` and `"status": "unavailable"`. Heartbeat and agent
+  monitors pause. After replay, heartbeats get a full interval
+  plus their configured grace period before a miss can count.
+
+- Node B stores local check history in a separate result journal. Under
+  `[spool]`, `max_result_bytes` defaults to 2 GiB and `min_free_bytes` to
+  5 GiB. The free-space floor is at least 10% of the filesystem. When
+  history reaches a limit, checks and alerts continue. A damaged result
+  segment can also leave a gap in history. Preserve the spool for repair.
 
 - Rust callers can run an engine over an `EngineStore` with
   `Engine::with_store` and suspend heartbeat or agent monitoring while
@@ -36,14 +47,22 @@ cut.
 
 - Migration 0008 adds the cluster identity and journal replay receipts.
   Older servers cannot start against this schema. Back up before upgrading
-  and upgrade both nodes together.
+  and upgrade both nodes in one maintenance window, primary first.
+  Follow the [paired upgrade checklist](https://github.com/esaueng/uptimefish/blob/v0.11.0/deploy/README.md#paired-upgrade-to-0110).
 
 - Rust callers listing every `EngineConfig` field must add
   `suspend: Default::default()`. `EngineConfig::new` leaves both suspension flags off.
 
 - Rust callers constructing the server's `Config` directly must supply
-  `standby_url`. Use `None` for existing behavior. Existing TOML files
-  need no changes.
+  `standby_url: None` and `spool: Default::default()` to retain existing
+  behavior. Existing TOML files need no changes.
+
+- Rust tests constructing `uptimefish_server::server::Hooks` with every
+  field must add `spool_root: None` to keep the default journal path.
+
+- Rust callers constructing `uptimefish_spool::ResultEntry` must set
+  `maintenance`. Use `false` for ordinary checks. Older journal records
+  without this field still count toward uptime.
 
 ### Fixed
 
