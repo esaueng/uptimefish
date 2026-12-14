@@ -61,6 +61,23 @@ use crate::subscriber::{Subscriber, SubscriberTarget, Subscription};
 /// `Arc<dyn Storage>`.
 #[async_trait]
 pub trait Storage: Send + Sync + 'static {
+    /// Read the migration-created lineage identifier without ever generating one.
+    async fn spool_cluster_id(&self) -> Result<String> {
+        Err(crate::StorageError::Invalid("spool replay is unsupported"))
+    }
+
+    /// Commit at most 1,000 journaled results, their rollups and position
+    /// receipts atomically. Returns the number of newly consumed positions,
+    /// including results for monitors that have since been removed.
+    async fn replay_results(
+        &self,
+        _header: &uptimefish_spool::Header,
+        _batch: &[uptimefish_spool::ResultEntry],
+        _now: Timestamp,
+    ) -> Result<u64> {
+        Err(crate::StorageError::Invalid("spool replay is unsupported"))
+    }
+
     // Accounts.
 
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account>;

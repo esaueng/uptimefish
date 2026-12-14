@@ -488,3 +488,141 @@ async fn uptime_ignores_latency_totals(store: Arc<dyn Storage>) {
         uptime(2, 2)
     );
 }
+
+crate::harness::backend_suite!(
+    replay_receipts_survive_restart_and_concurrent_retries,
+    replay_rolls_back_positions_with_failed_rollups,
+    replay_refuses_missing_or_foreign_lineage
+);
+
+async fn journal(
+    store: &dyn Storage,
+) -> (
+    uptimefish_spool::Header,
+    AccountId,
+    MonitorId,
+    Vec<uptimefish_spool::ResultEntry>,
+) {
+    use uptimefish_spool::{Header, ResultEntry, Standby};
+    let (account, id) = setup(store).await;
+    let cluster = store.spool_cluster_id().await.unwrap();
+    assert_eq!(cluster.len(), 32);
+    let header = Header::new(
+        "b",
+        Some(7),
+        now(),
+        "test",
+        cluster,
+        Standby {
+            replay_lsn: "0/10".into(),
+            replay_at: now(),
+        },
+    )
+    .unwrap();
+    let entries = vec![
+        ResultEntry {
+            segment: 1,
+            offset: 0,
+            result: down(id, BASE),
+            maintenance: false,
+        },
+        ResultEntry {
+            segment: 1,
+            offset: 130,
+            result: down(id, BASE + MINUTE),
+            maintenance: true,
+        },
+        ResultEntry {
+            segment: 2,
+            offset: 0,
+            result: up(id, BASE + 2 * MINUTE, 42),
+            maintenance: false,
+        },
+    ];
+    (header, account, id, entries)
+}
+
+async fn replay_receipts_survive_restart_and_concurrent_retries(backend: &crate::harness::Backend) {
+    let store = &backend.store;
+    let (header, account, id, batch) = journal(&**store).await;
+    let second = backend.reopen().await;
+    assert_eq!(header.cluster_id, second.spool_cluster_id().await.unwrap());
+    let mut reversed = batch.clone();
+    reversed.reverse();
+    let (a, b) = tokio::join!(
+        store.replay_results(&header, &batch, now()),
+        second.replay_results(&header, &reversed, now())
+    );
+    assert_eq!(a.unwrap() + b.unwrap(), 3);
+    let again = backend.reopen().await;
+    assert_eq!(
+        again.replay_results(&header, &batch, now()).await.unwrap(),
+        0
+    );
+    let hour = range(BASE, BASE + HOUR);
+    assert_eq!(
+        again
+            .results(account, id, hour, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(again.uptime(account, id, hour).await.unwrap(), uptime(2, 1));
+    assert_eq!(
+        again
+            .uptime(account, id, range(BASE, BASE + 3 * MINUTE))
+            .await
+            .unwrap(),
+        uptime(2, 1)
+    );
+}
+
+async fn replay_rolls_back_positions_with_failed_rollups(backend: &crate::harness::Backend) {
+    let store = &backend.store;
+    let (header, account, id, batch) = journal(&**store).await;
+    backend.fail_writes_to("check_rollups").await;
+    assert!(store.replay_results(&header, &batch, now()).await.is_err());
+    assert!(
+        store
+            .results(account, id, range(BASE, BASE + HOUR), Page::first(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    backend
+        .execute(if backend.is_postgres() {
+            "DROP TRIGGER fail_write_check_rollups ON check_rollups"
+        } else {
+            "DROP TRIGGER fail_INSERT_check_rollups; DROP TRIGGER fail_UPDATE_check_rollups"
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.replay_results(&header, &batch, now()).await.unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .uptime(account, id, range(BASE, BASE + HOUR))
+            .await
+            .unwrap(),
+        uptime(2, 1)
+    );
+}
+
+async fn replay_refuses_missing_or_foreign_lineage(backend: &crate::harness::Backend) {
+    let store = &backend.store;
+    let (header, _, id, batch) = journal(&**store).await;
+    let mut foreign = header.clone();
+    foreign.cluster_id = "00".repeat(16);
+    assert!(store.replay_results(&foreign, &batch, now()).await.is_err());
+    assert!(store.newest_result_at(id).await.unwrap().is_none());
+    backend
+        .execute("DELETE FROM server_secrets WHERE name = 'cluster_id'")
+        .await
+        .unwrap();
+    assert!(store.spool_cluster_id().await.is_err());
+    assert!(store.replay_results(&header, &batch, now()).await.is_err());
+    assert!(store.newest_result_at(id).await.unwrap().is_none());
+}

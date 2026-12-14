@@ -271,12 +271,22 @@ impl<'de> Deserialize<'de> for Key {
 #[derive(Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum ResultLineRef<'a> {
-    Result(&'a CheckResult),
+    Result {
+        #[serde(flatten)]
+        result: &'a CheckResult,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        maintenance: bool,
+    },
 }
 
 /// One line of a `results-NNNNNN.jsonl` segment, as read.
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum ResultLine {
-    Result(CheckResult),
+    Result {
+        #[serde(flatten)]
+        result: CheckResult,
+        #[serde(default)]
+        maintenance: bool,
+    },
 }

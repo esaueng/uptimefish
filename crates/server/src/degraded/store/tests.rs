@@ -647,11 +647,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         PostgresStore::connect(&scoped(&primary)).await.unwrap(),
     ))
     .await;
-    let cluster = scene
-        .db
-        .server_secret("cluster_id", &[7; 16])
-        .await
-        .unwrap();
+    let cluster = scene.db.spool_cluster_id().await.unwrap();
     scene.db.save_state(scene.id, &one_failure()).await.unwrap();
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&db)
@@ -707,7 +703,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(gate.pending());
     let dir = store.writer.dir().to_owned();
     let session = Session::open(&dir).unwrap();
-    assert_eq!(session.header().cluster_id.len(), cluster.len() * 2);
+    assert_eq!(session.header().cluster_id, cluster);
     assert_eq!(session.header().base_states[&scene.id], one_failure());
     assert_eq!(session.header().suspended.len(), 1);
     store.writer.close().await.unwrap();
@@ -2413,4 +2409,65 @@ async fn shutdown_reports_result_sync_failure_when_gap_sync_also_fails() {
         assert_eq!(output.matches("journal_errors=1").count(), 1, "{output}");
         assert!(!spool.read(&scene.header.session).unwrap().is_sealed());
     }
+}
+
+#[tokio::test]
+async fn replay_preserves_maintenance_and_counts_normal_results_once() {
+    use uptimefish_storage::{TimeRange, Uptime};
+    let mut scene = Scene::new().await;
+    scene.header.cluster_id = scene.db.spool_cluster_id().await.unwrap();
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), TestSpace(8 << 30))
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let mut result = CheckResult {
+        monitor: scene.id,
+        location: LocationId(2),
+        started_at: AT,
+        elapsed: Duration::ZERO,
+        outcome: Outcome::Down {
+            failure: Failure::Timeout,
+        },
+        tls_days_remaining: None,
+    };
+    store.append_maintenance_result(&result).await.unwrap();
+    result.started_at = AT.saturating_add(Duration::from_secs(60));
+    result.outcome = Outcome::Up { status: None };
+    store.append_applied_result(&result).await.unwrap();
+    store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let rows = session
+        .results()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    for expected in [2, 0] {
+        assert_eq!(
+            scene
+                .db
+                .replay_results(session.header(), &rows, AT)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let range = TimeRange::new(Timestamp::EPOCH, Timestamp::from_unix_millis(3_600_000));
+    assert_eq!(
+        scene
+            .db
+            .results(scene.account, scene.id, range, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        scene
+            .db
+            .uptime(scene.account, scene.id, range)
+            .await
+            .unwrap(),
+        Uptime { checks: 1, up: 1 }
+    );
 }

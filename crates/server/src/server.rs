@@ -41,6 +41,8 @@ pub struct Hooks {
     pub api_clock: Option<Arc<dyn ApiClock>>,
     pub engine_clock: Option<Arc<dyn EngineClock>>,
     pub witness_timing: Option<Timing>,
+    /// Isolate standby journal files in server integration tests.
+    pub spool_root: Option<std::path::PathBuf>,
 }
 
 /// The service could not start.
@@ -234,7 +236,9 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         Some(crate::config::DatabaseUrl::Postgres(url)) => {
             crate::degraded::activation::Replica::configure(
                 url.expose(),
-                std::path::Path::new(crate::config::DATA_DIR).join("spool"),
+                hooks
+                    .spool_root
+                    .unwrap_or_else(|| std::path::Path::new(crate::config::DATA_DIR).join("spool")),
                 &current.journal,
                 config.spool.limits(),
             )

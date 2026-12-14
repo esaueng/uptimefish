@@ -20,6 +20,7 @@ mod maintenance;
 mod monitors;
 mod outbox;
 mod pages;
+mod replay;
 mod results;
 mod settings;
 mod subscribers;
@@ -155,6 +156,19 @@ async fn ensure_monitor(conn: &mut Conn, account: AccountId, monitor: MonitorId)
 
 #[async_trait]
 impl Storage for Store {
+    async fn spool_cluster_id(&self) -> Result<String> {
+        replay::cluster(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn replay_results(
+        &self,
+        header: &uptimefish_spool::Header,
+        batch: &[uptimefish_spool::ResultEntry],
+        now: Timestamp,
+    ) -> Result<u64> {
+        replay::results(self, header, batch, now).await
+    }
+
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account> {
         accounts::create_account(&self.pool, name, now).await
     }

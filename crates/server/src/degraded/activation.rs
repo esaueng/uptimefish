@@ -62,15 +62,15 @@ impl Replica {
             })
             .connect(url)
             .await?;
-        // Until the lineage migration, standby_url supports cold start
-        // and detection only. Never invent a replay identity locally.
+        // Only the primary migration can establish the lineage. Never
+        // invent a replay identity on the standby.
         let cluster: Option<String> = sqlx::query_scalar(
             "SELECT encode(value, 'hex') FROM server_secrets WHERE name = 'cluster_id'",
         )
         .fetch_optional(&pool)
         .await?;
         let Some(cluster) = cluster else {
-            // A pre-migration standby cannot prove ownership of an
+            // A standby missing its identity cannot establish ownership of an
             // existing journal. Refuse startup rather than bypass replay.
             tokio::task::spawn_blocking(move || check_legacy_spool(root))
                 .await

@@ -294,9 +294,10 @@ and asks Node A directly when the poller is idle. Eligibility requires
 B can collect those observations while passive but must have permission to
 send before reporting eligibility.
 
-With the current schema, eligibility is diagnostic only. Standby activation
-also requires the replicated cluster identity from the upcoming replay
-migration. Do not create that identity manually. Once available, B drains
+Migration 0008 creates a database identity that follows physical replication
+and a table of replay receipts. Earlier server versions refuse this schema.
+Back up before migrating and upgrade both nodes together. Never copy the
+identity to an unrelated database. With a standby configured, B drains
 the primary engine, then runs local checks and alerts using a read-only
 standby pool and `/var/lib/uptimefish/spool`. Heartbeat and agent monitors
 are suspended. B journals transitions and local check results separately.

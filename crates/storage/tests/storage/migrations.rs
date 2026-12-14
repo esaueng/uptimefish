@@ -280,7 +280,7 @@ async fn postgres_page_looks_migrate_existing_pages() {
 }
 
 /// The newest migration, which every check below expects to be applied.
-const NEWEST: i64 = 7;
+const NEWEST: i64 = 8;
 
 /// Why opening `schema` without migrating failed.
 async fn mismatch(pool: sqlx::PgPool) -> SchemaMismatch {
@@ -440,13 +440,11 @@ async fn postgres_verified_open_refuses_a_missing_migration() {
             error,
             SchemaMismatch::Missing(vec![MigrationName {
                 version: NEWEST,
-                description: "deliveries outbox index".into(),
+                description: "spool".into(),
             }])
         );
         assert!(
-            error
-                .to_string()
-                .contains("lacks migration 0007 deliveries outbox index"),
+            error.to_string().contains("lacks migration 0008 spool"),
             "{error}"
         );
     }

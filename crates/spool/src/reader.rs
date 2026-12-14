@@ -146,6 +146,8 @@ pub struct ResultEntry {
     /// The line's byte offset in the segment.
     pub offset: u64,
     pub result: CheckResult,
+    /// Exclude this observation from uptime. Absent on older lines.
+    pub maintenance: bool,
 }
 
 /// The results of every segment, in order. Only the last segment of an
@@ -178,11 +180,15 @@ impl Iterator for Results {
                 match frames.next() {
                     Some(frame) => {
                         return Some(frame.and_then(|frame| {
-                            let ResultLine::Result(result) = decode(frames.path(), &frame)?;
+                            let ResultLine::Result {
+                                result,
+                                maintenance,
+                            } = decode(frames.path(), &frame)?;
                             Ok(ResultEntry {
                                 segment,
                                 offset: frame.offset,
                                 result,
+                                maintenance,
                             })
                         }));
                     }
@@ -223,7 +229,7 @@ pub(crate) fn scan_transitions(path: &Path) -> Result<(u64, u64), SpoolError> {
 pub(crate) fn scan_results(path: &Path, last: bool) -> Result<u64, SpoolError> {
     let mut frames = Frames::open(path, last).map_err(SpoolError::io("opening", path))?;
     for frame in frames.by_ref() {
-        let ResultLine::Result(_) = decode(path, &frame?)?;
+        let ResultLine::Result { .. } = decode(path, &frame?)?;
     }
     Ok(frames.position())
 }

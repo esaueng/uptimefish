@@ -3312,6 +3312,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uptimefish-core",
+ "uptimefish-spool",
  "url",
 ]
 
