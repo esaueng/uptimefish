@@ -71,6 +71,7 @@ pub struct Config {
     /// `uptimefish migrate` migrates either way.
     pub migrate: bool,
     pub checks: ChecksConfig,
+    pub spool: SpoolConfig,
     pub retention: Retention,
     /// `None` when no `[smtp]` section is given: email channels then fail.
     pub smtp: Option<SmtpConfig>,
@@ -80,6 +81,35 @@ pub struct Config {
     /// witness client, as a self-hosted node never needs one.
     pub witness: Option<WitnessConfig>,
     pub agents: AgentsConfig,
+}
+
+/// Node B's local result journal limits during degraded monitoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpoolConfig {
+    /// Combined result bytes across pending sessions. Zero disables result history.
+    pub max_result_bytes: u64,
+    /// Minimum available filesystem bytes, in addition to the 10% floor.
+    pub min_free_bytes: u64,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        let limits = uptimefish_spool::Limits::default();
+        Self {
+            max_result_bytes: limits.max_result_bytes,
+            min_free_bytes: limits.min_free_bytes,
+        }
+    }
+}
+
+impl SpoolConfig {
+    pub(crate) fn limits(self) -> uptimefish_spool::Limits {
+        uptimefish_spool::Limits {
+            max_result_bytes: self.max_result_bytes,
+            min_free_bytes: self.min_free_bytes,
+            ..Default::default()
+        }
+    }
 }
 
 /// `[agents]`: push agents, which run checks inside other networks and
@@ -620,6 +650,17 @@ impl Config {
             },
         };
 
+        let defaults = SpoolConfig::default();
+        let spool = SpoolConfig {
+            max_result_bytes: raw
+                .spool
+                .max_result_bytes
+                .map_or(defaults.max_result_bytes, |n| n.0),
+            min_free_bytes: raw
+                .spool
+                .min_free_bytes
+                .map_or(defaults.min_free_bytes, |n| n.0),
+        };
         let agents = AgentsConfig {
             enabled: raw.agents.enabled.is_some_and(|f| f.0),
         };
@@ -630,6 +671,7 @@ impl Config {
             standby_url,
             migrate,
             checks,
+            spool,
             retention,
             smtp,
             auth,
@@ -956,6 +998,19 @@ impl fmt::Display for Redacted<'_> {
         writeln!(f, "migrate = {}", c.migrate)?;
         if let Some(url) = &c.standby_url {
             writeln!(f, "standby_url = {}", quote(&url.to_string()))?;
+        }
+        writeln!(f, "\n[spool]")?;
+        // TOML integers are signed. Larger environment overrides need
+        // the same string form accepted by the input parser.
+        for (key, bytes) in [
+            ("max_result_bytes", c.spool.max_result_bytes),
+            ("min_free_bytes", c.spool.min_free_bytes),
+        ] {
+            if let Ok(n) = i64::try_from(bytes) {
+                writeln!(f, "{key} = {n}")?;
+            } else {
+                writeln!(f, "{key} = {}", quote(&bytes.to_string()))?;
+            }
         }
         writeln!(f, "\n[checks]")?;
         let network = match c.checks.network {

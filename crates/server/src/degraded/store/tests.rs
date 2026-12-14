@@ -220,12 +220,40 @@ impl Notifier for Sink {
 
 #[tokio::test]
 async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
-    exercise_engine(Scene::new().await).await;
+    exercise_engine(Scene::new().await, None).await;
 }
 
-async fn exercise_engine(scene: Scene) {
+#[tokio::test]
+async fn refused_results_leave_incidents_and_alerts_intact() {
+    use uptimefish_spool::DropReason;
+    for reason in [DropReason::ResultCap, DropReason::FreeSpace] {
+        exercise_engine(Scene::new().await, Some(reason)).await;
+    }
+}
+
+struct TestSpace(u64);
+impl uptimefish_spool::DiskSpace for TestSpace {
+    fn space(&self, _: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
+        Ok(uptimefish_spool::Space {
+            available: self.0,
+            total: 32 << 30,
+        })
+    }
+}
+
+async fn exercise_engine(scene: Scene, refused: Option<uptimefish_spool::DropReason>) {
     let before = scene.db.account_states(scene.account).await.unwrap();
-    let store = Arc::new(scene.load(false).await);
+    use uptimefish_spool::DropReason;
+    let mut config = crate::config::SpoolConfig::default();
+    if refused == Some(DropReason::ResultCap) {
+        config.max_result_bytes = 0;
+    }
+    let available = config.min_free_bytes - u64::from(refused == Some(DropReason::FreeSpace));
+    let writer = scene
+        .spool
+        .create(&scene.header, config.limits(), TestSpace(available))
+        .unwrap();
+    let store = Arc::new(scene.load_writer(writer).await);
     let sink = Arc::new(Sink(
         store.writer.dir().to_owned(),
         tokio::sync::Notify::new(),
@@ -250,12 +278,36 @@ async fn exercise_engine(scene: Scene) {
     assert_eq!(snapshot.open.len(), 1);
     assert!(snapshot.pending.is_empty());
     assert_eq!(snapshot.deliveries.len(), 1);
-    assert!(
-        session
-            .transitions()
-            .unwrap()
-            .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
-    );
+    let results = session
+        .results()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let drops = session
+        .transitions()
+        .unwrap()
+        .filter_map(|r| match r.unwrap().body {
+            Body::ResultsDropped { reason, count, .. } => Some((reason, count)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if let Some(reason) = refused {
+        assert!(results.is_empty());
+        assert_eq!(drops, [(reason, 1)]);
+    } else {
+        assert!(drops.is_empty());
+        assert_eq!(results.len(), 1);
+        let entry = &results[0];
+        assert_eq!((entry.segment, entry.offset), (1, 0));
+        assert_eq!(entry.result.monitor, scene.id);
+        assert_eq!(entry.result.location, LocationId(2));
+        assert_eq!(
+            entry.result.outcome,
+            Outcome::Down {
+                failure: Failure::Timeout
+            }
+        );
+    }
     assert_eq!(
         scene.db.account_states(scene.account).await.unwrap(),
         before
@@ -628,7 +680,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     use crate::degraded::activation::{Gate, Replica};
     let root = scene._tmp.path().join("activation");
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -644,7 +696,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(!gate.pending());
     drop(local);
     assert!(Spool::open(&root).unwrap().pending().unwrap().is_empty());
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -661,7 +713,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     store.writer.close().await.unwrap();
     drop(local);
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root, &gate)
+    let local = Replica::configure(&scoped(&standby), root, &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -686,6 +738,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         &scoped(&standby),
         scene._tmp.path().join("interrupted"),
         &gate,
+        Limits::default(),
     )
     .await
     .unwrap()
@@ -707,7 +760,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(gate.pending());
     assert!(Session::open(&dir).unwrap().is_sealed());
     drop(local);
-    exercise_engine(scene).await;
+    exercise_engine(scene, None).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
         .await
@@ -1776,7 +1829,13 @@ async fn run_replica_until_handover(
     replica: crate::degraded::activation::Replica,
     gate: crate::degraded::activation::Gate,
 ) {
-    exercise_activation(scene, replica, gate, None).await;
+    exercise_activation(scene, replica, gate, ActivationCase::Normal).await;
+}
+
+enum ActivationCase {
+    Normal,
+    CaptureFailure,
+    Cancel(Publication),
 }
 
 struct Publication {
@@ -1788,7 +1847,7 @@ async fn exercise_activation(
     scene: &Scene,
     replica: crate::degraded::activation::Replica,
     gate: crate::degraded::activation::Gate,
-    publication: Option<Publication>,
+    case: ActivationCase,
 ) {
     use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
     use crate::degraded::detect::Signal;
@@ -1848,7 +1907,7 @@ async fn exercise_activation(
     };
     let stop = CancellationToken::new();
     let started = builder.start(CancellationToken::new(), stop.clone(), Some(8), true);
-    if let Some(publication) = publication {
+    if let ActivationCase::Cancel(publication) = case {
         let mut run = started.run;
         tokio::select! {
             result = &mut run => panic!("activation stopped before publication: {result:?}"),
@@ -1867,6 +1926,44 @@ async fn exercise_activation(
         run.await.unwrap();
         assert!(!current.journal.pending());
         assert!(scene.spool.pending().unwrap().is_empty());
+        return;
+    }
+    if matches!(case, ActivationCase::CaptureFailure) {
+        use tracing::instrument::WithSubscriber;
+        let path = scene._tmp.path().join("watcher.log");
+        let log = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish();
+        let mut run = tokio::spawn(started.run.with_subscriber(log));
+        tokio::select! {
+            result = &mut run => panic!("standby stopped before reporting: {result:?}"),
+            () = async {
+                loop {
+                    let output = std::fs::read_to_string(&path).unwrap();
+                    if current.scheduling() && output.contains("result history disabled") {
+                        assert!(output.contains("journal_errors=1"), "{output}");
+                        let segment = scene.spool.session_dir(&scene.header.session).join("results-000001.jsonl");
+                        let cause = std::fs::File::create_new(segment).unwrap_err();
+                        assert!(output.contains(&format!("error={cause}")), "{output}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(4)) => panic!("no error before shutdown: {}", std::fs::read_to_string(&path).unwrap()),
+        }
+        assert_eq!(current.stats().checks_completed, 0);
+        stop.cancel();
+        assert!(run.await.unwrap().is_err());
+        assert_eq!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .matches("result history disabled")
+                .count(),
+            1
+        );
         return;
     }
     let mut run = tokio::spawn(started.run);
@@ -1979,10 +2076,10 @@ async fn handover_joins_publication_before_discarding_unused_session() {
         scene.spool.clone(),
         scene.header.clone(),
         Arc::new(Fixed(AT)),
-        Box::new(move |spool, header| {
+        Box::new(move |spool, header, limits| {
             notify.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(spool.create(header, Limits::default(), SystemDisk).unwrap())
+            Ok(spool.create(header, limits, SystemDisk).unwrap())
         }),
     )
     .await;
@@ -1990,7 +2087,7 @@ async fn handover_joins_publication_before_discarding_unused_session() {
         &scene,
         replica,
         Gate::default(),
-        Some(Publication { entered, release }),
+        ActivationCase::Cancel(Publication { entered, release }),
     )
     .await;
 }
@@ -2006,9 +2103,9 @@ async fn writer_start_error_blocks_only_if_publication_left_a_session() {
             scene.spool.clone(),
             scene.header.clone(),
             Arc::new(Fixed(AT)),
-            Box::new(move |spool, header| {
+            Box::new(move |spool, header, limits| {
                 if publish {
-                    let writer = spool.create(header, Limits::default(), SystemDisk).unwrap();
+                    let writer = spool.create(header, limits, SystemDisk).unwrap();
                     tokio::runtime::Handle::current()
                         .block_on(writer.close())
                         .unwrap();
@@ -2037,10 +2134,8 @@ async fn missed_sample_preserves_recovered_session_for_fresh_activation() {
             scene.spool.clone(),
             scene.header.clone(),
             Arc::new(Fixed(AT)),
-            Box::new(|spool, header| {
-                Ok(spool
-                    .reopen(&header.session, Limits::default(), SystemDisk)
-                    .unwrap())
+            Box::new(|spool, header, limits| {
+                Ok(spool.reopen(&header.session, limits, SystemDisk).unwrap())
             }),
         )
         .await;
@@ -2052,5 +2147,270 @@ async fn missed_sample_preserves_recovered_session_for_fresh_activation() {
         if let Some(store) = store {
             store.seal().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn reopening_uses_the_new_budget_and_preserves_existing_history() {
+    use crate::degraded::activation::open_writer_on;
+    let scene = Scene::new().await;
+    let result = CheckResult {
+        monitor: scene.id,
+        location: LocationId(2),
+        started_at: AT,
+        elapsed: Duration::from_millis(45),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: Some(20),
+    };
+    let first = open_writer_on(
+        &scene.spool,
+        &scene.header,
+        Limits::default(),
+        TestSpace(8 << 30),
+    )
+    .unwrap();
+    let store = scene.load_writer(first).await;
+    store.append_applied_result(&result).await.unwrap();
+    let bytes = store.writer.stats().results_bytes;
+    store.close().await.unwrap();
+    assert!(bytes > 0);
+    let limits = Limits {
+        max_result_bytes: bytes,
+        ..Limits::default()
+    };
+    let second = open_writer_on(&scene.spool, &scene.header, limits, TestSpace(8 << 30)).unwrap();
+    let store = scene.load_writer(second).await;
+    store.append_maintenance_result(&result).await.unwrap();
+    store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let mut results = session.results().unwrap();
+    assert_eq!(results.next().unwrap().unwrap().result, result);
+    assert!(results.next().is_none());
+    assert!(session.transitions().unwrap().any(|r| matches!(
+        r.unwrap().body,
+        Body::ResultsDropped {
+            reason: uptimefish_spool::DropReason::ResultCap,
+            count: 1,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn result_worker_failure_is_reported_once_without_another_probe() {
+    let scene = Scene::new().await;
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), TestSpace(8 << 30))
+        .unwrap();
+    // Fail segment creation on the writer thread after enqueue succeeds.
+    std::fs::create_dir(writer.dir().join("results-000001.jsonl")).unwrap();
+    let store = scene.load_writer(writer).await;
+    let result = CheckResult {
+        monitor: scene.id,
+        location: LocationId(2),
+        started_at: AT,
+        elapsed: Duration::ZERO,
+        outcome: Outcome::Up { status: None },
+        tls_days_remaining: None,
+    };
+    store.append_result(&result).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), store.watch_results())
+        .await
+        .unwrap();
+    assert_eq!(store.inner.lock().await.errors, 1);
+    store.watch_results().await;
+    assert_eq!(store.inner.lock().await.errors, 1);
+    assert!(store.seal().await.is_err());
+}
+
+#[tokio::test]
+async fn damaged_history_does_not_block_standby_alerts_on_restart() {
+    use crate::degraded::activation::open_writer_on;
+    let scene = Scene::new().await;
+    scene.load(false).await.close().await.unwrap();
+    let path = scene
+        .spool
+        .session_dir(&scene.header.session)
+        .join("results-000001.jsonl");
+    let damaged = b"corrupt line\nmore data\n";
+    std::fs::write(&path, damaged).unwrap();
+    let writer = open_writer_on(
+        &scene.spool,
+        &scene.header,
+        Limits::default(),
+        TestSpace(8 << 30),
+    )
+    .unwrap();
+    let store = Arc::new(scene.load_writer(writer).await);
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    let engine = store
+        .engine(
+            EngineConfig::new(LocationId(2)),
+            Arc::new(Timeout),
+            sink.clone(),
+        )
+        .unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), sink.1.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert!(Arc::into_inner(store).unwrap().seal().await.is_err());
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let snapshot = Recovery::read(&session, AT).unwrap();
+    assert_eq!(snapshot.deliveries.len(), 1);
+    assert!(snapshot.pending.is_empty());
+    assert!(!session.is_sealed());
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn supervisor_logs_result_failure_before_quiet_engine_stops() {
+    use crate::degraded::activation::{Gate, Replica};
+    let scene = Scene::new().await;
+    let id = scene.id;
+    let replica = Replica::fixture(
+        scene.db.clone(),
+        scene.spool.clone(),
+        scene.header.clone(),
+        Arc::new(Fixed(AT)),
+        Box::new(move |spool, header, limits| {
+            let writer = spool.create(header, limits, TestSpace(8 << 30)).unwrap();
+            std::fs::create_dir(writer.dir().join("results-000001.jsonl")).unwrap();
+            writer
+                .append_result(&CheckResult {
+                    monitor: id,
+                    location: LocationId(2),
+                    started_at: AT,
+                    elapsed: Duration::ZERO,
+                    outcome: Outcome::Up { status: None },
+                    tls_days_remaining: None,
+                })
+                .unwrap();
+            Ok(writer)
+        }),
+    )
+    .await;
+    exercise_activation(
+        &scene,
+        replica,
+        Gate::default(),
+        ActivationCase::CaptureFailure,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn finalization_logs_result_cause_even_when_seal_reports_another_failure() {
+    use tracing::instrument::WithSubscriber;
+    let scene = Scene::new().await;
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), TestSpace(8 << 30))
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let segment = store.writer.dir().join("results-000001.jsonl");
+    let seal = store.writer.dir().join("SEALED");
+    // The worker cannot create the segment and finalization cannot
+    // create the seal. No supervisor watcher runs during shutdown.
+    std::fs::create_dir(&segment).unwrap();
+    std::fs::create_dir(&seal).unwrap();
+    let cause = std::fs::File::create_new(&segment).unwrap_err();
+    let seal_error = std::fs::File::create(&seal).unwrap_err();
+    let path = scene._tmp.path().join("finalization.log");
+    let log = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+        .finish();
+    store
+        .append_result(&CheckResult {
+            monitor: scene.id,
+            location: LocationId(2),
+            started_at: AT,
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Up { status: None },
+            tls_days_remaining: None,
+        })
+        .await
+        .unwrap();
+    let error = store.seal().with_subscriber(log).await.unwrap_err();
+    let StorageError::Backend(error) = error else {
+        panic!("expected seal failure")
+    };
+    assert!(
+        matches!(error.downcast_ref::<AppendError>(), Some(AppendError::Failed(e)) if e.kind() == seal_error.kind())
+    );
+    let output = std::fs::read_to_string(path).unwrap();
+    assert!(output.contains(&format!("error={cause}")), "{output}");
+    assert_eq!(output.matches("journal_errors=1").count(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_reports_result_sync_failure_when_gap_sync_also_fails() {
+    use tracing::instrument::WithSubscriber;
+    for seal in [false, true] {
+        let scene = Scene::new().await;
+        let spool = uptimefish_spool::spool_with_failed_result_and_gap_sync(
+            &scene._tmp.path().join("shutdown"),
+        );
+        // Keep the single result buffered until the finalizer forces a
+        // sync. No periodic sync, capacity flush or watcher can report it.
+        let limits = Limits {
+            sync_interval: Duration::from_secs(3600),
+            result_sync_bytes: u64::MAX,
+            ..Limits::default()
+        };
+        let writer = spool
+            .create(&scene.header, limits, TestSpace(8 << 30))
+            .unwrap();
+        let store = scene.load_writer(writer).await;
+        store
+            .append_result(&CheckResult {
+                monitor: scene.id,
+                location: LocationId(2),
+                started_at: AT,
+                elapsed: Duration::ZERO,
+                outcome: Outcome::Up { status: None },
+                tls_days_remaining: None,
+            })
+            .await
+            .unwrap();
+        assert!(store.writer.result_error().is_none());
+        let path = scene._tmp.path().join("shutdown.log");
+        let log = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish();
+        let error = async {
+            if seal {
+                store.seal().await
+            } else {
+                store.close().await
+            }
+        }
+        .with_subscriber(log)
+        .await
+        .unwrap_err();
+        let StorageError::Backend(error) = error else {
+            panic!("expected gap sync failure")
+        };
+        assert!(matches!(error.downcast_ref::<AppendError>(),
+            Some(AppendError::Failed(e)) if e.to_string() == "gap sync failed"));
+        let output = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            output.matches("error=result sync failed").count(),
+            1,
+            "{output}"
+        );
+        assert_eq!(output.matches("journal_errors=1").count(), 1, "{output}");
+        assert!(!spool.read(&scene.header.session).unwrap().is_sealed());
     }
 }

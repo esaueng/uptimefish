@@ -1178,3 +1178,46 @@ fn admin_commands_never_read_standby_credentials() {
     assert!(config.standby_url.is_none());
     assert_eq!(config.database.to_string(), "postgres://primary/db");
 }
+
+#[test]
+fn spool_limits_default_override_and_round_trip() {
+    let defaults = load("").unwrap().spool;
+    assert_eq!(defaults.max_result_bytes, 2 << 30);
+    assert_eq!(defaults.min_free_bytes, 5 << 30);
+    assert_eq!(defaults.limits(), uptimefish_spool::Limits::default());
+    let config = load_with(
+        Some("[spool]\nmax_result_bytes = 42\nmin_free_bytes = 12345678901"),
+        &[("UPTIMEFISH_SPOOL_MAX_RESULT_BYTES", "0")],
+        &[],
+    )
+    .unwrap();
+    let limits = config.spool.limits();
+    assert_eq!(limits.max_result_bytes, 0);
+    assert_eq!(limits.min_free_bytes, 12345678901);
+    assert_eq!(limits.min_free_percent, 10);
+    let rendered = config.to_redacted_toml();
+    assert_eq!(load(&rendered).unwrap().spool, config.spool);
+    let large = load_with(
+        None,
+        &[("UPTIMEFISH_SPOOL_MIN_FREE_BYTES", "18446744073709551615")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        load(&large.to_redacted_toml())
+            .unwrap()
+            .spool
+            .min_free_bytes,
+        u64::MAX
+    );
+    assert!(rendered.contains("[spool]"));
+    assert!(rendered.contains("max_result_bytes = 0"));
+    assert!(rendered.contains("min_free_bytes = 12345678901"));
+    for invalid in [
+        "max_result_bytes = -1",
+        "min_free_bytes = 0.5",
+        "max_results_bytes = 1",
+    ] {
+        assert!(load(&format!("[spool]\n{invalid}")).is_err());
+    }
+}

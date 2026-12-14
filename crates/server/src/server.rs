@@ -236,6 +236,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 url.expose(),
                 std::path::Path::new(crate::config::DATA_DIR).join("spool"),
                 &current.journal,
+                config.spool.limits(),
             )
             .await
             .map_err(StartError::Setup)?

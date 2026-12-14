@@ -8,21 +8,21 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The filesystem, as the spool and its writers use it.
 #[derive(Clone, Default)]
 pub(crate) struct Fs {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hook: Option<Arc<Hook>>,
 }
 
 impl Fs {
     /// Watches every operation through `hook`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn hooked(hook: Arc<Hook>) -> Self {
         Self { hook: Some(hook) }
     }
@@ -64,7 +64,7 @@ impl Fs {
     }
 
     /// Writes to a file, as [`Write::write`] does.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     pub(crate) fn write(&self, mut file: &File, _: &Path, buf: &[u8]) -> io::Result<usize> {
         file.write(buf)
     }
@@ -72,7 +72,7 @@ impl Fs {
     /// Writes to a file, as [`Write::write`] does. A write the hook fails
     /// still writes the first half of `buf`, as a disk that fills up
     /// mid-write does, so it can leave a torn line.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn write(&self, mut file: &File, path: &Path, buf: &[u8]) -> io::Result<usize> {
         let Some(hook) = &self.hook else {
             return file.write(buf);
@@ -89,7 +89,7 @@ impl Fs {
         Ok(written)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn run<T>(&self, op: Op, path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let Some(hook) = &self.hook else {
             return f();
@@ -103,7 +103,7 @@ impl Fs {
         Ok(value)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn run<T>(&self, _: Op, _: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         f()
     }
@@ -140,19 +140,20 @@ pub(crate) enum Op {
 
 /// Runs before each operation. An error fails the operation; blocking
 /// holds it.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type Before = Box<dyn Fn(Op, &Path) -> io::Result<()> + Send + Sync>;
 
 /// Sees every operation before it runs, and logs it once it has succeeded.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct Hook {
     pub before: Before,
     pub log: Mutex<Vec<(Op, PathBuf)>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Hook {
     /// Logs every operation and fails none.
+    #[cfg(test)]
     pub(crate) fn recorder() -> Arc<Self> {
         Self::with(|_, _| Ok(()))
     }
@@ -167,6 +168,7 @@ impl Hook {
     }
 
     /// The operations so far, emptying the log.
+    #[cfg(test)]
     pub(crate) fn take(&self) -> Vec<(Op, PathBuf)> {
         std::mem::take(&mut *self.log.lock().unwrap_or_else(PoisonError::into_inner))
     }

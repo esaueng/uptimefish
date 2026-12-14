@@ -34,6 +34,12 @@ url = "sqlite:///var/lib/uptimefish/uptimefish.db"
 # `uptimefish migrate` migrates whatever this says.
 migrate = true
 
+# Node B only, during standby monitoring. The 10% free-space floor
+# also applies. Set max_result_bytes to 0 to omit result history.
+[spool]
+max_result_bytes = 2147483648
+min_free_bytes = 5368709120
+
 [checks]
 # "any" lets checks reach any address, including private networks; this is
 # the self-host default. "public" blocks private, loopback, link-local and

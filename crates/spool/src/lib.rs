@@ -58,3 +58,26 @@ pub use reader::{ResultEntry, Results, Session, Transitions};
 pub use record::{Body, FORMAT_VERSION, Header, InvalidKey, Key, Record, Ref, Standby};
 pub use session::{Finish, SessionId, Spool};
 pub use writer::{Pending, Stats, Writer};
+
+/// Test fixture for the server shutdown path. Fail the first result
+/// sync, allow the cut-back sync and fail the ensuing gap sync.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn spool_with_failed_result_and_gap_sync(root: &std::path::Path) -> Spool {
+    use durable::{Fs, Hook, Op};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let failed = AtomicBool::new(false);
+    let hook = Hook::with(move |op, path| {
+        if op == Op::SyncFile {
+            if path.ends_with(session::segment_name(1)) && !failed.swap(true, Ordering::Relaxed) {
+                return Err(io::Error::other("result sync failed"));
+            }
+            if path.ends_with(session::TRANSITIONS) && failed.load(Ordering::Relaxed) {
+                return Err(io::Error::other("gap sync failed"));
+            }
+        }
+        Ok(())
+    });
+    Spool::open_with(root.to_owned(), Fs::hooked(hook)).unwrap()
+}

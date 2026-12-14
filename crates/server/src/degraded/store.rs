@@ -13,7 +13,7 @@ use uptimefish_core::{
 };
 use uptimefish_engine::{Clock, ConfigError, Engine, EngineConfig, EngineStore, Probe, Suspend};
 use uptimefish_notify::{Notifier, SUBSCRIBER_LINK_SECRET};
-use uptimefish_spool::{Body, Key, Ref, Writer};
+use uptimefish_spool::{AppendError, Body, Key, Ref, Writer};
 use uptimefish_storage::{
     AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, ConflictKind, EMAIL_KIND, IncidentId,
     IncidentRecord, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox,
@@ -77,6 +77,7 @@ struct Inner {
     outbox: Outbox,
     progress_failures: HashMap<OutboxId, u32>,
     errors: u64,
+    result_failure_reported: bool,
 }
 
 impl Inner {
@@ -85,6 +86,14 @@ impl Inner {
     fn failed(&mut self, error: impl std::fmt::Display) {
         self.errors = self.errors.saturating_add(1);
         tracing::error!(%error, journal_errors=self.errors, "journal write failed, continuing in memory");
+    }
+
+    fn result_failure(&mut self, error: impl std::fmt::Display) {
+        if !self.result_failure_reported {
+            self.result_failure_reported = true;
+            self.errors = self.errors.saturating_add(1);
+            tracing::error!(%error, journal_errors=self.errors, "result history disabled for this writer; continuing checks and alerts");
+        }
     }
 
     fn account(&self, id: MonitorId) -> Result<AccountId> {
@@ -199,6 +208,7 @@ impl JournalStore {
                 outbox,
                 progress_failures: HashMap::new(),
                 errors,
+                result_failure_reported: false,
             }),
         };
         let rows = store.install(snapshot).await;
@@ -245,7 +255,10 @@ impl JournalStore {
         // Enqueue every reset and the flush before yielding. The writer
         // records any cap refusal itself, even if resync is cancelled.
         if needs_flush && let Err(error) = self.writer.flush().await {
-            inner.failed(error);
+            match error {
+                AppendError::Results(e) => inner.result_failure(e),
+                other => inner.failed(other),
+            }
         }
     }
 
@@ -266,12 +279,37 @@ impl JournalStore {
         Ok(engine)
     }
 
+    // A timer-driven sync can fail after append returned successfully.
+    // Observe the writer independently of probe traffic or monitor edits.
+    pub(crate) async fn watch_results(&self) {
+        loop {
+            if let Some(error) = self.writer.result_error() {
+                self.inner.lock().await.result_failure(error);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
     pub(super) async fn close(self) -> Result<()> {
-        self.writer.close().await.map_err(backend)
+        self.finish(Writer::close).await
     }
 
     pub(crate) async fn seal(self) -> Result<()> {
-        self.writer.seal().await.map_err(backend)
+        self.finish(Writer::seal).await
+    }
+
+    async fn finish(self, stop: fn(Writer) -> uptimefish_spool::Pending<()>) -> Result<()> {
+        // We own the last handle. Drain all queued results before stop
+        // consumes the writer, so even a failed gap sync cannot mask the
+        // original result error. Stop still releases the session and
+        // reports sticky failures in the writer's usual priority order.
+        let mut inner = self.inner.into_inner();
+        let _ = self.writer.flush().await;
+        if let Some(error) = self.writer.result_error() {
+            inner.result_failure(error);
+        }
+        stop(self.writer).await.map_err(backend)
     }
 
     async fn commit(

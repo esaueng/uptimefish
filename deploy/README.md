@@ -299,10 +299,24 @@ also requires the replicated cluster identity from the upcoming replay
 migration. Do not create that identity manually. Once available, B drains
 the primary engine, then runs local checks and alerts using a read-only
 standby pool and `/var/lib/uptimefish/spool`. Heartbeat and agent monitors
-are suspended. This stage journals transitions and counts dropped results.
-A crash can reopen an unsealed session for the same cluster. Shutdown or
-lease loss seals it. A pending journal blocks the API, normal engine starts
-and voluntary hand-back until replay. Automatic replay is not yet available.
+are suspended. B journals transitions and local check results separately.
+
+Under `[spool]`, `max_result_bytes` caps result history across pending sessions
+at 2 GiB by default. Set it to zero to disable result history. B stops writing
+results below `min_free_bytes` (default 5 GiB) or 10% free space, whichever
+is higher. The transition journal records dropped counts and reasons.
+Checks and alerts continue when results are dropped. Result segments rotate
+at 64 MiB and sync every second or 4 MiB. A crash can lose unsynced results.
+
+After a crash, B can reopen an unsealed session for the same cluster.
+If B cannot verify any result segment, it logs the failure and
+continues monitoring with the transition journal alone. It leaves the
+session unsealed for repair. Preserve the spool, including the damaged
+segment. Damage to the transition journal still blocks activation.
+
+Shutdown or lease loss normally seals the session. A pending journal blocks
+the API, normal engine starts and voluntary hand-back until replay.
+Automatic replay is not yet available.
 Keep this mode out of production until replay and failover testing are complete.
 
 Unknown keys are errors, in the file and in the environment: any variable
