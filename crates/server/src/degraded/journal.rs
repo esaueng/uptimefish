@@ -36,8 +36,8 @@ fn key() -> Result<Key, Error> {
 }
 
 pub(super) struct Transition {
-    change: Body,
-    prepared: Option<(Timestamp, Body)>,
+    pub(super) change: Body,
+    pub(super) prepared: Option<(Timestamp, Body)>,
 }
 
 impl Transition {
@@ -142,6 +142,10 @@ pub(super) struct Recovery {
     pub resolved: HashSet<Ref>,
     pub sent: HashSet<u64>,
     pub pending: Vec<Record>,
+    pub local_ids: HashMap<Key, u64>,
+    pub accounts: HashMap<Ref, AccountId>,
+    pub deliveries: HashSet<Key>,
+    pub emails: HashMap<(AccountId, Timestamp), u32>,
     /// Successful attempts by outbox reference, for per-recipient skips.
     pub progress: HashMap<Ref, OutboxProgress>,
 }
@@ -158,6 +162,12 @@ impl Recovery {
         for item in session.transitions()? {
             let record = item.map_err(SpoolError::from)?;
             let seq = record.seq;
+            if let Body::Alert {
+                outbox, account, ..
+            } = record.body
+            {
+                overlay.accounts.insert(outbox, AccountId(account));
+            }
             let (key, monitor, target, event) = match record.body {
                 Body::Alert {
                     key,
@@ -218,6 +228,7 @@ impl Recovery {
                     local_id,
                     state,
                 } => {
+                    overlay.local_ids.insert(key, local_id);
                     let target = Ref::Journal(key);
                     let incident = Incident {
                         monitor,
@@ -251,11 +262,23 @@ impl Recovery {
                 }
                 Body::Delivery {
                     alert,
-                    ok: true,
+                    ok,
+                    key,
+                    ref kind,
                     channel,
                     subscriber,
                     ..
                 } => {
+                    if !overlay.deliveries.insert(key) || !ok {
+                        continue;
+                    }
+                    if kind == uptimefish_storage::EMAIL_KIND
+                        && let Some(&account) = overlay.accounts.get(&alert)
+                    {
+                        let month = uptimefish_storage::month_bounds(record.at).0;
+                        let count = overlay.emails.entry((account, month)).or_default();
+                        *count = count.saturating_add(1);
+                    }
                     let progress = overlay.progress.entry(alert).or_default();
                     if let Some(id) = channel {
                         progress.channels.insert(ChannelId(id));
@@ -265,7 +288,7 @@ impl Recovery {
                     }
                     continue;
                 }
-                Body::Delivery { .. } | Body::Gap { .. } | Body::ResultsDropped { .. } => continue,
+                Body::Gap { .. } | Body::ResultsDropped { .. } => continue,
             };
             if let Some(alert) = prepared.remove(&key) {
                 if !matches!(&alert.body, Body::Alert { monitor: id, incident: Some(reference), event: kind, .. }
