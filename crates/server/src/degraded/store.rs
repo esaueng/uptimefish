@@ -292,18 +292,24 @@ impl JournalStore {
     }
 
     pub(super) async fn close(self) -> Result<()> {
-        Self::finish(self.inner.into_inner(), self.writer.close().await)
+        self.finish(Writer::close).await
     }
 
     pub(crate) async fn seal(self) -> Result<()> {
-        Self::finish(self.inner.into_inner(), self.writer.seal().await)
+        self.finish(Writer::seal).await
     }
 
-    fn finish(mut inner: Inner, result: std::result::Result<(), AppendError>) -> Result<()> {
-        if let Err(AppendError::Results(error)) = &result {
+    async fn finish(self, stop: fn(Writer) -> uptimefish_spool::Pending<()>) -> Result<()> {
+        // We own the last handle. Drain all queued results before stop
+        // consumes the writer, so even a failed gap sync cannot mask the
+        // original result error. Stop still releases the session and
+        // reports sticky failures in the writer's usual priority order.
+        let mut inner = self.inner.into_inner();
+        let _ = self.writer.flush().await;
+        if let Some(error) = self.writer.result_error() {
             inner.result_failure(error);
         }
-        result.map_err(backend)
+        stop(self.writer).await.map_err(backend)
     }
 
     async fn commit(

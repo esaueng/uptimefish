@@ -2305,3 +2305,49 @@ async fn supervisor_logs_result_failure_before_quiet_engine_stops() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn finalization_logs_result_cause_even_when_seal_reports_another_failure() {
+    use tracing::instrument::WithSubscriber;
+    let scene = Scene::new().await;
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), TestSpace(8 << 30))
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let segment = store.writer.dir().join("results-000001.jsonl");
+    let seal = store.writer.dir().join("SEALED");
+    // The worker cannot create the segment and finalization cannot
+    // create the seal. No supervisor watcher runs during shutdown.
+    std::fs::create_dir(&segment).unwrap();
+    std::fs::create_dir(&seal).unwrap();
+    let cause = std::fs::File::create_new(&segment).unwrap_err();
+    let seal_error = std::fs::File::create(&seal).unwrap_err();
+    let path = scene._tmp.path().join("finalization.log");
+    let log = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+        .finish();
+    store
+        .append_result(&CheckResult {
+            monitor: scene.id,
+            location: LocationId(2),
+            started_at: AT,
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Up { status: None },
+            tls_days_remaining: None,
+        })
+        .await
+        .unwrap();
+    let error = store.seal().with_subscriber(log).await.unwrap_err();
+    let StorageError::Backend(error) = error else {
+        panic!("expected seal failure")
+    };
+    assert!(
+        matches!(error.downcast_ref::<AppendError>(), Some(AppendError::Failed(e)) if e.kind() == seal_error.kind())
+    );
+    let output = std::fs::read_to_string(path).unwrap();
+    assert!(output.contains(&format!("error={cause}")), "{output}");
+    assert_eq!(output.matches("journal_errors=1").count(), 1);
+}
