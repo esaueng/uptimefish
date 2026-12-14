@@ -1362,6 +1362,39 @@ uptimefish.dump`.
 
 ## Upgrades
 
+### Paired upgrade to 0.11.0
+
+1. Check that both nodes are healthy, the standby is streaming and
+   only one node is sending alerts. Confirm the witness is reachable.
+   Verify both release archives against
+   `SHA256SUMS`. Take a full backup of the primary, check WAL archiving
+   and record a recovery point after the backup and before migration.
+   Save the current binaries and configuration. Ensure deployment automation
+   cannot restore an older binary on its own after the schema changes.
+2. Upgrade Node A first. Confirm migration 0008 succeeded, A is ready and
+   checks are running. Keep the old B process running until its upgrade.
+   It cannot restart against schema 0008. If A fails, stop the rollout
+   and follow the recovery instructions below.
+3. Wait for the standby to replay migration 0008 and the primary's
+   `cluster_id`. Verify the standby connection can read the account and
+   remains in recovery. Check free space on the spool filesystem. Install
+   B's matching binary together with its standby credential and any
+   `[spool]` settings. Keep `database.migrate = false` on B. Older versions
+   reject the new configuration keys.
+4. Check both versions and readiness responses, one active sender,
+   replication, recent checks and alert delivery. Inspect `spool status`
+   on B. Investigate pending sessions before declaring the upgrade complete.
+   Test outage and recovery on an isolated pair before a live failover drill.
+
+If migration 0008 committed, prefer a forward fix. To return to 0.10.0,
+stop both applications, preserve any journals and restore the primary to
+the recorded pre-migration point. Replaying WAL past that point can apply
+0008 again. Verify schema 0007, reseed the standby from the restored
+primary and restore both matching binaries and configurations before
+starting A, then B. A restore loses writes after the recovery point.
+
+### General upgrade procedure
+
 The server applies pending database migrations when it starts. Migrations
 only move forward, so take a backup before every upgrade. To go back to an
 older version, restore the backup taken before the upgrade.
