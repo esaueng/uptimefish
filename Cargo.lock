@@ -3277,6 +3277,7 @@ dependencies = [
  "uptimefish-engine",
  "uptimefish-mesh",
  "uptimefish-notify",
+ "uptimefish-spool",
  "uptimefish-storage",
  "uptimefish-web",
  "url",

@@ -22,6 +22,7 @@ uptimefish-core.workspace = true
 uptimefish-engine.workspace = true
 uptimefish-mesh.workspace = true
 uptimefish-notify.workspace = true
+uptimefish-spool.workspace = true
 uptimefish-storage.workspace = true
 uptimefish-web.workspace = true
 async-trait.workspace = true
