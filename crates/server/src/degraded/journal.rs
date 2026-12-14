@@ -2,7 +2,9 @@
 //! committed by its incident record. Its outbox reference names that
 //! transition, while the alert's own key identifies it to alert_done.
 //! An unmatched preparation is invisible, even after reopening and writing
-//! more records. A transition without a preparation is a suppressed alert.
+//! more records. The original v1 ordering instead writes the transition
+//! first and uses the alert's own key as its outbox reference. A transition
+//! with neither kind of alert is suppressed.
 //! Match by key, never by adjacency: concurrent monitors share the writer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -146,10 +148,10 @@ pub(super) struct Recovery {
 
 impl Recovery {
     pub fn read(session: &Session, now: Timestamp) -> Result<Self, Error> {
-        let mut overlay = Self {
-            states: session.header().base_states.clone(),
-            ..Self::default()
-        };
+        // The header is the replay comparison base. The standby may have
+        // advanced since then, so only journal writes override its state.
+        let mut overlay = Self::default();
+        let mut unpaired = HashSet::new();
         let mut prepared = HashMap::new();
         let mut done = HashSet::new();
         let mut database_rows = HashSet::new();
@@ -157,6 +159,27 @@ impl Recovery {
             let record = item.map_err(SpoolError::from)?;
             let seq = record.seq;
             let (key, monitor, target, event) = match record.body {
+                Body::Alert {
+                    key,
+                    monitor,
+                    incident: Some(target),
+                    ref event,
+                    outbox: Ref::Journal(id),
+                    ..
+                } if id == key => {
+                    // A v1 self-reference is valid only after its matching
+                    // transition. Never expose an abandoned preparation.
+                    let kind = match event.as_str() {
+                        "down" => "down",
+                        "recovered" => "recovered",
+                        _ => return Err(Error::Invalid(seq)),
+                    };
+                    if !unpaired.remove(&(monitor, target, kind)) {
+                        return Err(Error::Invalid(seq));
+                    }
+                    overlay.pending.push(record);
+                    continue;
+                }
                 Body::Alert {
                     outbox: Ref::Journal(commit),
                     ..
@@ -251,6 +274,8 @@ impl Recovery {
                     return Err(Error::Invalid(seq));
                 }
                 overlay.pending.push(alert);
+            } else {
+                unpaired.insert((monitor, target, event));
             }
         }
         // A crash can split alert_done and outbox_sent. Either proves that

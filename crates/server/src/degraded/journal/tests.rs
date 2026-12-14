@@ -264,3 +264,71 @@ async fn standby_retries_keep_successful_recipients_and_skip_finished_rows() {
     assert_eq!(progress.channels, [ChannelId(1)].into());
     assert_eq!(progress.subscribers, [SubscriberId(2)].into());
 }
+
+#[tokio::test]
+async fn restart_recovers_v1_incident_first_alerts_with_self_references() {
+    let (_tmp, spool, header, writer) = session();
+    for id in 1..=3 {
+        let tx = if id == 3 {
+            Transition::resolve(
+                outage(id),
+                Ref::Db(75),
+                at(8),
+                MonitorState::new(),
+                AccountId(3),
+                Some(&row(10)),
+            )
+            .unwrap()
+        } else {
+            down(id)
+        };
+        let alert = alert_key(&tx);
+        writer.append(at(9), tx.change).await.unwrap();
+        let (_, mut body) = tx.prepared.unwrap();
+        let Body::Alert { outbox, .. } = &mut body else {
+            panic!()
+        };
+        *outbox = Ref::Journal(alert);
+        writer.append(at(10), body).await.unwrap();
+        if id == 2 {
+            writer
+                .append(at(11), Body::AlertDone { alert })
+                .await
+                .unwrap();
+        }
+    }
+    writer.close().await.unwrap();
+    let snapshot = Recovery::read(&spool.read(&header.session).unwrap(), at(12)).unwrap();
+    assert_eq!(snapshot.pending.len(), 2);
+    assert!(matches!(
+        snapshot.pending[0].body,
+        Body::Alert {
+            monitor: MonitorId(1),
+            ..
+        }
+    ));
+    assert!(
+        matches!(&snapshot.pending[1].body, Body::Alert { monitor: MonitorId(3), event, .. } if event == "recovered")
+    );
+}
+
+#[tokio::test]
+async fn restart_only_overlays_monitors_changed_since_the_header() {
+    let (_tmp, spool, mut header, writer) = session();
+    writer.seal().await.unwrap();
+    header = Header::new("b", Some(8), at(1), "test", "abcd", header.standby).unwrap();
+    let up = MonitorState {
+        status: Status::Up,
+        ..MonitorState::new()
+    };
+    header.base_states.insert(MonitorId(1), up);
+    header.base_states.insert(MonitorId(2), up);
+    let writer = spool
+        .create(&header, Limits::default(), SystemDisk)
+        .unwrap();
+    down(2).append(&writer, at(10)).await.unwrap();
+    writer.close().await.unwrap();
+    let snapshot = Recovery::read(&spool.read(&header.session).unwrap(), at(12)).unwrap();
+    assert!(!snapshot.states.contains_key(&MonitorId(1)));
+    assert_eq!(snapshot.states[&MonitorId(2)].status, Status::Down);
+}
