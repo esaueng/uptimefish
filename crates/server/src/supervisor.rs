@@ -224,10 +224,9 @@ impl Engines for Builder {
                         () = hand_over.cancelled() => return Ok(()),
                         result = replica.prepare(epoch, clock) => result.map_err(failed)?,
                     };
-                    let allowed =
-                        || !shutdown.is_cancelled() && permit.valid() && signal.eligible();
+                    let allowed = || !shutdown.is_cancelled() && permit.valid();
                     let Some(mut store) = prepared
-                        .open(&current.journal, allowed)
+                        .open(&current.journal, allowed, || signal.eligible())
                         .await
                         .map_err(failed)?
                     else {

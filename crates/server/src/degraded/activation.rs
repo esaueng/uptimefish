@@ -34,6 +34,8 @@ pub(crate) struct Replica {
     pool: PgPool,
     cluster: String,
     spool: Spool,
+    #[cfg(test)]
+    fixture: Option<Arc<std::sync::Mutex<Option<Prepared>>>>,
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageError {
@@ -87,6 +89,8 @@ impl Replica {
             pool,
             cluster,
             spool,
+            #[cfg(test)]
+            fixture: None,
         }))
     }
 
@@ -115,7 +119,7 @@ impl Replica {
     ) -> Result<JournalStore> {
         self.prepare(epoch, clock)
             .await?
-            .open(gate, || true)
+            .open(gate, || true, || true)
             .await?
             .ok_or(StorageError::Invalid("cancelled test activation"))
     }
@@ -125,6 +129,10 @@ impl Replica {
         epoch: Option<u64>,
         clock: Arc<dyn Clock>,
     ) -> Result<Prepared> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return Ok(fixture.lock().unwrap().take().expect("one activation"));
+        }
         let db = PostgresStore::from_pool_verified(self.pool.clone()).await?;
         let now = clock.now();
         let mut header = Header::new(
@@ -152,7 +160,9 @@ impl Replica {
         header.suspended.clone_from(&snapshot.suspended);
         header.standby = self.metadata().await?;
         Ok(Prepared {
-            db,
+            #[cfg(test)]
+            opener: Box::new(open_writer),
+            db: Arc::new(db),
             spool: self.spool.clone(),
             header,
             clock,
@@ -238,13 +248,48 @@ fn check_legacy_spool(root: PathBuf) -> Result<()> {
 }
 
 pub(crate) struct Prepared {
-    db: PostgresStore,
+    db: Arc<dyn Storage>,
+    #[cfg(test)]
+    opener: TestOpener,
     spool: Spool,
     header: Header,
     clock: Arc<dyn Clock>,
     links: Option<Vec<u8>>,
     outstanding: Outstanding,
     snapshot: Snapshot,
+}
+
+#[cfg(test)]
+type TestOpener = Box<dyn FnOnce(&Spool, &Header) -> Result<Writer> + Send>;
+
+#[cfg(test)]
+impl Replica {
+    pub(super) async fn fixture(
+        db: Arc<dyn Storage>,
+        spool: Spool,
+        header: Header,
+        clock: Arc<dyn Clock>,
+        opener: TestOpener,
+    ) -> Self {
+        let prepared = Prepared {
+            snapshot: Snapshot::read(&*db).await.unwrap(),
+            outstanding: JournalStore::outstanding(&*db, vec![]).await.unwrap(),
+            db,
+            spool: spool.clone(),
+            header,
+            clock,
+            links: None,
+            opener,
+        };
+        Self {
+            pool: PgPoolOptions::new()
+                .connect_lazy("postgres://localhost")
+                .unwrap(),
+            cluster: String::new(),
+            spool,
+            fixture: Some(Arc::new(std::sync::Mutex::new(Some(prepared)))),
+        }
+    }
 }
 
 impl Prepared {
@@ -254,8 +299,11 @@ impl Prepared {
         self,
         gate: &Gate,
         permitted: impl Fn() -> bool,
+        eligible: impl Fn() -> bool,
     ) -> Result<Option<JournalStore>> {
         let Self {
+            #[cfg(test)]
+            opener,
             db,
             spool,
             header,
@@ -264,18 +312,33 @@ impl Prepared {
             outstanding,
             snapshot,
         } = self;
+        #[cfg(not(test))]
+        let opener = open_writer;
+        // Publication precedes writer thread startup. Even an error may
+        // leave a durable session, so unblock only on proven absence.
+        gate.block();
+        let publication = gate.clone();
         let (writer, created, spool, id) = tokio::task::spawn_blocking(move || {
             let created = spool.pending().map_err(backend)?.is_empty();
-            let writer = open_writer(&spool, &header)?;
+            let writer = opener(&spool, &header).inspect_err(|_| {
+                if spool.pending().is_ok_and(|sessions| sessions.is_empty()) {
+                    publication.0.store(false, Ordering::Release);
+                }
+            })?;
             Ok::<_, StorageError>((writer, created, spool, header.session))
         })
         .await
         .map_err(backend)??;
-        gate.block();
         let store =
-            JournalStore::from_snapshot(Arc::new(db), writer, clock, links, outstanding, snapshot)
-                .await?;
-        if !permitted() {
+            JournalStore::from_snapshot(db, writer, clock, links, outstanding, snapshot).await?;
+        let authorized = permitted();
+        if !authorized || !eligible() {
+            if authorized && !created {
+                // A missed detector sample is not a handover. Leave a
+                // recovered session resumable for the next fresh sample.
+                store.close().await?;
+                return Ok(None);
+            }
             store.seal().await?;
             if created {
                 // No engine ever saw this new session. Its only possible

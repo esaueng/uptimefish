@@ -266,6 +266,10 @@ impl JournalStore {
         Ok(engine)
     }
 
+    pub(super) async fn close(self) -> Result<()> {
+        self.writer.close().await.map_err(backend)
+    }
+
     pub(crate) async fn seal(self) -> Result<()> {
         self.writer.seal().await.map_err(backend)
     }
