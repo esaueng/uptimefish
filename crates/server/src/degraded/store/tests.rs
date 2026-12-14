@@ -2351,3 +2351,66 @@ async fn finalization_logs_result_cause_even_when_seal_reports_another_failure()
     assert!(output.contains(&format!("error={cause}")), "{output}");
     assert_eq!(output.matches("journal_errors=1").count(), 1);
 }
+
+#[tokio::test]
+async fn shutdown_reports_result_sync_failure_when_gap_sync_also_fails() {
+    use tracing::instrument::WithSubscriber;
+    for seal in [false, true] {
+        let scene = Scene::new().await;
+        let spool = uptimefish_spool::spool_with_failed_result_and_gap_sync(
+            &scene._tmp.path().join("shutdown"),
+        );
+        // Keep the single result buffered until the finalizer forces a
+        // sync. No periodic sync, capacity flush or watcher can report it.
+        let limits = Limits {
+            sync_interval: Duration::from_secs(3600),
+            result_sync_bytes: u64::MAX,
+            ..Limits::default()
+        };
+        let writer = spool
+            .create(&scene.header, limits, TestSpace(8 << 30))
+            .unwrap();
+        let store = scene.load_writer(writer).await;
+        store
+            .append_result(&CheckResult {
+                monitor: scene.id,
+                location: LocationId(2),
+                started_at: AT,
+                elapsed: Duration::ZERO,
+                outcome: Outcome::Up { status: None },
+                tls_days_remaining: None,
+            })
+            .await
+            .unwrap();
+        assert!(store.writer.result_error().is_none());
+        let path = scene._tmp.path().join("shutdown.log");
+        let log = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish();
+        let error = async {
+            if seal {
+                store.seal().await
+            } else {
+                store.close().await
+            }
+        }
+        .with_subscriber(log)
+        .await
+        .unwrap_err();
+        let StorageError::Backend(error) = error else {
+            panic!("expected gap sync failure")
+        };
+        assert!(matches!(error.downcast_ref::<AppendError>(),
+            Some(AppendError::Failed(e)) if e.to_string() == "gap sync failed"));
+        let output = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            output.matches("error=result sync failed").count(),
+            1,
+            "{output}"
+        );
+        assert_eq!(output.matches("journal_errors=1").count(), 1, "{output}");
+        assert!(!spool.read(&scene.header.session).unwrap().is_sealed());
+    }
+}

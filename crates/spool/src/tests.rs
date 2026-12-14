@@ -1769,19 +1769,7 @@ fn monitoring_reopen_keeps_damaged_results_and_requires_valid_transitions() {
 #[test]
 fn failed_gap_sync_does_not_hide_the_result_error() {
     let dir = tempfile::tempdir().unwrap();
-    let failed = AtomicBool::new(false);
-    let hook = Hook::with(move |op, path| {
-        if op == Op::SyncFile {
-            if is_segment(path) && !failed.swap(true, Ordering::Relaxed) {
-                return Err(io::Error::other("result sync failed"));
-            }
-            if path.ends_with(TRANSITIONS) && failed.load(Ordering::Relaxed) {
-                return Err(io::Error::other("gap sync failed"));
-            }
-        }
-        Ok(())
-    });
-    let spool = hooked(dir.path(), &hook);
+    let spool = spool_with_failed_result_and_gap_sync(dir.path());
     let writer = spool.create(&header(1000), limits(), plenty()).unwrap();
     assert!(writer.result_error().is_none());
     writer.append_result(&result(1)).unwrap();

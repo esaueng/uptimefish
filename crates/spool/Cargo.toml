@@ -11,6 +11,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Only server tests need the spool filesystem fault injector.
+test-support = []
+
 [dependencies]
 uptimefish-core.workspace = true
 getrandom.workspace = true
