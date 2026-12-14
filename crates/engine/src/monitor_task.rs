@@ -83,6 +83,8 @@ impl MonitorSender {
 
     pub fn send(&self, msg: Msg) -> Result<(), mpsc::error::SendError<Msg>> {
         let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        assert_gate_held(&self.gate);
         self.tx.send(msg)
     }
 
@@ -94,12 +96,26 @@ impl MonitorSender {
 impl Inbox {
     fn retire_if_empty(&mut self) -> bool {
         let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        assert_gate_held(&self.gate);
         if !self.rx.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        assert_gate_held(&self.gate);
         self.rx.close();
         true
     }
+}
+
+// Check the send, empty check and close directly in tests. Sequential outcomes
+// alone cannot detect a missing guard between is_empty and close.
+#[cfg(test)]
+fn assert_gate_held(gate: &Mutex<()>) {
+    assert!(matches!(
+        gate.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
 }
 
 /// A monitor and its state, loaded at startup.
@@ -1043,6 +1059,7 @@ mod tests {
     #[test]
     fn retirement_never_accepts_a_reload_it_will_not_process() {
         let (tx, mut inbox) = MonitorSender::channel();
+        assert!(Arc::ptr_eq(&tx.gate, &inbox.gate));
         // Send wins. The queued edit must keep this task alive.
         tx.send(Msg::Reload).unwrap();
         assert!(!inbox.retire_if_empty());
