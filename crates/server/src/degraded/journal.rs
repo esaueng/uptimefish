@@ -142,6 +142,9 @@ impl Transition {
 #[derive(Default)]
 pub(super) struct Recovery {
     pub states: BTreeMap<MonitorId, MonitorState>,
+    // A dropped reset can refer to a standby state that has not yet
+    // replaced an obsolete journal observation.
+    pub pending_resets: HashSet<MonitorId>,
     pub open: BTreeMap<MonitorId, (Ref, u64, Incident)>,
     pub resolved: HashSet<Ref>,
     pub sent: HashSet<u64>,
@@ -221,6 +224,7 @@ impl Recovery {
                     continue;
                 }
                 Body::State { monitor, state } => {
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     continue;
                 }
@@ -247,6 +251,7 @@ impl Recovery {
                     {
                         return Err(Error::Invalid(seq));
                     }
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     (key, monitor, target, "down")
                 }
@@ -261,6 +266,7 @@ impl Recovery {
                     if current.is_some_and(|id| id != target) || !overlay.resolved.insert(target) {
                         return Err(Error::Invalid(seq));
                     }
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     (key, monitor, target, "recovered")
                 }
@@ -299,13 +305,14 @@ impl Recovery {
                         .map(MonitorId)
                         && !overlay.open.contains_key(&id)
                     {
-                        // The old streak may exist only on the standby.
-                        let state = overlay.states.entry(id).or_default();
-                        if state.status != uptimefish_core::Status::Down
+                        if let Some(state) = overlay.states.get_mut(&id)
+                            && state.status != uptimefish_core::Status::Down
                             && state.outage_since.is_none()
                         {
                             state.consecutive_failures = 0;
                             state.last_failure_at = None;
+                        } else {
+                            overlay.pending_resets.insert(id);
                         }
                     }
                     continue;

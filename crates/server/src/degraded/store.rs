@@ -378,6 +378,18 @@ impl JournalStore {
                     inner.overlay.states.remove(&id);
                 }
             }
+            // Apply the reset to the selected standby state, after
+            // discarding any journal state from a different outage.
+            if inner.overlay.pending_resets.remove(&id)
+                && current.is_none()
+                && let Some(mut saved) = state
+                && saved.status != uptimefish_core::Status::Down
+                && saved.outage_since.is_none()
+            {
+                saved.consecutive_failures = 0;
+                saved.last_failure_at = None;
+                inner.overlay.states.insert(id, saved);
+            }
             if previous != current.map(|r| Ref::Db(r.id.get())) {
                 inner.overlay.open.remove(&id);
                 if let Some(row) = current {

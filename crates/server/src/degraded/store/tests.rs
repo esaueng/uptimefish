@@ -125,6 +125,10 @@ impl Scene {
             self.spool.create(&self.header, limits, SystemDisk)
         }
         .unwrap();
+        self.load_writer(writer).await
+    }
+
+    async fn load_writer(&self, writer: Writer) -> JournalStore {
         let rows = self
             .db
             .monitor_outbox(self.id, Page::first(20))
@@ -1463,7 +1467,12 @@ fn one_failure() -> MonitorState {
 async fn standby_only_streak_is_reset_between_startup_snapshots() {
     for limit in [0, Limits::default().transitions_max_bytes] {
         let scene = Scene::new().await;
-        scene.db.save_state(scene.id, &one_failure()).await.unwrap();
+        let up = MonitorState {
+            status: Status::Up,
+            since: Some(AT),
+            ..one_failure()
+        };
+        scene.db.save_state(scene.id, &up).await.unwrap();
         let store = scene.load_with_limit(false, limit).await;
         scene
             .db
@@ -1499,6 +1508,14 @@ async fn standby_only_streak_is_reset_between_startup_snapshots() {
                 .unwrap()
                 .consecutive_failures,
             0
+        );
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(MonitorState {
+                consecutive_failures: 0,
+                last_failure_at: None,
+                ..up
+            })
         );
         store.seal().await.unwrap();
     }
@@ -1552,15 +1569,54 @@ async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
     store.writer.flush().await.unwrap();
     let limit = store.writer.stats().transitions_bytes + 1;
     store.writer.close().await.unwrap();
-    let store = scene.load_with_limit(true, limit).await;
+    // Hold the writer on a space check before it processes either
+    // reset. A fast sync cannot make the cancellation point disappear.
+    struct Gate {
+        initial: std::cell::Cell<bool>,
+        entered: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl uptimefish_spool::DiskSpace for Gate {
+        fn space(&self, dir: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
+            if self.initial.replace(false) {
+                return SystemDisk.space(dir);
+            } else if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.release.recv();
+            }
+            SystemDisk.space(dir)
+        }
+    }
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = scene
+        .spool
+        .reopen(
+            &scene.header.session,
+            Limits {
+                transitions_max_bytes: limit,
+                ..Limits::default()
+            },
+            Gate {
+                initial: true.into(),
+                entered: Some(entered).into(),
+                release: wait,
+            },
+        )
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let barrier = store.writer.flush();
+    blocked.await.unwrap();
     {
         let mut inner = store.inner.lock().await;
         let empty = HashMap::new();
         let mut reset = Box::pin(store.reset_inactive_counts(&mut inner, &empty));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let _ = reset.as_mut().poll(&mut cx);
+        assert!(reset.as_mut().poll(&mut cx).is_pending());
         // Cancel at the first suspension point, as on a resync timeout.
     }
+    release.send(()).unwrap();
+    barrier.await.unwrap();
     store.writer.close().await.unwrap();
     let store = scene.load_with_limit(true, limit).await;
     for id in [scene.id, other] {
@@ -1574,5 +1630,58 @@ async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
             0
         );
     }
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_after_standby_resolution_survives_a_stale_down_record() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let store = scene.load_with_limit(false, 1).await;
+    store.save_state(scene.id, &scene.down()).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(later),
+        last_failure_at: Some(later),
+        ..one_failure()
+    };
+    scene
+        .db
+        .resolve_incident(scene.id, later, &up, None)
+        .await
+        .unwrap();
+    let monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    scene
+        .db
+        .update_monitor(scene.account, &monitor, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(up)
+    );
+    let passing = MonitorState {
+        consecutive_failures: 0,
+        last_failure_at: None,
+        ..up
+    };
+    store.save_state(scene.id, &passing).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, 1).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(passing)
+    );
     store.seal().await.unwrap();
 }
