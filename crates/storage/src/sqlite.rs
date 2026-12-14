@@ -15,6 +15,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use crate::error::Result;
 
 type Db = sqlx::Sqlite;
+const REPLAY_WRITABLE: &str = "SELECT 1";
 const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 // Row locks are not needed: `BEGIN IMMEDIATE` already makes write
 // transactions run one at a time.

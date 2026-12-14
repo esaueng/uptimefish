@@ -65,11 +65,34 @@ type DbRow = <Db as sqlx::Database>::Row;
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    revision: Option<i64>,
 }
 
 impl Store {
     pub(super) fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            revision: None,
+        }
+    }
+
+    // Use the same monitor lock as replay. In Postgres the next statement
+    // gets a fresh snapshot after a competing replay commits. SQLite
+    // serializes writers at BEGIN IMMEDIATE.
+    async fn guard_state(&self, conn: &mut Conn, monitor: MonitorId) -> Result<()> {
+        let Some(revision) = self.revision else {
+            return Ok(());
+        };
+        lock_row(conn, LOCK_MONITOR, sql_id(monitor.get())).await?;
+        let applied: Option<i64> =
+            sqlx::query_scalar("SELECT target_id FROM spool_applied WHERE key=$1")
+                .bind(format!("revision:{}", monitor.get()))
+                .fetch_optional(conn)
+                .await?;
+        if applied.is_some_and(|at| at > revision) {
+            return Err(StorageError::Conflict(crate::ConflictKind::Replayed));
+        }
+        Ok(())
     }
 
     /// Waits for connections in use to be returned, then closes them all.
@@ -158,6 +181,33 @@ async fn ensure_monitor(conn: &mut Conn, account: AccountId, monitor: MonitorId)
 impl Storage for Store {
     async fn spool_cluster_id(&self) -> Result<String> {
         replay::cluster(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn replay_revision(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT target_id FROM spool_applied WHERE key='monitor_revision'")
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0),
+        )
+    }
+
+    fn at_replay_revision(&self, revision: i64) -> Option<std::sync::Arc<dyn Storage>> {
+        Some(std::sync::Arc::new(Self {
+            pool: self.pool.clone(),
+            revision: Some(revision),
+        }))
+    }
+
+    async fn replay_target(&self) -> Result<String> {
+        let mut conn = self.pool.acquire().await?;
+        let writable: bool = sqlx::query_scalar(super::REPLAY_WRITABLE)
+            .fetch_one(&mut *conn)
+            .await?;
+        if !writable {
+            return Err(StorageError::Invalid("journal target is read-only"));
+        }
+        replay::cluster(&mut conn).await
     }
 
     async fn replay_results(
@@ -651,13 +701,17 @@ impl Storage for Store {
     }
 
     async fn save_state(&self, monitor: MonitorId, state: &MonitorState) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        incidents::save_state(&mut conn, monitor, state).await
+        let mut tx = self.begin_write().await?;
+        self.guard_state(&mut tx, monitor).await?;
+        incidents::save_state(&mut tx, monitor, state).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn record_observation(&self, result: &CheckResult, state: &MonitorState) -> Result<()> {
         let mut tx = self.begin_write().await?;
         results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
+        self.guard_state(&mut tx, result.monitor).await?;
         // The append's shared lock keeps the monitor until the commit. If it
         // is already gone, the append skips the result and saving the state
         // fails with `NotFound`, which rolls the transaction back.
@@ -682,6 +736,7 @@ impl Storage for Store {
         outbox: Option<&NewOutbox>,
     ) -> Result<(IncidentRecord, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
+        self.guard_state(&mut tx, incident.monitor).await?;
         let opened = open_with_outbox(&mut tx, incident, state, outbox).await?;
         tx.commit().await?;
         Ok(opened)
@@ -695,6 +750,7 @@ impl Storage for Store {
         outbox: Option<&NewOutbox>,
     ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
+        self.guard_state(&mut tx, monitor).await?;
         let resolved = resolve_with_outbox(&mut tx, monitor, at, state, outbox).await?;
         tx.commit().await?;
         Ok(resolved)
@@ -717,6 +773,7 @@ impl Storage for Store {
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
         results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
+        self.guard_state(&mut tx, result.monitor).await?;
         if !results::lock_assigned(&mut tx, result.monitor, result.location).await? {
             return Err(StorageError::NotFound);
         }
@@ -734,6 +791,7 @@ impl Storage for Store {
         outbox: Option<&NewOutbox>,
     ) -> Result<(IncidentRecord, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
+        self.guard_state(&mut tx, incident.monitor).await?;
         if !results::lock_assigned(&mut tx, incident.monitor, agent).await? {
             return Err(StorageError::NotFound);
         }
@@ -751,6 +809,7 @@ impl Storage for Store {
         outbox: Option<&NewOutbox>,
     ) -> Result<(Option<IncidentRecord>, Option<OutboxId>)> {
         let mut tx = self.begin_write().await?;
+        self.guard_state(&mut tx, monitor).await?;
         if !results::lock_assigned(&mut tx, monitor, agent).await? {
             return Err(StorageError::NotFound);
         }

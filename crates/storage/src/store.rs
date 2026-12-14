@@ -66,6 +66,25 @@ pub trait Storage: Send + Sync + 'static {
         Err(crate::StorageError::Invalid("spool replay is unsupported"))
     }
 
+    /// Changes when replay commits monitor state or alert work. Engines
+    /// already active on another node must refresh even on partial replay.
+    async fn replay_revision(&self) -> Result<i64> {
+        Ok(0)
+    }
+
+    /// Scope engine state writes to a replay revision. Backends without
+    /// concurrent replay can continue using the original handle.
+    fn at_replay_revision(&self, _revision: i64) -> Option<std::sync::Arc<dyn Storage>> {
+        None
+    }
+
+    /// Identify a currently writable target for automatic journal replay.
+    async fn replay_target(&self) -> Result<String> {
+        Err(crate::StorageError::Invalid(
+            "automatic replay is unsupported",
+        ))
+    }
+
     /// Commit at most 1,000 journaled results, their rollups and position
     /// receipts atomically. Returns the number of newly consumed positions,
     /// including results for monitors that have since been removed.

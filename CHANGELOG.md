@@ -13,6 +13,11 @@ cut.
 
 ### Added
 
+- Node B automatically replays standby journals after 30 seconds of
+  continuous access to the same writable primary. On restart or lease
+  loss, B attempts replay immediately. Operators can inspect or recover
+  sessions with `spool status`, `spool replay` and `spool discard`.
+
 - Node B logs when a configured PostgreSQL standby meets the conditions
   for continuing checks during a primary outage. On databases with a
   replicated cluster identity, B can run local checks and journal alerts.
@@ -28,6 +33,10 @@ cut.
   and a default account. The dashboard still needs the primary.
 
 ### Breaking
+
+- Migration 0008 adds the cluster identity and journal replay receipts.
+  Older servers cannot start against this schema. Back up before upgrading
+  and upgrade both nodes together.
 
 - Rust callers listing every `EngineConfig` field must add
   `suspend: Default::default()`. `EngineConfig::new` leaves both suspension flags off.

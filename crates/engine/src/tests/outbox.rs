@@ -839,6 +839,8 @@ async fn a_claim_that_keeps_failing_is_retried_from_the_background() {
     let engine = h.start();
     tokio::time::sleep(3 * SEC + Duration::from_millis(10)).await;
     assert_eq!(h.store.claim_calls().len(), 4, "the first try and 3 more");
+    assert!(engine.handle.scheduling());
+    assert!(!engine.handle.replay_claimed());
     tokio::time::sleep(25 * SEC).await;
     assert!(!h.probe.calls(1).is_empty(), "checks run meanwhile");
     assert!(h.notifier.events("hook").is_empty());
@@ -852,6 +854,7 @@ async fn a_claim_that_keeps_failing_is_retried_from_the_background() {
     let calls = h.store.claim_calls();
     assert_eq!(calls.len(), 6);
     assert!(calls.iter().all(|token| token == &calls[0]), "one claim");
+    assert!(engine.handle.replay_claimed());
     assert!(h.store.row(left.id).sent_at.is_some());
     assert_eq!(h.notifier.events("hook"), ["down"]);
     // Nothing is pending, so no more claims.

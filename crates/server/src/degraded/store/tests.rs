@@ -220,14 +220,14 @@ impl Notifier for Sink {
 
 #[tokio::test]
 async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
-    exercise_engine(Scene::new().await, None).await;
+    exercise_engine(&Scene::new().await, None).await;
 }
 
 #[tokio::test]
 async fn refused_results_leave_incidents_and_alerts_intact() {
     use uptimefish_spool::DropReason;
     for reason in [DropReason::ResultCap, DropReason::FreeSpace] {
-        exercise_engine(Scene::new().await, Some(reason)).await;
+        exercise_engine(&Scene::new().await, Some(reason)).await;
     }
 }
 
@@ -241,7 +241,7 @@ impl uptimefish_spool::DiskSpace for TestSpace {
     }
 }
 
-async fn exercise_engine(scene: Scene, refused: Option<uptimefish_spool::DropReason>) {
+async fn exercise_engine(scene: &Scene, refused: Option<uptimefish_spool::DropReason>) {
     let before = scene.db.account_states(scene.account).await.unwrap();
     use uptimefish_spool::DropReason;
     let mut config = crate::config::SpoolConfig::default();
@@ -676,19 +676,12 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     use crate::degraded::activation::{Gate, Replica};
     let root = scene._tmp.path().join("activation");
     let gate = Gate::default();
-    // Normal startup stays observation-only even after 0008 has replicated.
-    assert!(
-        Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(!root.exists());
-    let local = Replica::configure_for_monitoring(
+    let local = Replica::configure(
         &scoped(&standby),
         root.clone(),
         &gate,
         Limits::default(),
+        None,
     )
     .await
     .unwrap()
@@ -705,11 +698,12 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(!gate.pending());
     drop(local);
     assert!(Spool::open(&root).unwrap().pending().unwrap().is_empty());
-    let local = Replica::configure_for_monitoring(
+    let local = Replica::configure(
         &scoped(&standby),
         root.clone(),
         &gate,
         Limits::default(),
+        None,
     )
     .await
     .unwrap()
@@ -727,11 +721,10 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     store.writer.close().await.unwrap();
     drop(local);
     let gate = Gate::default();
-    let local =
-        Replica::configure_for_monitoring(&scoped(&standby), root, &gate, Limits::default())
-            .await
-            .unwrap()
-            .unwrap();
+    let local = Replica::configure(&scoped(&standby), root, &gate, Limits::default(), None)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(gate.pending());
     let store = local
         .load(Some(8), Arc::new(Fixed(AT)), &gate)
@@ -749,11 +742,12 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     );
     drop(local);
     let gate = Gate::default();
-    let local = Replica::configure_for_monitoring(
+    let local = Replica::configure(
         &scoped(&standby),
         scene._tmp.path().join("interrupted"),
         &gate,
         Limits::default(),
+        None,
     )
     .await
     .unwrap()
@@ -775,7 +769,36 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(gate.pending());
     assert!(Session::open(&dir).unwrap().is_sealed());
     drop(local);
-    exercise_engine(scene, None).await;
+    exercise_engine(&scene, None).await;
+    assert!(scene.db.replay_target().await.is_err());
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&scoped(&primary))
+        .await
+        .unwrap();
+    let target = Arc::new(
+        PostgresStore::from_pool_verified(pool.clone())
+            .await
+            .unwrap(),
+    );
+    let gate = Gate::default();
+    let local = Replica::configure(
+        &scoped(&standby),
+        scene._tmp.path().join("drill"),
+        &gate,
+        Limits {
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            ..Limits::default()
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Hold the only primary connection through the first notification.
+    let held = pool.acquire().await.unwrap();
+    drill(&scene, local, gate, target, Some(held)).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
         .await
@@ -1907,7 +1930,7 @@ async fn exercise_activation(
         witness,
         config: settings.engine_config(),
         storage: scene.db.clone(),
-        checker: uptimefish_checker::Checker::new(settings.checker_config()).unwrap(),
+        checker: Arc::new(uptimefish_checker::Checker::new(settings.checker_config()).unwrap()),
         dispatcher: Arc::new(
             uptimefish_notify::Dispatcher::new(
                 settings.checks.network.clone(),
@@ -2493,7 +2516,7 @@ async fn replay_preserves_maintenance_and_counts_normal_results_once() {
 
 #[tokio::test]
 async fn sqlite_replays_outage_after_agent_returns_to_local_checks() {
-    replay_after_agent_return(Scene::new().await).await;
+    replay_after_agent_return(Scene::new().await, None).await;
 }
 
 #[tokio::test]
@@ -2512,14 +2535,16 @@ async fn postgres_replays_outage_after_agent_returns_to_local_checks() {
     let db = uptimefish_storage::PostgresStore::connect(&scoped)
         .await
         .unwrap();
-    replay_after_agent_return(Scene::seed(Arc::new(db)).await).await;
+    let barrier = sqlx::PgPool::connect(&scoped).await.unwrap();
+    replay_after_agent_return(Scene::seed(Arc::new(db)).await, Some(&barrier)).await;
+    barrier.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
 }
 
-async fn replay_after_agent_return(mut scene: Scene) {
+async fn replay_after_agent_return(mut scene: Scene, pg: Option<&sqlx::PgPool>) {
     let agent = scene
         .db
         .create_agent(scene.account, "agent", AT)
@@ -2569,6 +2594,10 @@ async fn replay_after_agent_return(mut scene: Scene) {
         .unwrap();
     let rows = store.active_monitors_with_states().await.unwrap();
     assert_eq!(rows[0].1, Some(up));
+    let old = scene
+        .db
+        .at_replay_revision(scene.db.replay_revision().await.unwrap())
+        .unwrap();
     store
         .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
         .await
@@ -2580,14 +2609,64 @@ async fn replay_after_agent_return(mut scene: Scene) {
         .unwrap()
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    assert!(
-        scene
-            .db
-            .replay_transitions(session.header(), &records, AT)
+    let replay = scene.db.replay_transitions(session.header(), &records, AT);
+    let late = old.save_state(scene.id, &up);
+    let outcome = if let Some(pool) = pg {
+        // Hold the state row so replay stalls after locking the monitor.
+        // The late writer must queue behind replay before reading its revision.
+        let mut barrier = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM monitor_states WHERE monitor_id=$1 FOR UPDATE")
+            .bind(scene.id.get() as i64)
+            .fetch_one(&mut *barrier)
             .await
-            .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+        let start = tokio::sync::Notify::new();
+        let release = async {
+            for depth in 1..=2 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let blocked: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks a
+                             WHERE NOT a.granted AND pg_backend_pid() = ANY(pg_blocking_pids(a.pid))
+                             AND ($1 = 1 OR EXISTS (SELECT 1 FROM pg_locks b
+                                  WHERE NOT b.granted AND a.pid = ANY(pg_blocking_pids(b.pid)))))",
+                        )
+                        .bind(depth)
+                        .fetch_one(&mut *barrier)
+                        .await
+                        .unwrap();
+                        if blocked {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if depth == 1 {
+                    start.notify_one();
+                }
+            }
+            barrier.commit().await.unwrap();
+        };
+        let (applied, rejected, ()) = tokio::join!(
+            replay,
+            async {
+                start.notified().await;
+                late.await
+            },
+            release
+        );
+        assert!(applied.unwrap().is_empty());
+        rejected
+    } else {
+        assert!(replay.await.unwrap().is_empty());
+        late.await
+    };
+    assert!(matches!(
+        outcome,
+        Err(StorageError::Conflict(ConflictKind::Replayed))
+    ));
     assert_eq!(scene.db.states().await.unwrap(), [(scene.id, scene.down())]);
     assert!(
         scene
@@ -2606,4 +2685,540 @@ async fn replay_after_agent_return(mut scene: Scene) {
             .len(),
         1
     );
+}
+
+#[derive(Default)]
+struct DrillSink(std::sync::atomic::AtomicUsize, tokio::sync::Notify);
+
+#[async_trait]
+impl Notifier for DrillSink {
+    async fn send(&self, _: u64, _: &ChannelConfig, event: &Event) -> Result<(), DeliveryError> {
+        assert!(matches!(event.kind, EventKind::Down { .. }));
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.1.notify_one();
+        Ok(())
+    }
+    fn email_configured(&self) -> bool {
+        false
+    }
+    async fn send_email(&self, _: u64, _: &OutgoingEmail) -> Result<(), DeliveryError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn losing_the_lease_replays_while_passive_without_a_second_notification() {
+    use crate::degraded::activation::{Gate, Replica};
+    let mut scene = Scene::new().await;
+    scene.header.cluster_id = scene.db.spool_cluster_id().await.unwrap();
+    let replica = Replica::fixture(
+        scene.db.clone(),
+        scene.spool.clone(),
+        scene.header.clone(),
+        Arc::new(Fixed(first_due(scene.id, Interval::MIN, AT))),
+        Box::new(|spool, header, limits| {
+            Ok(spool.create(header, limits, TestSpace(8 << 30)).unwrap())
+        }),
+    )
+    .await;
+    drill(&scene, replica, Gate::default(), scene.db.clone(), None).await;
+}
+
+async fn drill(
+    scene: &Scene,
+    replica: crate::degraded::activation::Replica,
+    gate: crate::degraded::activation::Gate,
+    db: Arc<dyn Storage>,
+    held: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+) {
+    use crate::degraded::detect::Signal;
+    use crate::events::CurrentEngine;
+    use crate::supervisor::{Builder, supervise};
+    use crate::witness::{Lease, WitnessState, peer::Poller};
+    use tokio::{sync::watch, time::Instant};
+    let active = held.is_some();
+    let (publish, samples) = watch::channel(None);
+    let signal = Signal {
+        samples,
+        silence: Default::default(),
+        contact: Default::default(),
+    };
+    tokio::time::pause();
+    for _ in 0..18 {
+        signal.silence.observe(Poller::Regular, false);
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    signal.silence.observe(Poller::Regular, false);
+    tokio::time::resume();
+    publish.send_replace(Some(Instant::now()));
+    let (tx, witness) = watch::channel(WitnessState {
+        lease: Lease::Held {
+            epoch: 8,
+            until: Instant::now() + Duration::from_secs(90),
+        },
+        reachable: Some(true),
+        ..WitnessState::START
+    });
+    let (checking, checks) = watch::channel(false);
+    let mut current = CurrentEngine::supervised(checks);
+    current.journal = gate.clone();
+    let sink = Arc::new(DrillSink::default());
+    let mut config = EngineConfig::new(LocationId(2));
+    config.sender = Some(SenderId::new("b").unwrap());
+    let recovery = replica.recovery(gate.clone(), db.clone());
+    let builder = Builder {
+        witness: witness.clone(),
+        storage: db.clone(),
+        config,
+        current: current.clone(),
+        standby: Some((replica, signal)),
+        checker: Arc::new(Timeout),
+        dispatcher: sink.clone(),
+        clock: Arc::new(Fixed(first_due(scene.id, Interval::MIN, AT))),
+    };
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(supervise(
+        witness,
+        builder,
+        shutdown.clone(),
+        checking,
+        current.contact.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(6), sink.1.notified())
+        .await
+        .unwrap();
+    assert!(gate.pending() && gate.hold_lease());
+    let ids = recovery.spool.pending().unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(
+        scene
+            .db
+            .open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    publish.send_replace(None);
+    let restored = Instant::now();
+    drop(held);
+    if !active {
+        tx.send_modify(|state| state.lease = Lease::NotHeld);
+    }
+    tokio::time::timeout(Duration::from_secs(if active { 48 } else { 8 }), async {
+        while gate.pending() || (active && gate.hold_lease()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if active {
+        assert!(restored.elapsed() >= Duration::from_secs(30));
+        assert!(current.scheduling());
+        tx.send_modify(|state| state.lease = Lease::NotHeld);
+    }
+    assert!(recovery.spool.pending().unwrap().is_empty());
+    assert!(db.replay_finished(&ids[0]).await.unwrap());
+    assert!(
+        db.open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let rows = db.monitor_outbox(scene.id, Page::first(10)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].sent_at.is_some());
+    assert!(db.newest_result_at(scene.id).await.unwrap().is_some());
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pending_startup_rejects_another_cluster_then_recovers_without_standby_config() {
+    let mut scene = Scene::new().await;
+    scene.header.cluster_id = scene.db.spool_cluster_id().await.unwrap();
+    let store = scene.load(false).await;
+    store
+        .open_incident(&scene.incident(), &scene.down(), None, None)
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let gate = crate::degraded::activation::Gate::default();
+    gate.block();
+    let other = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    let recovery = crate::degraded::recovery::Recovery {
+        cluster: scene.header.cluster_id.clone(),
+        spool: scene.spool.clone(),
+        db: other.clone(),
+        gate: gate.clone(),
+    };
+    assert!(!recovery.reconcile(CancellationToken::new()).await.unwrap());
+    assert!(gate.pending());
+    drop(recovery);
+    let root = scene.spool.root().to_owned();
+    drop(scene.spool);
+    assert!(
+        crate::degraded::recovery::startup(root.clone(), other)
+            .await
+            .is_err()
+    );
+    assert!(
+        !scene
+            .db
+            .replay_finished(&scene.header.session)
+            .await
+            .unwrap()
+    );
+    crate::degraded::recovery::startup(root.clone(), scene.db.clone())
+        .await
+        .unwrap();
+    assert!(
+        scene
+            .db
+            .replay_finished(&scene.header.session)
+            .await
+            .unwrap()
+    );
+    assert!(
+        scene
+            .db
+            .open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(Spool::open(root).unwrap().pending().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Passing {
+    events: std::sync::Mutex<Vec<&'static str>>,
+    fail_first: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    retrying: tokio::sync::Notify,
+}
+#[async_trait]
+impl Probe for Passing {
+    fn can_run(&self, _: &Check) -> bool {
+        true
+    }
+    async fn check(&self, m: &Monitor, started_at: Timestamp) -> CheckResult {
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Timeout.check(m, started_at).await;
+        }
+        CheckResult {
+            outcome: Outcome::Up { status: None },
+            ..Timeout.check(m, started_at).await
+        }
+    }
+}
+#[async_trait]
+impl Notifier for Passing {
+    async fn send(&self, _: u64, _: &ChannelConfig, event: &Event) -> Result<(), DeliveryError> {
+        if matches!(&event.kind, EventKind::Down { monitor, .. } if monitor.name == "unrelated") {
+            self.retrying.notify_one();
+            return Err(DeliveryError::RateLimited {
+                retry_after: Some(Duration::from_secs(3600)),
+            });
+        }
+        self.events.lock().unwrap().push(match event.kind {
+            EventKind::Down { .. } => "down",
+            EventKind::Recovered { .. } => "recovered",
+            _ => unreachable!(),
+        });
+        Ok(())
+    }
+    fn email_configured(&self) -> bool {
+        false
+    }
+    async fn send_email(&self, _: u64, _: &OutgoingEmail) -> Result<(), DeliveryError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery() {
+    exercise_active_replay(false).await;
+}
+
+#[tokio::test]
+async fn replay_survives_an_inflight_failure_and_an_unrelated_hour_long_retry() {
+    exercise_active_replay(true).await;
+}
+
+async fn exercise_active_replay(racing: bool) {
+    use crate::{
+        events::CurrentEngine,
+        supervisor::{Builder, supervise},
+        witness::{Lease, WitnessState},
+    };
+    use tokio::{sync::watch, time::Instant};
+    let mut scene = Scene::new().await;
+    if racing {
+        let mut monitor = scene
+            .db
+            .monitor(scene.account, scene.id)
+            .await
+            .unwrap()
+            .monitor;
+        monitor.failure_threshold = NonZeroU32::new(3).unwrap();
+        scene
+            .db
+            .update_monitor(scene.account, &monitor, AT)
+            .await
+            .unwrap();
+        monitor.name = "unrelated".into();
+        monitor.paused = true;
+        monitor.id = MonitorId(0);
+        let other = scene
+            .db
+            .create_monitor(scene.account, &monitor, None, AT)
+            .await
+            .unwrap()
+            .monitor
+            .id;
+        let channels = scene
+            .db
+            .monitor_channels(scene.account, scene.id)
+            .await
+            .unwrap();
+        scene
+            .db
+            .set_monitor_channels(scene.account, other, &[channels[0].id])
+            .await
+            .unwrap();
+        let incident = Incident {
+            monitor: other,
+            ..scene.incident()
+        };
+        let draft = NewOutbox {
+            monitor_name: "unrelated".into(),
+            ..scene.draft()
+        };
+        scene
+            .db
+            .open_incident(&incident, &scene.down(), Some(&draft))
+            .await
+            .unwrap();
+    }
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    scene.header.cluster_id = scene.db.spool_cluster_id().await.unwrap();
+    scene.header.base_states.insert(scene.id, up);
+    let store = scene.load(false).await;
+    store
+        .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
+        .await
+        .unwrap();
+    store.seal().await.unwrap();
+
+    let (_tx, witness) = watch::channel(WitnessState {
+        lease: Lease::Held {
+            epoch: 9,
+            until: Instant::now() + Duration::from_secs(60),
+        },
+        reachable: Some(true),
+        ..WitnessState::START
+    });
+    let (checking, checks) = watch::channel(false);
+    let current = CurrentEngine::supervised(checks);
+    let sink = Arc::new(Passing::default());
+    let mut config = EngineConfig::new(LocationId(2));
+    sink.fail_first
+        .store(racing, std::sync::atomic::Ordering::SeqCst);
+    config.shutdown_grace = Duration::from_millis(300);
+    config.sender = Some(SenderId::random("a").unwrap());
+    let now = first_due(scene.id, Interval::MIN, AT);
+    let builder = Builder {
+        witness: witness.clone(),
+        storage: scene.db.clone(),
+        config,
+        current: current.clone(),
+        standby: None,
+        checker: sink.clone(),
+        dispatcher: sink.clone(),
+        clock: Arc::new(Fixed(now)),
+    };
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(supervise(
+        witness,
+        builder,
+        shutdown.clone(),
+        checking,
+        current.contact.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        if racing {
+            sink.entered.notified().await;
+            sink.retrying.notified().await;
+            return;
+        }
+        while !current.scheduling() || current.stats().checks_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(sink.events.lock().unwrap().is_empty());
+    let records = scene
+        .spool
+        .read(&scene.header.session)
+        .unwrap()
+        .transitions()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    // Stop replay before the session receipt. An identical retry must
+    // not trigger an additional reload.
+    let baseline = scene.db.replay_revision().await.unwrap();
+    for _ in 0..2 {
+        assert!(
+            scene
+                .db
+                .replay_transitions(&scene.header, &records, now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(scene.db.replay_revision().await.unwrap(), baseline + 1);
+    }
+    if racing {
+        // The previous engine's first failure would persist Up with one
+        // failure. Release it after commit, before the five-second poll.
+        sink.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while current.stats().check_results_stored == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let range =
+            uptimefish_storage::TimeRange::new(AT, now.saturating_add(Duration::from_secs(1)));
+        assert_eq!(
+            scene
+                .db
+                .uptime(scene.account, scene.id, range)
+                .await
+                .unwrap(),
+            uptimefish_storage::Uptime { checks: 1, up: 0 }
+        );
+        let history = scene
+            .db
+            .results(scene.account, scene.id, range, Page::first(10))
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            scene
+                .db
+                .account_states(scene.account)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|(id, _)| *id == scene.id)
+                .unwrap()
+                .1
+                .status,
+            Status::Down
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while sink.events.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(*sink.events.lock().unwrap(), ["down", "recovered"]);
+    assert!(
+        scene
+            .db
+            .open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !scene
+            .db
+            .replay_finished(&scene.header.session)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn scheduling_with_failed_claims_does_not_release_the_replay_gate() {
+    use crate::{
+        events::CurrentEngine,
+        supervisor::{Builder, Engines},
+        witness::WitnessState,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("claim.db");
+    let db = Arc::new(SqliteStore::open(&path).await.unwrap());
+    db.ensure_default_account(AT).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_claim BEFORE INSERT ON alert_outbox_claims BEGIN SELECT RAISE(FAIL,'claim unavailable'); END")
+        .execute(&pool).await.unwrap();
+    let (_tx, witness) = tokio::sync::watch::channel(WitnessState::START);
+    let current = CurrentEngine::default();
+    current.journal.replayed();
+    let mut config = EngineConfig::new(LocationId(2));
+    config.sender = Some(SenderId::new("replay-claim-test").unwrap());
+    let mut builder = Builder {
+        witness,
+        storage: db,
+        config,
+        current: current.clone(),
+        standby: None,
+        checker: Arc::new(Timeout),
+        dispatcher: Arc::new(DrillSink::default()),
+        clock: Arc::new(Fixed(AT)),
+    };
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(
+        builder
+            .start(stop.clone(), CancellationToken::new(), Some(7), false)
+            .run,
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !current.scheduling() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(current.journal.hold_lease());
+    assert!(!current.get().unwrap().replay_claimed());
+    sqlx::query("DROP TRIGGER refuse_claim")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(36), async {
+        while current.journal.hold_lease() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(current.get().unwrap().replay_claimed());
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }

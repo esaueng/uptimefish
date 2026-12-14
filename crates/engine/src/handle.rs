@@ -254,6 +254,12 @@ impl EngineHandle {
         self.ledger.started()
     }
 
+    /// Whether this engine has successfully claimed the initial outbox
+    /// backlog, including any retries needed after journal replay.
+    pub fn replay_claimed(&self) -> bool {
+        self.counters.replay_claimed.load(Ordering::Acquire)
+    }
+
     /// Current counters, for a health endpoint.
     pub fn stats(&self) -> EngineStats {
         self.counters.snapshot()
@@ -319,6 +325,7 @@ const SIGN: u64 = 1 << 63;
 
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
+    pub replay_claimed: AtomicBool,
     pub monitors_scheduled: AtomicU64,
     pub checks_in_flight: AtomicU64,
     pub checks_completed: AtomicU64,
