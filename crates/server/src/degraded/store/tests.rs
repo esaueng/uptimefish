@@ -1829,7 +1829,13 @@ async fn run_replica_until_handover(
     replica: crate::degraded::activation::Replica,
     gate: crate::degraded::activation::Gate,
 ) {
-    exercise_activation(scene, replica, gate, None).await;
+    exercise_activation(scene, replica, gate, ActivationCase::Normal).await;
+}
+
+enum ActivationCase {
+    Normal,
+    CaptureFailure,
+    Cancel(Publication),
 }
 
 struct Publication {
@@ -1841,7 +1847,7 @@ async fn exercise_activation(
     scene: &Scene,
     replica: crate::degraded::activation::Replica,
     gate: crate::degraded::activation::Gate,
-    publication: Option<Publication>,
+    case: ActivationCase,
 ) {
     use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
     use crate::degraded::detect::Signal;
@@ -1901,7 +1907,7 @@ async fn exercise_activation(
     };
     let stop = CancellationToken::new();
     let started = builder.start(CancellationToken::new(), stop.clone(), Some(8), true);
-    if let Some(publication) = publication {
+    if let ActivationCase::Cancel(publication) = case {
         let mut run = started.run;
         tokio::select! {
             result = &mut run => panic!("activation stopped before publication: {result:?}"),
@@ -1920,6 +1926,44 @@ async fn exercise_activation(
         run.await.unwrap();
         assert!(!current.journal.pending());
         assert!(scene.spool.pending().unwrap().is_empty());
+        return;
+    }
+    if matches!(case, ActivationCase::CaptureFailure) {
+        use tracing::instrument::WithSubscriber;
+        let path = scene._tmp.path().join("watcher.log");
+        let log = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish();
+        let mut run = tokio::spawn(started.run.with_subscriber(log));
+        tokio::select! {
+            result = &mut run => panic!("standby stopped before reporting: {result:?}"),
+            () = async {
+                loop {
+                    let output = std::fs::read_to_string(&path).unwrap();
+                    if current.scheduling() && output.contains("result history disabled") {
+                        assert!(output.contains("journal_errors=1"), "{output}");
+                        let segment = scene.spool.session_dir(&scene.header.session).join("results-000001.jsonl");
+                        let cause = std::fs::File::create_new(segment).unwrap_err();
+                        assert!(output.contains(&format!("error={cause}")), "{output}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(4)) => panic!("no error before shutdown: {}", std::fs::read_to_string(&path).unwrap()),
+        }
+        assert_eq!(current.stats().checks_completed, 0);
+        stop.cancel();
+        assert!(run.await.unwrap().is_err());
+        assert_eq!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .matches("result history disabled")
+                .count(),
+            1
+        );
         return;
     }
     let mut run = tokio::spawn(started.run);
@@ -2043,7 +2087,7 @@ async fn handover_joins_publication_before_discarding_unused_session() {
         &scene,
         replica,
         Gate::default(),
-        Some(Publication { entered, release }),
+        ActivationCase::Cancel(Publication { entered, release }),
     )
     .await;
 }
@@ -2224,4 +2268,40 @@ async fn damaged_history_does_not_block_standby_alerts_on_restart() {
     assert!(snapshot.pending.is_empty());
     assert!(!session.is_sealed());
     assert_eq!(std::fs::read(path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn supervisor_logs_result_failure_before_quiet_engine_stops() {
+    use crate::degraded::activation::{Gate, Replica};
+    let scene = Scene::new().await;
+    let id = scene.id;
+    let replica = Replica::fixture(
+        scene.db.clone(),
+        scene.spool.clone(),
+        scene.header.clone(),
+        Arc::new(Fixed(AT)),
+        Box::new(move |spool, header, limits| {
+            let writer = spool.create(header, limits, TestSpace(8 << 30)).unwrap();
+            std::fs::create_dir(writer.dir().join("results-000001.jsonl")).unwrap();
+            writer
+                .append_result(&CheckResult {
+                    monitor: id,
+                    location: LocationId(2),
+                    started_at: AT,
+                    elapsed: Duration::ZERO,
+                    outcome: Outcome::Up { status: None },
+                    tls_days_remaining: None,
+                })
+                .unwrap();
+            Ok(writer)
+        }),
+    )
+    .await;
+    exercise_activation(
+        &scene,
+        replica,
+        Gate::default(),
+        ActivationCase::CaptureFailure,
+    )
+    .await;
 }

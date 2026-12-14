@@ -33,9 +33,9 @@ use std::future::Future;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -110,7 +110,7 @@ struct Shared {
     records_dropped: AtomicU64,
     space: AtomicU8,
     transitions_failed: AtomicBool,
-    results_failed: AtomicBool,
+    result_error: OnceLock<Arc<io::Error>>,
     #[cfg(test)]
     events: Mutex<Vec<Event>>,
 }
@@ -289,7 +289,7 @@ impl Writer {
     /// count it, if the free space has run low by the time it would write
     /// it, or if writing its segment fails.
     pub fn append_result(&self, result: &CheckResult) -> Result<(), DropReason> {
-        let refused = if self.shared.results_failed.load(Ordering::Relaxed) {
+        let refused = if self.result_error().is_some() {
             Some(DropReason::Io)
         } else {
             match self.shared.space.load(Ordering::Relaxed) {
@@ -366,6 +366,12 @@ impl Writer {
         Pending(rx)
     }
 
+    /// The first failure that disabled result history on this writer.
+    /// Unlike flush, this remains available if transitions also fail.
+    pub fn result_error(&self) -> Option<&io::Error> {
+        self.shared.result_error.get().map(Arc::as_ref)
+    }
+
     pub fn stats(&self) -> Stats {
         let transitions_bytes = self.shared.transitions_bytes.load(Ordering::Relaxed);
         Stats {
@@ -376,7 +382,7 @@ impl Writer {
             results_dropped: self.shared.results_dropped.load(Ordering::Relaxed),
             records_dropped: self.shared.records_dropped.load(Ordering::Relaxed),
             failed: self.shared.transitions_failed.load(Ordering::Relaxed),
-            results_failed: self.shared.results_failed.load(Ordering::Relaxed),
+            results_failed: self.result_error().is_some(),
         }
     }
 
@@ -798,8 +804,9 @@ impl Worker {
         }
         if self.results_error.is_none() {
             let reason = format!("the result journal could not be written: {e}");
-            self.results_error = Some(Arc::new(e));
-            self.shared.results_failed.store(true, Ordering::Relaxed);
+            let error = Arc::new(e);
+            let _ = self.shared.result_error.set(Arc::clone(&error));
+            self.results_error = Some(error);
             let _ = self.write_record(wall_clock(), Body::Gap { reason });
         }
         if let Err(e) = cut {

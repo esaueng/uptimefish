@@ -610,6 +610,15 @@ fn result_segments_rotate_at_the_size_limit() {
         entry,
         Err(ReadError::Corrupt { file, .. }) if file.ends_with(segment_name(2))
     )));
+    let damaged = fs::read(dir.join(segment_name(2))).unwrap();
+    assert!(matches!(spool.reopen(&id, limits.clone(), plenty()),
+        Err(SpoolError::Read(ReadError::Corrupt { file, .. })) if file.ends_with(segment_name(2))));
+    let writer = spool.reopen_for_monitoring(&id, limits, plenty()).unwrap();
+    assert!(writer.stats().results_failed);
+    writer.append(at(10), incident_open()).wait().unwrap();
+    assert!(matches!(writer.seal().wait(), Err(AppendError::Results(_))));
+    assert!(!spool.read(&id).unwrap().is_sealed());
+    assert_eq!(fs::read(dir.join(segment_name(2))).unwrap(), damaged);
 }
 
 #[test]
@@ -1755,4 +1764,34 @@ fn monitoring_reopen_keeps_damaged_results_and_requires_valid_transitions() {
         spool.reopen_for_monitoring(&header.session, limits(), plenty()),
         Err(SpoolError::Read(_))
     ));
+}
+
+#[test]
+fn failed_gap_sync_does_not_hide_the_result_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = AtomicBool::new(false);
+    let hook = Hook::with(move |op, path| {
+        if op == Op::SyncFile {
+            if is_segment(path) && !failed.swap(true, Ordering::Relaxed) {
+                return Err(io::Error::other("result sync failed"));
+            }
+            if path.ends_with(TRANSITIONS) && failed.load(Ordering::Relaxed) {
+                return Err(io::Error::other("gap sync failed"));
+            }
+        }
+        Ok(())
+    });
+    let spool = hooked(dir.path(), &hook);
+    let writer = spool.create(&header(1000), limits(), plenty()).unwrap();
+    assert!(writer.result_error().is_none());
+    writer.append_result(&result(1)).unwrap();
+    assert!(
+        matches!(writer.flush().wait(), Err(AppendError::Failed(e)) if e.to_string() == "gap sync failed")
+    );
+    assert_eq!(
+        writer.result_error().unwrap().to_string(),
+        "result sync failed"
+    );
+    assert!(writer.stats().failed && writer.stats().results_failed);
+    assert!(matches!(writer.close().wait(), Err(AppendError::Failed(_))));
 }

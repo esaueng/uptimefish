@@ -436,9 +436,16 @@ impl Spool {
         repair(fs, &path, end)?;
 
         let resume_results = || -> Result<_, SpoolError> {
-            let (segment, len, file) = match segments(&dir)?.pop() {
+            let mut files = segments(&dir)?;
+            let last = files.pop();
+            // Rotation syncs each earlier segment. Never repair damage
+            // there or certify it by sealing an otherwise healthy tail.
+            for (_, path, _) in files {
+                crate::reader::scan_results(&path, false)?;
+            }
+            let (segment, len, file) = match last {
                 Some((n, path, _)) => {
-                    let end = crate::reader::scan_results(&path)?;
+                    let end = crate::reader::scan_results(&path, true)?;
                     repair(fs, &path, end)?;
                     let file = OpenOptions::new()
                         .append(true)

@@ -219,9 +219,9 @@ pub(crate) fn scan_transitions(path: &Path) -> Result<(u64, u64), SpoolError> {
     Ok((last_seq, frames.position()))
 }
 
-/// For reopening: where the good lines of the last result segment end.
-pub(crate) fn scan_results(path: &Path) -> Result<u64, SpoolError> {
-    let mut frames = Frames::open(path, true).map_err(SpoolError::io("opening", path))?;
+/// Only the last segment may end with an incomplete line.
+pub(crate) fn scan_results(path: &Path, last: bool) -> Result<u64, SpoolError> {
+    let mut frames = Frames::open(path, last).map_err(SpoolError::io("opening", path))?;
     for frame in frames.by_ref() {
         let ResultLine::Result(_) = decode(path, &frame?)?;
     }

@@ -282,12 +282,12 @@ impl JournalStore {
     // A timer-driven sync can fail after append returned successfully.
     // Observe the writer independently of probe traffic or monitor edits.
     pub(crate) async fn watch_results(&self) {
-        while !self.writer.stats().results_failed {
+        loop {
+            if let Some(error) = self.writer.result_error() {
+                self.inner.lock().await.result_failure(error);
+                return;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-        // The error is sticky. Fetch its cause once, off the engine path.
-        if let Err(error) = self.writer.flush().await {
-            self.inner.lock().await.result_failure(error);
         }
     }
 
