@@ -109,7 +109,13 @@ impl Scene {
     }
 
     async fn load(&self, restart: bool) -> JournalStore {
+        self.load_with_limit(restart, Limits::default().transitions_max_bytes)
+            .await
+    }
+
+    async fn load_with_limit(&self, restart: bool, transitions_max_bytes: u64) -> JournalStore {
         let limits = Limits {
+            transitions_max_bytes,
             max_result_bytes: 0,
             ..Limits::default()
         };
@@ -1221,4 +1227,102 @@ async fn replayed_pause_resets_journal_failures_across_resume_and_restart() {
         assert!(resumed.observe(&failure, AT, threshold).is_some());
         store.seal().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn restart_while_paused_needs_no_task_to_reset_failures() {
+    check_pause_restart(false).await;
+}
+
+#[tokio::test]
+async fn full_journal_cannot_restore_failures_after_a_dropped_pause() {
+    check_pause_restart(true).await;
+}
+
+async fn check_pause_restart(full: bool) {
+    let scene = Scene::new().await;
+    let limit = if full {
+        1
+    } else {
+        Limits::default().transitions_max_bytes
+    };
+    let store = scene.load_with_limit(false, limit).await;
+    let threshold = NonZeroU32::new(2).unwrap();
+    let failure = Outcome::Down {
+        failure: Failure::Timeout,
+    };
+    let mut state = MonitorState::new();
+    assert!(state.observe(&failure, AT, threshold).is_none());
+    store.save_state(scene.id, &state).await.unwrap();
+    store.writer.flush().await.unwrap();
+    assert_eq!(store.writer.stats().transitions_full, full);
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    state.pause(AT);
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    if full {
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(state)
+        );
+        store.writer.flush().await.unwrap();
+        assert_eq!(store.writer.stats().records_dropped, 1);
+    }
+    store.writer.close().await.unwrap();
+    if !full {
+        // No engine task observes the pause, even during this restart.
+        let paused = scene.load(true).await;
+        assert!(
+            paused
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        paused.writer.close().await.unwrap();
+    }
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    state.resume(AT);
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    let mut resumed = store.active_monitors_with_states().await.unwrap()[0]
+        .1
+        .unwrap();
+    resumed.resume(AT);
+    assert!(resumed.observe(&failure, AT, threshold).is_none());
+    assert!(resumed.observe(&failure, AT, threshold).is_some());
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_restart_keeps_active_failure_counts() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let state = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &state).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(state)
+    );
+    store.seal().await.unwrap();
 }

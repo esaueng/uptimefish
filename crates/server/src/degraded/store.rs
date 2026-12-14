@@ -143,7 +143,42 @@ impl JournalStore {
             }),
         };
         store.active_monitors_with_states().await?;
+        store.recover_failure_counts().await;
         Ok(store)
+    }
+
+    async fn recover_failure_counts(&self) {
+        // No task reloads a paused monitor at startup. A streak cannot
+        // span a break in local monitoring, so record the reset before
+        // the monitor can return, even if we restart again first.
+        let mut inner = self.inner.lock().await;
+        let full = self.writer.stats().transitions_full;
+        let Inner {
+            active, overlay, ..
+        } = &mut *inner;
+        let mut wrote = false;
+        for (&id, state) in &mut overlay.states {
+            if state.consecutive_failures == 0
+                || state.status == uptimefish_core::Status::Down
+                || state.outage_since.is_some()
+                || overlay.open.contains_key(&id)
+            {
+                continue;
+            }
+            // A full journal may have dropped a pause or passing check.
+            // Its counters are no longer evidence of consecutive failures.
+            if full || !active.contains_key(&id) {
+                state.consecutive_failures = 0;
+                state.last_failure_at = None;
+                if !full {
+                    self.append_state(id, state);
+                    wrote = true;
+                }
+            }
+        }
+        if wrote && let Err(error) = self.writer.flush().await {
+            inner.failed(error);
+        }
     }
 
     pub(crate) fn engine(
@@ -205,6 +240,10 @@ impl JournalStore {
 
     fn journal_state(&self, inner: &mut Inner, id: MonitorId, state: &MonitorState) {
         inner.overlay.states.insert(id, *state);
+        self.append_state(id, state);
+    }
+
+    fn append_state(&self, id: MonitorId, state: &MonitorState) {
         drop(self.writer.append(
             self.clock.now(),
             Body::State {
