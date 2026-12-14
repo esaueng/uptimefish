@@ -23,8 +23,9 @@ cut.
 - Node B logs when a configured PostgreSQL standby meets the conditions
   for continuing checks during a primary outage. On databases with a
   replicated cluster identity, B can run local checks and journal alerts.
-  During this mode `/readyz` reports `degraded` and HTTP 503. Heartbeat
-  and agent monitors pause. After replay, heartbeats get a full interval
+  During standby monitoring, `/readyz` returns HTTP 503 with
+  `"role": "degraded"` and `"status": "unavailable"`. Heartbeat and agent
+  monitors pause. After replay, heartbeats get a full interval
   plus their configured grace period before a miss can count.
 
 - Node B stores local check history in a separate result journal. Under
@@ -55,6 +56,9 @@ cut.
 - Rust callers constructing the server's `Config` directly must supply
   `standby_url: None` and `spool: Default::default()` to retain existing
   behavior. Existing TOML files need no changes.
+
+- Rust tests constructing `uptimefish_server::server::Hooks` with every
+  field must add `spool_root: None` to keep the default journal path.
 
 - Rust callers constructing `uptimefish_spool::ResultEntry` must set
   `maintenance`. Use `false` for ordinary checks. Older journal records

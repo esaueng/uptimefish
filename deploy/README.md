@@ -1366,9 +1366,13 @@ uptimefish.dump`.
 
 1. Check that both nodes are healthy, the standby is streaming and
    only one node is sending alerts. Confirm the witness is reachable.
-   Verify both release archives against
-   `SHA256SUMS`. Take a full backup of the primary, check WAL archiving
-   and record a recovery point after the backup and before migration.
+   Verify both release archives against `SHA256SUMS`.
+   Take a physical PostgreSQL base backup of the primary. After it finishes,
+   create a uniquely named restore point and record its name with the backup.
+   Force a WAL switch and verify uninterrupted archived WAL from the start
+   of the backup through the restore point. Before migrating, verify that
+   you can restore to that point on an isolated instance. The `pg_dump`
+   above cannot be used for [point-in-time recovery](https://www.postgresql.org/docs/current/continuous-archiving.html).
    Save the current binaries and configuration. Ensure deployment automation
    cannot restore an older binary on its own after the schema changes.
 2. Upgrade Node A first. Confirm migration 0008 succeeded, A is ready and
@@ -1386,12 +1390,24 @@ uptimefish.dump`.
    on B. Investigate pending sessions before declaring the upgrade complete.
    Test outage and recovery on an isolated pair before a live failover drill.
 
-If migration 0008 committed, prefer a forward fix. To return to 0.10.0,
-stop both applications, preserve any journals and restore the primary to
-the recorded pre-migration point. Replaying WAL past that point can apply
-0008 again. Verify schema 0007, reseed the standby from the restored
-primary and restore both matching binaries and configurations before
-starting A, then B. A restore loses writes after the recovery point.
+If migration 0008 committed, prefer a forward fix. **Restoring loses all
+writes after the restore point and can resend alerts.** An alert pending
+at that point may have reached its recipients later. Restoring removes
+the sent marker, so a restarted engine may deliver the alert again.
+
+To return to 0.10.0 after migrating from schema 0007:
+
+1. Stop both applications and keep them stopped through recovery. Move
+   B's entire spool to a safe location outside the active spool path.
+   Keep the journals for reconciliation. A future migration creates a
+   new `cluster_id`, so pending sessions from the old identity would block
+   B's startup replay. Do not force them into the new database.
+2. Restore the primary from the physical backup, targeting the recorded
+   restore point by name. Replaying WAL past that point can apply 0008
+   again. Verify schema 0007 before continuing.
+3. Reseed the standby from the restored primary and verify replication.
+   Restore both 0.10.0 binaries and their original configurations.
+   Start A, verify readiness, then start B and check both roles.
 
 ### General upgrade procedure
 
