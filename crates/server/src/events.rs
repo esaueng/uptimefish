@@ -43,6 +43,7 @@ pub struct CurrentEngine {
     handle: Arc<RwLock<Option<EngineHandle>>>,
     checking: Option<watch::Receiver<bool>>,
     pub(crate) contact: PeerContact,
+    pub(crate) journal: crate::degraded::activation::Gate,
 }
 
 impl CurrentEngine {

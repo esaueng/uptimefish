@@ -149,7 +149,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .engine_clock
         .unwrap_or_else(|| Arc::new(MonotonicClock::new()));
 
-    // Only the initial read uses the standby. The API, peer and engine
+    // The initial read uses the standby. The API, peer and normal engine
     // must never write to it, even if the primary is still down.
     if let Some(standby) = &config.standby_url {
         crate::config::validate_standby(
@@ -229,7 +229,19 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
     let (checking, checking_rx) = watch::channel(false);
-    let current = CurrentEngine::supervised(checking_rx.clone());
+    let mut current = CurrentEngine::supervised(checking_rx.clone());
+    let replica = match &config.standby_url {
+        Some(crate::config::DatabaseUrl::Postgres(url)) => {
+            crate::degraded::activation::Replica::configure(
+                url.expose(),
+                std::path::Path::new(crate::config::DATA_DIR).join("spool"),
+                &current.journal,
+            )
+            .await
+            .map_err(StartError::Setup)?
+        }
+        _ => None,
+    };
     // With a witness, the lease decides when an engine runs.
     let lease = config
         .witness
@@ -326,6 +338,23 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         }
         _ => (None, None),
     };
+    let (samples, observations) = watch::channel(None);
+    let standby = replica
+        .zip(witness.as_ref().and_then(|w| w.peer_client.as_ref()))
+        .map(|(replica, peer)| {
+            if current.journal.pending() {
+                peer.journal.block();
+            }
+            current.journal = peer.journal.clone();
+            (
+                replica,
+                crate::degraded::detect::Signal {
+                    samples: observations,
+                    silence: peer.silence.clone(),
+                    contact: current.contact.clone(),
+                },
+            )
+        });
     let witness_state = witness.as_ref().map(Witness::state);
     let peer = match (peer, &witness_state) {
         (Some((listener, addr, peer)), Some(state)) => {
@@ -399,6 +428,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             client.state(),
             current.contact.clone(),
             hooks.witness_timing.unwrap_or_default(),
+            samples,
         ))
     });
     // Either listener failing stops the server.
@@ -417,6 +447,8 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         Some(lease) => {
             drop(engine);
             let builder = Builder {
+                witness: lease.clone(),
+                standby,
                 config: engine_config,
                 storage,
                 checker,

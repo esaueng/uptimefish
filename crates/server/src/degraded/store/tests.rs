@@ -224,6 +224,7 @@ async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
 }
 
 async fn exercise_engine(scene: Scene) {
+    let before = scene.db.account_states(scene.account).await.unwrap();
     let store = Arc::new(scene.load(false).await);
     let sink = Arc::new(Sink(
         store.writer.dir().to_owned(),
@@ -255,13 +256,9 @@ async fn exercise_engine(scene: Scene) {
             .unwrap()
             .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
     );
-    assert!(
-        scene
-            .db
-            .account_states(scene.account)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        scene.db.account_states(scene.account).await.unwrap(),
+        before
     );
     assert!(
         scene
@@ -598,6 +595,12 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         PostgresStore::connect(&scoped(&primary)).await.unwrap(),
     ))
     .await;
+    let cluster = scene
+        .db
+        .server_secret("cluster_id", &[7; 16])
+        .await
+        .unwrap();
+    scene.db.save_state(scene.id, &one_failure()).await.unwrap();
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&db)
         .await
@@ -622,6 +625,88 @@ async fn engine_reads_from_a_physical_postgres_standby() {
             .await
             .unwrap(),
     );
+    use crate::degraded::activation::{Gate, Replica};
+    let root = scene._tmp.path().join("activation");
+    let gate = Gate::default();
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!gate.pending());
+    let cancelled = local.prepare(Some(6), Arc::new(Fixed(AT))).await.unwrap();
+    assert!(
+        cancelled
+            .open(&gate, || false, || true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!gate.pending());
+    drop(local);
+    assert!(Spool::open(&root).unwrap().pending().unwrap().is_empty());
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = local
+        .load(Some(7), Arc::new(Fixed(AT)), &gate)
+        .await
+        .unwrap();
+    assert!(gate.pending());
+    let dir = store.writer.dir().to_owned();
+    let session = Session::open(&dir).unwrap();
+    assert_eq!(session.header().cluster_id.len(), cluster.len() * 2);
+    assert_eq!(session.header().base_states[&scene.id], one_failure());
+    assert_eq!(session.header().suspended.len(), 1);
+    store.writer.close().await.unwrap();
+    drop(local);
+    let gate = Gate::default();
+    let local = Replica::configure(&scoped(&standby), root, &gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gate.pending());
+    let store = local
+        .load(Some(8), Arc::new(Fixed(AT)), &gate)
+        .await
+        .unwrap();
+    assert_eq!(store.writer.dir(), dir);
+    store.writer.close().await.unwrap();
+    run_replica_until_handover(&scene, local.clone(), gate).await;
+    assert!(Session::open(&dir).unwrap().is_sealed());
+    assert!(
+        local
+            .load(Some(9), Arc::new(Fixed(AT)), &Gate::default())
+            .await
+            .is_err()
+    );
+    drop(local);
+    let gate = Gate::default();
+    let local = Replica::configure(
+        &scoped(&standby),
+        scene._tmp.path().join("interrupted"),
+        &gate,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let store = local
+        .load(Some(10), Arc::new(Fixed(AT)), &gate)
+        .await
+        .unwrap();
+    let dir = store.writer.dir().to_owned();
+    store.writer.close().await.unwrap();
+    let cancelled = local.prepare(Some(11), Arc::new(Fixed(AT))).await.unwrap();
+    assert!(
+        cancelled
+            .open(&gate, || false, || true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(gate.pending());
+    assert!(Session::open(&dir).unwrap().is_sealed());
+    drop(local);
     exercise_engine(scene).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
@@ -1684,4 +1769,288 @@ async fn reset_after_standby_resolution_survives_a_stale_down_record() {
         Some(passing)
     );
     store.seal().await.unwrap();
+}
+
+async fn run_replica_until_handover(
+    scene: &Scene,
+    replica: crate::degraded::activation::Replica,
+    gate: crate::degraded::activation::Gate,
+) {
+    exercise_activation(scene, replica, gate, None).await;
+}
+
+struct Publication {
+    entered: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+async fn exercise_activation(
+    scene: &Scene,
+    replica: crate::degraded::activation::Replica,
+    gate: crate::degraded::activation::Gate,
+    publication: Option<Publication>,
+) {
+    use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
+    use crate::degraded::detect::Signal;
+    use crate::events::CurrentEngine;
+    use crate::supervisor::{Builder, Engines};
+    use crate::witness::peer::Poller;
+    use tokio::time::Instant;
+    let settings = Config::from_sources(
+        None,
+        Vec::new(),
+        |_| unreachable!(),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap();
+    let mut current = CurrentEngine::default();
+    current.journal = gate;
+    let (publish, samples) = tokio::sync::watch::channel(None);
+    let signal = Signal {
+        samples,
+        silence: Default::default(),
+        contact: current.contact.clone(),
+    };
+    tokio::time::pause();
+    for _ in 0..18 {
+        signal.silence.observe(Poller::Regular, false);
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    signal.silence.observe(Poller::Regular, false);
+    tokio::time::resume();
+    publish.send_replace(Some(Instant::now()));
+    // Start just after a slot so this test never contacts the fixture target.
+    let now = first_due(scene.id, Interval::MIN, AT).saturating_add(Duration::from_millis(1));
+    let (_tx, witness) = tokio::sync::watch::channel(crate::witness::WitnessState {
+        lease: crate::witness::Lease::Held {
+            epoch: 8,
+            until: Instant::now() + Duration::from_secs(60),
+        },
+        reachable: Some(true),
+        ..crate::witness::WitnessState::START
+    });
+    let mut builder = Builder {
+        witness,
+        config: settings.engine_config(),
+        storage: scene.db.clone(),
+        checker: uptimefish_checker::Checker::new(settings.checker_config()).unwrap(),
+        dispatcher: Arc::new(
+            uptimefish_notify::Dispatcher::new(
+                settings.checks.network.clone(),
+                NOTIFICATION_TIMEOUT,
+                None,
+            )
+            .unwrap(),
+        ),
+        clock: Arc::new(Fixed(now)),
+        current: current.clone(),
+        standby: Some((replica, signal)),
+    };
+    let stop = CancellationToken::new();
+    let started = builder.start(CancellationToken::new(), stop.clone(), Some(8), true);
+    if let Some(publication) = publication {
+        let mut run = started.run;
+        tokio::select! {
+            result = &mut run => panic!("activation stopped before publication: {result:?}"),
+            entered = publication.entered => entered.unwrap(),
+        }
+        stop.cancel();
+        // Poll once with handover ready and the blocking worker held.
+        // A select that abandons publication would return immediately.
+        std::future::poll_fn(|cx| {
+            assert!(run.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(current.journal.pending());
+        publication.release.send(()).unwrap();
+        run.await.unwrap();
+        assert!(!current.journal.pending());
+        assert!(scene.spool.pending().unwrap().is_empty());
+        return;
+    }
+    let mut run = tokio::spawn(started.run);
+    tokio::select! {
+        result = &mut run => panic!("standby stopped during load: {result:?}"),
+        () = async {
+            while !current.scheduling() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        } => {}
+        () = tokio::time::sleep(Duration::from_secs(4)) => panic!("standby did not start"),
+    }
+    assert_eq!(current.stats().monitors_scheduled, 1);
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert!(!current.scheduling());
+}
+
+#[tokio::test]
+async fn local_claim_cannot_authorize_a_retry_after_refusal_or_handover() {
+    use crate::witness::{Lease, WitnessState};
+    let scene = Scene::new().await;
+    let draft = scene.draft();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&draft))
+        .await
+        .unwrap();
+    let mut store = scene.load(false).await;
+    let token = ClaimToken::new("take").unwrap();
+    let claim = store
+        .claim_outbox(&draft.owner, Some(8), &token, AT, 10)
+        .await
+        .unwrap();
+    let id = claim.claimed[0].id;
+    let grant = |epoch| WitnessState {
+        lease: Lease::Held {
+            epoch,
+            until: tokio::time::Instant::now() + Duration::from_secs(60),
+        },
+        reachable: Some(true),
+        ..WitnessState::START
+    };
+    let (tx, witness) = tokio::sync::watch::channel(grant(8));
+    let hand_over = CancellationToken::new();
+    store.permit = Some(crate::supervisor::Permit {
+        witness,
+        hand_over: hand_over.clone(),
+        epoch: Some(8),
+    });
+    let retry = || store.fence_outbox(id, &draft.owner, &token, AT);
+    assert!(retry().await.unwrap());
+    tx.send_replace(WitnessState {
+        lease: Lease::NotHeld,
+        ..grant(8)
+    });
+    assert!(!retry().await.unwrap());
+    tx.send_replace(grant(9));
+    assert!(!retry().await.unwrap());
+    tx.send_replace(grant(8));
+    hand_over.cancel();
+    assert!(!retry().await.unwrap());
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn initial_engine_read_uses_header_snapshot_before_live_resync() {
+    let mut scene = Scene::new().await;
+    scene.db.save_state(scene.id, &one_failure()).await.unwrap();
+    let snapshot = Snapshot::read(&*scene.db).await.unwrap();
+    scene.header.base_states.insert(scene.id, one_failure());
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), SystemDisk)
+        .unwrap();
+    let outstanding = JournalStore::outstanding(&*scene.db, vec![]).await.unwrap();
+    let store = JournalStore::from_snapshot(
+        scene.db.clone(),
+        writer,
+        Arc::new(Fixed(AT)),
+        None,
+        outstanding,
+        snapshot,
+    )
+    .await
+    .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows[0].1, Some(scene.header.base_states[&scene.id]));
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_joins_publication_before_discarding_unused_session() {
+    use crate::degraded::activation::{Gate, Replica};
+    let scene = Scene::new().await;
+    let (notify, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let replica = Replica::fixture(
+        scene.db.clone(),
+        scene.spool.clone(),
+        scene.header.clone(),
+        Arc::new(Fixed(AT)),
+        Box::new(move |spool, header| {
+            notify.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(spool.create(header, Limits::default(), SystemDisk).unwrap())
+        }),
+    )
+    .await;
+    exercise_activation(
+        &scene,
+        replica,
+        Gate::default(),
+        Some(Publication { entered, release }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn writer_start_error_blocks_only_if_publication_left_a_session() {
+    use crate::degraded::activation::{Gate, Replica};
+    for publish in [false, true] {
+        let scene = Scene::new().await;
+        let gate = Gate::default();
+        let replica = Replica::fixture(
+            scene.db.clone(),
+            scene.spool.clone(),
+            scene.header.clone(),
+            Arc::new(Fixed(AT)),
+            Box::new(move |spool, header| {
+                if publish {
+                    let writer = spool.create(header, Limits::default(), SystemDisk).unwrap();
+                    tokio::runtime::Handle::current()
+                        .block_on(writer.close())
+                        .unwrap();
+                }
+                Err(StorageError::Invalid("writer startup failed"))
+            }),
+        )
+        .await;
+        let prepared = replica.prepare(Some(7), Arc::new(Fixed(AT))).await.unwrap();
+        assert!(prepared.open(&gate, || true, || true).await.is_err());
+        assert_eq!(gate.pending(), publish);
+        assert_eq!(!scene.spool.pending().unwrap().is_empty(), publish);
+    }
+}
+
+#[tokio::test]
+async fn missed_sample_preserves_recovered_session_for_fresh_activation() {
+    use crate::degraded::activation::{Gate, Replica};
+    let scene = Scene::new().await;
+    scene.load(false).await.close().await.unwrap();
+    let gate = Gate::default();
+    gate.block();
+    for fresh in [false, true] {
+        let replica = Replica::fixture(
+            scene.db.clone(),
+            scene.spool.clone(),
+            scene.header.clone(),
+            Arc::new(Fixed(AT)),
+            Box::new(|spool, header| {
+                Ok(spool
+                    .reopen(&header.session, Limits::default(), SystemDisk)
+                    .unwrap())
+            }),
+        )
+        .await;
+        let prepared = replica.prepare(Some(7), Arc::new(Fixed(AT))).await.unwrap();
+        let store = prepared.open(&gate, || true, || fresh).await.unwrap();
+        assert!(gate.pending());
+        assert_eq!(store.is_some(), fresh);
+        assert!(!scene.spool.read(&scene.header.session).unwrap().is_sealed());
+        if let Some(store) = store {
+            store.seal().await.unwrap();
+        }
+    }
 }

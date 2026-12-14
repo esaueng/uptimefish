@@ -34,11 +34,32 @@ fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageErro
     StorageError::Backend(Box::new(error))
 }
 
-fn runnable(row: &MonitorRecord) -> bool {
+pub(super) fn runnable(row: &MonitorRecord) -> bool {
     row.location.is_none() && !matches!(row.monitor.check, Check::Heartbeat(_))
 }
 
+type Rows = Vec<(MonitorRecord, Option<MonitorState>)>;
+type Addition = (
+    MonitorId,
+    AccountId,
+    Option<MonitorState>,
+    Option<IncidentRecord>,
+);
+
+pub(super) struct Snapshot {
+    pub rows: Rows,
+    pub suspended: Vec<MonitorId>,
+    additions: Vec<Addition>,
+}
+
+pub(super) struct Outstanding {
+    rows: Vec<OutboxEntry>,
+    resolved: Vec<Ref>,
+}
+
 pub(crate) struct JournalStore {
+    pub(crate) permit: Option<crate::supervisor::Permit>,
+    initial: Mutex<Option<Rows>>,
     standby: Arc<dyn Storage>,
     writer: Writer,
     clock: Arc<dyn Clock>,
@@ -75,14 +96,64 @@ impl Inner {
 }
 
 impl JournalStore {
-    /// Supply only outstanding standby rows and the existing link secret.
-    /// Storage::server_secret would try to insert on the read-only replica.
-    pub(crate) async fn load(
+    pub(super) async fn outstanding(
+        standby: &dyn Storage,
+        rows: Vec<OutboxEntry>,
+    ) -> Result<Outstanding> {
+        // WAL replay can remove an incident after the outbox snapshot.
+        // Discard only that stale row. Backend failures remain retryable.
+        let mut resolved = Vec::new();
+        let mut current = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(id) = row.incident {
+                let incident = match standby.incident(row.account, id).await {
+                    Ok(record) => record.incident,
+                    Err(StorageError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if !incident.is_open() {
+                    resolved.push(Ref::Db(id.get()));
+                }
+            }
+            current.push(row);
+        }
+        Ok(Outstanding {
+            rows: current,
+            resolved,
+        })
+    }
+
+    #[cfg(test)]
+    async fn load(
         standby: Arc<dyn Storage>,
         writer: Writer,
         clock: Arc<dyn Clock>,
         subscriber_links: Option<Vec<u8>>,
         rows: Vec<OutboxEntry>,
+    ) -> Result<Self> {
+        let outstanding = Self::outstanding(&*standby, rows).await?;
+        let snapshot = Snapshot::read(&*standby).await?;
+        let store = Self::from_snapshot(
+            standby,
+            writer,
+            clock,
+            subscriber_links,
+            outstanding,
+            snapshot,
+        )
+        .await?;
+        // Direct store tests start after engine initialization.
+        store.initial.lock().await.take();
+        Ok(store)
+    }
+
+    pub(super) async fn from_snapshot(
+        standby: Arc<dyn Storage>,
+        writer: Writer,
+        clock: Arc<dyn Clock>,
+        subscriber_links: Option<Vec<u8>>,
+        outstanding: Outstanding,
+        snapshot: Snapshot,
     ) -> Result<Self> {
         let dir = writer.dir().to_owned();
         let now = clock.now();
@@ -93,22 +164,8 @@ impl JournalStore {
         .await
         .map_err(backend)?
         .map_err(backend)?;
-        // WAL replay can remove an incident after the outbox snapshot.
-        // Discard only that stale row. Backend failures remain retryable.
-        let mut current = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(id) = row.incident {
-                let incident = match standby.incident(row.account, id).await {
-                    Ok(record) => record.incident,
-                    Err(StorageError::NotFound) => continue,
-                    Err(e) => return Err(e),
-                };
-                if !incident.is_open() {
-                    overlay.resolved.insert(Ref::Db(id.get()));
-                }
-            }
-            current.push(row);
-        }
+        overlay.resolved.extend(outstanding.resolved);
+        let current = outstanding.rows;
         let next_incident = overlay
             .local_ids
             .values()
@@ -126,6 +183,8 @@ impl JournalStore {
             }
         }
         let store = Self {
+            permit: None,
+            initial: Mutex::new(None),
             standby,
             writer,
             clock,
@@ -142,7 +201,8 @@ impl JournalStore {
                 errors,
             }),
         };
-        store.active_monitors_with_states().await?;
+        let rows = store.install(snapshot).await;
+        *store.initial.lock().await = Some(rows);
         Ok(store)
     }
 
@@ -206,6 +266,10 @@ impl JournalStore {
         Ok(engine)
     }
 
+    pub(super) async fn close(self) -> Result<()> {
+        self.writer.close().await.map_err(backend)
+    }
+
     pub(crate) async fn seal(self) -> Result<()> {
         self.writer.seal().await.map_err(backend)
     }
@@ -261,84 +325,17 @@ impl JournalStore {
         ));
     }
 
-    async fn resync_from(
-        &self,
-        mut rows: Vec<(MonitorRecord, Option<MonitorState>)>,
-        mut retries: usize,
-    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
-        // The state and incident queries run in separate snapshots. WAL
-        // replay may resolve or replace an outage between them. Retry the
-        // whole sample before publishing any changes, bounded so a moving
-        // replica cannot keep a resync alive indefinitely.
-        let additions = 'sample: loop {
-            rows.retain(|(r, _)| runnable(r));
-            let changed = {
-                let inner = self.inner.lock().await;
-                rows.iter()
-                    .enumerate()
-                    .filter_map(|(position, (record, state))| {
-                        let id = record.monitor.id;
-                        // Match the engine's resync plan. A running task
-                        // keeps its state until a reload or reassignment.
-                        (inner.active.get(&id).map(|r| r.updated_at) != Some(record.updated_at))
-                            .then_some((position, id, record.account, *state))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let mut additions = Vec::with_capacity(changed.len());
-            let mut verify = HashMap::new();
-            for (position, id, account, state) in changed {
-                let incident = if state.is_some_and(|s| {
-                    s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
-                }) {
-                    let open = self.standby.open_incident_for(account, id).await?;
-                    verify.insert(id, (position, additions.len()));
-                    open
-                } else {
-                    None
-                };
-                additions.push((id, account, state, incident));
-            }
-            if !verify.is_empty() {
-                // An adopted incident can predate the Down observation.
-                // Compare outage identity across reads, not incident time
-                // or counters that advance with every failed check.
-                let after = self.standby.active_monitors_with_states().await?;
-                for (record, state) in &after {
-                    let id = record.monitor.id;
-                    let Some(&(position, index)) = verify.get(&id) else {
-                        continue;
-                    };
-                    let (_, account, before, incident) = &mut additions[index];
-                    if runnable(record)
-                        && record.account == *account
-                        && incident.is_some()
-                        && let (Some(old), Some(new)) = (*before, *state)
-                        && old.status == new.status
-                        && old.since == new.since
-                        && old.outage_since == new.outage_since
-                    {
-                        // The verification read may also have advanced
-                        // the check target. Publish its settings and state
-                        // as one snapshot.
-                        rows[position] = (record.clone(), Some(new));
-                        *before = Some(new);
-                        verify.remove(&id);
-                    }
-                }
-                if !verify.is_empty() {
-                    if retries == 0 {
-                        return Err(StorageError::Backend(
-                            "standby state and incident disagree".into(),
-                        ));
-                    }
-                    retries -= 1;
-                    rows = after;
-                    continue 'sample;
-                }
-            }
-            break additions;
-        };
+    async fn resync_from(&self, rows: Rows, retries: usize) -> Result<Rows> {
+        let snapshot = Snapshot::sample(&*self.standby, Some(self), rows, retries).await?;
+        Ok(self.install(snapshot).await)
+    }
+
+    async fn install(&self, snapshot: Snapshot) -> Rows {
+        let Snapshot {
+            mut rows,
+            additions,
+            ..
+        } = snapshot;
         let mut inner = self.inner.lock().await;
         for (id, account, state, incident) in additions {
             if *inner.accounts.entry(id).or_insert(account) != account {
@@ -416,7 +413,116 @@ impl JournalStore {
                 .or_else(|| inner.baseline.get(&r.monitor.id))
                 .copied();
         }
-        Ok(rows)
+        rows
+    }
+}
+
+impl Snapshot {
+    pub(super) async fn read(standby: &dyn Storage) -> Result<Self> {
+        let rows = standby.active_monitors_with_states().await?;
+        Self::sample(standby, None, rows, 2).await
+    }
+
+    async fn sample(
+        standby: &dyn Storage,
+        store: Option<&JournalStore>,
+        mut rows: Rows,
+        mut retries: usize,
+    ) -> Result<Self> {
+        let mut suspended = Vec::new();
+        // The state and incident queries run in separate snapshots. WAL
+        // replay may resolve or replace an outage between them. Retry the
+        // whole sample before publishing any changes, bounded so a moving
+        // replica cannot keep a resync alive indefinitely.
+        let additions = 'sample: loop {
+            suspended.clear();
+            rows.retain(|(r, _)| {
+                if runnable(r) {
+                    true
+                } else {
+                    suspended.push(r.monitor.id);
+                    false
+                }
+            });
+            let changed = {
+                let inner = match store {
+                    Some(store) => Some(store.inner.lock().await),
+                    None => None,
+                };
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(position, (record, state))| {
+                        let id = record.monitor.id;
+                        // Match the engine's resync plan. A running task
+                        // keeps its state until a reload or reassignment.
+                        (inner
+                            .as_ref()
+                            .and_then(|i| i.active.get(&id))
+                            .map(|r| r.updated_at)
+                            != Some(record.updated_at))
+                        .then_some((position, id, record.account, *state))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut additions = Vec::with_capacity(changed.len());
+            let mut verify = HashMap::new();
+            for (position, id, account, state) in changed {
+                let incident = if state.is_some_and(|s| {
+                    s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
+                }) {
+                    let open = standby.open_incident_for(account, id).await?;
+                    verify.insert(id, (position, additions.len()));
+                    open
+                } else {
+                    None
+                };
+                additions.push((id, account, state, incident));
+            }
+            if !verify.is_empty() {
+                // An adopted incident can predate the Down observation.
+                // Compare outage identity across reads, not incident time
+                // or counters that advance with every failed check.
+                let after = standby.active_monitors_with_states().await?;
+                for (record, state) in &after {
+                    let id = record.monitor.id;
+                    let Some(&(position, index)) = verify.get(&id) else {
+                        continue;
+                    };
+                    let (_, account, before, incident) = &mut additions[index];
+                    if runnable(record)
+                        && record.account == *account
+                        && incident.is_some()
+                        && let (Some(old), Some(new)) = (*before, *state)
+                        && old.status == new.status
+                        && old.since == new.since
+                        && old.outage_since == new.outage_since
+                    {
+                        // The verification read may also have advanced
+                        // the check target. Publish its settings and state
+                        // as one snapshot.
+                        rows[position] = (record.clone(), Some(new));
+                        *before = Some(new);
+                        verify.remove(&id);
+                    }
+                }
+                if !verify.is_empty() {
+                    if retries == 0 {
+                        return Err(StorageError::Backend(
+                            "standby state and incident disagree".into(),
+                        ));
+                    }
+                    retries -= 1;
+                    rows = after;
+                    continue 'sample;
+                }
+            }
+            break additions;
+        };
+        Ok(Self {
+            rows,
+            additions,
+            suspended,
+        })
     }
 }
 
@@ -425,6 +531,11 @@ impl EngineStore for JournalStore {
     async fn active_monitors_with_states(
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
+        // The first engine read must use the exact replay comparison
+        // base captured before the writer published its header.
+        if let Some(rows) = self.initial.lock().await.take() {
+            return Ok(rows);
+        }
         let rows = self.standby.active_monitors_with_states().await?;
         self.resync_from(rows, 2).await
     }
@@ -607,7 +718,9 @@ impl EngineStore for JournalStore {
         token: &ClaimToken,
         _now: Timestamp,
     ) -> Result<bool> {
-        Ok(self.inner.lock().await.outbox.held(id, owner, token))
+        let inner = self.inner.lock().await;
+        Ok(inner.outbox.held(id, owner, token)
+            && self.permit.as_ref().is_none_or(|permit| permit.valid()))
     }
 
     async fn outbox_sent(

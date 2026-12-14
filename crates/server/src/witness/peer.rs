@@ -469,6 +469,7 @@ pub(crate) enum Poller {
 #[derive(Clone)]
 pub(crate) struct PeerClient {
     pub(crate) silence: crate::degraded::detect::Silence,
+    pub(crate) journal: crate::degraded::activation::Gate,
     http: Client,
     url: Url,
     /// `Bearer <token>`, marked sensitive so it is never logged.
@@ -496,13 +497,20 @@ impl PeerClient {
             authorization,
             timeout: timing.peer_request_timeout,
             silence: Default::default(),
+            journal: Default::default(),
         })
     }
 }
 
 impl PeerApi for PeerClient {
     async fn status(&self) -> Result<Reply, PeerError> {
-        self.status_from(Poller::Regular).await
+        let mut reply = self.status_from(Poller::Regular).await?;
+        // Keep observing superseding grants and rule 5 while suppressing
+        // voluntary hand-back until the journal has been reconciled.
+        if self.journal.pending() {
+            reply.ready = false;
+        }
+        Ok(reply)
     }
 }
 
@@ -757,7 +765,7 @@ async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Res
         // The witness client stops only at shutdown, or if it fails.
         client_running: endpoint.witness.has_changed().is_ok(),
         stopping: endpoint.shutdown.is_cancelled(),
-        storage_ok,
+        storage_ok: storage_ok && !endpoint.engine.journal.pending(),
     };
     let status = PeerStatus::of(endpoint.node, &state, now, health);
     (StatusCode::OK, no_store, Json(status)).into_response()

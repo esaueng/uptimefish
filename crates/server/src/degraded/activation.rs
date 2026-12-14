@@ -1,0 +1,387 @@
+//! Node B's read-only input and single-writer session boundary.
+//! An unsealed session belongs to a crashed engine. A sealed session
+//! must go through replay before a normal engine may use the primary.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use uptimefish_core::{MonitorId, Timestamp};
+use uptimefish_engine::Clock;
+use uptimefish_notify::SUBSCRIBER_LINK_SECRET;
+use uptimefish_spool::{Header, Limits, Spool, Standby, SystemDisk, Writer};
+use uptimefish_storage::{OutboxEntry, Page, PostgresStore, Result, Storage, StorageError};
+
+use super::store::{JournalStore, Outstanding, Snapshot};
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn block(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Replica {
+    pool: PgPool,
+    cluster: String,
+    spool: Spool,
+    #[cfg(test)]
+    fixture: Option<Arc<std::sync::Mutex<Option<Prepared>>>>,
+}
+
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageError {
+    StorageError::Backend(Box::new(error))
+}
+
+impl Replica {
+    pub(crate) async fn configure(url: &str, root: PathBuf, gate: &Gate) -> Result<Option<Self>> {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(3))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET default_transaction_read_only = on")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await?;
+        // Until the lineage migration, standby_url supports cold start
+        // and detection only. Never invent a replay identity locally.
+        let cluster: Option<String> = sqlx::query_scalar(
+            "SELECT encode(value, 'hex') FROM server_secrets WHERE name = 'cluster_id'",
+        )
+        .fetch_optional(&pool)
+        .await?;
+        let Some(cluster) = cluster else {
+            // A pre-migration standby cannot prove ownership of an
+            // existing journal. Refuse startup rather than bypass replay.
+            tokio::task::spawn_blocking(move || check_legacy_spool(root))
+                .await
+                .map_err(backend)??;
+            return Ok(None);
+        };
+        if cluster.len() != 32 {
+            return Err(StorageError::Invalid("invalid standby cluster identity"));
+        }
+        let (spool, pending) = tokio::task::spawn_blocking(move || {
+            let spool = Spool::open(root)?;
+            let pending = !spool.pending()?.is_empty();
+            Ok::<_, uptimefish_spool::SpoolError>((spool, pending))
+        })
+        .await
+        .map_err(backend)?
+        .map_err(backend)?;
+        if pending {
+            gate.block();
+        }
+        Ok(Some(Self {
+            pool,
+            cluster,
+            spool,
+            #[cfg(test)]
+            fixture: None,
+        }))
+    }
+
+    async fn metadata(&self) -> Result<Standby> {
+        let (lsn, at): (String, i64) = sqlx::query_as(
+            "SELECT pg_last_wal_replay_lsn()::text,
+                    (extract(epoch FROM pg_last_xact_replay_timestamp()) * 1000)::bigint
+             FROM server_secrets WHERE name = 'cluster_id' AND encode(value,'hex') = $1
+             AND pg_is_in_recovery()",
+        )
+        .bind(&self.cluster)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Standby {
+            replay_lsn: lsn,
+            replay_at: Timestamp::from_unix_millis(at),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn load(
+        &self,
+        epoch: Option<u64>,
+        clock: Arc<dyn Clock>,
+        gate: &Gate,
+    ) -> Result<JournalStore> {
+        self.prepare(epoch, clock)
+            .await?
+            .open(gate, || true, || true)
+            .await?
+            .ok_or(StorageError::Invalid("cancelled test activation"))
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        epoch: Option<u64>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Prepared> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return Ok(fixture.lock().unwrap().take().expect("one activation"));
+        }
+        let db = PostgresStore::from_pool_verified(self.pool.clone()).await?;
+        let now = clock.now();
+        let mut header = Header::new(
+            "b",
+            epoch,
+            now,
+            env!("CARGO_PKG_VERSION"),
+            self.cluster.clone(),
+            self.metadata().await?,
+        )
+        .map_err(backend)?;
+        let links =
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT value FROM server_secrets WHERE name = $1")
+                .bind(SUBSCRIBER_LINK_SECRET)
+                .fetch_optional(&self.pool)
+                .await?;
+        let rows = self.outstanding(&db, now).await?;
+        let outstanding = JournalStore::outstanding(&db, rows).await?;
+        let snapshot = Snapshot::read(&db).await?;
+        header.base_states = snapshot
+            .rows
+            .iter()
+            .filter_map(|(r, s)| s.map(|s| (r.monitor.id, s)))
+            .collect();
+        header.suspended.clone_from(&snapshot.suspended);
+        header.standby = self.metadata().await?;
+        Ok(Prepared {
+            #[cfg(test)]
+            opener: Box::new(open_writer),
+            db: Arc::new(db),
+            spool: self.spool.clone(),
+            header,
+            clock,
+            links,
+            outstanding,
+            snapshot,
+        })
+    }
+
+    async fn outstanding(&self, db: &dyn Storage, now: Timestamp) -> Result<Vec<OutboxEntry>> {
+        let window =
+            i64::try_from(uptimefish_storage::OUTBOX_REPLAY_WINDOW.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = now.as_unix_millis().saturating_sub(window);
+        let ids = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT monitor_id, min(id) FROM alert_outbox
+             WHERE sent_at IS NULL AND expired_at IS NULL AND created_at >= $1
+             GROUP BY monitor_id ORDER BY monitor_id",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut rows = Vec::new();
+        for (id, oldest) in ids {
+            let oldest = u64::try_from(oldest).map_err(backend)?;
+            let id = MonitorId(id.try_into().map_err(backend)?);
+            let mut page = Page::first(256);
+            loop {
+                let batch = db.monitor_outbox(id, page).await?;
+                let done = batch.len() < page.limit as usize
+                    || batch.last().is_some_and(|r| r.id.get() <= oldest);
+                rows.extend(
+                    batch
+                        .into_iter()
+                        .filter(|r| r.sent_at.is_none() && r.expired_at.is_none()),
+                );
+                if done {
+                    break;
+                }
+                page.offset += u64::from(page.limit);
+            }
+        }
+        rows.sort_by_key(|row| row.id);
+        rows.dedup_by_key(|row| row.id);
+        Ok(rows)
+    }
+}
+
+fn open_writer(spool: &Spool, header: &Header) -> Result<Writer> {
+    let limits = Limits {
+        max_result_bytes: 0,
+        ..Limits::default()
+    };
+    match spool.pending().map_err(backend)?.as_slice() {
+        [] => spool.create(header, limits, SystemDisk).map_err(backend),
+        [id] => {
+            let session = spool.read(id).map_err(backend)?;
+            if session.header().cluster_id != header.cluster_id || session.header().node != "b" {
+                return Err(StorageError::Invalid(
+                    "pending journal belongs to another cluster or node",
+                ));
+            }
+            if session.is_sealed() {
+                return Err(StorageError::Invalid("sealed journal awaits replay"));
+            }
+            spool.reopen(id, limits, SystemDisk).map_err(backend)
+        }
+        _ => Err(StorageError::Invalid(
+            "multiple pending journals await replay",
+        )),
+    }
+}
+
+fn check_legacy_spool(root: PathBuf) -> Result<()> {
+    if root.try_exists().map_err(backend)? {
+        let spool = Spool::open(root).map_err(backend)?;
+        if !spool.pending().map_err(backend)?.is_empty() {
+            return Err(StorageError::Invalid(
+                "standby has no cluster identity for pending journal",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Prepared {
+    db: Arc<dyn Storage>,
+    #[cfg(test)]
+    opener: TestOpener,
+    spool: Spool,
+    header: Header,
+    clock: Arc<dyn Clock>,
+    links: Option<Vec<u8>>,
+    outstanding: Outstanding,
+    snapshot: Snapshot,
+}
+
+#[cfg(test)]
+type TestOpener = Box<dyn FnOnce(&Spool, &Header) -> Result<Writer> + Send>;
+
+#[cfg(test)]
+impl Replica {
+    pub(super) async fn fixture(
+        db: Arc<dyn Storage>,
+        spool: Spool,
+        header: Header,
+        clock: Arc<dyn Clock>,
+        opener: TestOpener,
+    ) -> Self {
+        let prepared = Prepared {
+            snapshot: Snapshot::read(&*db).await.unwrap(),
+            outstanding: JournalStore::outstanding(&*db, vec![]).await.unwrap(),
+            db,
+            spool: spool.clone(),
+            header,
+            clock,
+            links: None,
+            opener,
+        };
+        Self {
+            pool: PgPoolOptions::new()
+                .connect_lazy("postgres://localhost")
+                .unwrap(),
+            cluster: String::new(),
+            spool,
+            fixture: Some(Arc::new(std::sync::Mutex::new(Some(prepared)))),
+        }
+    }
+}
+
+impl Prepared {
+    // No database waits after publishing the session. Once the blocking
+    // create starts, join it even on handover and settle its writer.
+    pub(crate) async fn open(
+        self,
+        gate: &Gate,
+        permitted: impl Fn() -> bool,
+        eligible: impl Fn() -> bool,
+    ) -> Result<Option<JournalStore>> {
+        let Self {
+            #[cfg(test)]
+            opener,
+            db,
+            spool,
+            header,
+            clock,
+            links,
+            outstanding,
+            snapshot,
+        } = self;
+        #[cfg(not(test))]
+        let opener = open_writer;
+        // Publication precedes writer thread startup. Even an error may
+        // leave a durable session, so unblock only on proven absence.
+        gate.block();
+        let publication = gate.clone();
+        let (writer, created, spool, id) = tokio::task::spawn_blocking(move || {
+            let created = spool.pending().map_err(backend)?.is_empty();
+            let writer = opener(&spool, &header).inspect_err(|_| {
+                if spool.pending().is_ok_and(|sessions| sessions.is_empty()) {
+                    publication.0.store(false, Ordering::Release);
+                }
+            })?;
+            Ok::<_, StorageError>((writer, created, spool, header.session))
+        })
+        .await
+        .map_err(backend)??;
+        let store =
+            JournalStore::from_snapshot(db, writer, clock, links, outstanding, snapshot).await?;
+        let authorized = permitted();
+        if !authorized || !eligible() {
+            if authorized && !created {
+                // A missed detector sample is not a handover. Leave a
+                // recovered session resumable for the next fresh sample.
+                store.close().await?;
+                return Ok(None);
+            }
+            store.seal().await?;
+            if created {
+                // No engine ever saw this new session. Its only possible
+                // records are copies of the standby's own outstanding rows.
+                tokio::task::spawn_blocking(move || {
+                    spool.finish(&id, uptimefish_spool::Finish::Discarded)
+                })
+                .await
+                .map_err(backend)?
+                .map_err(backend)?;
+                gate.0.store(false, Ordering::Release);
+            }
+            return Ok(None);
+        }
+        Ok(Some(store))
+    }
+}
+
+#[tokio::test]
+async fn missing_identity_refuses_pending_session_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("legacy");
+    check_legacy_spool(root.clone()).unwrap();
+    let header = Header::new(
+        "b",
+        Some(7),
+        Timestamp::EPOCH,
+        "test",
+        "abcd",
+        Standby {
+            replay_lsn: "0/10".into(),
+            replay_at: Timestamp::EPOCH,
+        },
+    )
+    .unwrap();
+    drop(Spool::open(&root).unwrap());
+    check_legacy_spool(root.clone()).unwrap();
+    let spool = Spool::open(&root).unwrap();
+    let writer = open_writer(&spool, &header).unwrap();
+    writer.close().await.unwrap();
+    drop(spool);
+    assert!(matches!(
+        check_legacy_spool(root),
+        Err(StorageError::Invalid(_))
+    ));
+}
