@@ -5942,3 +5942,25 @@ async fn a_pause_queued_after_suspension_keeps_the_probe_and_retires_the_task() 
     assert!(h.store.incidents().is_empty());
     assert!(!tasks.has_task(id));
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_gone_reload_keeps_the_probe_without_applying_it_to_old_settings() {
+    let mut h = Harness::new();
+    h.config.monitor_resync = SEC;
+    h.add(http_monitor(1, 20, 1));
+    h.link(1, 10, "webhook", "hook");
+    h.probe.set(1, down());
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    let engine = h.start();
+    h.sleep_past(h.first_slot(1, 20)).await;
+    h.store.edit_elsewhere(1, |m| m.paused = true);
+    h.store.with(|s| s.fail_monitor = 10);
+    tokio::time::sleep(6 * SEC).await;
+    assert_eq!(h.store.results(1).len(), 1);
+    assert!(h.store.incidents().is_empty());
+    assert!(h.notifier.events("hook").is_empty());
+    h.store.with(|s| s.fail_monitor = 0);
+    tokio::time::sleep(10 * SEC).await;
+    assert_eq!(h.store.state(1).status, Status::Paused);
+    engine.stop().await;
+}

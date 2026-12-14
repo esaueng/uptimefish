@@ -19,6 +19,10 @@ use uptimefish_storage::{
 #[cfg(test)]
 mod tests;
 
+// The v1 journal still accepts gap records at the state cap. Identify
+// exactly which missing reset invalidates a previously saved streak.
+const RESET_GAP: &str = "dropped failure reset for monitor ";
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
     #[error(transparent)]
@@ -36,8 +40,8 @@ fn key() -> Result<Key, Error> {
 }
 
 pub(super) struct Transition {
-    change: Body,
-    prepared: Option<(Timestamp, Body)>,
+    pub(super) change: Body,
+    pub(super) prepared: Option<(Timestamp, Body)>,
 }
 
 impl Transition {
@@ -138,10 +142,17 @@ impl Transition {
 #[derive(Default)]
 pub(super) struct Recovery {
     pub states: BTreeMap<MonitorId, MonitorState>,
+    // A dropped reset can refer to a standby state that has not yet
+    // replaced an obsolete journal observation.
+    pub pending_resets: HashSet<MonitorId>,
     pub open: BTreeMap<MonitorId, (Ref, u64, Incident)>,
     pub resolved: HashSet<Ref>,
     pub sent: HashSet<u64>,
     pub pending: Vec<Record>,
+    pub local_ids: HashMap<Key, u64>,
+    pub accounts: HashMap<Ref, AccountId>,
+    pub deliveries: HashSet<Key>,
+    pub emails: HashMap<(AccountId, Timestamp), u32>,
     /// Successful attempts by outbox reference, for per-recipient skips.
     pub progress: HashMap<Ref, OutboxProgress>,
 }
@@ -158,6 +169,12 @@ impl Recovery {
         for item in session.transitions()? {
             let record = item.map_err(SpoolError::from)?;
             let seq = record.seq;
+            if let Body::Alert {
+                outbox, account, ..
+            } = record.body
+            {
+                overlay.accounts.insert(outbox, AccountId(account));
+            }
             let (key, monitor, target, event) = match record.body {
                 Body::Alert {
                     key,
@@ -207,6 +224,7 @@ impl Recovery {
                     continue;
                 }
                 Body::State { monitor, state } => {
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     continue;
                 }
@@ -218,6 +236,7 @@ impl Recovery {
                     local_id,
                     state,
                 } => {
+                    overlay.local_ids.insert(key, local_id);
                     let target = Ref::Journal(key);
                     let incident = Incident {
                         monitor,
@@ -232,6 +251,7 @@ impl Recovery {
                     {
                         return Err(Error::Invalid(seq));
                     }
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     (key, monitor, target, "down")
                 }
@@ -246,16 +266,29 @@ impl Recovery {
                     if current.is_some_and(|id| id != target) || !overlay.resolved.insert(target) {
                         return Err(Error::Invalid(seq));
                     }
+                    overlay.pending_resets.remove(&monitor);
                     overlay.states.insert(monitor, state);
                     (key, monitor, target, "recovered")
                 }
                 Body::Delivery {
                     alert,
-                    ok: true,
+                    ok,
+                    key,
+                    ref kind,
                     channel,
                     subscriber,
                     ..
                 } => {
+                    if !overlay.deliveries.insert(key) || !ok {
+                        continue;
+                    }
+                    if kind == uptimefish_storage::EMAIL_KIND
+                        && let Some(&account) = overlay.accounts.get(&alert)
+                    {
+                        let month = uptimefish_storage::month_bounds(record.at).0;
+                        let count = overlay.emails.entry((account, month)).or_default();
+                        *count = count.saturating_add(1);
+                    }
                     let progress = overlay.progress.entry(alert).or_default();
                     if let Some(id) = channel {
                         progress.channels.insert(ChannelId(id));
@@ -265,7 +298,26 @@ impl Recovery {
                     }
                     continue;
                 }
-                Body::Delivery { .. } | Body::Gap { .. } | Body::ResultsDropped { .. } => continue,
+                Body::Gap { ref reason } => {
+                    if let Some(id) = reason
+                        .strip_prefix(RESET_GAP)
+                        .and_then(|id| id.parse().ok())
+                        .map(MonitorId)
+                        && !overlay.open.contains_key(&id)
+                    {
+                        if let Some(state) = overlay.states.get_mut(&id)
+                            && state.status != uptimefish_core::Status::Down
+                            && state.outage_since.is_none()
+                        {
+                            state.consecutive_failures = 0;
+                            state.last_failure_at = None;
+                        } else {
+                            overlay.pending_resets.insert(id);
+                        }
+                    }
+                    continue;
+                }
+                Body::ResultsDropped { .. } => continue,
             };
             if let Some(alert) = prepared.remove(&key) {
                 if !matches!(&alert.body, Body::Alert { monitor: id, incident: Some(reference), event: kind, .. }

@@ -1,0 +1,1687 @@
+use super::*;
+use std::num::NonZeroU32;
+use std::time::Duration;
+use uptimefish_core::{
+    Failure, HeartbeatCheck, Interval, Monitor, Outcome, Status, TcpCheck, schedule::first_due,
+};
+use uptimefish_engine::CancellationToken;
+use uptimefish_notify::{ChannelConfig, DeliveryError, Event, EventKind, OutgoingEmail};
+use uptimefish_spool::{Header, Limits, Session, Spool, Standby, SystemDisk};
+use uptimefish_storage::{ChannelId, ChannelInput, DeliveryKey, Page, SqliteStore, TokenHash};
+
+const AT: Timestamp = Timestamp::from_unix_millis(1_000_000);
+
+struct Fixed(Timestamp);
+impl Clock for Fixed {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+struct Scene {
+    _tmp: tempfile::TempDir,
+    db: Arc<dyn Storage>,
+    account: AccountId,
+    id: MonitorId,
+    spool: Spool,
+    header: Header,
+}
+
+impl Scene {
+    async fn new() -> Self {
+        Self::seed(Arc::new(SqliteStore::open_in_memory().await.unwrap())).await
+    }
+
+    async fn seed(db: Arc<dyn Storage>) -> Self {
+        let account = db.ensure_default_account(AT).await.unwrap().id;
+        let monitor = Monitor {
+            id: MonitorId(0),
+            name: "site".into(),
+            check: Check::Tcp(TcpCheck {
+                host: "example.com".into(),
+                port: 443,
+            }),
+            interval: Interval::MIN,
+            timeout: Duration::from_secs(5),
+            failure_threshold: NonZeroU32::MIN,
+            paused: false,
+        };
+        let id = db
+            .create_monitor(account, &monitor, None, AT)
+            .await
+            .unwrap()
+            .monitor
+            .id;
+        db.create_monitor(
+            account,
+            &Monitor {
+                check: Check::Heartbeat(HeartbeatCheck {
+                    grace: Duration::ZERO,
+                }),
+                name: "ping".into(),
+                ..monitor
+            },
+            Some(&TokenHash::of("test")),
+            AT,
+        )
+        .await
+        .unwrap();
+        let channel = db
+            .create_channel(
+                account,
+                &ChannelInput {
+                    name: "hook".into(),
+                    kind: "webhook".into(),
+                    config: uptimefish_storage::ChannelConfig::new(
+                        serde_json::json!({"kind":"webhook","url":"https://example.com/hook"}),
+                    ),
+                    enabled: true,
+                },
+                AT,
+            )
+            .await
+            .unwrap();
+        db.set_monitor_channels(account, id, &[channel.id])
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::open(tmp.path().join("spool")).unwrap();
+        let header = Header::new(
+            "b",
+            Some(7),
+            AT,
+            "test",
+            "abcd",
+            Standby {
+                replay_lsn: "0/10".into(),
+                replay_at: AT,
+            },
+        )
+        .unwrap();
+        Self {
+            _tmp: tmp,
+            db,
+            account,
+            id,
+            spool,
+            header,
+        }
+    }
+
+    async fn load(&self, restart: bool) -> JournalStore {
+        self.load_with_limit(restart, Limits::default().transitions_max_bytes)
+            .await
+    }
+
+    async fn load_with_limit(&self, restart: bool, transitions_max_bytes: u64) -> JournalStore {
+        let limits = Limits {
+            transitions_max_bytes,
+            max_result_bytes: 0,
+            ..Limits::default()
+        };
+        let writer = if restart {
+            self.spool.reopen(&self.header.session, limits, SystemDisk)
+        } else {
+            self.spool.create(&self.header, limits, SystemDisk)
+        }
+        .unwrap();
+        self.load_writer(writer).await
+    }
+
+    async fn load_writer(&self, writer: Writer) -> JournalStore {
+        let rows = self
+            .db
+            .monitor_outbox(self.id, Page::first(20))
+            .await
+            .unwrap();
+        JournalStore::load(
+            self.db.clone(),
+            writer,
+            Arc::new(Fixed(first_due(self.id, Interval::MIN, AT))),
+            None,
+            rows,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn incident(&self) -> Incident {
+        Incident {
+            monitor: self.id,
+            started_at: AT,
+            resolved_at: None,
+            cause: Failure::Timeout,
+        }
+    }
+
+    fn down(&self) -> MonitorState {
+        MonitorState {
+            status: Status::Down,
+            since: Some(AT),
+            outage_since: Some(AT),
+            last_failure_at: Some(AT),
+            consecutive_failures: 1,
+        }
+    }
+
+    fn draft(&self) -> NewOutbox {
+        NewOutbox {
+            monitor_name: "site".into(),
+            monitor_target: "example.com".into(),
+            down_since: AT,
+            created_at: AT,
+            raised_epoch: Some(7),
+            owner: SenderId::new("b").unwrap(),
+            claim: ClaimToken::new("raise").unwrap(),
+        }
+    }
+}
+
+struct Timeout;
+#[async_trait]
+impl Probe for Timeout {
+    fn can_run(&self, _: &Check) -> bool {
+        true
+    }
+    async fn check(&self, m: &Monitor, started_at: Timestamp) -> CheckResult {
+        assert!(matches!(m.check, Check::Tcp(_)));
+        CheckResult {
+            monitor: m.id,
+            location: LocationId(2),
+            started_at,
+            elapsed: Duration::ZERO,
+            outcome: Outcome::Down {
+                failure: Failure::Timeout,
+            },
+            tls_days_remaining: None,
+        }
+    }
+}
+
+struct Sink(std::path::PathBuf, tokio::sync::Notify);
+#[async_trait]
+impl Notifier for Sink {
+    async fn send(&self, _: u64, _: &ChannelConfig, event: &Event) -> Result<(), DeliveryError> {
+        assert!(matches!(event.kind, EventKind::Down { .. }));
+        let session = Session::open(&self.0).unwrap();
+        let snapshot = Recovery::read(&session, AT).unwrap();
+        assert_eq!(snapshot.open.len(), 1);
+        assert_eq!(snapshot.pending.len(), 1);
+        self.1.notify_one();
+        Ok(())
+    }
+    fn email_configured(&self) -> bool {
+        false
+    }
+    async fn send_email(&self, _: u64, _: &OutgoingEmail) -> Result<(), DeliveryError> {
+        panic!()
+    }
+}
+
+#[tokio::test]
+async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
+    exercise_engine(Scene::new().await).await;
+}
+
+async fn exercise_engine(scene: Scene) {
+    let store = Arc::new(scene.load(false).await);
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    let mut config = EngineConfig::new(LocationId(2));
+    config.agents_enabled = true;
+    let engine = store
+        .engine(config, Arc::new(Timeout), sink.clone())
+        .unwrap();
+    let handle = engine.handle();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), sink.1.notified())
+        .await
+        .unwrap();
+    assert_eq!(handle.stats().monitors_scheduled, 1);
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    Arc::into_inner(store).unwrap().seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let snapshot = Recovery::read(&session, AT).unwrap();
+    assert_eq!(snapshot.open.len(), 1);
+    assert!(snapshot.pending.is_empty());
+    assert_eq!(snapshot.deliveries.len(), 1);
+    assert!(
+        session
+            .transitions()
+            .unwrap()
+            .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
+    );
+    assert!(
+        scene
+            .db
+            .account_states(scene.account)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        scene
+            .db
+            .open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scene
+            .db
+            .monitor_outbox(scene.id, Page::first(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(scene.db.newest_result_at(scene.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn interrupted_delivery_reclaims_only_pending_recipients_and_preserves_monthly_count() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let draft = scene.draft();
+    let (incident, row) = store
+        .open_incident(&scene.incident(), &scene.down(), None, Some(&draft))
+        .await
+        .unwrap();
+    let row = row.unwrap();
+    assert!(matches!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), None, Some(&draft))
+            .await,
+        Err(StorageError::Conflict(ConflictKind::OpenIncident))
+    ));
+    let delivery = NewDelivery {
+        account: scene.account,
+        channel: Some(ChannelId(3)),
+        incident: Some(incident.id),
+        channel_kind: EMAIL_KIND.into(),
+        event: "down".into(),
+        at: AT,
+        ok: true,
+        error_code: None,
+        key: DeliveryKey::random(),
+        outbox: Some(row),
+        lease_epoch: Some(7),
+        subscriber: None,
+    };
+    store.record_delivery(&delivery).await.unwrap();
+    store.record_delivery(&delivery).await.unwrap();
+    assert_eq!(store.monthly_emails(scene.account, AT).await.unwrap(), 1);
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    let token = ClaimToken::new("take").unwrap();
+    let claim = store
+        .claim_outbox(&draft.owner, Some(8), &token, AT, 10)
+        .await
+        .unwrap();
+    assert_eq!(claim.claimed.len(), 1);
+    assert_eq!(claim.claimed[0].incident, Some(incident.id));
+    let id = claim.claimed[0].id;
+    assert_eq!(
+        store.outbox_progress(id).await.unwrap().channels,
+        [ChannelId(3)].into()
+    );
+    assert_eq!(store.monthly_emails(scene.account, AT).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .monthly_emails(scene.account, month_bounds(AT).1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        !store
+            .fence_outbox(id, &draft.owner, &draft.claim, AT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fence_outbox(id, &draft.owner, &token, AT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .outbox_sent(id, &draft.owner, &token, AT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .fence_outbox(id, &draft.owner, &token, AT)
+            .await
+            .unwrap()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolving_a_standby_incident_suppresses_its_down_without_mutating_the_replica() {
+    let scene = Scene::new().await;
+    let draft = scene.draft();
+    let (incident, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&draft))
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, Some(&draft))
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, incident.id);
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    let claim = store
+        .claim_outbox(
+            &draft.owner,
+            Some(8),
+            &ClaimToken::new("new").unwrap(),
+            AT,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.superseded.len(), 1);
+    assert!(
+        !claim.more_pending,
+        "recovery must be taken before probes start"
+    );
+    assert_eq!(claim.claimed.len(), 1);
+    assert!(matches!(
+        claim.claimed[0].event,
+        uptimefish_storage::OutboxEvent::Recovered { .. }
+    ));
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(up)
+    );
+    assert!(
+        scene
+            .db
+            .incident(scene.account, incident.id)
+            .await
+            .unwrap()
+            .incident
+            .is_open()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn standby_claim_retries_keep_progress_and_completion_survives_a_restart() {
+    let scene = Scene::new().await;
+    let draft = scene.draft();
+    let (incident, id) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&draft))
+        .await
+        .unwrap();
+    let id = id.unwrap();
+    let owner = SenderId::new("standby").unwrap();
+    let token = ClaimToken::new("first").unwrap();
+    let store = scene.load(false).await;
+    let claim = store
+        .claim_outbox(&owner, Some(8), &token, AT, 1)
+        .await
+        .unwrap();
+    assert_eq!(claim.claimed[0].id, id);
+    assert_eq!(
+        store
+            .claim_outbox(&owner, Some(8), &token, AT, 1)
+            .await
+            .unwrap(),
+        claim
+    );
+    assert!(matches!(
+        store.claim_outbox(&owner, Some(9), &token, AT, 1).await,
+        Err(StorageError::Conflict(ConflictKind::ClaimToken))
+    ));
+    let delivery = NewDelivery {
+        account: scene.account,
+        channel: Some(ChannelId(1)),
+        incident: Some(incident.id),
+        channel_kind: EMAIL_KIND.into(),
+        event: "down".into(),
+        at: AT,
+        ok: true,
+        error_code: None,
+        key: DeliveryKey::random(),
+        outbox: Some(id),
+        lease_epoch: Some(8),
+        subscriber: None,
+    };
+    store.record_delivery(&delivery).await.unwrap();
+    store.writer.close().await.unwrap();
+    let mut store = scene.load(true).await;
+    let token = ClaimToken::new("second").unwrap();
+    let claim = store
+        .claim_outbox(&owner, Some(9), &token, AT, 1)
+        .await
+        .unwrap();
+    assert_eq!(claim.claimed[0].id, id);
+    assert_eq!(store.monthly_emails(scene.account, AT).await.unwrap(), 1);
+    assert_eq!(
+        store.outbox_progress(id).await.unwrap().channels,
+        [ChannelId(1)].into()
+    );
+    let offline = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    offline.close().await;
+    store.standby = offline;
+    let store = Arc::new(store);
+    let mut config = EngineConfig::new(LocationId(2));
+    config.retry.max_attempts = 2;
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    drop(store.engine(config, Arc::new(Timeout), sink).unwrap());
+    assert!(matches!(
+        store.outbox_progress(id).await,
+        Err(StorageError::Backend(_))
+    ));
+    assert_eq!(
+        store.outbox_progress(id).await.unwrap().channels,
+        [ChannelId(1)].into()
+    );
+    assert!(store.outbox_sent(id, &owner, &token, AT).await.unwrap());
+    Arc::into_inner(store)
+        .unwrap()
+        .writer
+        .close()
+        .await
+        .unwrap();
+    let store = scene.load(true).await;
+    assert!(
+        store
+            .claim_outbox(&owner, Some(10), &token, AT, 1)
+            .await
+            .unwrap()
+            .claimed
+            .is_empty()
+    );
+    assert!(
+        scene
+            .db
+            .monitor_outbox(scene.id, Page::first(1))
+            .await
+            .unwrap()[0]
+            .sent_at
+            .is_none()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn resync_hides_suspended_inputs_and_maintenance_cannot_claim_or_create_secrets() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let rows = scene.db.active_monitors().await.unwrap();
+    let mut agent = rows
+        .iter()
+        .find(|r| r.monitor.id == scene.id)
+        .unwrap()
+        .clone();
+    agent.location = Some(LocationId(1 << 32));
+    assert!(!runnable(&agent));
+    let ping = rows.iter().find(|r| r.monitor.id != scene.id).unwrap();
+    assert!(
+        store
+            .monitor(Some(scene.account), ping.monitor.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.active_monitors_with_states().await.unwrap().len(), 1);
+    assert!(
+        !store
+            .claim_maintenance_start(MaintenanceId(1), AT, AT)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store.server_secret(SUBSCRIBER_LINK_SECRET, &[1; 32]).await,
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(
+        scene
+            .db
+            .server_secret(SUBSCRIBER_LINK_SECRET, &[2; 32])
+            .await
+            .unwrap(),
+        vec![2; 32]
+    );
+    assert!(matches!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), agent.location, None)
+            .await,
+        Err(StorageError::Conflict(ConflictKind::NotAssigned))
+    ));
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn engine_reads_from_a_physical_postgres_standby() {
+    use uptimefish_storage::PostgresStore;
+    let (Ok(primary), Ok(standby)) = (
+        std::env::var("UPTIMEFISH_TEST_POSTGRES_URL"),
+        std::env::var("UPTIMEFISH_TEST_STANDBY_URL"),
+    ) else {
+        return;
+    };
+    // Both schema statements interpolate only a fixed prefix and 32 hex digits.
+    let schema = format!("journal_{}", Key::random().unwrap());
+    let scoped = |url: &str| {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}options[search_path]={schema}")
+    };
+    let db = sqlx::PgPool::connect(&primary).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut scene = Scene::seed(Arc::new(
+        PostgresStore::connect(&scoped(&primary)).await.unwrap(),
+    ))
+    .await;
+    let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let replica = sqlx::PgPool::connect(&standby).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= $1::text::pg_lsn",
+        )
+        .bind(&lsn)
+        .fetch_one(&replica)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    scene.db = Arc::new(
+        PostgresStore::connect_verified(&scoped(&standby))
+            .await
+            .unwrap(),
+    );
+    exercise_engine(scene).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_incident_does_not_block_startup_or_send_a_stale_alert() {
+    let scene = Scene::new().await;
+    let draft = scene.draft();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&draft))
+        .await
+        .unwrap();
+    let rows = scene
+        .db
+        .monitor_outbox(scene.id, Page::first(10))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut other = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    other.name = "other".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &other, None, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .delete_monitor(scene.account, scene.id)
+        .await
+        .unwrap();
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), SystemDisk)
+        .unwrap();
+    let store = JournalStore::load(scene.db.clone(), writer, Arc::new(Fixed(AT)), None, rows)
+        .await
+        .unwrap();
+    let active = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0.monitor.id, other.monitor.id);
+    assert!(
+        store
+            .claim_outbox(&draft.owner, Some(8), &draft.claim, AT, 1)
+            .await
+            .unwrap()
+            .claimed
+            .is_empty()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpause_on_resync_imports_the_standby_incident_once() {
+    let scene = Scene::new().await;
+    let (incident, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.monitor.id, scene.id);
+    assert!(store.monitor(None, scene.id).await.unwrap().is_some());
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, incident.id);
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(up)
+    );
+    assert!(
+        store
+            .resolve_incident(scene.id, AT, &up, None, None)
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn resync_retries_when_replay_resolves_between_the_state_and_incident_reads() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene
+        .db
+        .resolve_incident(scene.id, AT, &up, None)
+        .await
+        .unwrap();
+    let rows = store.resync_from(before, 2).await.unwrap();
+    assert_eq!(rows[0].1, Some(up));
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(up)
+    );
+    assert!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn returning_from_an_agent_replaces_local_up_with_the_agents_open_incident() {
+    let scene = Scene::new().await;
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    let store = scene.load(false).await;
+    store.save_state(scene.id, &up).await.unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (opened, _) = scene
+        .db
+        .open_agent_incident(agent.id, &scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    // Gone is handled after WAL replay has already returned the monitor
+    // to this server. Never load the new settings with the old Up state.
+    assert!(
+        store
+            .monitor(Some(scene.account), scene.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(
+        store.monitor(Some(scene.account), scene.id).await.unwrap(),
+        Some(rows[0].0.clone())
+    );
+    assert_eq!(rows[0].1, Some(scene.down()));
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(scene.down())
+    );
+    assert!(matches!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), None, None)
+            .await,
+        Err(StorageError::Conflict(ConflictKind::OpenIncident))
+    ));
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_incident_survives_a_round_trip_through_agent_assignment() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let (opened, _) = store
+        .open_incident(&scene.incident(), &scene.down(), None, None)
+        .await
+        .unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows[0].1, Some(scene.down()));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn adopted_incident_may_predate_the_down_observation() {
+    let scene = Scene::new().await;
+    let (opened, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let adopted = MonitorState {
+        since: Some(later),
+        outage_since: Some(later),
+        last_failure_at: Some(later),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &adopted).await.unwrap();
+    let store = scene.load(false).await;
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(adopted)
+    );
+    let observed = MonitorState {
+        consecutive_failures: 3,
+        ..adopted
+    };
+    store.save_state(scene.id, &observed).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(observed)
+    );
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(later),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, later, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_observations_during_replay_do_not_consume_a_resync_retry() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let (opened, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene.db.save_state(scene.id, &scene.down()).await.unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let later = MonitorState {
+        consecutive_failures: 4,
+        last_failure_at: Some(AT.saturating_add(Duration::from_secs(60))),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &later).await.unwrap();
+    // Even the final allowed sample must succeed for the same outage.
+    let rows = store.resync_from(before, 0).await.unwrap();
+    assert_eq!(rows[0].1, Some(later));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[derive(Default)]
+struct HeldProbe {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Probe for HeldProbe {
+    fn can_run(&self, _: &Check) -> bool {
+        true
+    }
+    async fn check(&self, m: &Monitor, at: Timestamp) -> CheckResult {
+        self.started.notify_one();
+        self.release.notified().await;
+        Timeout.check(m, at).await
+    }
+}
+
+#[tokio::test]
+async fn a_pause_during_a_probe_keeps_the_result_without_opening_an_incident() {
+    let scene = Scene::new().await;
+    let store = Arc::new(scene.load(false).await);
+    let probe = Arc::new(HeldProbe::default());
+    let sink = Arc::new(Sink(
+        store.writer.dir().to_owned(),
+        tokio::sync::Notify::new(),
+    ));
+    let mut config = EngineConfig::new(LocationId(2));
+    config.monitor_resync = Duration::from_millis(50);
+    let engine = store.engine(config, probe.clone(), sink).unwrap();
+    let handle = engine.handle();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        probe.started.notified().await;
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        while store.inner.lock().await.active.contains_key(&scene.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        probe.release.notify_one();
+        while handle.stats().monitors_scheduled != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(handle.stats().checks_completed, 1);
+    assert_eq!(handle.stats().check_results_stored, 1);
+    Arc::into_inner(store).unwrap().seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let snapshot = Recovery::read(&session, AT).unwrap();
+    assert!(snapshot.open.is_empty() && snapshot.pending.is_empty());
+    assert_eq!(snapshot.states[&scene.id].status, Status::Paused);
+    assert!(
+        session
+            .transitions()
+            .unwrap()
+            .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
+    );
+}
+
+#[tokio::test]
+async fn verification_publishes_the_target_that_produced_the_newer_state() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.check = Check::Tcp(TcpCheck {
+        host: "new.example.com".into(),
+        port: 8443,
+    });
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let changed = scene
+        .db
+        .update_monitor(scene.account, &monitor, later)
+        .await
+        .unwrap();
+    let state = MonitorState {
+        consecutive_failures: 2,
+        last_failure_at: Some(later),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    let rows = store.resync_from(before, 0).await.unwrap();
+    assert_eq!(rows, vec![(changed.clone(), Some(state))]);
+    assert_eq!(store.monitor(None, scene.id).await.unwrap(), Some(changed));
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_return_from_an_agent_keeps_the_agents_outage() {
+    let scene = Scene::new().await;
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    let store = scene.load(false).await;
+    store.save_state(scene.id, &up).await.unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (opened, _) = scene
+        .db
+        .open_agent_incident(agent.id, &scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let record = store
+        .monitor(Some(scene.account), scene.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.monitor.paused);
+    let mut state = store.state(scene.account, scene.id).await.unwrap().unwrap();
+    state.pause(AT);
+    assert_eq!(state.outage_since, Some(opened.incident.started_at));
+    store.save_state(scene.id, &state).await.unwrap();
+    store.seal().await.unwrap();
+    let snapshot = Recovery::read(&scene.spool.read(&scene.header.session).unwrap(), AT).unwrap();
+    assert_eq!(snapshot.states[&scene.id].outage_since, Some(AT));
+}
+
+#[tokio::test]
+async fn replayed_pause_resets_journal_failures_across_resume_and_restart() {
+    for restart in [false, true] {
+        let scene = Scene::new().await;
+        let store = scene.load(false).await;
+        let threshold = NonZeroU32::new(2).unwrap();
+        let failure = Outcome::Down {
+            failure: Failure::Timeout,
+        };
+        let mut state = MonitorState::new();
+        assert!(state.observe(&failure, AT, threshold).is_none());
+        store.save_state(scene.id, &state).await.unwrap();
+
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        let mut paused = MonitorState::new();
+        paused.pause(AT);
+        scene.db.save_state(scene.id, &paused).await.unwrap();
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .monitor(Some(scene.account), scene.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .monitor
+                .paused
+        );
+        // The engine sees an already paused state and skips its own write.
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(paused)
+        );
+        let store = if restart {
+            store.writer.close().await.unwrap();
+            scene.load(true).await
+        } else {
+            store
+        };
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], false, AT)
+            .await
+            .unwrap();
+        paused.resume(AT);
+        scene.db.save_state(scene.id, &paused).await.unwrap();
+        let mut resumed = store.active_monitors_with_states().await.unwrap()[0]
+            .1
+            .unwrap();
+        resumed.resume(AT);
+        assert!(resumed.observe(&failure, AT, threshold).is_none());
+        assert!(resumed.observe(&failure, AT, threshold).is_some());
+        store.seal().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restart_while_paused_needs_no_task_to_reset_failures() {
+    check_pause_restart(false).await;
+}
+
+#[tokio::test]
+async fn full_journal_cannot_restore_failures_after_a_dropped_pause() {
+    check_pause_restart(true).await;
+}
+
+async fn check_pause_restart(full: bool) {
+    let scene = Scene::new().await;
+    let limit = if full {
+        1
+    } else {
+        Limits::default().transitions_max_bytes
+    };
+    let store = scene.load_with_limit(false, limit).await;
+    let threshold = NonZeroU32::new(2).unwrap();
+    let failure = Outcome::Down {
+        failure: Failure::Timeout,
+    };
+    let mut state = MonitorState::new();
+    assert!(state.observe(&failure, AT, threshold).is_none());
+    store.save_state(scene.id, &state).await.unwrap();
+    store.writer.flush().await.unwrap();
+    assert_eq!(store.writer.stats().transitions_full, full);
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    state.pause(AT);
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    if full {
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(state)
+        );
+        store.writer.flush().await.unwrap();
+        assert_eq!(store.writer.stats().records_dropped, 1);
+    }
+    store.writer.close().await.unwrap();
+    if !full {
+        // No engine task observes the pause, even during this restart.
+        let paused = scene.load(true).await;
+        assert!(
+            paused
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        paused.writer.close().await.unwrap();
+    }
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    state.resume(AT);
+    scene.db.save_state(scene.id, &state).await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    let mut resumed = store.active_monitors_with_states().await.unwrap()[0]
+        .1
+        .unwrap();
+    resumed.resume(AT);
+    assert!(resumed.observe(&failure, AT, threshold).is_none());
+    assert!(resumed.observe(&failure, AT, threshold).is_some());
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_restart_keeps_active_failure_counts() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let state = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &state).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(state)
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn second_startup_snapshot_can_observe_pause_without_a_task() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &streak).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    let resumed = store.active_monitors_with_states().await.unwrap()[0]
+        .1
+        .unwrap();
+    assert_eq!(resumed.consecutive_failures, 0);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn buffered_cap_crossing_cannot_hide_a_pause_from_crash_recovery() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &streak).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    let buffered = store.writer.append(
+        AT,
+        Body::Gap {
+            reason: "unrelated".into(),
+        },
+    );
+    // A subsequent passing observation clears memory but is itself
+    // dropped at the cap. The disk still holds the earlier failure.
+    store
+        .save_state(scene.id, &MonitorState::new())
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Read the durable prefix directly, without closing or flushing the writer.
+    let session = Session::open(store.writer.dir()).unwrap();
+    let recovered = Recovery::read(&session, AT).unwrap();
+    assert_eq!(recovered.states[&scene.id].consecutive_failures, 0);
+    buffered.await.unwrap();
+    assert!(store.writer.stats().transitions_full);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_alert_crossing_cap_preserves_unrelated_streak() {
+    let scene = Scene::new().await;
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.name = "other".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &monitor, None, AT)
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(other, &streak).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&scene.draft()))
+        .await
+        .unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    assert!(store.writer.stats().transitions_full);
+    assert_eq!(
+        store.state(scene.account, other).await.unwrap(),
+        Some(streak)
+    );
+    store.seal().await.unwrap();
+}
+
+fn one_failure() -> MonitorState {
+    MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    }
+}
+
+#[tokio::test]
+async fn standby_only_streak_is_reset_between_startup_snapshots() {
+    for limit in [0, Limits::default().transitions_max_bytes] {
+        let scene = Scene::new().await;
+        let up = MonitorState {
+            status: Status::Up,
+            since: Some(AT),
+            ..one_failure()
+        };
+        scene.db.save_state(scene.id, &up).await.unwrap();
+        let store = scene.load_with_limit(false, limit).await;
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], false, AT)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.active_monitors_with_states().await.unwrap()[0]
+                .1
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        store.writer.close().await.unwrap();
+        let store = scene.load_with_limit(true, limit).await;
+        assert_eq!(
+            store
+                .state(scene.account, scene.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        assert_eq!(
+            store.state(scene.account, scene.id).await.unwrap(),
+            Some(MonitorState {
+                consecutive_failures: 0,
+                last_failure_at: None,
+                ..up
+            })
+        );
+        store.seal().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_pass_invalidates_the_active_streak_on_restart() {
+    let scene = Scene::new().await;
+    let store = scene.load_with_limit(false, 1).await;
+    store.save_state(scene.id, &one_failure()).await.unwrap();
+    store.writer.flush().await.unwrap();
+    assert!(store.writer.stats().transitions_full);
+    let mut passing = MonitorState::new();
+    passing.observe(&Outcome::Up { status: None }, AT, NonZeroU32::MIN);
+    store.save_state(scene.id, &passing).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, 1).await;
+    assert_eq!(
+        store
+            .state(scene.account, scene.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
+    let scene = Scene::new().await;
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.name = "second".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &monitor, None, AT)
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let store = scene.load(false).await;
+    for id in [scene.id, other] {
+        store.save_state(id, &one_failure()).await.unwrap();
+    }
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    // Hold the writer on a space check before it processes either
+    // reset. A fast sync cannot make the cancellation point disappear.
+    struct Gate {
+        initial: std::cell::Cell<bool>,
+        entered: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl uptimefish_spool::DiskSpace for Gate {
+        fn space(&self, dir: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
+            if self.initial.replace(false) {
+                return SystemDisk.space(dir);
+            } else if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.release.recv();
+            }
+            SystemDisk.space(dir)
+        }
+    }
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = scene
+        .spool
+        .reopen(
+            &scene.header.session,
+            Limits {
+                transitions_max_bytes: limit,
+                ..Limits::default()
+            },
+            Gate {
+                initial: true.into(),
+                entered: Some(entered).into(),
+                release: wait,
+            },
+        )
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let barrier = store.writer.flush();
+    blocked.await.unwrap();
+    {
+        let mut inner = store.inner.lock().await;
+        let empty = HashMap::new();
+        let mut reset = Box::pin(store.reset_inactive_counts(&mut inner, &empty));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(reset.as_mut().poll(&mut cx).is_pending());
+        // Cancel at the first suspension point, as on a resync timeout.
+    }
+    release.send(()).unwrap();
+    barrier.await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    for id in [scene.id, other] {
+        assert_eq!(
+            store
+                .state(scene.account, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+    }
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_after_standby_resolution_survives_a_stale_down_record() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let store = scene.load_with_limit(false, 1).await;
+    store.save_state(scene.id, &scene.down()).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(later),
+        last_failure_at: Some(later),
+        ..one_failure()
+    };
+    scene
+        .db
+        .resolve_incident(scene.id, later, &up, None)
+        .await
+        .unwrap();
+    let monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    scene
+        .db
+        .update_monitor(scene.account, &monitor, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(up)
+    );
+    let passing = MonitorState {
+        consecutive_failures: 0,
+        last_failure_at: None,
+        ..up
+    };
+    store.save_state(scene.id, &passing).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, 1).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(passing)
+    );
+    store.seal().await.unwrap();
+}

@@ -27,6 +27,7 @@
 //! record and does not seal the session, so a reader treats the segment's
 //! tail as a crash's and [`Spool::reopen`](crate::Spool::reopen) repairs it.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{self, BufWriter, Write};
@@ -42,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use uptimefish_core::{CheckResult, Timestamp};
+use uptimefish_core::{CheckResult, MonitorId, Status, Timestamp};
 
 use crate::durable::Fs;
 use crate::error::{AppendError, DropReason, SpoolError};
@@ -226,6 +227,7 @@ impl Writer {
             transitions: BufWriter::new(transitions),
             transitions_error: None,
             transitions_dirty: false,
+            reset_gaps: HashSet::new(),
             must_sync: false,
             next_seq,
             waiting: Vec::new(),
@@ -487,6 +489,9 @@ struct Worker {
     transitions_error: Option<Arc<io::Error>>,
     /// Written to `transitions` since the last sync.
     transitions_dirty: bool,
+    // At the cap no new streak can be stored by a state record. One
+    // reset gap per monitor per writer invalidates any earlier streak.
+    reset_gaps: HashSet<MonitorId>,
     /// A synced record is waiting for its sync.
     must_sync: bool,
     next_seq: u64,
@@ -604,6 +609,21 @@ impl Worker {
                 >= self.limits.transitions_max_bytes
         {
             self.shared.records_dropped.fetch_add(1, Ordering::Relaxed);
+            // The caller may discard the acknowledgement or time out.
+            // Record a lost reset in queue order, before any later flush.
+            if let Body::State { monitor, state } = body
+                && state.consecutive_failures == 0
+                && state.status != Status::Down
+                && state.outage_since.is_none()
+                && self.reset_gaps.insert(monitor)
+            {
+                let reason = format!("dropped failure reset for monitor {monitor}");
+                if let Err(error) = self.write_record(at, Body::Gap { reason }) {
+                    let _ = ack.send(Err(error));
+                    return;
+                }
+                self.must_sync = true;
+            }
             let _ = ack.send(Err(AppendError::TransitionsFull));
             return;
         }

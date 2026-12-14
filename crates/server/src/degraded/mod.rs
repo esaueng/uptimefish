@@ -1,8 +1,9 @@
-//! Node B's observations during primary outages. This module never grants
-//! permission to run an engine or changes the witness state.
+//! Node B's outage detection and local monitoring. The supervisor remains
+//! responsible for authorizing engine starts and draining the previous run.
 
 pub(crate) mod detect;
-
-// The supervisor will start the journal only once the standby store is wired.
-#[allow(dead_code)]
 mod journal;
+
+// The mode controller will own the session and start the engine.
+#[allow(dead_code)]
+pub(crate) mod store;

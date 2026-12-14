@@ -1660,3 +1660,42 @@ fn a_torn_tail_in_a_sealed_session_is_corruption() {
     assert!(results.next().is_none());
     assert_eq!(results.torn_tail(), None);
 }
+
+#[test]
+fn full_journal_records_each_lost_counter_reset_once_even_without_a_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1_000);
+    let writer = spool
+        .create(
+            &header,
+            Limits {
+                transitions_max_bytes: 0,
+                ..limits()
+            },
+            plenty(),
+        )
+        .unwrap();
+    for id in [1, 1, 2, 1, 2] {
+        drop(writer.append(
+            at(1),
+            Body::State {
+                monitor: MonitorId(id),
+                state: MonitorState::new(),
+            },
+        ));
+    }
+    writer.flush().wait().unwrap();
+    assert_eq!(writer.stats().records_dropped, 5);
+    writer.close().wait().unwrap();
+    let read = records(&spool.read(&header.session).unwrap());
+    assert_eq!(read.len(), 2);
+    for (record, id) in read.iter().zip([1, 2]) {
+        assert_eq!(
+            record.body,
+            Body::Gap {
+                reason: format!("dropped failure reset for monitor {id}")
+            }
+        );
+    }
+}

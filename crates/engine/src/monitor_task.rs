@@ -614,13 +614,16 @@ impl MonitorTask {
         }
         let stored = match self.record.as_ref() {
             None if self.suspended_account.is_none() => return,
-            Some(current) if !switched_kind(&record, current) => {
+            // A failed reload can leave the old record installed even
+            // after reconciliation has seen a pause. Keep the completed
+            // probe in history without changing state on stale settings.
+            Some(current) if self.retry_reload.is_none() && !switched_kind(&record, current) => {
                 self.process(&record, Some(&result), &result.outcome, started_at)
                     .await
                     .stored
             }
             _ => {
-                tracing::debug!("check finished after suspension or a change of kind; not applied");
+                tracing::debug!("check finished with stale or suspended settings; not applied");
                 self.store_unapplied(&result).await
             }
         };
