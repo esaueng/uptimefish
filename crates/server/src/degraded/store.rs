@@ -51,7 +51,7 @@ struct Inner {
     overlay: Recovery,
     accounts: HashMap<MonitorId, AccountId>,
     baseline: BTreeMap<MonitorId, MonitorState>,
-    active: HashMap<MonitorId, Timestamp>,
+    active: HashMap<MonitorId, MonitorRecord>,
     next_incident: u64,
     outbox: Outbox,
     progress_failures: HashMap<OutboxId, u32>,
@@ -221,44 +221,51 @@ impl JournalStore {
                         let id = record.monitor.id;
                         // Match the engine's resync plan. A running task
                         // keeps its state until a reload or reassignment.
-                        (inner.active.get(&id) != Some(&record.updated_at)).then_some((
-                            id,
-                            record.account,
-                            *state,
-                        ))
+                        (inner.active.get(&id).map(|r| r.updated_at) != Some(record.updated_at))
+                            .then_some((id, record.account, *state))
                     })
                     .collect::<Vec<_>>()
             };
             let mut additions = Vec::with_capacity(changed.len());
+            let mut verify = HashMap::new();
             for (id, account, state) in changed {
-                let incident = if let Some(saved) = state.filter(|s| {
+                let incident = if state.is_some_and(|s| {
                     s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
                 }) {
                     let open = self.standby.open_incident_for(account, id).await?;
-                    let since = saved.outage_since.or(saved.since);
-                    if !open.is_some_and(|r| since.is_none_or(|at| at == r.incident.started_at)) {
-                        if retries == 0 {
-                            return Err(StorageError::Backend(
-                                "standby state and incident disagree".into(),
-                            ));
-                        }
-                        retries -= 1;
-                        rows = self.standby.active_monitors_with_states().await?;
-                        continue 'sample;
-                    }
+                    verify.insert(id, (account, state, open.is_some()));
                     open
                 } else {
                     None
                 };
                 additions.push((id, account, state, incident));
             }
+            if !verify.is_empty() {
+                // Adoption leaves the incident's original start time intact
+                // and saves the adopting check's time in the state. Verify
+                // the state across the lookup instead of comparing times.
+                let after = self.standby.active_monitors_with_states().await?;
+                for (record, state) in &after {
+                    let id = record.monitor.id;
+                    if runnable(record) && verify.get(&id) == Some(&(record.account, *state, true))
+                    {
+                        verify.remove(&id);
+                    }
+                }
+                if !verify.is_empty() {
+                    if retries == 0 {
+                        return Err(StorageError::Backend(
+                            "standby state and incident disagree".into(),
+                        ));
+                    }
+                    retries -= 1;
+                    rows = after;
+                    continue 'sample;
+                }
+            }
             break additions;
         };
         let mut inner = self.inner.lock().await;
-        inner.active = rows
-            .iter()
-            .map(|(r, _)| (r.monitor.id, r.updated_at))
-            .collect();
         for (id, account, state, incident) in additions {
             if *inner.accounts.entry(id).or_insert(account) != account {
                 continue;
@@ -286,7 +293,14 @@ impl JournalStore {
                 } else {
                     saved.outage_since
                 };
-                if outage != current.map(|row| row.incident.started_at) {
+                // An adopted outage is dated by its observation, which
+                // can be later than the database incident it refers to.
+                let baseline_outage = current.and_then(|row| {
+                    state
+                        .and_then(|s| s.outage_since.or(s.since))
+                        .or(Some(row.incident.started_at))
+                });
+                if outage != baseline_outage {
                     inner.overlay.states.remove(&id);
                 }
             }
@@ -301,6 +315,10 @@ impl JournalStore {
             }
         }
         rows.retain(|(r, _)| inner.accounts.get(&r.monitor.id) == Some(&r.account));
+        inner.active = rows
+            .iter()
+            .map(|(r, _)| (r.monitor.id, r.clone()))
+            .collect();
         for (r, state) in &mut rows {
             // A journaled observation overrides the corresponding standby baseline.
             *state = inner
@@ -328,17 +346,14 @@ impl EngineStore for JournalStore {
         account: Option<AccountId>,
         id: MonitorId,
     ) -> Result<Option<MonitorRecord>> {
-        let Some(owner) = self.inner.lock().await.accounts.get(&id).copied() else {
-            return Ok(None);
-        };
-        if account.is_some_and(|a| a != owner) {
-            return Ok(None);
-        }
-        match self.standby.monitor(owner, id).await {
-            Ok(r) if runnable(&r) && (account.is_some() || !r.monitor.paused) => Ok(Some(r)),
-            Ok(_) | Err(StorageError::NotFound) => Ok(None),
-            Err(e) => Err(e),
-        }
+        // A task handling Gone must not see an assignment that returned
+        // after the bulk read until its state and incident are installed too.
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .active
+            .get(&id)
+            .filter(|r| account.is_none_or(|a| a == r.account))
+            .cloned())
     }
 
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>> {

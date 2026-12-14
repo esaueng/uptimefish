@@ -812,7 +812,20 @@ async fn returning_from_an_agent_replaces_local_up_with_the_agents_open_incident
         .set_monitor_location(scene.account, scene.id, None, AT)
         .await
         .unwrap();
+    // Gone is handled after WAL replay has already returned the monitor
+    // to this server. Never load the new settings with the old Up state.
+    assert!(
+        store
+            .monitor(Some(scene.account), scene.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(
+        store.monitor(Some(scene.account), scene.id).await.unwrap(),
+        Some(rows[0].0.clone())
+    );
     assert_eq!(rows[0].1, Some(scene.down()));
     assert_eq!(
         store.state(scene.account, scene.id).await.unwrap(),
@@ -871,6 +884,51 @@ async fn local_incident_survives_a_round_trip_through_agent_assignment() {
     };
     let (resolved, _) = store
         .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn adopted_incident_may_predate_the_down_observation() {
+    let scene = Scene::new().await;
+    let (opened, _) = scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let later = AT.saturating_add(Duration::from_secs(60));
+    let adopted = MonitorState {
+        since: Some(later),
+        outage_since: Some(later),
+        last_failure_at: Some(later),
+        ..scene.down()
+    };
+    scene.db.save_state(scene.id, &adopted).await.unwrap();
+    let store = scene.load(false).await;
+    assert_eq!(
+        store.active_monitors_with_states().await.unwrap()[0].1,
+        Some(adopted)
+    );
+    let observed = MonitorState {
+        consecutive_failures: 3,
+        ..adopted
+    };
+    store.save_state(scene.id, &observed).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(observed)
+    );
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(later),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, later, &up, None, None)
         .await
         .unwrap();
     assert_eq!(resolved.unwrap().id, opened.id);
