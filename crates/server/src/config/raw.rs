@@ -18,6 +18,7 @@ pub(super) struct Raw {
     pub server: RawServer,
     pub database: RawDatabase,
     pub checks: RawChecks,
+    pub spool: RawSpool,
     pub retention: RawRetention,
     pub smtp: Option<RawSmtp>,
     pub auth: RawAuth,
@@ -40,6 +41,13 @@ pub(super) struct RawDatabase {
     pub url: Option<Secret>,
     pub migrate: Option<Flag>,
     pub standby_url: Option<Secret>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct RawSpool {
+    pub max_result_bytes: Option<Num<u64>>,
+    pub min_free_bytes: Option<Num<u64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]

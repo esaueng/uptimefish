@@ -27,7 +27,7 @@ pub const PASSWORD_VAR: &str = "UPTIMEFISH_PASSWORD";
 pub const PASSWORD_FILE_VAR: &str = "UPTIMEFISH_PASSWORD_FILE";
 
 /// The config file's sections.
-pub(super) const SECTIONS: [&str; 9] = [
+pub(super) const SECTIONS: [&str; 10] = [
     "server",
     "database",
     "checks",
@@ -37,6 +37,7 @@ pub(super) const SECTIONS: [&str; 9] = [
     "log",
     "witness",
     "agents",
+    "spool",
 ];
 
 /// Prefixed variables that are not settings.

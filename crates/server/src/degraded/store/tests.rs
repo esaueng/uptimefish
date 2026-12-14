@@ -220,12 +220,40 @@ impl Notifier for Sink {
 
 #[tokio::test]
 async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
-    exercise_engine(Scene::new().await).await;
+    exercise_engine(Scene::new().await, None).await;
 }
 
-async fn exercise_engine(scene: Scene) {
+#[tokio::test]
+async fn refused_results_leave_incidents_and_alerts_intact() {
+    use uptimefish_spool::DropReason;
+    for reason in [DropReason::ResultCap, DropReason::FreeSpace] {
+        exercise_engine(Scene::new().await, Some(reason)).await;
+    }
+}
+
+struct TestSpace(u64);
+impl uptimefish_spool::DiskSpace for TestSpace {
+    fn space(&self, _: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
+        Ok(uptimefish_spool::Space {
+            available: self.0,
+            total: 32 << 30,
+        })
+    }
+}
+
+async fn exercise_engine(scene: Scene, refused: Option<uptimefish_spool::DropReason>) {
     let before = scene.db.account_states(scene.account).await.unwrap();
-    let store = Arc::new(scene.load(false).await);
+    use uptimefish_spool::DropReason;
+    let mut config = crate::config::SpoolConfig::default();
+    if refused == Some(DropReason::ResultCap) {
+        config.max_result_bytes = 0;
+    }
+    let available = config.min_free_bytes - u64::from(refused == Some(DropReason::FreeSpace));
+    let writer = scene
+        .spool
+        .create(&scene.header, config.limits(), TestSpace(available))
+        .unwrap();
+    let store = Arc::new(scene.load_writer(writer).await);
     let sink = Arc::new(Sink(
         store.writer.dir().to_owned(),
         tokio::sync::Notify::new(),
@@ -250,12 +278,36 @@ async fn exercise_engine(scene: Scene) {
     assert_eq!(snapshot.open.len(), 1);
     assert!(snapshot.pending.is_empty());
     assert_eq!(snapshot.deliveries.len(), 1);
-    assert!(
-        session
-            .transitions()
-            .unwrap()
-            .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
-    );
+    let results = session
+        .results()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let drops = session
+        .transitions()
+        .unwrap()
+        .filter_map(|r| match r.unwrap().body {
+            Body::ResultsDropped { reason, count, .. } => Some((reason, count)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if let Some(reason) = refused {
+        assert!(results.is_empty());
+        assert_eq!(drops, [(reason, 1)]);
+    } else {
+        assert!(drops.is_empty());
+        assert_eq!(results.len(), 1);
+        let entry = &results[0];
+        assert_eq!((entry.segment, entry.offset), (1, 0));
+        assert_eq!(entry.result.monitor, scene.id);
+        assert_eq!(entry.result.location, LocationId(2));
+        assert_eq!(
+            entry.result.outcome,
+            Outcome::Down {
+                failure: Failure::Timeout
+            }
+        );
+    }
     assert_eq!(
         scene.db.account_states(scene.account).await.unwrap(),
         before
@@ -628,7 +680,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     use crate::degraded::activation::{Gate, Replica};
     let root = scene._tmp.path().join("activation");
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -644,7 +696,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(!gate.pending());
     drop(local);
     assert!(Spool::open(&root).unwrap().pending().unwrap().is_empty());
-    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -661,7 +713,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     store.writer.close().await.unwrap();
     drop(local);
     let gate = Gate::default();
-    let local = Replica::configure(&scoped(&standby), root, &gate)
+    let local = Replica::configure(&scoped(&standby), root, &gate, Limits::default())
         .await
         .unwrap()
         .unwrap();
@@ -686,6 +738,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         &scoped(&standby),
         scene._tmp.path().join("interrupted"),
         &gate,
+        Limits::default(),
     )
     .await
     .unwrap()
@@ -707,7 +760,7 @@ async fn engine_reads_from_a_physical_postgres_standby() {
     assert!(gate.pending());
     assert!(Session::open(&dir).unwrap().is_sealed());
     drop(local);
-    exercise_engine(scene).await;
+    exercise_engine(scene, None).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
         .await
@@ -1979,10 +2032,10 @@ async fn handover_joins_publication_before_discarding_unused_session() {
         scene.spool.clone(),
         scene.header.clone(),
         Arc::new(Fixed(AT)),
-        Box::new(move |spool, header| {
+        Box::new(move |spool, header, limits| {
             notify.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(spool.create(header, Limits::default(), SystemDisk).unwrap())
+            Ok(spool.create(header, limits, SystemDisk).unwrap())
         }),
     )
     .await;
@@ -2006,9 +2059,9 @@ async fn writer_start_error_blocks_only_if_publication_left_a_session() {
             scene.spool.clone(),
             scene.header.clone(),
             Arc::new(Fixed(AT)),
-            Box::new(move |spool, header| {
+            Box::new(move |spool, header, limits| {
                 if publish {
-                    let writer = spool.create(header, Limits::default(), SystemDisk).unwrap();
+                    let writer = spool.create(header, limits, SystemDisk).unwrap();
                     tokio::runtime::Handle::current()
                         .block_on(writer.close())
                         .unwrap();
@@ -2037,10 +2090,8 @@ async fn missed_sample_preserves_recovered_session_for_fresh_activation() {
             scene.spool.clone(),
             scene.header.clone(),
             Arc::new(Fixed(AT)),
-            Box::new(|spool, header| {
-                Ok(spool
-                    .reopen(&header.session, Limits::default(), SystemDisk)
-                    .unwrap())
+            Box::new(|spool, header, limits| {
+                Ok(spool.reopen(&header.session, limits, SystemDisk).unwrap())
             }),
         )
         .await;
@@ -2053,4 +2104,50 @@ async fn missed_sample_preserves_recovered_session_for_fresh_activation() {
             store.seal().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn reopening_uses_the_new_budget_and_preserves_existing_history() {
+    use crate::degraded::activation::open_writer_on;
+    let scene = Scene::new().await;
+    let result = CheckResult {
+        monitor: scene.id,
+        location: LocationId(2),
+        started_at: AT,
+        elapsed: Duration::from_millis(45),
+        outcome: Outcome::Up { status: Some(200) },
+        tls_days_remaining: Some(20),
+    };
+    let first = open_writer_on(
+        &scene.spool,
+        &scene.header,
+        Limits::default(),
+        TestSpace(8 << 30),
+    )
+    .unwrap();
+    let store = scene.load_writer(first).await;
+    store.append_applied_result(&result).await.unwrap();
+    let bytes = store.writer.stats().results_bytes;
+    store.close().await.unwrap();
+    assert!(bytes > 0);
+    let limits = Limits {
+        max_result_bytes: bytes,
+        ..Limits::default()
+    };
+    let second = open_writer_on(&scene.spool, &scene.header, limits, TestSpace(8 << 30)).unwrap();
+    let store = scene.load_writer(second).await;
+    store.append_maintenance_result(&result).await.unwrap();
+    store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let mut results = session.results().unwrap();
+    assert_eq!(results.next().unwrap().unwrap().result, result);
+    assert!(results.next().is_none());
+    assert!(session.transitions().unwrap().any(|r| matches!(
+        r.unwrap().body,
+        Body::ResultsDropped {
+            reason: uptimefish_spool::DropReason::ResultCap,
+            count: 1,
+            ..
+        }
+    )));
 }

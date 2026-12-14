@@ -34,6 +34,7 @@ pub(crate) struct Replica {
     pool: PgPool,
     cluster: String,
     spool: Spool,
+    limits: Limits,
     #[cfg(test)]
     fixture: Option<Arc<std::sync::Mutex<Option<Prepared>>>>,
 }
@@ -43,7 +44,12 @@ fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageErro
 }
 
 impl Replica {
-    pub(crate) async fn configure(url: &str, root: PathBuf, gate: &Gate) -> Result<Option<Self>> {
+    pub(crate) async fn configure(
+        url: &str,
+        root: PathBuf,
+        gate: &Gate,
+        limits: Limits,
+    ) -> Result<Option<Self>> {
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(3))
             .after_connect(|conn, _| {
@@ -89,6 +95,7 @@ impl Replica {
             pool,
             cluster,
             spool,
+            limits,
             #[cfg(test)]
             fixture: None,
         }))
@@ -164,6 +171,7 @@ impl Replica {
             opener: Box::new(open_writer),
             db: Arc::new(db),
             spool: self.spool.clone(),
+            limits: self.limits.clone(),
             header,
             clock,
             links,
@@ -210,13 +218,18 @@ impl Replica {
     }
 }
 
-fn open_writer(spool: &Spool, header: &Header) -> Result<Writer> {
-    let limits = Limits {
-        max_result_bytes: 0,
-        ..Limits::default()
-    };
+fn open_writer(spool: &Spool, header: &Header, limits: Limits) -> Result<Writer> {
+    open_writer_on(spool, header, limits, SystemDisk)
+}
+
+pub(super) fn open_writer_on(
+    spool: &Spool,
+    header: &Header,
+    limits: Limits,
+    disk: impl uptimefish_spool::DiskSpace,
+) -> Result<Writer> {
     match spool.pending().map_err(backend)?.as_slice() {
-        [] => spool.create(header, limits, SystemDisk).map_err(backend),
+        [] => spool.create(header, limits, disk).map_err(backend),
         [id] => {
             let session = spool.read(id).map_err(backend)?;
             if session.header().cluster_id != header.cluster_id || session.header().node != "b" {
@@ -227,7 +240,7 @@ fn open_writer(spool: &Spool, header: &Header) -> Result<Writer> {
             if session.is_sealed() {
                 return Err(StorageError::Invalid("sealed journal awaits replay"));
             }
-            spool.reopen(id, limits, SystemDisk).map_err(backend)
+            spool.reopen(id, limits, disk).map_err(backend)
         }
         _ => Err(StorageError::Invalid(
             "multiple pending journals await replay",
@@ -251,6 +264,7 @@ pub(crate) struct Prepared {
     db: Arc<dyn Storage>,
     #[cfg(test)]
     opener: TestOpener,
+    limits: Limits,
     spool: Spool,
     header: Header,
     clock: Arc<dyn Clock>,
@@ -260,7 +274,7 @@ pub(crate) struct Prepared {
 }
 
 #[cfg(test)]
-type TestOpener = Box<dyn FnOnce(&Spool, &Header) -> Result<Writer> + Send>;
+type TestOpener = Box<dyn FnOnce(&Spool, &Header, Limits) -> Result<Writer> + Send>;
 
 #[cfg(test)]
 impl Replica {
@@ -276,6 +290,7 @@ impl Replica {
             outstanding: JournalStore::outstanding(&*db, vec![]).await.unwrap(),
             db,
             spool: spool.clone(),
+            limits: Limits::default(),
             header,
             clock,
             links: None,
@@ -287,6 +302,7 @@ impl Replica {
                 .unwrap(),
             cluster: String::new(),
             spool,
+            limits: Limits::default(),
             fixture: Some(Arc::new(std::sync::Mutex::new(Some(prepared)))),
         }
     }
@@ -304,6 +320,7 @@ impl Prepared {
         let Self {
             #[cfg(test)]
             opener,
+            limits,
             db,
             spool,
             header,
@@ -320,7 +337,7 @@ impl Prepared {
         let publication = gate.clone();
         let (writer, created, spool, id) = tokio::task::spawn_blocking(move || {
             let created = spool.pending().map_err(backend)?.is_empty();
-            let writer = opener(&spool, &header).inspect_err(|_| {
+            let writer = opener(&spool, &header, limits).inspect_err(|_| {
                 if spool.pending().is_ok_and(|sessions| sessions.is_empty()) {
                     publication.0.store(false, Ordering::Release);
                 }
@@ -377,7 +394,7 @@ async fn missing_identity_refuses_pending_session_only() {
     drop(Spool::open(&root).unwrap());
     check_legacy_spool(root.clone()).unwrap();
     let spool = Spool::open(&root).unwrap();
-    let writer = open_writer(&spool, &header).unwrap();
+    let writer = open_writer(&spool, &header, Limits::default()).unwrap();
     writer.close().await.unwrap();
     drop(spool);
     assert!(matches!(
