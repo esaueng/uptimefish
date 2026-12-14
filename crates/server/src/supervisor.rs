@@ -8,7 +8,7 @@
 //! which the sending node would then adopt without alerting, and both
 //! would overwrite the same monitor states.
 //!
-//! The supervisor follows [`WitnessState::role`]. It has two states:
+//! The supervisor follows [`WitnessState::role`]. It has three states:
 //!
 //! - **Idle**, with no engine, while the role is starting or passive. When
 //!   the role allows sending, after a grant or by rule 5, it builds a new
@@ -18,6 +18,10 @@
 //!   of the lease this node holds as it starts, and one started by rule 5
 //!   under none, even when the node still remembers a grant whose deadline
 //!   has passed.
+//! - **Retrying** after a backend error loading monitors. No engine
+//!   checks during the five-second wait. The witness client continues
+//!   independently. The supervisor returns to idle to check the latest
+//!   role and epoch before starting another engine.
 //! - **Running** one engine. When the role no longer allows sending, on a
 //!   `409` or another definite refusal, or once the lease's deadline passes
 //!   while the witness counts as reachable, it hands the engine over
@@ -57,7 +61,7 @@
 //! On shutdown every engine, running or still delivering, gets the
 //! server's shutdown grace, as without a witness.
 //!
-//! An engine that fails, or stops by itself, ends the supervisor, and the
+//! Any other engine failure or unexpected stop ends the supervisor, and the
 //! server stops, as it does without a witness.
 //!
 //! Without a `[witness]` section there is no supervisor: the engine starts
@@ -100,7 +104,7 @@ use tracing::Instrument;
 use uptimefish_checker::Checker;
 use uptimefish_engine::{Clock, Engine, EngineConfig, EngineError};
 use uptimefish_notify::Dispatcher;
-use uptimefish_storage::Storage;
+use uptimefish_storage::{Storage, StorageError};
 
 use crate::events::CurrentEngine;
 use crate::witness::{Role, WitnessState};
@@ -281,6 +285,25 @@ pub(crate) async fn supervise(
             // Stopped checking; it may still be delivering.
             None => {
                 delivering.spawn(run.in_current_span());
+            }
+            Some(Err(EngineError::Startup(StorageError::Backend(cause)))) => {
+                // A reboot of the primary can coincide with taking the lease.
+                // Keep the witness client alive. Never reuse this attempt's
+                // role or epoch, and do not let renewals reset the delay.
+                tracing::warn!(
+                    error = %crate::report(cause.as_ref()),
+                    "could not load monitors from storage; retrying in five seconds if still active"
+                );
+                let retry = Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return finish(delivering).await,
+                        Some(joined) = delivering.join_next() => delivered(joined)?,
+                        () = tokio::time::sleep_until(retry) => break,
+                    }
+                }
+                continue;
             }
             Some(result) => {
                 result?;

@@ -11,6 +11,13 @@ cut.
 
 ## Unreleased
 
+### Fixed
+
+- A server using a witness stays up when the engine cannot load monitors
+  because of a storage backend error during takeover. It retries after
+  five seconds if it may still send alerts. Checks wait for a successful
+  load. Starting the server itself still requires a database connection.
+
 ## 0.10.0 - 2026-12-13
 
 ### Breaking

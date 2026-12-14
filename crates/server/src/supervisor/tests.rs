@@ -42,6 +42,7 @@ struct Fake {
     stuck_loading: Arc<AtomicBool>,
     /// The next engine fails as it starts.
     fail: Arc<AtomicBool>,
+    backend_down: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -53,6 +54,7 @@ impl Fake {
             delivering: Duration::ZERO,
             stuck_loading: Arc::default(),
             fail: Arc::default(),
+            backend_down: Arc::default(),
         }
     }
 
@@ -82,12 +84,13 @@ impl Engines for Fake {
             self.finishing,
             self.delivering,
         );
+        let unavailable = self.backend_down.load(Ordering::SeqCst);
         let fail = self.fail.swap(false, Ordering::SeqCst);
         let stuck_loading = self.stuck_loading.load(Ordering::SeqCst);
         let checks_stopped = CancellationToken::new();
         let stopped = checks_stopped.clone();
         let run = Box::pin(async move {
-            let handed_over = if fail {
+            let handed_over = if fail || unavailable {
                 false
             } else if stuck_loading {
                 tokio::select! {
@@ -123,6 +126,11 @@ impl Engines for Fake {
                 }
             }
             log.lock().unwrap().running -= 1;
+            if unavailable {
+                return Err(EngineError::Startup(StorageError::Backend(
+                    "offline".into(),
+                )));
+            }
             if fail {
                 return Err(EngineError::Startup(StorageError::NotFound));
             }
@@ -610,6 +618,59 @@ async fn a_node_active_without_the_lease_hands_over_at_its_first_conflict() {
     assert!(!h.checking());
     assert_eq!(h.log().handed_over, 1);
     h.shut_down().await;
+}
+
+fn offline() -> Harness {
+    let fake = Fake::new();
+    fake.backend_down.store(true, Ordering::SeqCst);
+    let h = Harness::start(fake);
+    h.set(granted(1, 55 * SEC));
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn backend_outage_retries_start_without_claiming_to_check() {
+    let h = offline();
+    settle().await;
+    assert_eq!(h.log().starts, 1);
+    assert!(!*h.says_checking.borrow());
+    tokio::time::sleep(4 * SEC).await;
+    h.set(granted(1, 55 * SEC));
+    settle().await;
+    assert_eq!(h.log().starts, 1);
+    tokio::time::sleep(SEC).await;
+    assert_eq!(h.log().starts, 2);
+    assert!(!*h.says_checking.borrow());
+    h.fake.backend_down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(5 * SEC).await;
+    assert!(h.checking());
+    assert!(*h.says_checking.borrow());
+    assert_eq!(h.log().epochs, [Some(1), Some(1), Some(1)]);
+    assert_eq!(h.shut_down().await.max_checking, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn backend_outage_rechecks_the_lease_before_retrying() {
+    let h = offline();
+    settle().await;
+    h.set(refused());
+    h.fake.backend_down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(10 * SEC).await;
+    assert_eq!(h.log().starts, 1);
+    assert!(!h.checking());
+    h.set(granted(2, 55 * SEC));
+    settle().await;
+    assert_eq!(h.log().epochs, [Some(1), Some(2)]);
+    h.shut_down().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_interrupts_a_backend_retry() {
+    let h = offline();
+    settle().await;
+    let now = Instant::now();
+    assert_eq!(h.shut_down().await.starts, 1);
+    assert_eq!(Instant::now(), now);
 }
 
 #[tokio::test(start_paused = true)]
