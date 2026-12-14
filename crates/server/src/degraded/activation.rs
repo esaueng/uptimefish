@@ -176,13 +176,7 @@ impl Replica {
                 .await?;
         let rows = self.outstanding(&db, now).await?;
         let outstanding = JournalStore::outstanding(&db, rows).await?;
-        let snapshot = Snapshot::read(&db).await?;
-        header.base_states = snapshot
-            .rows
-            .iter()
-            .filter_map(|(r, s)| s.map(|s| (r.monitor.id, s)))
-            .collect();
-        header.suspended.clone_from(&snapshot.suspended);
+        let snapshot = Snapshot::capture(&db, &mut header).await?;
         header.standby = self.metadata().await?;
         Ok(Prepared {
             #[cfg(test)]

@@ -2490,3 +2490,120 @@ async fn replay_preserves_maintenance_and_counts_normal_results_once() {
         Uptime { checks: 1, up: 1 }
     );
 }
+
+#[tokio::test]
+async fn sqlite_replays_outage_after_agent_returns_to_local_checks() {
+    replay_after_agent_return(Scene::new().await).await;
+}
+
+#[tokio::test]
+async fn postgres_replays_outage_after_agent_returns_to_local_checks() {
+    let Ok(url) = std::env::var("UPTIMEFISH_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = format!("agent_replay_{}", Key::random().unwrap());
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options[search_path]={schema}");
+    let db = uptimefish_storage::PostgresStore::connect(&scoped)
+        .await
+        .unwrap();
+    replay_after_agent_return(Scene::seed(Arc::new(db)).await).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+async fn replay_after_agent_return(mut scene: Scene) {
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    scene.header.cluster_id = scene.db.spool_cluster_id().await.unwrap();
+    let snapshot = Snapshot::capture(&*scene.db, &mut scene.header)
+        .await
+        .unwrap();
+    let writer = scene
+        .spool
+        .create(&scene.header, Limits::default(), SystemDisk)
+        .unwrap();
+    let outstanding = JournalStore::outstanding(&*scene.db, vec![]).await.unwrap();
+    let store = JournalStore::from_snapshot(
+        scene.db.clone(),
+        writer,
+        Arc::new(Fixed(AT)),
+        None,
+        outstanding,
+        snapshot,
+    )
+    .await
+    .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows[0].1, Some(up));
+    store
+        .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
+        .await
+        .unwrap();
+    store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    let records = session
+        .transitions()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        scene
+            .db
+            .replay_transitions(session.header(), &records, AT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(scene.db.states().await.unwrap(), [(scene.id, scene.down())]);
+    assert!(
+        scene
+            .db
+            .open_incident_for(scene.account, scene.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        scene
+            .db
+            .monitor_outbox(scene.id, Page::first(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

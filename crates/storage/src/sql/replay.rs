@@ -9,7 +9,7 @@ use crate::{
     OUTBOX_REPLAY_WINDOW, OutboxEvent, OutboxId, Result, SenderId, StorageError, SubscriberId,
 };
 use sqlx::types::Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use uptimefish_core::{Incident, MonitorId, MonitorState, Timestamp};
 use uptimefish_spool::{Body, Header, Record, Ref, ResultEntry};
@@ -242,6 +242,7 @@ impl Replay<'_> {
     ) -> Result<HashMap<Ref, i64>> {
         let mid = sql_id(id.get());
         let mut targets = HashMap::new();
+        let mut adopted = HashSet::new();
         for change in &group.changes {
             let (key, kind, target) = match change.body {
                 Body::IncidentOpen {
@@ -266,6 +267,9 @@ impl Replay<'_> {
                     .bind(apply)
                     .fetch_optional(&mut *conn)
                     .await?;
+                    // Journal order distinguishes successive outages even
+                    // when the clock went backwards between them.
+                    target = target.filter(|row| !adopted.contains(row));
                     if apply && target.is_none() {
                         let row = incidents::open(
                             conn,
@@ -280,6 +284,7 @@ impl Replay<'_> {
                         target = Some(sql_id(row.id.get()));
                     }
                     if let Some(row) = target {
+                        adopted.insert(row);
                         targets.insert(reference, row);
                     }
                     (key, "incident_open", target)
@@ -291,6 +296,11 @@ impl Replay<'_> {
                     ..
                 } => {
                     let row = incident_id(conn, mid, target, &targets).await?;
+                    // A recovery can close an incident from the initial
+                    // standby snapshot without a journal open of its own.
+                    if let Some(row) = row {
+                        adopted.insert(row);
+                    }
                     if apply && let Some(row) = row {
                         sqlx::query(
                             "UPDATE incidents SET resolved_at=
@@ -372,13 +382,11 @@ impl Replay<'_> {
                 Ref::Journal(_) => {
                     let prior: Option<i64> = sqlx::query_scalar(
                         "SELECT id FROM alert_outbox
-                        WHERE incident_id=$1 AND event=$2 AND monitor_id=$3 AND ($4 OR started_at=$5)",
+                        WHERE incident_id=$1 AND event=$2 AND monitor_id=$3",
                     )
                     .bind(incident)
                     .bind(event)
                     .bind(mid)
-                    .bind(apply)
-                    .bind(ms(started_at))
                     .fetch_optional(&mut *conn)
                     .await?;
                     if apply
@@ -411,6 +419,7 @@ impl Replay<'_> {
                             event,
                             started_at,
                             &draft,
+                            None, // Replay has no live owner.
                         )
                         .await?;
                         Some(sql_id(row.get()))

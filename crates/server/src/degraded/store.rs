@@ -48,7 +48,7 @@ type Addition = (
 
 pub(super) struct Snapshot {
     pub rows: Rows,
-    pub suspended: Vec<MonitorId>,
+    suspended: Vec<(MonitorId, Option<MonitorState>)>,
     additions: Vec<Addition>,
 }
 
@@ -456,6 +456,31 @@ impl JournalStore {
 }
 
 impl Snapshot {
+    pub(super) async fn capture(
+        standby: &dyn Storage,
+        header: &mut uptimefish_spool::Header,
+    ) -> Result<Self> {
+        // Paused monitors are absent from the active query. Keep their
+        // comparison bases too, then prefer the exact active sample used
+        // by the engine, including monitors initially assigned to agents.
+        header.base_states = standby.states().await?.into_iter().collect();
+        let snapshot = Self::read(standby).await?;
+        header.suspended = snapshot.suspended.iter().map(|(id, _)| *id).collect();
+        for (id, state) in snapshot
+            .rows
+            .iter()
+            .map(|(r, s)| (r.monitor.id, *s))
+            .chain(snapshot.suspended.iter().copied())
+        {
+            if let Some(state) = state {
+                header.base_states.insert(id, state);
+            } else {
+                header.base_states.remove(&id);
+            }
+        }
+        Ok(snapshot)
+    }
+
     pub(super) async fn read(standby: &dyn Storage) -> Result<Self> {
         let rows = standby.active_monitors_with_states().await?;
         Self::sample(standby, None, rows, 2).await
@@ -474,11 +499,11 @@ impl Snapshot {
         // replica cannot keep a resync alive indefinitely.
         let additions = 'sample: loop {
             suspended.clear();
-            rows.retain(|(r, _)| {
+            rows.retain(|(r, state)| {
                 if runnable(r) {
                     true
                 } else {
-                    suspended.push(r.monitor.id);
+                    suspended.push((r.monitor.id, *state));
                     false
                 }
             });

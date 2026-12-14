@@ -102,6 +102,7 @@ pub(super) async fn insert(
     event: OutboxEvent,
     started_at: Timestamp,
     draft: &NewOutbox,
+    owner_epoch: Option<u64>,
 ) -> Result<OutboxId> {
     let epoch = sql_epoch(draft.raised_epoch)?;
     let (cause, resolved_at) = match event {
@@ -112,7 +113,7 @@ pub(super) async fn insert(
         "INSERT INTO alert_outbox (account_id, monitor_id, incident_id, event, monitor_name, \
          monitor_target, started_at, resolved_at, cause, created_at, raised_epoch, owner, \
          owner_epoch, claim_token, claimed_at) \
-         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $12, $9 \
+         SELECT account_id, id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, $12, $9 \
          FROM monitors WHERE id = $1 RETURNING id",
     )
     .bind(sql_id(monitor.get()))
@@ -127,6 +128,7 @@ pub(super) async fn insert(
     .bind(epoch)
     .bind(draft.owner.as_str())
     .bind(draft.claim.as_str())
+    .bind(sql_epoch(owner_epoch)?)
     .fetch_optional(conn)
     .await?
     .ok_or(StorageError::NotFound)?;
@@ -150,6 +152,7 @@ pub(super) async fn insert_opened(
         },
         incident.started_at,
         draft,
+        draft.raised_epoch,
     )
     .await
 }
@@ -170,6 +173,7 @@ pub(super) async fn insert_resolved(
         OutboxEvent::Recovered { resolved_at: at },
         resolved.incident.started_at,
         draft,
+        draft.raised_epoch,
     )
     .await
 }
@@ -189,13 +193,25 @@ fn expired_alert(id: i64, monitor: i64, event: &str, created_at: i64) -> Result<
     })
 }
 
+// Replay preserves the raising epoch but has no active sender. The same
+// lease may claim those rows once. Live owners still require a newer lease.
+macro_rules! eligible_epoch {
+    () => {
+        "$2 IS NULL OR owner_epoch < $2 OR \
+         (owner_epoch IS NULL AND (claims > 1 OR raised_epoch IS NULL OR raised_epoch <= $2))"
+    };
+}
+
 /// The rows a claim of `owner` under `epoch` may take: unsent, unexpired,
 /// within the window (`created_at >= cutoff`), of another process, and of
 /// no higher epoch. `$1` is the owner, `$2` the epoch and `$3` the cutoff.
 macro_rules! due {
     () => {
-        "sent_at IS NULL AND expired_at IS NULL AND created_at >= $3 AND owner <> $1 \
-         AND ($2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2)"
+        concat!(
+            "sent_at IS NULL AND expired_at IS NULL AND created_at >= $3 AND owner <> $1 AND (",
+            eligible_epoch!(),
+            ")"
+        )
     };
 }
 
@@ -281,11 +297,13 @@ pub(super) async fn claim(
 
     // Without locks, so rows held elsewhere count too. What this claim
     // took is the caller's now, so not counted.
-    let more_pending: bool = sqlx::query_scalar(
+    let more_pending: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM alert_outbox \
          WHERE sent_at IS NULL AND expired_at IS NULL AND owner <> $1 \
-         AND (created_at < $3 OR $2 IS NULL OR owner_epoch IS NULL OR owner_epoch < $2))",
-    )
+         AND (created_at < $3 OR ",
+        eligible_epoch!(),
+        "))"
+    ))
     .bind(owner.as_str())
     .bind(epoch)
     .bind(cutoff)
