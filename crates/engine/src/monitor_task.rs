@@ -7,8 +7,8 @@
 //! monitor ever runs concurrently. A monitor assigned to an agent has no
 //! slot or deadline: only its agent's results move it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -18,7 +18,7 @@ use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
     Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
-use uptimefish_storage::{ACQUIRE_TIMEOUT, MonitorRecord};
+use uptimefish_storage::{ACQUIRE_TIMEOUT, AccountId, MonitorRecord};
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
@@ -54,6 +54,54 @@ pub(crate) enum Msg {
     Remove,
 }
 
+/// Serialize sends with the final empty check and close. The engine can
+/// retry a rejected send on a replacement task. Never hold this lock over
+/// a receive, a storage call or any other await.
+#[derive(Clone)]
+pub(crate) struct MonitorSender {
+    tx: mpsc::UnboundedSender<Msg>,
+    gate: Arc<Mutex<()>>,
+}
+
+pub(crate) struct Inbox {
+    rx: mpsc::UnboundedReceiver<Msg>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl MonitorSender {
+    pub fn channel() -> (Self, Inbox) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new(()));
+        (
+            Self {
+                tx,
+                gate: gate.clone(),
+            },
+            Inbox { rx, gate },
+        )
+    }
+
+    pub fn send(&self, msg: Msg) -> Result<(), mpsc::error::SendError<Msg>> {
+        let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        self.tx.send(msg)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+impl Inbox {
+    fn retire_if_empty(&mut self) -> bool {
+        let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.rx.is_empty() {
+            return false;
+        }
+        self.rx.close();
+        true
+    }
+}
+
 /// A monitor and its state, loaded at startup.
 pub(crate) struct Loaded {
     pub record: MonitorRecord,
@@ -73,7 +121,8 @@ pub(crate) struct MonitorTask {
     shared: Arc<Shared>,
     record: Option<MonitorRecord>,
     /// Unlike deletion, suspension still owes any probe in flight to history.
-    suspended: bool,
+    /// Keep the account so a queued reload also finds a paused row.
+    suspended_account: Option<AccountId>,
     state: MonitorState,
     /// Whether `state` came from storage, rather than being the default.
     state_loaded: bool,
@@ -119,7 +168,7 @@ impl MonitorTask {
             id,
             shared,
             record,
-            suspended: false,
+            suspended_account: None,
             state,
             state_loaded,
             next: None,
@@ -139,7 +188,7 @@ impl MonitorTask {
     /// nothing at all: it loads and applies nothing, so it writes nothing.
     pub async fn run(
         mut self,
-        mut messages: mpsc::UnboundedReceiver<Msg>,
+        mut messages: Inbox,
         stop: CancellationToken,
         hand_over: CancellationToken,
     ) {
@@ -160,17 +209,20 @@ impl MonitorTask {
             }
             // Finish any probe and process edits queued while storing its
             // result before retiring. A later edit can spawn a fresh task.
-            if self.suspended && self.retry_reload.is_none() && messages.is_empty() {
+            if self.suspended_account.is_some()
+                && self.retry_reload.is_none()
+                && messages.retire_if_empty()
+            {
                 return;
             }
             let wake = self.wake_at();
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                msg = messages.recv() => if !self.handle(msg).await {
+                msg = messages.rx.recv() => if !self.handle(msg).await {
                     return;
                 },
-                () = sleep_until(wake) => self.wake(&mut messages, &stop).await,
+                () = sleep_until(wake) => self.wake(&mut messages.rx, &stop).await,
             }
         }
     }
@@ -197,7 +249,10 @@ impl MonitorTask {
             Some(Msg::Gone) => {
                 tracing::debug!("monitor no longer active in storage; reloading it");
                 self.reload_with_state().await;
-                if self.record.is_none() && !self.suspended && self.retry_reload.is_none() {
+                if self.record.is_none()
+                    && self.suspended_account.is_none()
+                    && self.retry_reload.is_none()
+                {
                     // Deleted: end as on a reported removal.
                     tracing::debug!("monitor removed");
                     self.set_next(None);
@@ -245,13 +300,17 @@ impl MonitorTask {
 
     /// Reads the monitor from storage and applies it.
     async fn reload(&mut self) {
-        let account = self.record.as_ref().map(|r| r.account);
+        let account = self
+            .record
+            .as_ref()
+            .map(|r| r.account)
+            .or(self.suspended_account);
         let record = match self.shared.store.monitor(account, self.id).await {
             Ok(Some(record)) => record,
             Ok(None) => {
                 tracing::debug!("monitor not found or not active; not scheduling it");
                 self.record = None;
-                self.suspended = false;
+                self.suspended_account = None;
                 self.active.store(false, Ordering::Relaxed);
                 self.set_next(None);
                 return;
@@ -298,8 +357,13 @@ impl MonitorTask {
     async fn apply(&mut self, record: MonitorRecord) {
         // A local edit or the last-ping read can change the kind or
         // assignment between bulk reads. Leave the saved state untouched.
-        self.suspended = self.shared.config.suspend.includes(&record);
-        if self.suspended {
+        self.suspended_account = self
+            .shared
+            .config
+            .suspend
+            .includes(&record)
+            .then_some(record.account);
+        if self.suspended_account.is_some() {
             self.active.store(false, Ordering::Relaxed);
             self.set_next(None);
             self.record = None;
@@ -533,7 +597,7 @@ impl MonitorTask {
             }
         }
         let stored = match self.record.as_ref() {
-            None if !self.suspended => return,
+            None if self.suspended_account.is_none() => return,
             Some(current) if !switched_kind(&record, current) => {
                 self.process(&record, Some(&result), &result.outcome, started_at)
                     .await
@@ -975,6 +1039,19 @@ fn slots_skipped(due: Timestamp, next: Timestamp, step: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_never_accepts_a_reload_it_will_not_process() {
+        let (tx, mut inbox) = MonitorSender::channel();
+        // Send wins. The queued edit must keep this task alive.
+        tx.send(Msg::Reload).unwrap();
+        assert!(!inbox.retire_if_empty());
+        assert_eq!(inbox.rx.try_recv().unwrap(), Msg::Reload);
+        // Retirement wins. Even before the receiver drops, the engine
+        // must get its edit back to route to a replacement.
+        assert!(inbox.retire_if_empty());
+        assert_eq!(tx.send(Msg::Reload).unwrap_err().0, Msg::Reload);
+    }
 
     #[test]
     fn counts_skipped_slots() {

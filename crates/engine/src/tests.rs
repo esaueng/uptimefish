@@ -82,6 +82,8 @@ struct StoreInner {
     hang_monitor: u32,
     /// How long the next `monitor` call takes before it reads.
     slow_monitor: Duration,
+    /// Commit a pause just after the next single-monitor snapshot.
+    pause_after_read: bool,
     /// Upcoming `resolve_incident` calls to fail with a backend error.
     fail_resolve: u32,
     /// Upcoming `open_incident` calls that commit and then fail with a
@@ -615,10 +617,14 @@ impl Store for FakeStore {
                 s.fail_monitor -= 1;
                 return Err(backend());
             }
-            Ok(s.monitors.get(&id).cloned().filter(|r| match account {
+            let snapshot = s.monitors.get(&id).cloned().filter(|r| match account {
                 Some(account) => r.account == account,
                 None => !r.monitor.paused,
-            }))
+            });
+            if std::mem::take(&mut s.pause_after_read) {
+                s.monitors.get_mut(&id).unwrap().monitor.paused = true;
+            }
+            Ok(snapshot)
         })
     }
 
@@ -5896,4 +5902,43 @@ async fn suspension_releases_the_task_after_a_local_edit() {
     assert!(joined.is_ok());
     tasks.reap(joined);
     assert!(tasks.set.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_queued_after_suspension_keeps_the_probe_and_retires_the_task() {
+    use crate::monitor_task::Msg;
+    let mut h = Harness::new();
+    h.config.suspend.heartbeats = true;
+    h.add(http_monitor(1, 60, 1));
+    h.probe.set(1, down());
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    let engine = Engine::with_store(
+        h.config.clone(),
+        h.store.clone(),
+        h.probe.clone(),
+        h.notifier.clone(),
+        h.clock.clone(),
+    )
+    .unwrap();
+    let mut tasks = Tasks::new(
+        engine.shared(),
+        CancellationToken::new(),
+        CancellationToken::new(),
+    );
+    let id = MonitorId(1);
+    let tx = tasks.spawn(id, None).clone();
+    let slot = h.first_slot(1, 60);
+    h.sleep_past(slot).await;
+    assert_eq!(h.probe.calls(1), [slot]);
+    h.store
+        .edit(1, |m| m.check = heartbeat_monitor(1, 60, SEC, 1).check);
+    h.store.with(|s| s.pause_after_read = true);
+    tx.send(Msg::Reload).unwrap();
+    tx.send(Msg::Reload).unwrap();
+    tokio::time::sleep(6 * SEC).await;
+    assert!(h.store.with(|s| s.monitors[&id].monitor.paused));
+    assert_eq!(h.store.results(1).len(), 1);
+    assert_eq!(engine.handle().stats().check_results_stored, 1);
+    assert!(h.store.incidents().is_empty());
+    assert!(!tasks.has_task(id));
 }

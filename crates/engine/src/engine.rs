@@ -26,7 +26,7 @@ use crate::config::{ConfigError, EngineConfig};
 use crate::handle::{Command, Counters, EngineHandle};
 use crate::ledger::Ledger;
 use crate::maintenance;
-use crate::monitor_task::{Loaded, MonitorTask, Msg};
+use crate::monitor_task::{Loaded, MonitorSender, MonitorTask, Msg};
 use crate::outbox::Raiser;
 use crate::ports::Probe;
 use crate::resync::{Plan, Resync};
@@ -518,7 +518,7 @@ pub(crate) struct Tasks {
 
 /// How to reach a monitor's task.
 struct Sender {
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: MonitorSender,
     /// The task, which tells one start from the next, so a task that ended
     /// is never taken for the one that replaced it.
     task: task::Id,
@@ -544,12 +544,8 @@ impl Tasks {
 
     /// Starts a task for `id`, replacing any it had. Without `loaded`, it
     /// loads the monitor itself.
-    pub(crate) fn spawn(
-        &mut self,
-        id: MonitorId,
-        loaded: Option<Loaded>,
-    ) -> &mpsc::UnboundedSender<Msg> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn spawn(&mut self, id: MonitorId, loaded: Option<Loaded>) -> &MonitorSender {
+        let (tx, rx) = MonitorSender::channel();
         let active = Arc::new(AtomicBool::new(false));
         let task = MonitorTask::new(id, self.shared.clone(), loaded, active.clone());
         let span = tracing::info_span!("monitor", id = %id);
