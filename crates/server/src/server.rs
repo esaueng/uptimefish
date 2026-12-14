@@ -447,6 +447,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         Some(lease) => {
             drop(engine);
             let builder = Builder {
+                witness: lease.clone(),
                 standby,
                 config: engine_config,
                 storage,

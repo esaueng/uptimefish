@@ -144,8 +144,29 @@ pub(crate) trait Engines: Send + 'static {
     ) -> Started;
 }
 
+/// Recheck at each delivery attempt, including while a former holder
+/// drains its notification queue. A grant may change before the supervisor
+/// next polls the witness channel.
+pub(crate) struct Permit {
+    pub witness: watch::Receiver<WitnessState>,
+    pub hand_over: CancellationToken,
+    pub epoch: Option<u64>,
+}
+
+impl Permit {
+    pub fn valid(&self) -> bool {
+        let state = *self.witness.borrow();
+        let role = state.role(Instant::now());
+        !self.hand_over.is_cancelled()
+            && self.witness.has_changed().is_ok()
+            && role.may_send()
+            && current_epoch(role, &state).is_none_or(|epoch| Some(epoch) == self.epoch)
+    }
+}
+
 /// Builds the server's engines over its storage, checker and dispatcher.
 pub(crate) struct Builder {
+    pub witness: watch::Receiver<WitnessState>,
     /// Every engine's settings, the process's one
     /// [`sender`](EngineConfig::sender) included, apart from the epoch.
     pub config: EngineConfig,
@@ -174,6 +195,11 @@ impl Engines for Builder {
         if degraded || self.current.journal.pending() {
             let current = self.current.clone();
             let standby = self.standby.clone();
+            let permit = Permit {
+                witness: self.witness.clone(),
+                hand_over: hand_over.clone(),
+                epoch,
+            };
             let clock = self.clock.clone();
             let probe = Arc::new(self.checker.clone());
             let notifier = self.dispatcher.clone();
@@ -190,15 +216,27 @@ impl Engines for Builder {
                     if !degraded || !signal.eligible() {
                         return Err(retry("journal awaits replay or a fresh standby sample"));
                     }
-                    let store = tokio::select! {
+                    let failed =
+                        |e: StorageError| EngineError::Startup(StorageError::Backend(Box::new(e)));
+                    let prepared = tokio::select! {
                         biased;
                         () = shutdown.cancelled() => return Ok(()),
                         () = hand_over.cancelled() => return Ok(()),
-                        result = replica.load(epoch, clock, &current.journal) => result.map_err(|e| EngineError::Startup(StorageError::Backend(Box::new(e))))?,
+                        result = replica.prepare(epoch, clock) => result.map_err(failed)?,
                     };
-                    if !signal.eligible() {
-                        return Err(retry("outage ended during journal preparation"));
-                    }
+                    let allowed =
+                        || !shutdown.is_cancelled() && permit.valid() && signal.eligible();
+                    let Some(mut store) = prepared
+                        .open(&current.journal, allowed)
+                        .await
+                        .map_err(failed)?
+                    else {
+                        if hand_over.is_cancelled() || shutdown.is_cancelled() {
+                            return Ok(());
+                        }
+                        return Err(retry("outage or grant changed during journal preparation"));
+                    };
+                    store.permit = Some(permit);
                     let store = Arc::new(store);
                     let engine = store
                         .engine(config, probe, notifier)
