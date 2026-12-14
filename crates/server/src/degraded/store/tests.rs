@@ -726,3 +726,153 @@ async fn unpause_on_resync_imports_the_standby_incident_once() {
     );
     store.seal().await.unwrap();
 }
+
+#[tokio::test]
+async fn resync_retries_when_replay_resolves_between_the_state_and_incident_reads() {
+    let scene = Scene::new().await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    let store = scene.load(false).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    let before = scene.db.active_monitors_with_states().await.unwrap();
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene
+        .db
+        .resolve_incident(scene.id, AT, &up, None)
+        .await
+        .unwrap();
+    let rows = store.resync_from(before).await.unwrap();
+    assert_eq!(rows[0].1, Some(up));
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(up)
+    );
+    assert!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn returning_from_an_agent_replaces_local_up_with_the_agents_open_incident() {
+    let scene = Scene::new().await;
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    scene.db.save_state(scene.id, &up).await.unwrap();
+    let store = scene.load(false).await;
+    store.save_state(scene.id, &up).await.unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (opened, _) = scene
+        .db
+        .open_agent_incident(agent.id, &scene.incident(), &scene.down(), None)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows[0].1, Some(scene.down()));
+    assert_eq!(
+        store.state(scene.account, scene.id).await.unwrap(),
+        Some(scene.down())
+    );
+    assert!(matches!(
+        store
+            .open_incident(&scene.incident(), &scene.down(), None, None)
+            .await,
+        Err(StorageError::Conflict(ConflictKind::OpenIncident))
+    ));
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_incident_survives_a_round_trip_through_agent_assignment() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let (opened, _) = store
+        .open_incident(&scene.incident(), &scene.down(), None, None)
+        .await
+        .unwrap();
+    let agent = scene
+        .db
+        .create_agent(scene.account, "agent", AT)
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, Some(agent.id), AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitor_location(scene.account, scene.id, None, AT)
+        .await
+        .unwrap();
+    let rows = store.active_monitors_with_states().await.unwrap();
+    assert_eq!(rows[0].1, Some(scene.down()));
+    let up = MonitorState {
+        status: Status::Up,
+        since: Some(AT),
+        ..MonitorState::new()
+    };
+    let (resolved, _) = store
+        .resolve_incident(scene.id, AT, &up, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.unwrap().id, opened.id);
+    store.seal().await.unwrap();
+}

@@ -51,6 +51,7 @@ struct Inner {
     overlay: Recovery,
     accounts: HashMap<MonitorId, AccountId>,
     baseline: BTreeMap<MonitorId, MonitorState>,
+    active: HashMap<MonitorId, Timestamp>,
     next_incident: u64,
     outbox: Outbox,
     progress_failures: HashMap<OutboxId, u32>,
@@ -134,6 +135,7 @@ impl JournalStore {
                 overlay,
                 accounts: HashMap::new(),
                 baseline: BTreeMap::new(),
+                active: HashMap::new(),
                 next_incident,
                 outbox,
                 progress_failures: HashMap::new(),
@@ -200,62 +202,107 @@ impl JournalStore {
         }
         Ok(outbox)
     }
-}
 
-#[async_trait]
-impl EngineStore for JournalStore {
-    async fn active_monitors_with_states(
+    async fn resync_from(
         &self,
+        mut rows: Vec<(MonitorRecord, Option<MonitorState>)>,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
-        let mut rows = self.standby.active_monitors_with_states().await?;
-        rows.retain(|(r, _)| runnable(r));
-        // Replication can make more monitors runnable after entry. Load
-        // their baseline and incident together before exposing them to the
-        // engine. Never hold the journal lock during a standby read.
-        let new = {
-            let inner = self.inner.lock().await;
-            rows.iter()
-                .filter_map(|(record, state)| {
-                    let id = record.monitor.id;
-                    (!inner.accounts.contains_key(&id)).then_some((id, record.account, *state))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut additions = Vec::with_capacity(new.len());
-        for (id, account, state) in new {
-            let incident = if state.is_some_and(|s| {
-                s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
-            }) {
-                self.standby.open_incident_for(account, id).await?
-            } else {
-                None
+        // The state and incident queries run in separate snapshots. WAL
+        // replay may resolve or replace an outage between them. Retry the
+        // whole sample before publishing any changes, bounded so a moving
+        // replica cannot keep a resync alive indefinitely.
+        let mut retries = 2;
+        let additions = 'sample: loop {
+            rows.retain(|(r, _)| runnable(r));
+            let changed = {
+                let inner = self.inner.lock().await;
+                rows.iter()
+                    .filter_map(|(record, state)| {
+                        let id = record.monitor.id;
+                        // Match the engine's resync plan. A running task
+                        // keeps its state until a reload or reassignment.
+                        (inner.active.get(&id) != Some(&record.updated_at)).then_some((
+                            id,
+                            record.account,
+                            *state,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
             };
-            additions.push((id, account, state, incident));
-        }
+            let mut additions = Vec::with_capacity(changed.len());
+            for (id, account, state) in changed {
+                let incident = if let Some(saved) = state.filter(|s| {
+                    s.outage_since.is_some() || s.status == uptimefish_core::Status::Down
+                }) {
+                    let open = self.standby.open_incident_for(account, id).await?;
+                    let since = saved.outage_since.or(saved.since);
+                    if !open.is_some_and(|r| since.is_none_or(|at| at == r.incident.started_at)) {
+                        if retries == 0 {
+                            return Err(StorageError::Backend(
+                                "standby state and incident disagree".into(),
+                            ));
+                        }
+                        retries -= 1;
+                        rows = self.standby.active_monitors_with_states().await?;
+                        continue 'sample;
+                    }
+                    open
+                } else {
+                    None
+                };
+                additions.push((id, account, state, incident));
+            }
+            break additions;
+        };
         let mut inner = self.inner.lock().await;
+        inner.active = rows
+            .iter()
+            .map(|(r, _)| (r.monitor.id, r.updated_at))
+            .collect();
         for (id, account, state, incident) in additions {
-            if inner.accounts.contains_key(&id) {
+            if *inner.accounts.entry(id).or_insert(account) != account {
                 continue;
             }
-            inner.accounts.insert(id, account);
+            inner.baseline.remove(&id);
             if let Some(state) = state {
                 inner.baseline.insert(id, state);
             }
-            if let Some(row) = incident {
-                let target = Ref::Db(row.id.get());
-                if !inner.overlay.resolved.contains(&target) {
+
+            // A locally opened incident stays authoritative until B resolves
+            // it. A standby incident may have changed while an agent owned
+            // the monitor. Replace its cached state and reference as a pair.
+            let previous = inner.overlay.open.get(&id).map(|entry| entry.0);
+            if matches!(previous, Some(Ref::Journal(_))) {
+                continue;
+            }
+            let current =
+                incident.filter(|r| !inner.overlay.resolved.contains(&Ref::Db(r.id.get())));
+            // A saved observation can also survive a process restart,
+            // when there is no cached database reference yet. Keep it only
+            // if it describes the same outage as the incoming incident.
+            if let Some(saved) = inner.overlay.states.get(&id) {
+                let outage = if saved.status == uptimefish_core::Status::Down {
+                    saved.outage_since.or(saved.since)
+                } else {
+                    saved.outage_since
+                };
+                if outage != current.map(|row| row.incident.started_at) {
+                    inner.overlay.states.remove(&id);
+                }
+            }
+            if previous != current.map(|r| Ref::Db(r.id.get())) {
+                inner.overlay.open.remove(&id);
+                if let Some(row) = current {
                     inner
                         .overlay
                         .open
-                        .entry(id)
-                        .or_insert((target, row.id.get(), row.incident));
+                        .insert(id, (Ref::Db(row.id.get()), row.id.get(), row.incident));
                 }
             }
         }
         rows.retain(|(r, _)| inner.accounts.get(&r.monitor.id) == Some(&r.account));
         for (r, state) in &mut rows {
-            // Refresh configuration, but keep the state and incident
-            // pair loaded on first observation until this engine changes it.
+            // A journaled observation overrides the corresponding standby baseline.
             *state = inner
                 .overlay
                 .states
@@ -264,6 +311,16 @@ impl EngineStore for JournalStore {
                 .copied();
         }
         Ok(rows)
+    }
+}
+
+#[async_trait]
+impl EngineStore for JournalStore {
+    async fn active_monitors_with_states(
+        &self,
+    ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
+        let rows = self.standby.active_monitors_with_states().await?;
+        self.resync_from(rows).await
     }
 
     async fn monitor(
