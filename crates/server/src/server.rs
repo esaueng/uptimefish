@@ -151,7 +151,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         .engine_clock
         .unwrap_or_else(|| Arc::new(MonotonicClock::new()));
 
-    // The initial read uses the standby. The API, peer and normal engine
+    // Cold starts can read from the standby. The API, peer and normal engine
     // must never write to it, even if the primary is still down.
     if let Some(standby) = &config.standby_url {
         crate::config::validate_standby(
@@ -162,10 +162,31 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         )
         .map_err(|reason| StartError::Database(StorageError::Invalid(reason)))?;
     }
-    let bootstrap = config.standby_url.as_ref().unwrap_or(&config.database);
-    let database = Database::open(bootstrap, config.migrate)
-        .await
-        .map_err(StartError::Database)?;
+    let root = hooks
+        .spool_root
+        .unwrap_or_else(|| std::path::Path::new(crate::config::DATA_DIR).join("spool"));
+    // A pending journal needs only its verified primary. Do not wait
+    // for a failed local standby before making replay possible.
+    let recovery_primary = if config.standby_url.is_some() {
+        crate::degraded::recovery::bootstrap(&root, &config.database)
+            .await
+            .map_err(StartError::Setup)?
+    } else {
+        None
+    };
+    let (database, bootstrap, primary_cluster) = match recovery_primary {
+        Some((db, cluster)) => (Database::Postgres(db), &config.database, Some(cluster)),
+        None => {
+            let url = config.standby_url.as_ref().unwrap_or(&config.database);
+            (
+                Database::open(url, config.migrate)
+                    .await
+                    .map_err(StartError::Database)?,
+                url,
+                None,
+            )
+        }
+    };
     if config.migrate {
         tracing::info!(database = %config.database, "database open and migrated");
     } else {
@@ -207,7 +228,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         ),
         _ => None,
     };
-    let database = if config.standby_url.is_some() {
+    let database = if config.standby_url.is_some() && primary_cluster.is_none() {
         database.close().await;
         let crate::config::DatabaseUrl::Postgres(primary) = &config.database else {
             return Err(StartError::Database(StorageError::Invalid(
@@ -232,9 +253,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let started_at = engine_clock.now();
     let (checking, checking_rx) = watch::channel(false);
     let mut current = CurrentEngine::supervised(checking_rx.clone());
-    let root = hooks
-        .spool_root
-        .unwrap_or_else(|| std::path::Path::new(crate::config::DATA_DIR).join("spool"));
     let replica = match &config.standby_url {
         Some(crate::config::DatabaseUrl::Postgres(url)) => {
             crate::degraded::activation::Replica::configure(
@@ -242,6 +260,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 root,
                 &current.journal,
                 config.spool.limits(),
+                primary_cluster,
             )
             .await
             .map_err(StartError::Setup)?

@@ -66,6 +66,12 @@ pub trait Storage: Send + Sync + 'static {
         Err(crate::StorageError::Invalid("spool replay is unsupported"))
     }
 
+    /// Changes when replay commits monitor state or alert work. Engines
+    /// already active on another node must refresh even on partial replay.
+    async fn replay_revision(&self) -> Result<i64> {
+        Ok(0)
+    }
+
     /// Identify a currently writable target for automatic journal replay.
     async fn replay_target(&self) -> Result<String> {
         Err(crate::StorageError::Invalid(

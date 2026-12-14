@@ -283,20 +283,49 @@ impl Engines for Builder {
         let gate = self.current.journal.clone();
         let handle = engine.handle();
         let checks_stopped = Box::pin(engine.checks_stopped());
+        let db = self.storage.clone();
         let run = Box::pin(async move {
-            let run = engine.run_with(shutdown, hand_over);
+            // Capture before loading monitors or claiming alerts. A passive
+            // peer can commit either while we start, even under our lease.
+            let revision = tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = hand_over.cancelled() => return Ok(()),
+                result = db.replay_revision() => result.map_err(EngineError::Startup)?,
+            };
+            let drain = hand_over.child_token();
+            let run = engine.run_with(shutdown.clone(), drain.clone());
             tokio::pin!(run);
-            while gate.hold_lease() {
-                if handle.scheduling() {
-                    gate.started();
-                    break;
+            let changed = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    match db.replay_revision().await {
+                        Ok(current) if current != revision => return,
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "could not refresh replay revision"),
+                    }
                 }
+            };
+            tokio::pin!(changed);
+            loop {
                 tokio::select! {
+                    biased;
                     result = &mut run => return result,
-                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    () = &mut changed, if !shutdown.is_cancelled() && !hand_over.is_cancelled() => {
+                        tracing::info!("journal replay committed; reloading monitor state and claiming alerts");
+                        // Complete the drain before telling the supervisor
+                        // to restart. Never detach a delivery on this path.
+                        drain.cancel();
+                        let result = run.await;
+                        hand_over.cancel();
+                        return result;
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(100)), if gate.hold_lease() => {
+                        if handle.scheduling() && handle.replay_claimed() {
+                            gate.started();
+                        }
+                    }
                 }
             }
-            run.await
         });
         Started {
             checks_stopped,

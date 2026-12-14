@@ -123,6 +123,31 @@ async fn apply(
     }).await.map_err(backend)?
 }
 
+/// Prefer the primary only for a pending journal and only if the
+/// non-migrating pool verifies schema, account and writability.
+pub async fn bootstrap(
+    root: &std::path::Path,
+    url: &crate::config::DatabaseUrl,
+) -> Result<Option<(uptimefish_storage::PostgresStore, String)>, StorageError> {
+    let crate::config::DatabaseUrl::Postgres(url) = url else {
+        return Ok(None);
+    };
+    if !root.try_exists().map_err(backend)?
+        || Spool::open(root)
+            .map_err(backend)?
+            .pending()
+            .map_err(backend)?
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    let db = uptimefish_storage::PostgresStore::connect_lazy_verified(url.expose())?;
+    match timeout(TIMEOUT, db.replay_target()).await {
+        Ok(Ok(cluster)) => Ok(Some((db, cluster))),
+        _ => Ok(None),
+    }
+}
+
 /// Removing standby_url must not let a pending session bypass recovery.
 pub async fn startup(root: std::path::PathBuf, db: Arc<dyn Storage>) -> Result<(), StorageError> {
     if !root.try_exists().map_err(backend)? {

@@ -275,8 +275,10 @@ through `UPTIMEFISH_STANDBY_DATABASE_URL_FILE` or the equivalent
 `UPTIMEFISH_DATABASE_STANDBY_URL_FILE`. Choose only one. Admin commands
 ignore this setting and continue to use the primary.
 
-When configured, the standby is required at startup. The server verifies
-its schema and reads its default account, then closes that connection.
+With a pending journal, Node B first tries the verified writable primary
+so it can replay even if the local standby is offline. Otherwise startup
+requires the configured standby. The server verifies its schema and
+reads its default account, then closes that connection.
 The witness client and peer listener can start while the primary is
 unavailable. Each new primary connection must pass schema and account
 checks, be outside recovery and accept read-write transactions before
@@ -323,10 +325,14 @@ While monitoring on the standby, B checks the primary every five seconds.
 After 30 continuous seconds of writable responses with the same cluster
 identity, B drains checks, seals the journal and replays into the primary.
 B keeps renewing its lease during replay. Voluntary hand-back waits until
-the normal engine has started scheduling after its initial outbox claim.
+the normal engine is scheduling and its initial outbox claim has succeeded,
+including any background retries.
 
 After lease loss or a restart, B tries replay immediately, even when
-passive. An unavailable primary leaves the journal pending. Failed replay
+passive. An active peer checks for replayed monitor transactions every
+five seconds. When it sees a change, it drains and restarts its engine
+under the current lease to reload state and claim outstanding alerts.
+An unavailable primary leaves the journal pending. Failed replay
 is retried every five seconds with the API and normal engine blocked.
 If you remove `standby_url`, the server still checks for local journals
 and must finish replay before listening. For a persistent error, stop the

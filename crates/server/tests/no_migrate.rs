@@ -231,6 +231,51 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
     let home = format!("http://{}/", running.local_addr());
     assert_eq!(client.get(home).send().await.unwrap().status(), 503);
     running.shutdown().await.unwrap();
+    // A pending session can recover while the configured standby is
+    // unavailable. No witness grant or operator configuration edit needed.
+    let root = dir.path().join("spool");
+    let header = uptimefish_spool::Header::new(
+        "b",
+        Some(7),
+        Timestamp::EPOCH,
+        "test",
+        writer.spool_cluster_id().await.unwrap(),
+        uptimefish_spool::Standby {
+            replay_lsn: "0/1".into(),
+            replay_at: Timestamp::EPOCH,
+        },
+    )
+    .unwrap();
+    {
+        let spool = uptimefish_spool::Spool::open(&root).unwrap();
+        spool
+            .create(&header, Default::default(), uptimefish_spool::SystemDisk)
+            .unwrap()
+            .seal()
+            .await
+            .unwrap();
+    }
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = paired(
+        &primary_url,
+        &format!("postgres://{}/db", offline.local_addr().unwrap()),
+    );
+    let running = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        server::start(&config, hooks()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while !root.join("replayed").join(header.session.as_str()).is_dir() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(writer.replay_finished(&header.session).await.unwrap());
+    running.shutdown().await.unwrap();
     writer.close().await;
     source.close().await;
     for schema in [&replica, &primary] {

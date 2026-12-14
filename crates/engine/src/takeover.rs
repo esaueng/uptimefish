@@ -381,6 +381,12 @@ impl Claimer {
                 tried
             }
         };
+        if matches!(tried, Tried::Claimed { .. } | Tried::Retried) && book.is_empty() && !more {
+            self.shared
+                .counters
+                .replay_claimed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Try {
             tried,
             unresolved: !book.is_empty(),

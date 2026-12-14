@@ -72,6 +72,7 @@ impl Replica {
         root: PathBuf,
         gate: &Gate,
         limits: Limits,
+        primary_cluster: Option<String>,
     ) -> Result<Option<Self>> {
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(3))
@@ -83,15 +84,22 @@ impl Replica {
                     Ok(())
                 })
             })
-            .connect(url)
-            .await?;
+            .connect_lazy(url)?;
         // Only the primary migration can establish the lineage. Never
         // invent a replay identity on the standby.
-        let cluster: Option<String> = sqlx::query_scalar(
-            "SELECT encode(value, 'hex') FROM server_secrets WHERE name = 'cluster_id'",
-        )
-        .fetch_optional(&pool)
-        .await?;
+        // Recovery may bootstrap on the verified primary. prepare()
+        // independently verifies the standby schema, lineage and recovery
+        // state before it can ever supply monitors.
+        let cluster: Option<String> = match primary_cluster {
+            Some(cluster) => Some(cluster),
+            None => {
+                sqlx::query_scalar(
+                    "SELECT encode(value, 'hex') FROM server_secrets WHERE name = 'cluster_id'",
+                )
+                .fetch_optional(&pool)
+                .await?
+            }
+        };
         let Some(cluster) = cluster else {
             // A standby missing its identity cannot establish ownership of an
             // existing journal. Refuse startup rather than bypass replay.

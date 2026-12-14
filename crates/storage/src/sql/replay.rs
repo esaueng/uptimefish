@@ -260,7 +260,20 @@ impl Replay<'_> {
             incidents::save_state(conn, id, &state).await?;
         }
         let links = self.alerts(conn, group, &targets, account, apply).await?;
-        self.deliveries(conn, group, &links).await?;
+        self.deliveries(&mut *conn, group, &links).await?;
+        // The first application of each monitor wakes an existing holder,
+        // even if another monitor or a later result batch fails. A retry
+        // that found the receipt above leaves this revision unchanged.
+        sqlx::query(
+            "INSERT INTO spool_applied (key,session,kind,target_id,applied_at)
+             VALUES ('monitor_revision',$1,'revision',1,$2)
+             ON CONFLICT (key) DO UPDATE SET target_id=spool_applied.target_id+1,
+             session=excluded.session, applied_at=excluded.applied_at",
+        )
+        .bind(self.header.session.as_str())
+        .bind(ms(self.now))
+        .execute(conn)
+        .await?;
         Ok(apply)
     }
 

@@ -160,6 +160,15 @@ impl Storage for Store {
         replay::cluster(&mut *self.pool.acquire().await?).await
     }
 
+    async fn replay_revision(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT target_id FROM spool_applied WHERE key='monitor_revision'")
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0),
+        )
+    }
+
     async fn replay_target(&self) -> Result<String> {
         let mut conn = self.pool.acquire().await?;
         let writable: bool = sqlx::query_scalar(super::REPLAY_WRITABLE)
