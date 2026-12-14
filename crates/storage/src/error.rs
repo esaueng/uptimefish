@@ -63,6 +63,8 @@ pub enum ConflictKind {
     /// epoch, or is an engine's: only the same caller may retry a claim
     /// with its token.
     ClaimToken,
+    /// Replay superseded the engine snapshot for this monitor.
+    Replayed,
     /// Any other unique, foreign key or check constraint.
     Other,
 }
@@ -80,6 +82,7 @@ impl fmt::Display for ConflictKind {
             ConflictKind::InUse => "the item is still in use",
             ConflictKind::TooManyTokens => "the agent already has two active tokens",
             ConflictKind::NotAssigned => "the monitor no longer runs from that agent",
+            ConflictKind::Replayed => "monitor changed during journal replay",
             ConflictKind::ClaimToken => "the claim token belongs to another claim",
             ConflictKind::Other => "the change conflicts with existing data",
         })

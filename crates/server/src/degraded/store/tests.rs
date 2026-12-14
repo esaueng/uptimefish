@@ -2516,7 +2516,7 @@ async fn replay_preserves_maintenance_and_counts_normal_results_once() {
 
 #[tokio::test]
 async fn sqlite_replays_outage_after_agent_returns_to_local_checks() {
-    replay_after_agent_return(Scene::new().await).await;
+    replay_after_agent_return(Scene::new().await, None).await;
 }
 
 #[tokio::test]
@@ -2535,14 +2535,16 @@ async fn postgres_replays_outage_after_agent_returns_to_local_checks() {
     let db = uptimefish_storage::PostgresStore::connect(&scoped)
         .await
         .unwrap();
-    replay_after_agent_return(Scene::seed(Arc::new(db)).await).await;
+    let barrier = sqlx::PgPool::connect(&scoped).await.unwrap();
+    replay_after_agent_return(Scene::seed(Arc::new(db)).await, Some(&barrier)).await;
+    barrier.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
 }
 
-async fn replay_after_agent_return(mut scene: Scene) {
+async fn replay_after_agent_return(mut scene: Scene, pg: Option<&sqlx::PgPool>) {
     let agent = scene
         .db
         .create_agent(scene.account, "agent", AT)
@@ -2607,19 +2609,63 @@ async fn replay_after_agent_return(mut scene: Scene) {
         .unwrap()
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    assert!(
-        scene
-            .db
-            .replay_transitions(session.header(), &records, AT)
+    let replay = scene.db.replay_transitions(session.header(), &records, AT);
+    let late = old.save_state(scene.id, &up);
+    let outcome = if let Some(pool) = pg {
+        // Hold the state row so replay stalls after locking the monitor.
+        // The late writer must queue behind replay before reading its revision.
+        let mut barrier = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM monitor_states WHERE monitor_id=$1 FOR UPDATE")
+            .bind(scene.id.get() as i64)
+            .fetch_one(&mut *barrier)
             .await
-            .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+        let start = tokio::sync::Notify::new();
+        let release = async {
+            for depth in 1..=2 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let blocked: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks a
+                             WHERE NOT a.granted AND pg_backend_pid() = ANY(pg_blocking_pids(a.pid))
+                             AND ($1 = 1 OR EXISTS (SELECT 1 FROM pg_locks b
+                                  WHERE NOT b.granted AND a.pid = ANY(pg_blocking_pids(b.pid)))))",
+                        )
+                        .bind(depth)
+                        .fetch_one(&mut *barrier)
+                        .await
+                        .unwrap();
+                        if blocked {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if depth == 1 {
+                    start.notify_one();
+                }
+            }
+            barrier.commit().await.unwrap();
+        };
+        let (applied, rejected, ()) = tokio::join!(
+            replay,
+            async {
+                start.notified().await;
+                late.await
+            },
+            release
+        );
+        assert!(applied.unwrap().is_empty());
+        rejected
+    } else {
+        assert!(replay.await.unwrap().is_empty());
+        late.await
+    };
     assert!(matches!(
-        old.save_state(scene.id, &up).await,
-        Err(uptimefish_storage::StorageError::Invalid(
-            "monitor changed during journal replay"
-        ))
+        outcome,
+        Err(StorageError::Conflict(ConflictKind::Replayed))
     ));
     assert_eq!(scene.db.states().await.unwrap(), [(scene.id, scene.down())]);
     assert!(
@@ -3051,12 +3097,28 @@ async fn exercise_active_replay(racing: bool) {
         // failure. Release it after commit, before the five-second poll.
         sink.release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while current.stats().checks_completed == 0 {
+            while current.stats().check_results_stored == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
+        let range =
+            uptimefish_storage::TimeRange::new(AT, now.saturating_add(Duration::from_secs(1)));
+        assert_eq!(
+            scene
+                .db
+                .uptime(scene.account, scene.id, range)
+                .await
+                .unwrap(),
+            uptimefish_storage::Uptime { checks: 1, up: 0 }
+        );
+        let history = scene
+            .db
+            .results(scene.account, scene.id, range, Page::first(10))
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
         assert_eq!(
             scene
                 .db

@@ -6,7 +6,7 @@
 //! result repeats the change and retries the write. See the crate docs for
 //! the crash-consistency argument.
 //!
-//! A check result is stored only together with, or after, the state that
+//! Normally a check result is stored together with, or after, the state that
 //! counts it:
 //!
 //! - Without a transition, the result and the state it led to are one write,
@@ -30,8 +30,9 @@
 //! sent, so it is not sent either: the one alert the upgrade can miss (see
 //! the crate docs).
 //!
-//! So the saved state always counts every stored failure, and loading a
-//! monitor can trust it alone.
+//! Replay supersedes observations from an earlier engine snapshot. Like a
+//! probe completed after a configuration change, a real check still belongs
+//! in history, but its old state cannot advance the new timeline.
 
 use uptimefish_core::{
     CheckResult, Incident, MonitorId, MonitorState, Outcome, Timestamp, Transition,
@@ -66,8 +67,32 @@ impl Applied {
         refused: false,
     };
 
-    /// What a failed write leaves: nothing, or a refusal to note.
-    fn failed(error: &StorageError) -> Self {
+    /// Only a superseded probe can still contribute to history.
+    async fn failed(
+        error: &StorageError,
+        store: &dyn Store,
+        record: &MonitorRecord,
+        result: Option<&CheckResult>,
+    ) -> Self {
+        if matches!(error, StorageError::Conflict(ConflictKind::Replayed))
+            && !matches!(record.monitor.check, uptimefish_core::Check::Heartbeat(_))
+            && let Some(result) = result
+        {
+            // No transition committed. Keep the agent assignment check.
+            return match store.append_result(result).await {
+                Ok(()) => Self {
+                    stored: true,
+                    ..Self::NOTHING
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "could not save late probe history");
+                    Self {
+                        refused: is_refusal(&error),
+                        ..Self::NOTHING
+                    }
+                }
+            };
+        }
         Self {
             refused: is_refusal(error),
             ..Self::NOTHING
@@ -134,7 +159,7 @@ pub(crate) async fn observe(
                 // observation is not counted; the next one retries.
                 Err(error) => {
                     tracing::warn!(%error, "could not store the observation");
-                    Applied::failed(&error)
+                    Applied::failed(&error, store, record, result).await
                 }
             }
         }
@@ -182,13 +207,13 @@ pub(crate) async fn observe(
                         }
                         Err(error) => {
                             tracing::warn!(%error, "could not store the observation");
-                            Applied::failed(&error)
+                            Applied::failed(&error, store, record, result).await
                         }
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not open an incident; will retry");
-                    Applied::failed(&error)
+                    Applied::failed(&error, store, record, result).await
                 }
             }
         }
@@ -243,7 +268,7 @@ pub(crate) async fn observe(
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not resolve the incident; will retry");
-                    Applied::failed(&error)
+                    Applied::failed(&error, store, record, result).await
                 }
             }
         }

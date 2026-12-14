@@ -90,9 +90,7 @@ impl Store {
                 .fetch_optional(conn)
                 .await?;
         if applied.is_some_and(|at| at > revision) {
-            return Err(StorageError::Invalid(
-                "monitor changed during journal replay",
-            ));
+            return Err(StorageError::Conflict(crate::ConflictKind::Replayed));
         }
         Ok(())
     }
