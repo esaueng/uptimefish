@@ -160,6 +160,17 @@ impl Storage for Store {
         replay::cluster(&mut *self.pool.acquire().await?).await
     }
 
+    async fn replay_target(&self) -> Result<String> {
+        let mut conn = self.pool.acquire().await?;
+        let writable: bool = sqlx::query_scalar(super::REPLAY_WRITABLE)
+            .fetch_one(&mut *conn)
+            .await?;
+        if !writable {
+            return Err(StorageError::Invalid("journal target is read-only"));
+        }
+        replay::cluster(&mut conn).await
+    }
+
     async fn replay_results(
         &self,
         header: &uptimefish_spool::Header,

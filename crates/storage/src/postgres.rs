@@ -20,6 +20,8 @@ use crate::error::{Result, StorageError};
 use crate::schema::{self, Applied, MIGRATIONS_TABLE};
 
 type Db = sqlx::Postgres;
+const REPLAY_WRITABLE: &str =
+    "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean";
 const BEGIN_WRITE: &str = "BEGIN";
 // Read committed lets concurrent transactions miss each other's uncommitted
 // rows, so changes that read before writing lock the parent row first.

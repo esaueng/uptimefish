@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -17,15 +17,38 @@ use uptimefish_storage::{OutboxEntry, Page, PostgresStore, Result, Storage, Stor
 use super::store::{JournalStore, Outstanding, Snapshot};
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Gate(Arc<AtomicBool>);
+pub(crate) struct Gate(Arc<AtomicU8>);
 
 impl Gate {
+    const OPEN: u8 = 0;
+    const PENDING: u8 = 1;
+    const REPLAYED: u8 = 2;
+
     pub(crate) fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == Self::PENDING
+    }
+
+    // REPLAYED admits the normal engine but defers voluntary hand-back
+    // until it has claimed outstanding alerts and begun scheduling.
+    pub(crate) fn replayed(&self) {
+        self.0.store(Self::REPLAYED, Ordering::Release);
+    }
+
+    pub(crate) fn hold_lease(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::OPEN
+    }
+
+    pub(crate) fn started(&self) {
+        let _ = self.0.compare_exchange(
+            Self::REPLAYED,
+            Self::OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub(crate) fn block(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.store(Self::PENDING, Ordering::Release);
     }
 }
 
@@ -45,24 +68,6 @@ fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageErro
 
 impl Replica {
     pub(crate) async fn configure(
-        url: &str,
-        root: PathBuf,
-        gate: &Gate,
-        limits: Limits,
-    ) -> Result<Option<Self>> {
-        // A migrated database alone must not enable journal creation.
-        // Keep outage observation independent until recovery is available.
-        const REPLAY_AVAILABLE: bool = false;
-        if !REPLAY_AVAILABLE {
-            tokio::task::spawn_blocking(move || check_empty_spool(root))
-                .await
-                .map_err(backend)??;
-            return Ok(None);
-        }
-        Self::configure_for_monitoring(url, root, gate, limits).await
-    }
-
-    pub(crate) async fn configure_for_monitoring(
         url: &str,
         root: PathBuf,
         gate: &Gate,
@@ -117,6 +122,15 @@ impl Replica {
             #[cfg(test)]
             fixture: None,
         }))
+    }
+
+    pub(crate) fn recovery(&self, gate: Gate, db: Arc<dyn Storage>) -> super::recovery::Recovery {
+        super::recovery::Recovery {
+            spool: self.spool.clone(),
+            cluster: self.cluster.clone(),
+            gate,
+            db,
+        }
     }
 
     async fn metadata(&self) -> Result<Standby> {
@@ -309,6 +323,7 @@ impl Replica {
         clock: Arc<dyn Clock>,
         opener: TestOpener,
     ) -> Self {
+        let cluster = header.cluster_id.clone();
         let prepared = Prepared {
             snapshot: Snapshot::read(&*db).await.unwrap(),
             outstanding: JournalStore::outstanding(&*db, vec![]).await.unwrap(),
@@ -324,7 +339,7 @@ impl Replica {
             pool: PgPoolOptions::new()
                 .connect_lazy("postgres://localhost")
                 .unwrap(),
-            cluster: String::new(),
+            cluster,
             spool,
             limits: Limits::default(),
             fixture: Some(Arc::new(std::sync::Mutex::new(Some(prepared)))),
@@ -363,7 +378,7 @@ impl Prepared {
             let created = spool.pending().map_err(backend)?.is_empty();
             let writer = opener(&spool, &header, limits).inspect_err(|_| {
                 if spool.pending().is_ok_and(|sessions| sessions.is_empty()) {
-                    publication.0.store(false, Ordering::Release);
+                    publication.0.store(Gate::OPEN, Ordering::Release);
                 }
             })?;
             Ok::<_, StorageError>((writer, created, spool, header.session))
@@ -390,7 +405,7 @@ impl Prepared {
                 .await
                 .map_err(backend)?
                 .map_err(backend)?;
-                gate.0.store(false, Ordering::Release);
+                gate.0.store(Gate::OPEN, Ordering::Release);
             }
             return Ok(None);
         }
@@ -399,17 +414,10 @@ impl Prepared {
 }
 
 #[tokio::test]
-async fn observation_only_startup_refuses_pending_session_only() {
+async fn missing_identity_refuses_pending_session_only() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("legacy");
     check_empty_spool(root.clone()).unwrap();
-    let gate = Gate::default();
-    assert!(
-        Replica::configure("unused", root.clone(), &gate, Limits::default())
-            .await
-            .unwrap()
-            .is_none()
-    );
     assert!(!root.exists());
     let header = Header::new(
         "b",
@@ -436,10 +444,6 @@ async fn observation_only_startup_refuses_pending_session_only() {
     drop(spool);
     assert!(matches!(
         check_empty_spool(root.clone()),
-        Err(StorageError::Invalid(_))
-    ));
-    assert!(matches!(
-        Replica::configure("unused", root, &gate, Limits::default()).await,
         Err(StorageError::Invalid(_))
     ));
 }

@@ -6,4 +6,5 @@ mod journal;
 pub(crate) mod replay;
 
 pub(crate) mod activation;
+pub(crate) mod recovery;
 pub(crate) mod store;

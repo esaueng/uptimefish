@@ -507,7 +507,7 @@ impl PeerApi for PeerClient {
         let mut reply = self.status_from(Poller::Regular).await?;
         // Keep observing superseding grants and rule 5 while suppressing
         // voluntary hand-back until the journal has been reconciled.
-        if self.journal.pending() {
+        if self.journal.hold_lease() {
             reply.ready = false;
         }
         Ok(reply)

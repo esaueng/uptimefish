@@ -232,20 +232,26 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let started_at = engine_clock.now();
     let (checking, checking_rx) = watch::channel(false);
     let mut current = CurrentEngine::supervised(checking_rx.clone());
+    let root = hooks
+        .spool_root
+        .unwrap_or_else(|| std::path::Path::new(crate::config::DATA_DIR).join("spool"));
     let replica = match &config.standby_url {
         Some(crate::config::DatabaseUrl::Postgres(url)) => {
             crate::degraded::activation::Replica::configure(
                 url.expose(),
-                hooks
-                    .spool_root
-                    .unwrap_or_else(|| std::path::Path::new(crate::config::DATA_DIR).join("spool")),
+                root,
                 &current.journal,
                 config.spool.limits(),
             )
             .await
             .map_err(StartError::Setup)?
         }
-        _ => None,
+        _ => {
+            crate::degraded::recovery::startup(root, storage.clone())
+                .await
+                .map_err(StartError::Setup)?;
+            None
+        }
     };
     // With a witness, the lease decides when an engine runs.
     let lease = config
@@ -456,7 +462,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 standby,
                 config: engine_config,
                 storage,
-                checker,
+                checker: Arc::new(checker),
                 dispatcher,
                 clock: engine_clock,
                 current: current.clone(),

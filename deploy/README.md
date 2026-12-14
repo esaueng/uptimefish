@@ -283,8 +283,8 @@ checks, be outside recovery and accept read-write transactions before
 entering the pool. Until the first verified primary read,
 the dashboard and API return HTTP 503. The liveness probe stays available
 and `/readyz` reports storage availability. The standby never receives
-application writes. This setting alone does not run checks or send alerts
-during a primary outage.
+application writes. Local monitoring during an outage requires the
+conditions below.
 
 With a standby configured, Node B also logs changes in outage eligibility.
 Every five seconds it checks both databases with a three-second timeout,
@@ -299,11 +299,7 @@ and a table of replay receipts. Earlier server versions refuse this schema.
 Back up before migrating and upgrade both nodes together. Never copy the
 identity to an unrelated database.
 
-**Standby outage detection remains observation-only in this build.** Even
-with `standby_url` and migration 0008, Node B creates no journal. A pending
-journal prevents startup. Use the recovery commands below before restarting.
-
-The following describes the standby engine under test. When activated, B drains
+With `standby_url` and migration 0008, an eligible Node B drains
 the primary engine, then runs local checks and alerts using a read-only
 standby pool and `/var/lib/uptimefish/spool`. Heartbeat and agent monitors
 are suspended. B journals transitions and local check results separately.
@@ -323,8 +319,18 @@ segment. Damage to the transition journal still blocks activation.
 
 Shutdown or lease loss normally seals the session. A pending journal blocks
 the API, normal engine starts and voluntary hand-back until replay.
-Automatic replay is not yet available.
-Keep this mode out of production until replay and failover testing are complete.
+While monitoring on the standby, B checks the primary every five seconds.
+After 30 continuous seconds of writable responses with the same cluster
+identity, B drains checks, seals the journal and replays into the primary.
+B keeps renewing its lease during replay. Voluntary hand-back waits until
+the normal engine has started scheduling after its initial outbox claim.
+
+After lease loss or a restart, B tries replay immediately, even when
+passive. An unavailable primary leaves the journal pending. Failed replay
+is retried every five seconds with the API and normal engine blocked.
+If you remove `standby_url`, the server still checks for local journals
+and must finish replay before listening. For a persistent error, stop the
+service, preserve the spool and use the recovery commands below.
 
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from

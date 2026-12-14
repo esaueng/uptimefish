@@ -104,12 +104,12 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-use uptimefish_checker::Checker;
+use uptimefish_engine::Probe;
 use uptimefish_engine::{Clock, Engine, EngineConfig, EngineError};
-use uptimefish_notify::Dispatcher;
+use uptimefish_notify::Notifier;
 use uptimefish_storage::{Storage, StorageError};
 
-use crate::degraded::{activation::Replica, detect::Signal};
+use crate::degraded::{activation::Replica, detect::Signal, recovery::Recovery};
 use crate::events::CurrentEngine;
 use crate::witness::{Role, WitnessState};
 
@@ -126,6 +126,10 @@ pub(crate) struct Started {
 
 /// Builds engines, a new one for each start.
 pub(crate) trait Engines: Send + 'static {
+    fn recovery(&self) -> Option<Recovery> {
+        None
+    }
+
     fn signal(&self) -> Option<Signal> {
         None
     }
@@ -171,14 +175,20 @@ pub(crate) struct Builder {
     /// [`sender`](EngineConfig::sender) included, apart from the epoch.
     pub config: EngineConfig,
     pub storage: Arc<dyn Storage>,
-    pub checker: Checker,
-    pub dispatcher: Arc<Dispatcher>,
+    pub checker: Arc<dyn Probe>,
+    pub dispatcher: Arc<dyn Notifier>,
     pub clock: Arc<dyn Clock>,
     pub current: CurrentEngine,
     pub standby: Option<(Replica, Signal)>,
 }
 
 impl Engines for Builder {
+    fn recovery(&self) -> Option<Recovery> {
+        self.standby.as_ref().map(|(replica, _)| {
+            replica.recovery(self.current.journal.clone(), self.storage.clone())
+        })
+    }
+
     fn signal(&self) -> Option<Signal> {
         self.standby.as_ref().map(|(_, signal)| signal.clone())
     }
@@ -201,7 +211,7 @@ impl Engines for Builder {
                 epoch,
             };
             let clock = self.clock.clone();
-            let probe = Arc::new(self.checker.clone());
+            let probe = self.checker.clone();
             let notifier = self.dispatcher.clone();
             // Do not detach deliveries from the owner of a journal. A new
             // writer may start only after the previous one has sealed.
@@ -259,7 +269,7 @@ impl Engines for Builder {
                 }),
             };
         }
-        let engine = Engine::new(
+        let engine = Engine::with_probe(
             config,
             self.storage.clone(),
             self.checker.clone(),
@@ -270,9 +280,27 @@ impl Engines for Builder {
         .expect("engine settings were checked at startup");
         // Before it runs, so changes reported while it loads are queued.
         self.current.set(engine.handle());
+        let gate = self.current.journal.clone();
+        let handle = engine.handle();
+        let checks_stopped = Box::pin(engine.checks_stopped());
+        let run = Box::pin(async move {
+            let run = engine.run_with(shutdown, hand_over);
+            tokio::pin!(run);
+            while gate.hold_lease() {
+                if handle.scheduling() {
+                    gate.started();
+                    break;
+                }
+                tokio::select! {
+                    result = &mut run => return result,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+            }
+            run.await
+        });
         Started {
-            checks_stopped: Box::pin(engine.checks_stopped()),
-            run: Box::pin(engine.run_with(shutdown, hand_over)),
+            checks_stopped,
+            run,
         }
     }
 }
@@ -292,7 +320,36 @@ pub(crate) async fn supervise(
     let mut witness_open = true;
     let mut waited = false;
     let mut signal = engines.signal();
-    loop {
+    let recovery = engines.recovery();
+    let mut replayed_at = None;
+    let eligible = |signal: &Option<Signal>, after: Option<Instant>| {
+        signal.as_ref().is_some_and(|s| {
+            s.eligible()
+                && after.is_none_or(|at| s.samples.borrow().is_some_and(|sample| sample > at))
+        })
+    };
+    'supervise: loop {
+        if shutdown.is_cancelled() {
+            return finish(delivering).await;
+        }
+        // Reconciliation also runs while passive. Never start a normal
+        // engine on a pending journal or detach a still-running writer.
+        if let Some(recovery) = recovery.as_ref().filter(|r| r.gate.pending()) {
+            match recovery.reconcile(shutdown.clone()).await {
+                Ok(true) => replayed_at = Some(Instant::now()),
+                Ok(false) if eligible(&signal, replayed_at) => {}
+                outcome => {
+                    if let Err(error) = outcome {
+                        tracing::error!(error = %crate::report(&error), "automatic replay failed; keeping journal pending");
+                    }
+                    tokio::select! {
+                        () = shutdown.cancelled() => return finish(delivering).await,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
+                    continue;
+                }
+            }
+        }
         // Idle: wait until this node may send.
         let (role, epoch) = loop {
             let now = Instant::now();
@@ -312,6 +369,13 @@ pub(crate) async fn supervise(
                 }
                 checking.send_replace(false);
                 continue;
+            }
+            if recovery.as_ref().is_some_and(|r| r.gate.pending()) {
+                tokio::select! {
+                    () = shutdown.cancelled() => return finish(delivering).await,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+                continue 'supervise;
             }
             if !waited {
                 tracing::info!(
@@ -337,7 +401,7 @@ pub(crate) async fn supervise(
 
         // An older run may still be delivering a standby outbox row.
         // Finish it before taking claims, then recheck permission.
-        if !delivering.is_empty() && signal.as_ref().is_some_and(Signal::eligible) {
+        if !delivering.is_empty() && eligible(&signal, replayed_at) {
             if let Some(joined) = delivering.join_next().await {
                 delivered(joined)?;
             }
@@ -351,12 +415,20 @@ pub(crate) async fn supervise(
             epoch,
             "this node may send alerts; starting the engine"
         );
-        let degraded = signal.as_ref().is_some_and(Signal::eligible);
+        let degraded = eligible(&signal, replayed_at);
         let hand_over = CancellationToken::new();
         let Started {
             mut run,
             mut checks_stopped,
         } = engines.start(shutdown.clone(), hand_over.clone(), epoch, degraded);
+        let recovered = async {
+            if let Some(recovery) = &recovery {
+                recovery.stable().await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::pin!(recovered);
         let mut switching = false;
         let ended = loop {
             let now = Instant::now();
@@ -393,8 +465,13 @@ pub(crate) async fn supervise(
                 biased;
                 result = &mut run => break Some(result),
                 () = &mut checks_stopped, if hand_over.is_cancelled() && !switching && !degraded => break None,
+                () = &mut recovered, if degraded && !hand_over.is_cancelled() && !shutdown.is_cancelled() => {
+                    tracing::info!("primary stable for 30 seconds; draining standby before replay");
+                    switching = true;
+                    hand_over.cancel();
+                }
                 () = Signal::changed(&mut signal), if !degraded && !hand_over.is_cancelled() => {
-                    if signal.as_ref().is_some_and(Signal::eligible) {
+                    if eligible(&signal, replayed_at) {
                         tracing::warn!("outage confirmed; draining primary engine before standby activation");
                         switching = true;
                         hand_over.cancel();
