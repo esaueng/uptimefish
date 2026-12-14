@@ -13,7 +13,7 @@ use uptimefish_core::{
 };
 use uptimefish_engine::{Clock, ConfigError, Engine, EngineConfig, EngineStore, Probe, Suspend};
 use uptimefish_notify::{Notifier, SUBSCRIBER_LINK_SECRET};
-use uptimefish_spool::{AppendError, Body, Key, Ref, Writer};
+use uptimefish_spool::{Body, Key, Ref, Writer};
 use uptimefish_storage::{
     AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, ConflictKind, EMAIL_KIND, IncidentId,
     IncidentRecord, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox,
@@ -21,7 +21,7 @@ use uptimefish_storage::{
     StorageError, SubscriberTarget, month_bounds,
 };
 
-use super::journal::{RESET_GAP, Recovery, Transition};
+use super::journal::{Recovery, Transition};
 
 mod outbox;
 use outbox::Outbox;
@@ -153,12 +153,24 @@ impl JournalStore {
         inner: &mut Inner,
         next: &HashMap<MonitorId, MonitorRecord>,
     ) {
-        let mut writes = Vec::new();
+        // A standby-only streak has no journal entry until the reset.
+        for id in inner.active.keys() {
+            if !next.contains_key(id)
+                && let Some(state) = inner.baseline.get(id)
+                && state.consecutive_failures > 0
+                && state.status != uptimefish_core::Status::Down
+                && state.outage_since.is_none()
+                && !inner.overlay.open.contains_key(id)
+            {
+                inner.overlay.states.entry(*id).or_insert(*state);
+            }
+        }
+        // A passing observation may still be queued when a monitor
+        // leaves the active set. Flush that reset too.
+        let mut needs_flush = inner.active.keys().any(|id| !next.contains_key(id));
         for (&id, state) in &mut inner.overlay.states {
-            // Even a zero in memory can hide a stale count on disk if
-            // the writer dropped a passing observation before the pause.
             if next.contains_key(&id)
-                || (state.consecutive_failures == 0 && !inner.active.contains_key(&id))
+                || state.consecutive_failures == 0
                 || state.status == uptimefish_core::Status::Down
                 || state.outage_since.is_some()
                 || inner.overlay.open.contains_key(&id)
@@ -167,51 +179,13 @@ impl JournalStore {
             }
             state.consecutive_failures = 0;
             state.last_failure_at = None;
-            writes.push((
-                id,
-                self.writer.append(
-                    self.clock.now(),
-                    Body::State {
-                        monitor: id,
-                        state: *state,
-                    },
-                ),
-            ));
+            self.append_state(id, state);
+            needs_flush = true;
         }
-        if writes.is_empty() {
-            return;
-        }
-        // Batch the sync. Fullness alone says nothing about which writes
-        // were lost, and buffered bytes may disappear in a crash.
-        let flush = self.writer.flush();
-        let mut gaps = Vec::new();
-        for (id, ack) in writes {
-            match ack.await {
-                Ok(_) => {}
-                Err(AppendError::TransitionsFull) => {
-                    gaps.push(self.writer.append(
-                        self.clock.now(),
-                        Body::Gap {
-                            reason: format!("{RESET_GAP}{id}"),
-                        },
-                    ));
-                }
-                Err(error) => inner.failed(error),
-            }
-        }
-        if let Err(error) = flush.await {
+        // Enqueue every reset and the flush before yielding. The writer
+        // records any cap refusal itself, even if resync is cancelled.
+        if needs_flush && let Err(error) = self.writer.flush().await {
             inner.failed(error);
-        }
-        if !gaps.is_empty() {
-            let flush = self.writer.flush();
-            for ack in gaps {
-                if let Err(error) = ack.await {
-                    inner.failed(error);
-                }
-            }
-            if let Err(error) = flush.await {
-                inner.failed(error);
-            }
         }
     }
 
@@ -274,6 +248,10 @@ impl JournalStore {
 
     fn journal_state(&self, inner: &mut Inner, id: MonitorId, state: &MonitorState) {
         inner.overlay.states.insert(id, *state);
+        self.append_state(id, state);
+    }
+
+    fn append_state(&self, id: MonitorId, state: &MonitorState) {
         drop(self.writer.append(
             self.clock.now(),
             Body::State {

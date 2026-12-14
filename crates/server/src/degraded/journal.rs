@@ -21,7 +21,7 @@ mod tests;
 
 // The v1 journal still accepts gap records at the state cap. Identify
 // exactly which missing reset invalidates a previously saved streak.
-pub(super) const RESET_GAP: &str = "dropped failure reset for monitor ";
+const RESET_GAP: &str = "dropped failure reset for monitor ";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -297,12 +297,16 @@ impl Recovery {
                         .strip_prefix(RESET_GAP)
                         .and_then(|id| id.parse().ok())
                         .map(MonitorId)
-                        && let Some(state) = overlay.states.get_mut(&id)
-                        && state.status != uptimefish_core::Status::Down
-                        && state.outage_since.is_none()
+                        && !overlay.open.contains_key(&id)
                     {
-                        state.consecutive_failures = 0;
-                        state.last_failure_at = None;
+                        // The old streak may exist only on the standby.
+                        let state = overlay.states.entry(id).or_default();
+                        if state.status != uptimefish_core::Status::Down
+                            && state.outage_since.is_none()
+                        {
+                            state.consecutive_failures = 0;
+                            state.last_failure_at = None;
+                        }
                     }
                     continue;
                 }

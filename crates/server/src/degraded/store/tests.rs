@@ -1450,3 +1450,129 @@ async fn startup_alert_crossing_cap_preserves_unrelated_streak() {
     );
     store.seal().await.unwrap();
 }
+
+fn one_failure() -> MonitorState {
+    MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    }
+}
+
+#[tokio::test]
+async fn standby_only_streak_is_reset_between_startup_snapshots() {
+    for limit in [0, Limits::default().transitions_max_bytes] {
+        let scene = Scene::new().await;
+        scene.db.save_state(scene.id, &one_failure()).await.unwrap();
+        let store = scene.load_with_limit(false, limit).await;
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], true, AT)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_monitors_with_states()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        scene
+            .db
+            .set_monitors_paused(scene.account, &[scene.id], false, AT)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.active_monitors_with_states().await.unwrap()[0]
+                .1
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        store.writer.close().await.unwrap();
+        let store = scene.load_with_limit(true, limit).await;
+        assert_eq!(
+            store
+                .state(scene.account, scene.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        store.seal().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_pass_invalidates_the_active_streak_on_restart() {
+    let scene = Scene::new().await;
+    let store = scene.load_with_limit(false, 1).await;
+    store.save_state(scene.id, &one_failure()).await.unwrap();
+    store.writer.flush().await.unwrap();
+    assert!(store.writer.stats().transitions_full);
+    let mut passing = MonitorState::new();
+    passing.observe(&Outcome::Up { status: None }, AT, NonZeroU32::MIN);
+    store.save_state(scene.id, &passing).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, 1).await;
+    assert_eq!(
+        store
+            .state(scene.account, scene.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
+    let scene = Scene::new().await;
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.name = "second".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &monitor, None, AT)
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let store = scene.load(false).await;
+    for id in [scene.id, other] {
+        store.save_state(id, &one_failure()).await.unwrap();
+    }
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    {
+        let mut inner = store.inner.lock().await;
+        let empty = HashMap::new();
+        let mut reset = Box::pin(store.reset_inactive_counts(&mut inner, &empty));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = reset.as_mut().poll(&mut cx);
+        // Cancel at the first suspension point, as on a resync timeout.
+    }
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    for id in [scene.id, other] {
+        assert_eq!(
+            store
+                .state(scene.account, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+    }
+    store.seal().await.unwrap();
+}
