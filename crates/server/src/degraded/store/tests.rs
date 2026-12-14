@@ -1326,3 +1326,127 @@ async fn ordinary_restart_keeps_active_failure_counts() {
     );
     store.seal().await.unwrap();
 }
+
+#[tokio::test]
+async fn second_startup_snapshot_can_observe_pause_without_a_task() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &streak).await.unwrap();
+    store.writer.close().await.unwrap();
+    let store = scene.load(true).await;
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], false, AT)
+        .await
+        .unwrap();
+    let resumed = store.active_monitors_with_states().await.unwrap()[0]
+        .1
+        .unwrap();
+    assert_eq!(resumed.consecutive_failures, 0);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn buffered_cap_crossing_cannot_hide_a_pause_from_crash_recovery() {
+    let scene = Scene::new().await;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(scene.id, &streak).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    let buffered = store.writer.append(
+        AT,
+        Body::Gap {
+            reason: "unrelated".into(),
+        },
+    );
+    // A subsequent passing observation clears memory but is itself
+    // dropped at the cap. The disk still holds the earlier failure.
+    store
+        .save_state(scene.id, &MonitorState::new())
+        .await
+        .unwrap();
+    scene
+        .db
+        .set_monitors_paused(scene.account, &[scene.id], true, AT)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_monitors_with_states()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Read the durable prefix directly, without closing or flushing the writer.
+    let session = Session::open(store.writer.dir()).unwrap();
+    let recovered = Recovery::read(&session, AT).unwrap();
+    assert_eq!(recovered.states[&scene.id].consecutive_failures, 0);
+    buffered.await.unwrap();
+    assert!(store.writer.stats().transitions_full);
+    store.seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_alert_crossing_cap_preserves_unrelated_streak() {
+    let scene = Scene::new().await;
+    let mut monitor = scene
+        .db
+        .monitor(scene.account, scene.id)
+        .await
+        .unwrap()
+        .monitor;
+    monitor.name = "other".into();
+    let other = scene
+        .db
+        .create_monitor(scene.account, &monitor, None, AT)
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let store = scene.load(false).await;
+    let streak = MonitorState {
+        consecutive_failures: 1,
+        last_failure_at: Some(AT),
+        ..MonitorState::new()
+    };
+    store.save_state(other, &streak).await.unwrap();
+    store.writer.flush().await.unwrap();
+    let limit = store.writer.stats().transitions_bytes + 1;
+    store.writer.close().await.unwrap();
+    scene
+        .db
+        .open_incident(&scene.incident(), &scene.down(), Some(&scene.draft()))
+        .await
+        .unwrap();
+    let store = scene.load_with_limit(true, limit).await;
+    assert!(store.writer.stats().transitions_full);
+    assert_eq!(
+        store.state(scene.account, other).await.unwrap(),
+        Some(streak)
+    );
+    store.seal().await.unwrap();
+}

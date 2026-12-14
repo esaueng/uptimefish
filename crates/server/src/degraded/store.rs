@@ -13,7 +13,7 @@ use uptimefish_core::{
 };
 use uptimefish_engine::{Clock, ConfigError, Engine, EngineConfig, EngineStore, Probe, Suspend};
 use uptimefish_notify::{Notifier, SUBSCRIBER_LINK_SECRET};
-use uptimefish_spool::{Body, Key, Ref, Writer};
+use uptimefish_spool::{AppendError, Body, Key, Ref, Writer};
 use uptimefish_storage::{
     AccountId, AgentLiveness, AgentMark, Channel, ClaimToken, ConflictKind, EMAIL_KIND, IncidentId,
     IncidentRecord, MaintenanceId, MaintenanceWindow, MonitorRecord, NewDelivery, NewOutbox,
@@ -21,7 +21,7 @@ use uptimefish_storage::{
     StorageError, SubscriberTarget, month_bounds,
 };
 
-use super::journal::{Recovery, Transition};
+use super::journal::{RESET_GAP, Recovery, Transition};
 
 mod outbox;
 use outbox::Outbox;
@@ -143,41 +143,75 @@ impl JournalStore {
             }),
         };
         store.active_monitors_with_states().await?;
-        store.recover_failure_counts().await;
         Ok(store)
     }
 
-    async fn recover_failure_counts(&self) {
-        // No task reloads a paused monitor at startup. A streak cannot
-        // span a break in local monitoring, so record the reset before
-        // the monitor can return, even if we restart again first.
-        let mut inner = self.inner.lock().await;
-        let full = self.writer.stats().transitions_full;
-        let Inner {
-            active, overlay, ..
-        } = &mut *inner;
-        let mut wrote = false;
-        for (&id, state) in &mut overlay.states {
-            if state.consecutive_failures == 0
+    // Every snapshot can be the first one to observe a pause. There
+    // may never be a task to reload it, including during engine startup.
+    async fn reset_inactive_counts(
+        &self,
+        inner: &mut Inner,
+        next: &HashMap<MonitorId, MonitorRecord>,
+    ) {
+        let mut writes = Vec::new();
+        for (&id, state) in &mut inner.overlay.states {
+            // Even a zero in memory can hide a stale count on disk if
+            // the writer dropped a passing observation before the pause.
+            if next.contains_key(&id)
+                || (state.consecutive_failures == 0 && !inner.active.contains_key(&id))
                 || state.status == uptimefish_core::Status::Down
                 || state.outage_since.is_some()
-                || overlay.open.contains_key(&id)
+                || inner.overlay.open.contains_key(&id)
             {
                 continue;
             }
-            // A full journal may have dropped a pause or passing check.
-            // Its counters are no longer evidence of consecutive failures.
-            if full || !active.contains_key(&id) {
-                state.consecutive_failures = 0;
-                state.last_failure_at = None;
-                if !full {
-                    self.append_state(id, state);
-                    wrote = true;
+            state.consecutive_failures = 0;
+            state.last_failure_at = None;
+            writes.push((
+                id,
+                self.writer.append(
+                    self.clock.now(),
+                    Body::State {
+                        monitor: id,
+                        state: *state,
+                    },
+                ),
+            ));
+        }
+        if writes.is_empty() {
+            return;
+        }
+        // Batch the sync. Fullness alone says nothing about which writes
+        // were lost, and buffered bytes may disappear in a crash.
+        let flush = self.writer.flush();
+        let mut gaps = Vec::new();
+        for (id, ack) in writes {
+            match ack.await {
+                Ok(_) => {}
+                Err(AppendError::TransitionsFull) => {
+                    gaps.push(self.writer.append(
+                        self.clock.now(),
+                        Body::Gap {
+                            reason: format!("{RESET_GAP}{id}"),
+                        },
+                    ));
                 }
+                Err(error) => inner.failed(error),
             }
         }
-        if wrote && let Err(error) = self.writer.flush().await {
+        if let Err(error) = flush.await {
             inner.failed(error);
+        }
+        if !gaps.is_empty() {
+            let flush = self.writer.flush();
+            for ack in gaps {
+                if let Err(error) = ack.await {
+                    inner.failed(error);
+                }
+            }
+            if let Err(error) = flush.await {
+                inner.failed(error);
+            }
         }
     }
 
@@ -240,10 +274,6 @@ impl JournalStore {
 
     fn journal_state(&self, inner: &mut Inner, id: MonitorId, state: &MonitorState) {
         inner.overlay.states.insert(id, *state);
-        self.append_state(id, state);
-    }
-
-    fn append_state(&self, id: MonitorId, state: &MonitorState) {
         drop(self.writer.append(
             self.clock.now(),
             Body::State {
@@ -381,10 +411,12 @@ impl JournalStore {
             }
         }
         rows.retain(|(r, _)| inner.accounts.get(&r.monitor.id) == Some(&r.account));
-        inner.active = rows
+        let next = rows
             .iter()
             .map(|(r, _)| (r.monitor.id, r.clone()))
             .collect();
+        self.reset_inactive_counts(&mut inner, &next).await;
+        inner.active = next;
         for (r, state) in &mut rows {
             // A journaled observation overrides the corresponding standby baseline.
             *state = inner
@@ -478,21 +510,6 @@ impl EngineStore for JournalStore {
                 .contains(&Ref::Db(open.id.get()))
             {
                 return Ok(cached);
-            }
-        }
-        // An already paused standby state makes the engine skip its
-        // pause write. Supersede any pre-pause journal counters here so
-        // they cannot win on resume, even after reopening the spool.
-        if let Some(paused) = saved.filter(|s| s.status == uptimefish_core::Status::Paused) {
-            let mut inner = self.inner.lock().await;
-            if !inner.active.contains_key(&id)
-                && inner
-                    .overlay
-                    .states
-                    .get(&id)
-                    .is_some_and(|s| Some(*s) == cached && *s != paused)
-            {
-                self.journal_state(&mut inner, id, &paused);
             }
         }
         Ok(saved)
