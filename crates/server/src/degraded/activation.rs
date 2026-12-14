@@ -50,6 +50,24 @@ impl Replica {
         gate: &Gate,
         limits: Limits,
     ) -> Result<Option<Self>> {
+        // A migrated database alone must not enable journal creation.
+        // Keep outage observation independent until recovery is available.
+        const REPLAY_AVAILABLE: bool = false;
+        if !REPLAY_AVAILABLE {
+            tokio::task::spawn_blocking(move || check_empty_spool(root))
+                .await
+                .map_err(backend)??;
+            return Ok(None);
+        }
+        Self::configure_for_monitoring(url, root, gate, limits).await
+    }
+
+    pub(crate) async fn configure_for_monitoring(
+        url: &str,
+        root: PathBuf,
+        gate: &Gate,
+        limits: Limits,
+    ) -> Result<Option<Self>> {
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(3))
             .after_connect(|conn, _| {
@@ -62,17 +80,17 @@ impl Replica {
             })
             .connect(url)
             .await?;
-        // Until the lineage migration, standby_url supports cold start
-        // and detection only. Never invent a replay identity locally.
+        // Only the primary migration can establish the lineage. Never
+        // invent a replay identity on the standby.
         let cluster: Option<String> = sqlx::query_scalar(
             "SELECT encode(value, 'hex') FROM server_secrets WHERE name = 'cluster_id'",
         )
         .fetch_optional(&pool)
         .await?;
         let Some(cluster) = cluster else {
-            // A pre-migration standby cannot prove ownership of an
+            // A standby missing its identity cannot establish ownership of an
             // existing journal. Refuse startup rather than bypass replay.
-            tokio::task::spawn_blocking(move || check_legacy_spool(root))
+            tokio::task::spawn_blocking(move || check_empty_spool(root))
                 .await
                 .map_err(backend)??;
             return Ok(None);
@@ -250,12 +268,12 @@ pub(super) fn open_writer_on(
     }
 }
 
-fn check_legacy_spool(root: PathBuf) -> Result<()> {
+fn check_empty_spool(root: PathBuf) -> Result<()> {
     if root.try_exists().map_err(backend)? {
         let spool = Spool::open(root).map_err(backend)?;
         if !spool.pending().map_err(backend)?.is_empty() {
             return Err(StorageError::Invalid(
-                "standby has no cluster identity for pending journal",
+                "pending journal requires replay support and a verified cluster identity",
             ));
         }
     }
@@ -377,10 +395,18 @@ impl Prepared {
 }
 
 #[tokio::test]
-async fn missing_identity_refuses_pending_session_only() {
+async fn observation_only_startup_refuses_pending_session_only() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("legacy");
-    check_legacy_spool(root.clone()).unwrap();
+    check_empty_spool(root.clone()).unwrap();
+    let gate = Gate::default();
+    assert!(
+        Replica::configure("unused", root.clone(), &gate, Limits::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!root.exists());
     let header = Header::new(
         "b",
         Some(7),
@@ -394,13 +420,17 @@ async fn missing_identity_refuses_pending_session_only() {
     )
     .unwrap();
     drop(Spool::open(&root).unwrap());
-    check_legacy_spool(root.clone()).unwrap();
+    check_empty_spool(root.clone()).unwrap();
     let spool = Spool::open(&root).unwrap();
     let writer = open_writer(&spool, &header, Limits::default()).unwrap();
     writer.close().await.unwrap();
     drop(spool);
     assert!(matches!(
-        check_legacy_spool(root),
+        check_empty_spool(root.clone()),
+        Err(StorageError::Invalid(_))
+    ));
+    assert!(matches!(
+        Replica::configure("unused", root, &gate, Limits::default()).await,
         Err(StorageError::Invalid(_))
     ));
 }

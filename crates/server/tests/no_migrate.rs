@@ -146,17 +146,22 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
     }
     let standby = url_for(&url, &replica, true);
     let primary_url = url_for(&url, &primary, false);
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = || Hooks {
+        spool_root: Some(dir.path().join("spool")),
+        ..Hooks::default()
+    };
     let config = paired(&primary_url, &standby);
     // Empty standby cannot be used as proof of a valid installation.
     assert!(matches!(
-        server::start(&config, Hooks::default()).await,
+        server::start(&config, hooks()).await,
         Err(StartError::Database(_))
     ));
     let source = PostgresStore::connect(&url_for(&url, &replica, false))
         .await
         .unwrap();
     assert!(matches!(
-        server::start(&config, Hooks::default()).await,
+        server::start(&config, hooks()).await,
         Err(StartError::NoAccount)
     ));
     source
@@ -177,7 +182,7 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
     );
     let running = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        server::start(&unavailable, Hooks::default()),
+        server::start(&unavailable, hooks()),
     )
     .await
     .unwrap()
@@ -206,7 +211,7 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
 
     // An answering primary with missing migrations, then a migrated one
     // without an account. Neither should open the first-user setup page.
-    let running = server::start(&config, Hooks::default()).await.unwrap();
+    let running = server::start(&config, hooks()).await.unwrap();
     let home = format!("http://{}/", running.local_addr());
     assert_eq!(client.get(&home).send().await.unwrap().status(), 503);
     let writer = PostgresStore::connect(&primary_url).await.unwrap();
@@ -222,7 +227,7 @@ async fn cold_start_uses_standby_but_waits_for_a_verified_primary() {
     // A primary in read-only mode can answer every schema and account
     // query. It must still keep the API closed.
     let read_only = paired(&url_for(&url, &primary, true), &standby);
-    let running = server::start(&read_only, Hooks::default()).await.unwrap();
+    let running = server::start(&read_only, hooks()).await.unwrap();
     let home = format!("http://{}/", running.local_addr());
     assert_eq!(client.get(home).send().await.unwrap().status(), 503);
     running.shutdown().await.unwrap();

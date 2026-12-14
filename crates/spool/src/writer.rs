@@ -289,6 +289,15 @@ impl Writer {
     /// count it, if the free space has run low by the time it would write
     /// it, or if writing its segment fails.
     pub fn append_result(&self, result: &CheckResult) -> Result<(), DropReason> {
+        self.queue_result(result, false)
+    }
+
+    /// Journal a result excluded from uptime and latency rollups.
+    pub fn append_maintenance_result(&self, result: &CheckResult) -> Result<(), DropReason> {
+        self.queue_result(result, true)
+    }
+
+    fn queue_result(&self, result: &CheckResult, maintenance: bool) -> Result<(), DropReason> {
         let refused = if self.result_error().is_some() {
             Some(DropReason::Io)
         } else {
@@ -301,7 +310,10 @@ impl Writer {
         if let Some(reason) = refused {
             return Err(self.drop_result(result, reason));
         }
-        let Ok(line) = frame::encode(&ResultLineRef::Result(result)) else {
+        let Ok(line) = frame::encode(&ResultLineRef::Result {
+            result,
+            maintenance,
+        }) else {
             return Err(self.drop_result(result, DropReason::Io));
         };
         let len = line.len() as u64;

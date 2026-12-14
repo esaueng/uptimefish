@@ -280,7 +280,7 @@ async fn postgres_page_looks_migrate_existing_pages() {
 }
 
 /// The newest migration, which every check below expects to be applied.
-const NEWEST: i64 = 7;
+const NEWEST: i64 = 8;
 
 /// Why opening `schema` without migrating failed.
 async fn mismatch(pool: sqlx::PgPool) -> SchemaMismatch {
@@ -440,13 +440,11 @@ async fn postgres_verified_open_refuses_a_missing_migration() {
             error,
             SchemaMismatch::Missing(vec![MigrationName {
                 version: NEWEST,
-                description: "deliveries outbox index".into(),
+                description: "spool".into(),
             }])
         );
         assert!(
-            error
-                .to_string()
-                .contains("lacks migration 0007 deliveries outbox index"),
+            error.to_string().contains("lacks migration 0008 spool"),
             "{error}"
         );
     }
@@ -1646,4 +1644,54 @@ async fn postgres_concurrent_migrations_build_the_index_once() {
     fully_migrated(&pool).await;
     pool.close().await;
     drop_database(&url, &database).await;
+}
+
+#[tokio::test]
+async fn postgres_documented_outbox_downgrade_stops_before_dropping_data_on_0008() {
+    let Some(url) = postgres_url() else { return };
+    let sql = include_str!("../../../../deploy/README.md")
+        .split_once("Only on PostgreSQL at schema 0007")
+        .unwrap()
+        .1
+        .split_once("```sql")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    for version in [7, 8] {
+        let schema = fresh_schema(&url).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = postgres_pool(&url, &schema).await;
+        migrator_through("postgres", version, dir.path())
+            .await
+            .run(&pool)
+            .await
+            .unwrap();
+        let mut conn = postgres_connection(&url, &schema).await;
+        let result = sqlx::raw_sql(sql).execute(&mut conn).await;
+        if version == 8 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Outbox downgrade requires schema 0007")
+            );
+            sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+            sqlx::query("SELECT outbox_id FROM deliveries, alert_outbox LIMIT 0")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        let latest: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(latest, if version == 8 { 8 } else { 5 });
+        conn.close().await.unwrap();
+        pool.close().await;
+        drop_schema(&url, &schema).await;
+    }
 }

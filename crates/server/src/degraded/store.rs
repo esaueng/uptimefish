@@ -668,7 +668,11 @@ impl EngineStore for JournalStore {
         self.append_result(result).await
     }
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()> {
-        self.append_result(result).await
+        if result.location.is_agent() {
+            return Err(StorageError::Conflict(ConflictKind::NotAssigned));
+        }
+        let _ = self.writer.append_maintenance_result(result);
+        Ok(())
     }
 
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {

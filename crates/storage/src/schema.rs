@@ -207,7 +207,7 @@ mod tests {
     }
 
     /// A build from before the alert outbox (0.8.0, through `0005 agents`)
-    /// finds `0006 alert outbox` and `0007 deliveries outbox index` applied
+    /// finds the outbox, its index and the spool migration applied
     /// by a newer one: it keeps running if it checked at its own start, but
     /// refuses to start again.
     #[test]
@@ -221,6 +221,10 @@ mod tests {
                 MigrationName {
                     version: 7,
                     description: "deliveries outbox index".into(),
+                },
+                MigrationName {
+                    version: 8,
+                    description: "spool".into(),
                 },
             ]
         };

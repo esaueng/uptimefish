@@ -258,6 +258,7 @@ impl Harness {
                 api_clock: Some(clock.clone()),
                 engine_clock: Some(clock.clone()),
                 witness_timing,
+                ..Hooks::default()
             },
         )
         .await

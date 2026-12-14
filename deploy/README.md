@@ -294,9 +294,16 @@ and asks Node A directly when the poller is idle. Eligibility requires
 B can collect those observations while passive but must have permission to
 send before reporting eligibility.
 
-With the current schema, eligibility is diagnostic only. Standby activation
-also requires the replicated cluster identity from the upcoming replay
-migration. Do not create that identity manually. Once available, B drains
+Migration 0008 creates a database identity that follows physical replication
+and a table of replay receipts. Earlier server versions refuse this schema.
+Back up before migrating and upgrade both nodes together. Never copy the
+identity to an unrelated database.
+
+**Standby outage detection remains observation-only in this build.** Even
+with `standby_url` and migration 0008, Node B creates no journal. A pending
+journal prevents startup. Preserve it for a replay-capable build.
+
+The following describes the standby engine under test. When activated, B drains
 the primary engine, then runs local checks and alerts using a read-only
 standby pool and `/var/lib/uptimefish/spool`. Heartbeat and agent monitors
 are suspended. B journals transitions and local check results separately.
@@ -1319,14 +1326,23 @@ primary, then the node: until its migrations match, it refuses to start.
 Read the release notes before skipping versions.
 
 A server older than the database's newest migration refuses to start, so to
-go back past a migration, restore the backup. On Postgres, the alert outbox
-(migrations `0006` and `0007`, added after 0.8.0) can instead be removed by
-hand, which loses the outbox and the delivery log's links to it, but nothing
-else. Dropping `outbox_id` drops its index and foreign key with it. Stop
-every server first:
+go back past a migration, restore the backup taken before that upgrade.
+**For schema 0008 or later, do not use the outbox downgrade below.**
+It cannot make the database compatible with an earlier binary.
+
+Only on PostgreSQL at schema 0007, you can downgrade to 0.8.0 by removing
+the alert outbox. This permanently deletes the outbox and the delivery
+log’s links to it. Stop every server first and run the entire transaction
+together. The guard aborts the transaction unless the latest migration is 0007.
 
 ```sql
 BEGIN;
+DO $$
+BEGIN
+    IF (SELECT max(version) FROM _sqlx_migrations) IS DISTINCT FROM 7 THEN
+        RAISE EXCEPTION 'Outbox downgrade requires schema 0007';
+    END IF;
+END $$;
 ALTER TABLE deliveries DROP COLUMN outbox_id, DROP COLUMN lease_epoch,
     DROP COLUMN subscriber_id;
 DROP TABLE alert_outbox_claims;

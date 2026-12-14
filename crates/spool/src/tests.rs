@@ -186,9 +186,12 @@ fn result(n: i64) -> CheckResult {
 
 /// The length of a framed result line.
 fn result_len(n: i64) -> u64 {
-    frame::encode(&record::ResultLineRef::Result(&result(n)))
-        .unwrap()
-        .len() as u64
+    frame::encode(&record::ResultLineRef::Result {
+        result: &result(n),
+        maintenance: false,
+    })
+    .unwrap()
+    .len() as u64
 }
 
 fn records(session: &Session) -> Vec<Record> {
@@ -318,7 +321,11 @@ fn records_have_the_designed_json_shape() {
         serde_json::json!({"journal": "01010101010101010101010101010101"})
     );
 
-    let line = frame::encode(&record::ResultLineRef::Result(&result(2))).unwrap();
+    let line = frame::encode(&record::ResultLineRef::Result {
+        result: &result(2),
+        maintenance: false,
+    })
+    .unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(frame::decode(&line[..line.len() - 1]).unwrap()).unwrap();
     assert_eq!(json["t"], "result");
@@ -1233,7 +1240,11 @@ fn reopening_syncs_lines_a_crashed_writer_never_synced() {
     append_raw(&transitions, &frame::encode(&gap).unwrap());
     append_raw(
         &segment,
-        &frame::encode(&record::ResultLineRef::Result(&result(2))).unwrap(),
+        &frame::encode(&record::ResultLineRef::Result {
+            result: &result(2),
+            maintenance: false,
+        })
+        .unwrap(),
     );
 
     hook.take();
@@ -1782,4 +1793,22 @@ fn failed_gap_sync_does_not_hide_the_result_error() {
     );
     assert!(writer.stats().failed && writer.stats().results_failed);
     assert!(matches!(writer.close().wait(), Err(AppendError::Failed(_))));
+}
+
+#[test]
+fn maintenance_results_round_trip_alongside_original_v1_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::open(dir.path()).unwrap();
+    let header = header(1000);
+    let writer = spool.create(&header, limits(), plenty()).unwrap();
+    writer.append_result(&result(1)).unwrap();
+    writer.append_maintenance_result(&result(2)).unwrap();
+    writer.close().wait().unwrap();
+    let writer = spool.reopen(&header.session, limits(), plenty()).unwrap();
+    writer.seal().wait().unwrap();
+    let entries = results(&spool.read(&header.session).unwrap());
+    assert_eq!(entries.len(), 2);
+    assert!(!entries[0].maintenance);
+    assert!(entries[1].maintenance);
+    assert_eq!(entries[1].result, result(2));
 }
