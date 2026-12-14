@@ -14,7 +14,9 @@ cut.
 ### Added
 
 - Node B logs when a configured PostgreSQL standby meets the conditions
-  for continuing checks during a primary outage. This is a diagnostic only.
+  for continuing checks during a primary outage. On databases with a
+  replicated cluster identity, B can run local checks and journal alerts.
+  During this mode `/readyz` reports `degraded` and HTTP 503.
 
 - Rust callers can run an engine over an `EngineStore` with
   `Engine::with_store` and suspend heartbeat or agent monitoring while
@@ -23,7 +25,7 @@ cut.
 - A paired Node B with `database.migrate = false` can set
   `database.standby_url` to start its witness and peer listeners while
   the primary is offline. The standby must have matching migrations
-  and a default account. Checks and the dashboard still need the primary.
+  and a default account. The dashboard still needs the primary.
 
 ### Breaking
 

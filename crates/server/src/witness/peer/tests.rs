@@ -771,6 +771,7 @@ impl Engines for SimEngines {
         shutdown: CancellationToken,
         hand_over: CancellationToken,
         _epoch: Option<u64>,
+        _degraded: bool,
     ) -> Started {
         let checking = Checking::new(self.log.clone(), self.both.clone());
         let stopped = CancellationToken::new();
@@ -2416,4 +2417,16 @@ async fn b_without_storage_or_checks_does_not_block_rule_five_after_expiry() {
         ..offline
     };
     assert!(PeerStatus::of(Node::B, &held, later, checking).sending);
+}
+
+#[tokio::test]
+async fn a_pending_session_blocks_both_directions_of_hand_back() {
+    let (addr, _tx, engine) = listener(passive()).await;
+    let client = PeerClient::new(&client_config(addr, TOKEN), &Timing::DEFAULT).unwrap();
+    assert!(client.status().await.unwrap().ready);
+    client.journal.block();
+    assert!(!client.status().await.unwrap().ready);
+    let fresh = PeerClient::new(&client_config(addr, TOKEN), &Timing::DEFAULT).unwrap();
+    engine.journal.block();
+    assert!(!fresh.status().await.unwrap().ready);
 }

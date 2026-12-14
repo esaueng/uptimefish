@@ -224,6 +224,7 @@ async fn engine_dispatches_from_disk_and_never_writes_the_standby() {
 }
 
 async fn exercise_engine(scene: Scene) {
+    let before = scene.db.account_states(scene.account).await.unwrap();
     let store = Arc::new(scene.load(false).await);
     let sink = Arc::new(Sink(
         store.writer.dir().to_owned(),
@@ -255,13 +256,9 @@ async fn exercise_engine(scene: Scene) {
             .unwrap()
             .any(|r| matches!(r.unwrap().body, Body::ResultsDropped { count: 1, .. }))
     );
-    assert!(
-        scene
-            .db
-            .account_states(scene.account)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        scene.db.account_states(scene.account).await.unwrap(),
+        before
     );
     assert!(
         scene
@@ -598,6 +595,12 @@ async fn engine_reads_from_a_physical_postgres_standby() {
         PostgresStore::connect(&scoped(&primary)).await.unwrap(),
     ))
     .await;
+    let cluster = scene
+        .db
+        .server_secret("cluster_id", &[7; 16])
+        .await
+        .unwrap();
+    scene.db.save_state(scene.id, &one_failure()).await.unwrap();
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
         .fetch_one(&db)
         .await
@@ -622,6 +625,47 @@ async fn engine_reads_from_a_physical_postgres_standby() {
             .await
             .unwrap(),
     );
+    use crate::degraded::activation::{Gate, Replica};
+    let root = scene._tmp.path().join("activation");
+    let gate = Gate::default();
+    let local = Replica::configure(&scoped(&standby), root.clone(), &gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!gate.pending());
+    let store = local
+        .load(Some(7), Arc::new(Fixed(AT)), &gate)
+        .await
+        .unwrap();
+    assert!(gate.pending());
+    let dir = store.writer.dir().to_owned();
+    let session = Session::open(&dir).unwrap();
+    assert_eq!(session.header().cluster_id.len(), cluster.len() * 2);
+    assert_eq!(session.header().base_states[&scene.id], one_failure());
+    assert_eq!(session.header().suspended.len(), 1);
+    store.writer.close().await.unwrap();
+    drop(local);
+    let gate = Gate::default();
+    let local = Replica::configure(&scoped(&standby), root, &gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gate.pending());
+    let store = local
+        .load(Some(8), Arc::new(Fixed(AT)), &gate)
+        .await
+        .unwrap();
+    assert_eq!(store.writer.dir(), dir);
+    store.writer.close().await.unwrap();
+    run_replica_until_handover(&scene, local.clone(), gate).await;
+    assert!(Session::open(&dir).unwrap().is_sealed());
+    assert!(
+        local
+            .load(Some(9), Arc::new(Fixed(AT)), &Gate::default())
+            .await
+            .is_err()
+    );
+    drop(local);
     exercise_engine(scene).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
@@ -1684,4 +1728,72 @@ async fn reset_after_standby_resolution_survives_a_stale_down_record() {
         Some(passing)
     );
     store.seal().await.unwrap();
+}
+
+async fn run_replica_until_handover(
+    scene: &Scene,
+    replica: crate::degraded::activation::Replica,
+    gate: crate::degraded::activation::Gate,
+) {
+    use crate::config::{Config, DatabaseUrl, NOTIFICATION_TIMEOUT};
+    use crate::degraded::detect::Signal;
+    use crate::events::CurrentEngine;
+    use crate::supervisor::{Builder, Engines};
+    use crate::witness::peer::Poller;
+    use tokio::time::Instant;
+    let settings = Config::from_sources(
+        None,
+        Vec::new(),
+        |_| unreachable!(),
+        || DatabaseUrl::SqliteMemory,
+    )
+    .unwrap();
+    let mut current = CurrentEngine::default();
+    current.journal = gate;
+    let (publish, samples) = tokio::sync::watch::channel(None);
+    let signal = Signal {
+        samples,
+        silence: Default::default(),
+        contact: current.contact.clone(),
+    };
+    tokio::time::pause();
+    for _ in 0..18 {
+        signal.silence.observe(Poller::Regular, false);
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    signal.silence.observe(Poller::Regular, false);
+    tokio::time::resume();
+    publish.send_replace(Some(Instant::now()));
+    // Start just after a slot so this test never contacts the fixture target.
+    let now = first_due(scene.id, Interval::MIN, AT).saturating_add(Duration::from_millis(1));
+    let mut builder = Builder {
+        config: settings.engine_config(),
+        storage: scene.db.clone(),
+        checker: uptimefish_checker::Checker::new(settings.checker_config()).unwrap(),
+        dispatcher: Arc::new(
+            uptimefish_notify::Dispatcher::new(
+                settings.checks.network.clone(),
+                NOTIFICATION_TIMEOUT,
+                None,
+            )
+            .unwrap(),
+        ),
+        clock: Arc::new(Fixed(now)),
+        current: current.clone(),
+        standby: Some((replica, signal)),
+    };
+    let stop = CancellationToken::new();
+    let started = builder.start(CancellationToken::new(), stop.clone(), Some(8), true);
+    let mut run = tokio::spawn(started.run);
+    tokio::select! {
+        result = &mut run => panic!("standby stopped during load: {result:?}"),
+        () = async {
+            while !current.scheduling() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        } => {}
+        () = tokio::time::sleep(Duration::from_secs(4)) => panic!("standby did not start"),
+    }
+    assert_eq!(current.stats().monitors_scheduled, 1);
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert!(!current.scheduling());
 }

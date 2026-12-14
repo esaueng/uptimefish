@@ -4,6 +4,5 @@
 pub(crate) mod detect;
 mod journal;
 
-// The mode controller will own the session and start the engine.
-#[allow(dead_code)]
+pub(crate) mod activation;
 pub(crate) mod store;

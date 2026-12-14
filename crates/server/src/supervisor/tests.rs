@@ -17,6 +17,7 @@ const SEC: Duration = Duration::from_secs(1);
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Log {
     starts: usize,
+    standby_starts: usize,
     /// Engines started that have not stopped checking.
     checking: usize,
     max_checking: usize,
@@ -34,6 +35,7 @@ struct Log {
 /// shutdown.
 #[derive(Clone)]
 struct Fake {
+    signal: Option<Signal>,
     log: Arc<Mutex<Log>>,
     graceful: Duration,
     finishing: Duration,
@@ -48,6 +50,7 @@ struct Fake {
 impl Fake {
     fn new() -> Self {
         Self {
+            signal: None,
             log: Arc::default(),
             graceful: 5 * SEC,
             finishing: Duration::ZERO,
@@ -64,16 +67,21 @@ impl Fake {
 }
 
 impl Engines for Fake {
+    fn signal(&self) -> Option<Signal> {
+        self.signal.clone()
+    }
     fn start(
         &mut self,
         shutdown: CancellationToken,
         hand_over: CancellationToken,
         epoch: Option<u64>,
+        degraded: bool,
     ) -> Started {
         {
             let mut log = self.log.lock().unwrap();
             log.epochs.push(epoch);
             log.starts += 1;
+            log.standby_starts += usize::from(degraded);
             log.checking += 1;
             log.running += 1;
             log.max_checking = log.max_checking.max(log.checking);
@@ -794,4 +802,81 @@ async fn idle_b_waits_for_loss_of_contact_in_both_directions() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(h.checking());
     assert_eq!(h.shut_down().await.epochs, [Some(1), None]);
+}
+
+async fn with_outage() -> (Harness, watch::Sender<Option<Instant>>, Signal) {
+    use crate::witness::peer::Poller;
+    let (tx, samples) = watch::channel(None);
+    let signal = Signal {
+        samples,
+        silence: Default::default(),
+        contact: Default::default(),
+    };
+    let fake = Fake {
+        signal: Some(signal.clone()),
+        finishing: SEC,
+        delivering: 2 * SEC,
+        ..Fake::new()
+    };
+    let h = Harness::start(fake);
+    h.set(granted(7, 200 * SEC));
+    settle().await;
+    for _ in 0..18 {
+        signal.silence.observe(Poller::Regular, false);
+        tokio::time::advance(5 * SEC).await;
+    }
+    signal.silence.observe(Poller::Regular, false);
+    (h, tx, signal)
+}
+
+#[tokio::test(start_paused = true)]
+async fn activation_waits_for_primary_drain_and_stops_on_lease_loss() {
+    let (h, tx, _) = with_outage().await;
+    tx.send_replace(Some(Instant::now()));
+    settle().await;
+    tokio::time::sleep(2 * SEC).await;
+    assert_eq!(h.log().standby_starts, 0);
+    tokio::time::sleep(2 * SEC).await;
+    assert_eq!(h.log().standby_starts, 1);
+    assert_eq!(h.log().epochs, vec![Some(7), Some(7)]);
+    tx.send_replace(None);
+    settle().await;
+    assert!(h.checking());
+    h.set(refused());
+    tokio::time::sleep(4 * SEC).await;
+    assert!(!h.checking());
+    let log = h.shut_down().await;
+    assert_eq!(log.max_checking, 1);
+    assert_eq!(log.handed_over, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn activation_rechecks_contact_and_permission_after_drain() {
+    for lost_lease in [true, false] {
+        let (h, tx, signal) = with_outage().await;
+        tx.send_replace(Some(Instant::now()));
+        settle().await;
+        if lost_lease {
+            h.set(refused());
+        } else {
+            signal.contact.note();
+        }
+        tokio::time::sleep(4 * SEC).await;
+        assert_eq!(h.log().standby_starts, 0);
+        assert_eq!(h.checking(), !lost_lease);
+        h.shut_down().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_or_closed_observations_never_activate() {
+    let (h, tx, signal) = with_outage().await;
+    tx.send_replace(Some(Instant::now() - 9 * SEC));
+    settle().await;
+    assert!(!signal.eligible());
+    tx.send_replace(Some(Instant::now()));
+    drop(tx);
+    settle().await;
+    assert!(!signal.eligible());
+    assert_eq!(h.shut_down().await.starts, 1);
 }

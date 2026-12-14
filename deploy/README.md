@@ -292,7 +292,18 @@ using at most one additional connection on each. It reuses the peer poller
 and asks Node A directly when the poller is idle. Eligibility requires
 90 seconds of primary failure, no peer contact, and a standby in recovery.
 B can collect those observations while passive but must have permission to
-send before reporting eligibility. This diagnostic does not switch engines.
+send before reporting eligibility.
+
+With the current schema, eligibility is diagnostic only. Standby activation
+also requires the replicated cluster identity from the upcoming replay
+migration. Do not create that identity manually. Once available, B drains
+the primary engine, then runs local checks and alerts using a read-only
+standby pool and `/var/lib/uptimefish/spool`. Heartbeat and agent monitors
+are suspended. This stage journals transitions and counts dropped results.
+A crash can reopen an unsealed session for the same cluster. Shutdown or
+lease loss seals it. A pending journal blocks the API, normal engine starts
+and voluntary hand-back until replay. Automatic replay is not yet available.
+Keep this mode out of production until replay and failover testing are complete.
 
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from
@@ -1476,7 +1487,9 @@ from when the engine last started, which with a witness is when the node
 last became active. `engine.running` is true once the engine has loaded
 its monitors and schedules checks, and false while it loads, after it
 stops, and while the node is passive, when the counters are those of its
-last active spell.
+last active spell. While B schedules checks from a standby, `role` is
+`degraded`. Readiness returns HTTP 503 and peer readiness stays false
+while the journal is pending.
 
 `witness` is the alert lease as the node last saw it. `lease` is `held`
 while the node may send alerts under its grant, and `lapsed` once that

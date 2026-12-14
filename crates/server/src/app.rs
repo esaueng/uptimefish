@@ -68,13 +68,14 @@ pub fn router(api: ApiState, health: Health) -> Router {
 
 pub(crate) fn server_router(api: ApiState, health: Health, wait_for_primary: bool) -> Router {
     let storage = health.storage.clone();
+    let journal = health.engine.journal.clone();
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
     let web = uptimefish_web::router(WebState::new(api.clone()));
     let routes = uptimefish_api::router(api).merge(web).merge(readyz);
     with_middleware(if wait_for_primary {
-        until_primary_ready(routes, storage)
+        until_primary_ready(routes, storage, journal)
     } else {
         routes
     })
@@ -83,10 +84,15 @@ pub(crate) fn server_router(api: ApiState, health: Health, wait_for_primary: boo
 /// Before the first verified primary read, even routes that do not
 /// normally touch storage must not advertise a working application.
 /// Keep liveness and the detailed readiness probe available throughout.
-fn until_primary_ready(app: Router, storage: Arc<dyn Storage>) -> Router {
+fn until_primary_ready(
+    app: Router,
+    storage: Arc<dyn Storage>,
+    journal: crate::degraded::activation::Gate,
+) -> Router {
     let ready = Arc::new(tokio::sync::OnceCell::new());
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let journal = journal.clone();
             let ready = ready.clone();
             let storage = storage.clone();
             async move {
@@ -109,6 +115,13 @@ fn until_primary_ready(app: Router, storage: Arc<dyn Storage>) -> Router {
                         )
                             .into_response();
                     }
+                }
+                if !matches!(request.uri().path(), "/healthz" | "/readyz") && journal.pending() {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::CACHE_CONTROL, "no-store")],
+                    )
+                        .into_response();
                 }
                 next.run(request).await
             }
@@ -162,7 +175,8 @@ async fn readyz(State(health): State<Health>) -> Response {
             .is_some_and(|witness| witness.has_changed().is_ok()),
         Role::Starting => false,
     };
-    let ready = storage_ok && doing_its_part && !stopping;
+    let journal = health.engine.journal.pending();
+    let ready = storage_ok && doing_its_part && !stopping && !journal;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -171,7 +185,7 @@ async fn readyz(State(health): State<Health>) -> Response {
     let stats = health.engine.stats();
     let mut body = json!({
         "status": if ready { "ready" } else if stopping { "stopping" } else { "unavailable" },
-        "role": role.as_str(),
+        "role": if journal && engine_running { "degraded" } else { role.as_str() },
         "version": env!("CARGO_PKG_VERSION"),
         "started_at": health.started_at,
         "uptime_seconds": health.started.elapsed().as_secs(),
@@ -399,6 +413,14 @@ mod tests {
         witness: Option<WitnessState>,
         engine_running: bool,
     ) -> (StatusCode, serde_json::Value) {
+        probe_mode(witness, engine_running, false).await
+    }
+
+    async fn probe_mode(
+        witness: Option<WitnessState>,
+        engine_running: bool,
+        journal: bool,
+    ) -> (StatusCode, serde_json::Value) {
         let store = uptimefish_storage::SqliteStore::open_in_memory()
             .await
             .unwrap();
@@ -406,6 +428,9 @@ mod tests {
         let engine = crate::events::test_engine().await;
         let (_checking, rx_checking) = watch::channel(engine_running);
         let current = CurrentEngine::supervised(rx_checking);
+        if journal {
+            current.journal.block();
+        }
         current.set(engine.handle());
         let stop = CancellationToken::new();
         let run = engine_running.then(|| tokio::spawn(engine.run(stop.clone())));
@@ -436,6 +461,15 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn standby_monitoring_does_not_advertise_primary_readiness() {
+        let (status, body) = probe_mode(None, true, true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["role"], "degraded");
+        assert_eq!(body["engine"]["running"], true);
+        assert_eq!(body["storage"]["reachable"], true);
     }
 
     #[tokio::test]

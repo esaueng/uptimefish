@@ -34,7 +34,7 @@ fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StorageErro
     StorageError::Backend(Box::new(error))
 }
 
-fn runnable(row: &MonitorRecord) -> bool {
+pub(super) fn runnable(row: &MonitorRecord) -> bool {
     row.location.is_none() && !matches!(row.monitor.check, Check::Heartbeat(_))
 }
 

@@ -169,7 +169,10 @@ impl Probes for Databases {
         .await
         .ok()?;
         self.standby.reuse(connection);
-        let (lsn, at_ms) = replay?;
+        let Some((lsn, at_ms)) = replay else {
+            tracing::error!("configured standby is outside recovery; check for promotion");
+            return None;
+        };
         Some(Replay { lsn, at_ms })
     }
 }
@@ -186,13 +189,44 @@ async fn sample(probes: &impl Probes) -> Option<Replay> {
     }
 }
 
-/// Observe only. The supervisor still owns all engine starts and stops.
+/// A positive sample expires even if the observer stalls or exits.
+#[derive(Clone)]
+pub(crate) struct Signal {
+    pub samples: watch::Receiver<Option<Instant>>,
+    pub silence: Silence,
+    pub contact: PeerContact,
+}
+
+impl Signal {
+    pub fn eligible(&self) -> bool {
+        let now = Instant::now();
+        self.samples.has_changed().is_ok()
+            && self
+                .samples
+                .borrow()
+                .is_some_and(|at| now.duration_since(at) <= SAMPLE_GAP)
+            && self.contact.until(now).is_none()
+            && self.silence.sustained(now)
+    }
+
+    pub async fn changed(signal: &mut Option<Self>) {
+        if let Some(signal) = signal
+            && signal.samples.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+/// The supervisor owns all engine starts and stops.
 pub(crate) async fn observe(
     databases: Databases,
     peer: PeerClient,
     witness: watch::Receiver<WitnessState>,
     contact: PeerContact,
     timing: Timing,
+    samples: watch::Sender<Option<Instant>>,
 ) {
     let mut ticker = interval(PERIOD);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -215,6 +249,7 @@ pub(crate) async fn observe(
             &witness,
             &contact,
         );
+        samples.send_replace(ready.then(Instant::now));
         if ready != eligible {
             eligible = ready;
             tracing::info!(eligible, ?replay, "standby outage conditions changed");
