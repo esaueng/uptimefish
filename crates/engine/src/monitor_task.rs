@@ -690,6 +690,25 @@ impl MonitorTask {
         let Some(record) = self.record.clone() else {
             return;
         };
+        // Another node can finish replay while this engine is running.
+        // As for the last ping, bound the read so storage trouble cannot
+        // indefinitely suppress a missed heartbeat.
+        match tokio::time::timeout(PING_READ_TIMEOUT, self.shared.store.heartbeats_resume_at())
+            .await
+        {
+            Ok(Ok(Some(at))) => {
+                self.resumed_at = self.resumed_at.max(Some(at));
+                let now = self.shared.clock.now();
+                let next = self.schedule(Some(&record), now);
+                if matches!(next, Some(Next::Deadline(at)) if at > now) {
+                    self.set_next(next);
+                    return;
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not refresh heartbeat grace"),
+            Err(_) => tracing::warn!("heartbeat grace read timed out"),
+        }
         let now = self.shared.clock.now();
         let result = CheckResult {
             monitor: self.id,

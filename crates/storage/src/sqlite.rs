@@ -88,8 +88,9 @@ impl SqliteStore {
 
     /// Open an existing journal replay target without creating the file
     /// or applying migrations, including during a dry run.
-    pub async fn open_verified(path: impl AsRef<Path>) -> Result<Self> {
+    pub async fn open_verified(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
         let options = SqliteConnectOptions::new()
+            .read_only(read_only)
             .filename(path)
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);

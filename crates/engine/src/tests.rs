@@ -5992,3 +5992,21 @@ async fn replay_gives_a_full_heartbeat_interval_without_creating_a_ping() {
     );
     engine.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn running_engine_observes_replay_before_counting_a_miss() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 30, 5 * SEC, 1));
+    let engine = h.start();
+    tokio::time::sleep(25 * SEC).await;
+    let resume = h.clock.now();
+    h.store.with(|s| s.resume_at = Some(resume));
+    tokio::time::sleep(34 * SEC).await;
+    assert!(h.store.results(1).is_empty());
+    tokio::time::sleep(2 * SEC).await;
+    assert_eq!(
+        h.store.incidents()[0].started_at,
+        resume.saturating_add(35 * SEC)
+    );
+    engine.stop().await;
+}

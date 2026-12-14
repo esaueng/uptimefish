@@ -356,3 +356,14 @@ fn serve_exits_cleanly_on_sigterm() {
     assert!(logs.contains("shutdown requested"), "{logs}");
     assert!(logs.contains("stopped"), "{logs}");
 }
+
+#[test]
+fn spool_status_does_not_require_database_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(uptimefish(dir.path())
+        .env_remove("UPTIMEFISH_DATABASE_URL")
+        .env("UPTIMEFISH_DATABASE_URL_FILE", dir.path().join("missing"))
+        .args(["spool", "status"]));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pending sessions"));
+}

@@ -337,7 +337,7 @@ as unset.
 Run these commands as the service user on the node holding
 `/var/lib/uptimefish/spool`. Use the same configuration as the service.
 `spool status` reads pending session headers without taking the writer lock
-or connecting to the database.
+or loading database credentials.
 
 ```sh
 uptimefish spool status
@@ -356,8 +356,9 @@ one session. Each monitor commits separately and results commit in batches
 of up to 1,000. If interrupted, retry against the same database with the
 same journal files. The `REPLAYING` marker prevents the standby engine from
 appending to a partly applied session. Successful sessions move to
-`replayed/`. Keep the archives for recovery. The next engine gives
-heartbeats at least their interval plus grace from replay completion.
+`replayed/`. Keep the archives for recovery. An already running engine
+checks for replay completion before counting a heartbeat miss. Both running
+and newly started engines allow a full interval plus grace from completion.
 Replay records no synthetic pings.
 
 If a line is corrupt, preserve the original files before considering

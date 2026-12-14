@@ -288,6 +288,20 @@ impl Spool {
                 return Err(SpoolError::io("locking", lock_path)(e));
             }
         }
+        // A previous finish may have renamed a session but failed to
+        // sync either directory. Repair that before enumerating pending
+        // sessions, even when the move left no pending entries.
+        for archive in [root.join(REPLAYED), root.join(DISCARDED)] {
+            if archive
+                .try_exists()
+                .map_err(SpoolError::io("opening", &archive))?
+            {
+                fs.sync_dir(&archive)
+                    .map_err(SpoolError::io("syncing", &archive))?;
+                fs.sync_dir(&sessions)
+                    .map_err(SpoolError::io("syncing", &sessions))?;
+            }
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 root,

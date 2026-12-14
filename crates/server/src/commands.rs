@@ -1,7 +1,7 @@
 //! One-shot database, account, configuration and journal commands.
 
 mod spool;
-pub use spool::{SpoolCommand, spool};
+pub use spool::{SpoolCommand, spool, spool_status};
 
 use std::io::IsTerminal;
 

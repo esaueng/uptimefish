@@ -139,6 +139,12 @@ pub(crate) async fn run(
     let mut ids = spool.pending()?;
     if let Some(id) = selected {
         if !ids.contains(id) {
+            // Spool::open re-syncs both sides of an interrupted archive.
+            let archived = spool.root().join("replayed").join(id.as_str());
+            if !dry_run && archived.join(REPLAYING).try_exists()? {
+                target(&Session::open(&archived)?, &cluster, force)?;
+                return Ok(format!("{id} already replayed"));
+            }
             return Err(Error::Missing(id.clone()));
         }
         ids.retain(|other| other == id);
@@ -165,6 +171,14 @@ pub(crate) async fn run(
             let header = target(&session, &cluster, force)?;
             // Even an unsealed crash journal must become immutable before
             // its first receipt. An interrupted replay can only be retried.
+            // A dead writer may have left complete records in the OS
+            // cache. Persist every segment before committing any receipt.
+            for entry in fs::read_dir(session.dir())? {
+                let entry = entry?;
+                if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                    File::options().write(true).open(entry.path())?.sync_all()?;
+                }
+            }
             File::options()
                 .create(true)
                 .truncate(false)

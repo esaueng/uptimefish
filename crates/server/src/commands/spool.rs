@@ -35,6 +35,12 @@ pub enum SpoolCommand {
     },
 }
 
+/// Inspect the local journal without loading service credentials.
+pub fn spool_status() -> Result<String, CommandError> {
+    replay::status(&Path::new(DATA_DIR).join("spool"))
+        .map_err(|e| CommandError::Invalid(e.to_string()))
+}
+
 /// Operate on the service's local journal directory.
 pub async fn spool(config: &Config, action: SpoolCommand) -> Result<String, CommandError> {
     run(&config.database, &Path::new(DATA_DIR).join("spool"), action).await
@@ -49,7 +55,12 @@ async fn run(url: &DatabaseUrl, root: &Path, action: SpoolCommand) -> Result<Str
     }
     let spool = Spool::open(root).map_err(|e| CommandError::Invalid(e.to_string()))?;
     let db = match url {
-        DatabaseUrl::Sqlite(path) => SqliteStore::open_verified(path).await.map(Database::Sqlite),
+        DatabaseUrl::Sqlite(path) => SqliteStore::open_verified(
+            path,
+            matches!(action, SpoolCommand::Replay { dry_run: true, .. }),
+        )
+        .await
+        .map(Database::Sqlite),
         _ => Database::open(url, false).await,
     }
     .map_err(CommandError::Database)?;
@@ -213,7 +224,7 @@ mod tests {
             &url,
             &root,
             SpoolCommand::Replay {
-                session: Some(first),
+                session: Some(first.clone()),
                 dry_run: false,
                 skip_corrupt: false,
                 force: false,
@@ -225,6 +236,20 @@ mod tests {
         assert_eq!(count().await, 1001);
         assert!(archive.join("SEALED").is_file());
         assert!(!dir.exists());
+        let retry = run(
+            &url,
+            &root,
+            SpoolCommand::Replay {
+                session: Some(first),
+                dry_run: false,
+                skip_corrupt: false,
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(retry.contains("already replayed"));
+        assert_eq!(db.heartbeats_resume_at().await.unwrap(), Some(resume));
     }
 
     #[tokio::test]
@@ -258,5 +283,60 @@ mod tests {
             .unwrap(),
             data
         );
+    }
+
+    #[tokio::test]
+    async fn dry_run_leaves_uncheckpointed_sqlite_pages_in_the_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("spool");
+        let source = tmp.path().join("source.db");
+        let db = SqliteStore::open(&source).await.unwrap();
+        let cluster = db.spool_cluster_id().await.unwrap();
+        seed(&root, &cluster, 1000).await;
+        let path = tmp.path().join("snapshot.db");
+        let wal = tmp.path().join("snapshot.db-wal");
+        fs::copy(&source, &path).unwrap();
+        fs::copy(tmp.path().join("source.db-wal"), &wal).unwrap();
+        db.close().await;
+        let before = fs::read(&path).unwrap();
+        let pages = fs::read(&wal).unwrap();
+        assert!(!pages.is_empty());
+        run(
+            &DatabaseUrl::Sqlite(path.clone()),
+            &root,
+            replay(true, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read(wal).unwrap(), pages);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsealed_replay_requires_writable_segments_before_receipts() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("spool");
+        let path = tmp.path().join("test.db");
+        let db = SqliteStore::open(&path).await.unwrap();
+        let id = seed(&root, &db.spool_cluster_id().await.unwrap(), 1000).await;
+        let dir = root.join("sessions").join(id.as_str());
+        fs::remove_file(dir.join("SEALED")).unwrap();
+        for name in ["transitions.jsonl", "results-000001.jsonl"] {
+            let file = dir.join(name);
+            let original = fs::metadata(&file).unwrap().permissions();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+            let result = run(
+                &DatabaseUrl::Sqlite(path.clone()),
+                &root,
+                replay(false, false),
+            )
+            .await;
+            fs::set_permissions(&file, original).unwrap();
+            assert!(result.is_err());
+            assert!(!dir.join("REPLAYING").exists());
+            assert_eq!(db.heartbeats_resume_at().await.unwrap(), None);
+        }
     }
 }

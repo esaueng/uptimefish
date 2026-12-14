@@ -87,6 +87,18 @@ impl From<RoleArg> for Role {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve);
+    if let Command::Spool(commands::SpoolCommand::Status) = command {
+        return match commands::spool_status() {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {}", report(&error));
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Command::Version = command {
         println!("uptimefish {VERSION}");
         return ExitCode::SUCCESS;
