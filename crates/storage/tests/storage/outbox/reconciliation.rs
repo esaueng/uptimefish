@@ -2,6 +2,9 @@ use super::*;
 use uptimefish_spool::{Body, Header, Key, Record, Ref, Standby};
 
 suite!(
+    replay_overlap_clamped_resolution,
+    replay_overlap_prefers_exact_open_start,
+    replay_overlap_reserves_later_exact_match,
     replay_overlap_keeps_newer_down_pending,
     replay_overlap_finds_unused_recovery,
     replay_overlap_searches_past_already_mapped_row,
@@ -586,23 +589,106 @@ async fn replay_overlap_keeps_newer_down_pending(store: Arc<dyn Storage>) {
     assert_eq!(log[0].outbox, Some(old));
 }
 
+async fn replay_overlap_clamped_resolution(store: Arc<dyn Storage>) {
+    let (header, account, id, mut records) = journal(&*store).await;
+    let (old, _) = primary_outage(&*store, id, BASE, BASE).await;
+    let new = opened(&*store, id, &sender("primary"), Some(9), BASE - 2).await;
+    if let Body::Alert { resolved_at, .. } = &mut records[4].body {
+        *resolved_at = Some(ts(BASE));
+    }
+    if let Body::IncidentResolve {
+        resolved_at,
+        state: saved,
+        ..
+    } = &mut records[5].body
+    {
+        *resolved_at = ts(BASE);
+        *saved = state(Status::Up, BASE);
+    }
+    check_completion(&*store, &header, &records, account, id, old, new).await;
+}
+
+async fn replay_overlap_prefers_exact_open_start(store: Arc<dyn Storage>) {
+    let (header, account, id, records) = journal(&*store).await;
+    let (old, _) = primary_outage(&*store, id, BASE - 5, BASE + 1).await;
+    let new = opened(&*store, id, &sender("primary"), Some(9), BASE).await;
+    check_completion(&*store, &header, &records, account, id, new, old).await;
+}
+
+async fn check_completion(
+    store: &dyn Storage,
+    header: &Header,
+    records: &[Record],
+    account: AccountId,
+    id: MonitorId,
+    sent: OutboxId,
+    pending: OutboxId,
+) {
+    assert_eq!(
+        store
+            .replay_transitions(header, records, ts(BASE + 10))
+            .await
+            .unwrap(),
+        [id]
+    );
+    let alerts = rows(store, id).await;
+    assert_eq!(
+        alerts.iter().find(|a| a.id == pending).unwrap().sent_at,
+        None
+    );
+    assert_eq!(
+        alerts.iter().find(|a| a.id == sent).unwrap().sent_at,
+        Some(ts(BASE + 3))
+    );
+    let log = store.deliveries(account, Page::first(10)).await.unwrap();
+    assert_eq!(log[0].outbox, Some(sent));
+}
+
+async fn replay_overlap_reserves_later_exact_match(store: Arc<dyn Storage>) {
+    check_second_recovery(
+        store,
+        BASE + 2,
+        BASE + 6,
+        (BASE - 5, BASE + 1),
+        (BASE + 2, BASE + 6),
+    )
+    .await;
+}
+
 async fn replay_overlap_finds_unused_recovery(store: Arc<dyn Storage>) {
-    check_second_recovery(store, BASE - 5).await;
+    check_second_recovery(
+        store,
+        BASE - 5,
+        BASE + 2,
+        (BASE, BASE + 5),
+        (BASE - 5, BASE - 1),
+    )
+    .await;
 }
 
 async fn replay_overlap_searches_past_already_mapped_row(store: Arc<dyn Storage>) {
     // Both observations differ from the second database interval.
     // The higher-ranked first incident is already in use.
-    check_second_recovery(store, BASE - 4).await;
+    check_second_recovery(
+        store,
+        BASE - 4,
+        BASE + 2,
+        (BASE, BASE + 5),
+        (BASE - 5, BASE - 1),
+    )
+    .await;
 }
 
-async fn check_second_recovery(store: Arc<dyn Storage>, start: i64) {
+async fn check_second_recovery(
+    store: Arc<dyn Storage>,
+    start: i64,
+    end: i64,
+    a: (i64, i64),
+    b: (i64, i64),
+) {
     let (header, account, id, mut records) = journal(&*store).await;
-    let (first, _) = primary_outage(&*store, id, BASE, BASE + 5).await;
-    let (_, second) = primary_outage(&*store, id, BASE - 5, BASE - 1).await;
-    // After a backwards clock step, both database rows overlap the
-    // second journal interval. Its recovery was observed later on B.
-    let end = BASE + 2;
+    let (first, _) = primary_outage(&*store, id, a.0, a.1).await;
+    let (_, second) = primary_outage(&*store, id, b.0, b.1).await;
     let target = Ref::Journal(key(6));
     let alert = Ref::Journal(key(8));
     for body in [

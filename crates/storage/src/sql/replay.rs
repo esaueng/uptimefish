@@ -9,7 +9,7 @@ use crate::{
     OUTBOX_REPLAY_WINDOW, OutboxEvent, OutboxId, Result, SenderId, StorageError, SubscriberId,
 };
 use sqlx::types::Json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 use uptimefish_core::{Incident, MonitorId, MonitorState, Timestamp};
 use uptimefish_spool::{Body, Header, Record, Ref, ResultEntry};
@@ -241,8 +241,24 @@ impl Replay<'_> {
         apply: bool,
     ) -> Result<HashMap<Ref, i64>> {
         let mid = sql_id(id.get());
+        // Match the pre-replay history once, before inserting or resolving
+        // any rows. Journal writes must never become adoption candidates.
         let mut targets = HashMap::new();
-        let mut adopted = HashSet::new();
+        if let Some((from, through)) = group.bounds() {
+            let history = sqlx::query_as(
+                "SELECT id, started_at, resolved_at FROM incidents WHERE monitor_id=$1
+                 AND ((resolved_at IS NULL AND ($4 OR started_at <= $3))
+                      OR (resolved_at >= $2 AND started_at <= $3))
+                 ORDER BY id",
+            )
+            .bind(mid)
+            .bind(from)
+            .bind(through)
+            .bind(apply)
+            .fetch_all(&mut *conn)
+            .await?;
+            targets = group.match_history(history, apply);
+        }
         for change in &group.changes {
             let (key, kind, target) = match change.body {
                 Body::IncidentOpen {
@@ -252,32 +268,7 @@ impl Replay<'_> {
                     ..
                 } => {
                     let reference = Ref::Journal(key);
-                    let end = group.ends.get(&reference).copied();
-                    // With an unchanged base, adopt the open incident before
-                    // writing state. On divergence we only map history: prefer
-                    // a completed match over a newer open outage whose clock
-                    // stepped backwards. Match exact boundaries when possible.
-                    //
-                    // At most adopted.len() candidates can be in use. Read
-                    // one more so filtering never hides an unused match.
-                    let candidates: Vec<i64> = sqlx::query_scalar(
-                        "SELECT id FROM incidents WHERE monitor_id=$1 AND
-                         ((resolved_at IS NULL AND ($4 OR started_at < $3)) OR
-                          (resolved_at > $2 AND started_at < $3))
-                         ORDER BY ((resolved_at IS NULL) = $5) DESC,
-                                  (started_at = $2) DESC,
-                                  CASE WHEN resolved_at = $3 THEN 1 ELSE 0 END DESC,
-                                  started_at DESC, id ASC LIMIT $6",
-                    )
-                    .bind(mid)
-                    .bind(ms(started_at))
-                    .bind(end.map(ms).unwrap_or(i64::MAX))
-                    .bind(apply)
-                    .bind(apply || end.is_none())
-                    .bind(adopted.len() as i64 + 1)
-                    .fetch_all(&mut *conn)
-                    .await?;
-                    let mut target = candidates.into_iter().find(|row| !adopted.contains(row));
+                    let mut target = targets.get(&reference).copied();
                     if apply && target.is_none() {
                         let row = incidents::open(
                             conn,
@@ -292,7 +283,6 @@ impl Replay<'_> {
                         target = Some(sql_id(row.id.get()));
                     }
                     if let Some(row) = target {
-                        adopted.insert(row);
                         targets.insert(reference, row);
                     }
                     (key, "incident_open", target)
@@ -304,11 +294,6 @@ impl Replay<'_> {
                     ..
                 } => {
                     let row = incident_id(conn, mid, target, &targets).await?;
-                    // A recovery can close an incident from the initial
-                    // standby snapshot without a journal open of its own.
-                    if let Some(row) = row {
-                        adopted.insert(row);
-                    }
                     if apply && let Some(row) = row {
                         sqlx::query(
                             "UPDATE incidents SET resolved_at=

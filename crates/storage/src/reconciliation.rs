@@ -1,7 +1,7 @@
 //! Validate the complete transition stream before committing any monitor.
 //! Keep references into the caller's buffer rather than copying payloads.
 use crate::{Result, StorageError};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uptimefish_core::{MonitorId, MonitorState, Status, Timestamp};
 use uptimefish_spool::{Body, Header, Key, Record, Ref};
 
@@ -157,5 +157,146 @@ impl<'a> Plan<'a> {
             .filter(|id| !owners.contains_key(&Ref::Db(*id)))
             .collect();
         Ok(plan)
+    }
+}
+
+// None means the incident is still open. Keep this distinct from a
+// resolution clamped to the start after a backwards clock adjustment.
+type Window = (i64, Option<i64>);
+
+impl MonitorReplay<'_> {
+    fn openings(&self) -> impl Iterator<Item = (Ref, Window)> + '_ {
+        self.changes.iter().filter_map(|change| {
+            let Body::IncidentOpen {
+                key, started_at, ..
+            } = change.body
+            else {
+                return None;
+            };
+            let reference = Ref::Journal(key);
+            let end = self.ends.get(&reference).map(|t| t.as_unix_millis());
+            Some((reference, (started_at.as_unix_millis(), end)))
+        })
+    }
+
+    pub fn bounds(&self) -> Option<(i64, i64)> {
+        self.openings()
+            .map(|(_, (start, end))| (start, end.unwrap_or(i64::MAX)))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+    }
+
+    /// Match by strength across the whole monitor, never letting an early
+    /// partial overlap take a later outage's exact database counterpart.
+    pub fn match_history(
+        &self,
+        history: Vec<(i64, i64, Option<i64>)>,
+        apply: bool,
+    ) -> HashMap<Ref, i64> {
+        let mut targets = HashMap::new();
+        let mut available = BTreeSet::new();
+        let mut open = None;
+        for (id, start, end) in history {
+            // Direct references already own their rows. In particular a
+            // recovery may resolve a pre-session outage before the first open.
+            if self.ends.contains_key(&Ref::Db(id as u64)) {
+                continue;
+            }
+            if end.is_none() {
+                open = Some(id);
+            }
+            available.insert((start, end, id));
+        }
+        // With an unchanged base the existing open incident is authoritative.
+        // Adopt it before inserting anything under the one-open constraint.
+        if apply
+            && let Some(id) = open
+            && let Some((reference, _)) = self.openings().next()
+        {
+            targets.insert(reference, id);
+            available.retain(|&(_, _, row)| row != id);
+        }
+
+        // Equal endpoints are a match even for [t,t], which has no strict
+        // interval overlap. Break ties by database id and journal sequence.
+        for (reference, (start, end)) in self.openings() {
+            if targets.contains_key(&reference) {
+                continue;
+            }
+            if let Some(&key) = available
+                .range((start, end, i64::MIN)..=(start, end, i64::MAX))
+                .next()
+            {
+                available.remove(&key);
+                targets.insert(reference, key.2);
+            }
+        }
+        // The primary may still be open when the journal has a recovery.
+        // A shared start is stronger evidence than incidental overlap.
+        for (reference, (start, end)) in self.openings() {
+            if targets.contains_key(&reference) {
+                continue;
+            }
+            if let Some(&key) = available
+                .range((start, None, i64::MIN)..=(start, Some(i64::MAX), i64::MAX))
+                .filter(|(_, stop, _)| end.is_some() || stop.is_none())
+                .min_by_key(|(_, stop, id)| {
+                    (
+                        stop.is_some() != end.is_some(),
+                        stop.unwrap_or(i64::MAX).abs_diff(end.unwrap_or(i64::MAX)),
+                        *id,
+                    )
+                })
+            {
+                available.remove(&key);
+                targets.insert(reference, key.2);
+            }
+        }
+
+        // Prefer a shared resolution over a partial overlap. This also
+        // pairs two still-open outages when their observation times differ.
+        let mut by_resolution: BTreeSet<_> = available
+            .into_iter()
+            .map(|(start, end, id)| (end, start, id))
+            .collect();
+        for (reference, (start, end)) in self.openings() {
+            if targets.contains_key(&reference) {
+                continue;
+            }
+            if let Some(&row) = by_resolution
+                .range((end, i64::MIN, i64::MIN)..=(end, i64::MAX, i64::MAX))
+                .filter(|(_, other, _)| end.is_none_or(|at| *other < at && start < at))
+                .min_by_key(|(_, other, id)| (other.abs_diff(start), *id))
+            {
+                by_resolution.remove(&row);
+                targets.insert(reference, row.2);
+            }
+        }
+        // Among remaining overlaps process the earliest finishes first.
+        // An unresolved journal incident must not leave a Down state
+        // pointing at a closed row when replay writes the final state.
+        let mut remaining: Vec<_> = self
+            .openings()
+            .filter(|(r, _)| !targets.contains_key(r))
+            .collect();
+        remaining.sort_by_key(|(_, (_, end))| end.unwrap_or(i64::MAX));
+        let mut by_end: BTreeSet<_> = by_resolution
+            .into_iter()
+            .map(|(end, start, id)| (end.unwrap_or(i64::MAX), start, id))
+            .collect();
+        for (reference, (start, end)) in remaining {
+            if apply && end.is_none() {
+                continue;
+            }
+            let until = end.unwrap_or(i64::MAX);
+            let Some(&row) = by_end
+                .range((start, i64::MAX, i64::MAX)..)
+                .find(|(_, other_start, _)| *other_start < until)
+            else {
+                continue;
+            };
+            by_end.remove(&row);
+            targets.insert(reference, row.2);
+        }
+        targets
     }
 }
