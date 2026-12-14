@@ -249,6 +249,16 @@ pub(super) fn open_writer_on(
                     "pending journal belongs to another cluster or node",
                 ));
             }
+            if session
+                .dir()
+                .join(super::replay::REPLAYING)
+                .try_exists()
+                .map_err(backend)?
+            {
+                return Err(StorageError::Invalid(
+                    "interrupted replay must finish before monitoring",
+                ));
+            }
             if session.is_sealed() {
                 return Err(StorageError::Invalid("sealed journal awaits replay"));
             }
@@ -418,6 +428,11 @@ async fn observation_only_startup_refuses_pending_session_only() {
     let spool = Spool::open(&root).unwrap();
     let writer = open_writer(&spool, &header, Limits::default()).unwrap();
     writer.close().await.unwrap();
+    let marker = spool
+        .session_dir(&header.session)
+        .join(super::replay::REPLAYING);
+    std::fs::write(&marker, b"").unwrap();
+    assert!(open_writer(&spool, &header, Limits::default()).is_err());
     drop(spool);
     assert!(matches!(
         check_empty_spool(root.clone()),

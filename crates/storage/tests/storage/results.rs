@@ -490,6 +490,7 @@ async fn uptime_ignores_latency_totals(store: Arc<dyn Storage>) {
 }
 
 crate::harness::backend_suite!(
+    replay_finish_is_idempotent_across_restart,
     replay_receipts_survive_restart_and_concurrent_retries,
     replay_rolls_back_positions_with_failed_rollups,
     replay_refuses_missing_or_foreign_lineage
@@ -625,4 +626,29 @@ async fn replay_refuses_missing_or_foreign_lineage(backend: &crate::harness::Bac
     assert!(store.spool_cluster_id().await.is_err());
     assert!(store.replay_results(&header, &batch, now()).await.is_err());
     assert!(store.newest_result_at(id).await.unwrap().is_none());
+}
+
+async fn replay_finish_is_idempotent_across_restart(backend: &crate::harness::Backend) {
+    let store = &backend.store;
+    let (mut header, _, _, _) = journal(&**store).await;
+    let mut foreign = header.clone();
+    foreign.cluster_id.clear();
+    assert!(store.finish_replay(&foreign, ts(BASE)).await.is_err());
+    assert_eq!(store.heartbeats_resume_at().await.unwrap(), None);
+    store.finish_replay(&header, ts(BASE)).await.unwrap();
+    let second = backend.reopen().await;
+    second
+        .finish_replay(&header, ts(BASE + MINUTE))
+        .await
+        .unwrap();
+    assert_eq!(second.heartbeats_resume_at().await.unwrap(), Some(ts(BASE)));
+    header.session = uptimefish_spool::SessionId::new("b", Some(9), ts(BASE + 1)).unwrap();
+    second
+        .finish_replay(&header, ts(BASE + MINUTE))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.heartbeats_resume_at().await.unwrap(),
+        Some(ts(BASE + MINUTE))
+    );
 }

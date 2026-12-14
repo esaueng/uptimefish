@@ -1,4 +1,7 @@
-//! The one-shot subcommands: `migrate`, `create-user` and `check-config`.
+//! One-shot database, account, configuration and journal commands.
+
+mod spool;
+pub use spool::{SpoolCommand, spool};
 
 use std::io::IsTerminal;
 

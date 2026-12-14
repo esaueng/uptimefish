@@ -31,6 +31,9 @@ enum Command {
     /// Run database migrations and exit, even with [database] migrate =
     /// false.
     Migrate,
+    /// Inspect, replay or discard pending standby journals.
+    #[command(subcommand)]
+    Spool(commands::SpoolCommand),
     /// Create a user in the default account. The password is read from
     /// UPTIMEFISH_PASSWORD, or asked for on a terminal.
     CreateUser {
@@ -103,7 +106,7 @@ fn main() -> ExitCode {
     // Commands that only use the database skip `[witness]`, whose token is
     // often readable by the service alone.
     let purpose = match command {
-        Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
+        Command::Spool(_) | Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
         Command::Serve | Command::CheckConfig | Command::Version | Command::Demo { .. } => {
             Purpose::Serve
         }
@@ -143,6 +146,13 @@ fn main() -> ExitCode {
     let result = runtime.block_on(async {
         match command {
             Command::Serve => serve(&config).await,
+            Command::Spool(action) => {
+                let summary = commands::spool(&config, action)
+                    .await
+                    .map_err(|e| report(&e))?;
+                println!("{summary}");
+                Ok(())
+            }
             Command::Migrate => commands::migrate(&config).await.map_err(|e| report(&e)),
             Command::CreateUser { email, role } => {
                 let user = commands::create_user(&config, &email, role.into())
@@ -268,6 +278,28 @@ mod tests {
     #[test]
     fn the_cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn spool_commands_require_explicit_discard_and_parse_replay_flags() {
+        assert!(Cli::try_parse_from(["uptimefish", "spool", "discard"]).is_err());
+        assert!(
+            Cli::try_parse_from(["uptimefish", "spool", "discard", "--session", "../x"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["uptimefish", "spool", "status"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "uptimefish",
+                "spool",
+                "replay",
+                "--dry-run",
+                "--session",
+                "b-7-1000",
+                "--skip-corrupt",
+                "--force"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

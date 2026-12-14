@@ -63,6 +63,7 @@ fn up() -> Outcome {
 
 #[derive(Default)]
 struct StoreInner {
+    resume_at: Option<Timestamp>,
     monitors: HashMap<MonitorId, MonitorRecord>,
     states: HashMap<MonitorId, MonitorState>,
     results: Vec<CheckResult>,
@@ -571,6 +572,10 @@ fn backend() -> StorageError {
 
 #[async_trait]
 impl Store for FakeStore {
+    async fn heartbeats_resume_at(&self) -> Result<Option<Timestamp>> {
+        Ok(self.with(|s| s.resume_at))
+    }
+
     async fn active_monitors_with_states(
         &self,
     ) -> Result<Vec<(MonitorRecord, Option<MonitorState>)>> {
@@ -5962,5 +5967,28 @@ async fn failed_gone_reload_keeps_the_probe_without_applying_it_to_old_settings(
     h.store.with(|s| s.fail_monitor = 0);
     tokio::time::sleep(10 * SEC).await;
     assert_eq!(h.store.state(1).status, Status::Paused);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_gives_a_full_heartbeat_interval_without_creating_a_ping() {
+    let h = Harness::new();
+    h.add(heartbeat_monitor(1, 30, 5 * SEC, 1));
+    tokio::time::sleep(90 * SEC).await;
+    let resume = h.clock.now();
+    h.store.with(|s| s.resume_at = Some(resume));
+    let engine = h.start();
+    tokio::time::sleep(34 * SEC).await;
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    assert!(
+        h.store
+            .with(|s| s.monitors[&MonitorId(1)].last_ping_at.is_none())
+    );
+    tokio::time::sleep(2 * SEC).await;
+    assert_eq!(
+        h.store.incidents()[0].started_at,
+        resume.saturating_add(35 * SEC)
+    );
     engine.stop().await;
 }

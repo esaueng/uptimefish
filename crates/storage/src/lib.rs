@@ -118,6 +118,14 @@ pub use status_page::{
     normalize_hostname,
 };
 pub use store::Storage;
+
+/// Validate the shape and ordering of journal transitions without writes.
+pub fn validate_transitions(
+    header: &uptimefish_spool::Header,
+    records: &[uptimefish_spool::Record],
+) -> Result<()> {
+    reconciliation::Plan::parse(header, records).map(|_| ())
+}
 pub use subscriber::{Subscriber, SubscriberTarget, Subscription};
 
 /// How long a call waits for a free connection from either store's pool

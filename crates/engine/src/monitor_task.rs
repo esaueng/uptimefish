@@ -522,6 +522,10 @@ impl MonitorTask {
             Check::Heartbeat(heartbeat) => {
                 let last = record.last_ping_at.max(self.resumed_at);
                 let deadline = heartbeat.overdue_at(monitor.interval, record.created_at, last);
+                let deadline = match self.shared.heartbeats_resume_at.get() {
+                    Some(&at) => deadline.max(heartbeat.overdue_at(monitor.interval, at, None)),
+                    None => deadline,
+                };
                 let after_miss = self
                     .last_miss(now)
                     .map(|missed| missed.saturating_add(monitor.interval.duration()));

@@ -86,6 +86,39 @@ impl SqliteStore {
         Self::migrated(pool).await
     }
 
+    /// Open an existing journal replay target without creating the file
+    /// or applying migrations, including during a dry run.
+    pub async fn open_verified(path: impl AsRef<Path>) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new()
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
+            .max_connections(MAX_CONNECTIONS)
+            .connect_with(options)
+            .await?;
+        let rows: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(
+            "SELECT version,description,success,checksum FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let applied: Vec<_> = rows
+            .into_iter()
+            .map(
+                |(version, description, success, checksum)| crate::schema::Applied {
+                    version,
+                    description,
+                    success,
+                    checksum,
+                },
+            )
+            .collect();
+        crate::schema::compare(&MIGRATOR, &applied)
+            .map_err(|e| crate::StorageError::Backend(Box::new(e)))?;
+        Ok(Self::new(pool))
+    }
+
     /// A private in-memory database, for tests and trying things out. It
     /// lives on one connection that is never closed, and is gone when the
     /// store is dropped.
