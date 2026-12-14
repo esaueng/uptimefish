@@ -195,6 +195,16 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         );
     }
 
+    let probes = match (&config.database, &config.standby_url) {
+        (
+            crate::config::DatabaseUrl::Postgres(primary),
+            Some(crate::config::DatabaseUrl::Postgres(standby)),
+        ) => Some(
+            crate::degraded::detect::Databases::new(primary.expose(), standby.expose())
+                .map_err(StartError::Database)?,
+        ),
+        _ => None,
+    };
     let database = if config.standby_url.is_some() {
         database.close().await;
         let crate::config::DatabaseUrl::Postgres(primary) = &config.database else {
@@ -382,6 +392,15 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .into_future()
     });
+    let observer = probes.zip(witness.as_ref()).and_then(|(db, client)| {
+        Some(crate::degraded::detect::observe(
+            db,
+            client.peer_client.clone()?,
+            client.state(),
+            current.contact.clone(),
+            hooks.witness_timing.unwrap_or_default(),
+        ))
+    });
     // Either listener failing stops the server.
     let http = async move {
         match peer_http {
@@ -389,6 +408,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
             None => http.await,
         }
     };
+    let http = serve_with_observer(http, observer, shutdown.clone());
     let engine_task = match lease {
         None => {
             let shutdown = shutdown.clone();
@@ -429,6 +449,26 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         witness: witness_state,
         task,
     })
+}
+
+/// Stop sampling before draining either listener. The witness can still
+/// hold a grant while existing HTTP connections finish.
+async fn serve_with_observer(
+    http: impl Future<Output = io::Result<()>>,
+    observer: Option<impl Future<Output = ()>>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    if let Some(observer) = observer {
+        tokio::pin!(http);
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => http.await,
+            result = &mut http => result,
+            () = observer => Err(io::Error::other("outage observer stopped")),
+        }
+    } else {
+        http.await
+    }
 }
 
 /// Runs until shutdown or a failure, then stops everything: the listener
@@ -535,6 +575,24 @@ mod tests {
     use super::*;
     use crate::witness::peer::{PeerApi, PeerError, Reply as PeerReply};
     use crate::witness::{Figures, LeaseApi, Node, RELEASE_TIMEOUT, Reply, Stats, StatusReply};
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_observation_before_http_drains() {
+        let shutdown = CancellationToken::new();
+        let drain = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        };
+        let observer = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            panic!("observer still running during drain");
+        };
+        let task = tokio::spawn(serve_with_observer(drain, Some(observer), shutdown.clone()));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        shutdown.cancel();
+        assert!(!task.is_finished());
+        task.await.unwrap().unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn closing_gives_up_on_connections_still_in_use() {

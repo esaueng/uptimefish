@@ -458,8 +458,17 @@ pub(crate) trait PeerApi: Send + Sync + 'static {
     fn status(&self) -> impl Future<Output = Result<Reply, PeerError>> + Send;
 }
 
+/// Which task requested this peer sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Poller {
+    Regular,
+    Passive,
+}
+
 /// Asks the other node's peer listener.
+#[derive(Clone)]
 pub(crate) struct PeerClient {
+    pub(crate) silence: crate::degraded::detect::Silence,
     http: Client,
     url: Url,
     /// `Bearer <token>`, marked sensitive so it is never logged.
@@ -486,19 +495,28 @@ impl PeerClient {
             url: endpoint(&config.url, STATUS_PATH.trim_start_matches('/')),
             authorization,
             timeout: timing.peer_request_timeout,
+            silence: Default::default(),
         })
     }
 }
 
 impl PeerApi for PeerClient {
     async fn status(&self) -> Result<Reply, PeerError> {
+        self.status_from(Poller::Regular).await
+    }
+}
+
+impl PeerClient {
+    pub(crate) async fn status_from(&self, poller: Poller) -> Result<Reply, PeerError> {
         let deadline = Instant::now() + self.timeout;
         let request = self
             .http
             .get(self.url.clone())
             .header(header::AUTHORIZATION, self.authorization.clone())
             .send();
-        let response = match tokio::time::timeout_at(deadline, request).await {
+        let response = tokio::time::timeout_at(deadline, request).await;
+        self.silence.observe(poller, matches!(response, Ok(Ok(_))));
+        let response = match response {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(PeerError::NoAnswer(describe(error))),
             Err(_) => return Err(PeerError::NoAnswer("no answer in time".into())),

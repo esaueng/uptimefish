@@ -13,6 +13,9 @@ cut.
 
 ### Added
 
+- Node B logs when a configured PostgreSQL standby meets the conditions
+  for continuing checks during a primary outage. This is a diagnostic only.
+
 - Rust callers can run an engine over an `EngineStore` with
   `Engine::with_store` and suspend heartbeat or agent monitoring while
   those inputs are unavailable.

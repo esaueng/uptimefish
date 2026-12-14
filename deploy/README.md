@@ -286,6 +286,14 @@ and `/readyz` reports storage availability. The standby never receives
 application writes. This setting alone does not run checks or send alerts
 during a primary outage.
 
+With a standby configured, Node B also logs changes in outage eligibility.
+Every five seconds it checks both databases with a three-second timeout,
+using at most one additional connection on each. It reuses the peer poller
+and asks Node A directly when the poller is idle. Eligibility requires
+90 seconds of primary failure, no peer contact, and a standby in recovery.
+B can collect those observations while passive but must have permission to
+send before reporting eligibility. This diagnostic does not switch engines.
+
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from
 `UPTIMEFISH_CONFIG`, and `UPTIMEFISH_PASSWORD` and
