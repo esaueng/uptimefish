@@ -6,7 +6,12 @@
 //!
 //! # Scheduling
 //!
-//! Every monitor gets its own small task. An active check runs on the core
+//! [`Engine::with_store`] accepts a custom [`EngineStore`]. Use
+//! [`EngineConfig::suspend`] when heartbeat or agent input is unavailable.
+//! Suspension leaves saved state intact and excludes those monitors from
+//! scheduling, including during reconciliation and individual reloads.
+//!
+//! Every non-suspended monitor gets its own small task. An active check runs on the core
 //! schedule grid, `phase + k * interval`, so a monitor keeps the same slots
 //! across restarts and on every node. Checks share a semaphore of
 //! [`EngineConfig::max_concurrent_checks`] permits. A monitor that falls behind,
@@ -340,12 +345,13 @@ mod takeover;
 mod windows;
 
 pub use clock::{Clock, MonotonicClock, SystemClock};
-pub use config::{ConfigError, EngineConfig, LimitsSource, MONITOR_RESYNC, Retention};
+pub use config::{ConfigError, EngineConfig, LimitsSource, MONITOR_RESYNC, Retention, Suspend};
 pub use engine::{Engine, EngineError, HAND_OVER_DRAIN};
 pub use handle::{EngineHandle, EngineStats, MAX_QUEUED_AGENT_RESULTS};
 pub use ledger::{MAX_WINDOW, SETTLE, Throughput};
 pub use ports::Probe;
 pub use retry::RetryPolicy;
+pub use store::EngineStore;
 pub use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]

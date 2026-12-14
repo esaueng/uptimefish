@@ -13,6 +13,11 @@ use uptimefish_storage::{
     OutboxProgress, OutboxPruned, Result, SenderId, Storage, StorageError, SubscriberTarget,
 };
 
+pub(crate) use EngineStore as Store;
+
+/// Storage operations used by [`crate::Engine::with_store`]. Implementations
+/// must preserve the atomic state, incident and outbox writes described below.
+///
 /// Writes that go with an agent's result (its `location` is an agent) are
 /// made only while the monitor still runs from that agent, checked in the
 /// write's own transaction, and otherwise fail with
@@ -20,7 +25,7 @@ use uptimefish_storage::{
 /// carry no result, `on` names the agent. Other results are written as
 /// before.
 #[async_trait]
-pub(crate) trait Store: Send + Sync + 'static {
+pub trait EngineStore: Send + Sync + 'static {
     /// Monitors that are not paused, each with its saved state if it has
     /// one, read together, for startup.
     async fn active_monitors_with_states(
