@@ -330,8 +330,10 @@ including any background retries.
 
 After lease loss or a restart, B tries replay immediately, even when
 passive. An active peer checks for replayed monitor transactions every
-five seconds. When it sees a change, it drains and restarts its engine
-under the current lease to reload state and claim outstanding alerts.
+five seconds. A late check cannot overwrite a monitor state changed by
+replay. When the peer detects replay, it stops the old checks and starts
+a new engine under the current lease to reload state and claim outstanding
+alerts. Earlier deliveries can finish in the background.
 An unavailable primary leaves the journal pending. Failed replay
 is retried every five seconds with the API and normal engine blocked.
 If you remove `standby_url`, the server still checks for local journals

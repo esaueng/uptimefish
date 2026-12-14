@@ -72,6 +72,12 @@ pub trait Storage: Send + Sync + 'static {
         Ok(0)
     }
 
+    /// Scope engine state writes to a replay revision. Backends without
+    /// concurrent replay can continue using the original handle.
+    fn at_replay_revision(&self, _revision: i64) -> Option<std::sync::Arc<dyn Storage>> {
+        None
+    }
+
     /// Identify a currently writable target for automatic journal replay.
     async fn replay_target(&self) -> Result<String> {
         Err(crate::StorageError::Invalid(

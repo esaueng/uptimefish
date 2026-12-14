@@ -269,20 +269,13 @@ impl Engines for Builder {
                 }),
             };
         }
-        let engine = Engine::with_probe(
-            config,
-            self.storage.clone(),
-            self.checker.clone(),
-            self.dispatcher.clone(),
-            self.clock.clone(),
-        )
-        // The server built an engine with these settings as it started.
-        .expect("engine settings were checked at startup");
-        // Before it runs, so changes reported while it loads are queued.
-        self.current.set(engine.handle());
-        let gate = self.current.journal.clone();
-        let handle = engine.handle();
-        let checks_stopped = Box::pin(engine.checks_stopped());
+        let current = self.current.clone();
+        let gate = current.journal.clone();
+        let checker = self.checker.clone();
+        let dispatcher = self.dispatcher.clone();
+        let clock = self.clock.clone();
+        let (stop_tx, stop_rx) =
+            tokio::sync::oneshot::channel::<Pin<Box<dyn Future<Output = ()> + Send>>>();
         let db = self.storage.clone();
         let run = Box::pin(async move {
             // Capture before loading monitors or claiming alerts. A passive
@@ -292,8 +285,15 @@ impl Engines for Builder {
                 () = hand_over.cancelled() => return Ok(()),
                 result = db.replay_revision() => result.map_err(EngineError::Startup)?,
             };
-            let drain = hand_over.child_token();
-            let run = engine.run_with(shutdown.clone(), drain.clone());
+            let scoped = db
+                .at_replay_revision(revision)
+                .unwrap_or_else(|| db.clone());
+            let engine = Engine::with_probe(config, scoped, checker, dispatcher, clock)
+                .expect("engine settings were checked at startup");
+            let handle = engine.handle();
+            current.set(handle.clone());
+            let _ = stop_tx.send(Box::pin(engine.checks_stopped()));
+            let run = engine.run_with(shutdown.clone(), hand_over.clone());
             tokio::pin!(run);
             let changed = async {
                 loop {
@@ -312,12 +312,10 @@ impl Engines for Builder {
                     result = &mut run => return result,
                     () = &mut changed, if !shutdown.is_cancelled() && !hand_over.is_cancelled() => {
                         tracing::info!("journal replay committed; reloading monitor state and claiming alerts");
-                        // Complete the drain before telling the supervisor
-                        // to restart. Never detach a delivery on this path.
-                        drain.cancel();
-                        let result = run.await;
+                        // Wake the normal hand-over path. It waits for checks
+                        // and lets outstanding deliveries finish independently.
                         hand_over.cancel();
-                        return result;
+                        return run.await;
                     }
                     () = tokio::time::sleep(std::time::Duration::from_millis(100)), if gate.hold_lease() => {
                         if handle.scheduling() && handle.replay_claimed() {
@@ -328,7 +326,11 @@ impl Engines for Builder {
             }
         });
         Started {
-            checks_stopped,
+            checks_stopped: Box::pin(async move {
+                if let Ok(stopped) = stop_rx.await {
+                    stopped.await;
+                }
+            }),
             run,
         }
     }
@@ -493,6 +495,7 @@ pub(crate) async fn supervise(
             tokio::select! {
                 biased;
                 result = &mut run => break Some(result),
+                () = hand_over.cancelled(), if !hand_over.is_cancelled() => {},
                 () = &mut checks_stopped, if hand_over.is_cancelled() && !switching && !degraded => break None,
                 () = &mut recovered, if degraded && !hand_over.is_cancelled() && !shutdown.is_cancelled() => {
                     tracing::info!("primary stable for 30 seconds; draining standby before replay");

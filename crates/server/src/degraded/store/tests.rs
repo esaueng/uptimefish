@@ -2592,6 +2592,10 @@ async fn replay_after_agent_return(mut scene: Scene) {
         .unwrap();
     let rows = store.active_monitors_with_states().await.unwrap();
     assert_eq!(rows[0].1, Some(up));
+    let old = scene
+        .db
+        .at_replay_revision(scene.db.replay_revision().await.unwrap())
+        .unwrap();
     store
         .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
         .await
@@ -2611,6 +2615,12 @@ async fn replay_after_agent_return(mut scene: Scene) {
             .unwrap()
             .is_empty()
     );
+    assert!(matches!(
+        old.save_state(scene.id, &up).await,
+        Err(uptimefish_storage::StorageError::Invalid(
+            "monitor changed during journal replay"
+        ))
+    ));
     assert_eq!(scene.db.states().await.unwrap(), [(scene.id, scene.down())]);
     assert!(
         scene
@@ -2835,13 +2845,27 @@ async fn pending_startup_rejects_another_cluster_then_recovers_without_standby_c
 }
 
 #[derive(Default)]
-struct Passing(std::sync::Mutex<Vec<&'static str>>);
+struct Passing {
+    events: std::sync::Mutex<Vec<&'static str>>,
+    fail_first: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    retrying: tokio::sync::Notify,
+}
 #[async_trait]
 impl Probe for Passing {
     fn can_run(&self, _: &Check) -> bool {
         true
     }
     async fn check(&self, m: &Monitor, started_at: Timestamp) -> CheckResult {
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Timeout.check(m, started_at).await;
+        }
         CheckResult {
             outcome: Outcome::Up { status: None },
             ..Timeout.check(m, started_at).await
@@ -2851,7 +2875,13 @@ impl Probe for Passing {
 #[async_trait]
 impl Notifier for Passing {
     async fn send(&self, _: u64, _: &ChannelConfig, event: &Event) -> Result<(), DeliveryError> {
-        self.0.lock().unwrap().push(match event.kind {
+        if matches!(&event.kind, EventKind::Down { monitor, .. } if monitor.name == "unrelated") {
+            self.retrying.notify_one();
+            return Err(DeliveryError::RateLimited {
+                retry_after: Some(Duration::from_secs(3600)),
+            });
+        }
+        self.events.lock().unwrap().push(match event.kind {
             EventKind::Down { .. } => "down",
             EventKind::Recovered { .. } => "recovered",
             _ => unreachable!(),
@@ -2868,6 +2898,15 @@ impl Notifier for Passing {
 
 #[tokio::test]
 async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery() {
+    exercise_active_replay(false).await;
+}
+
+#[tokio::test]
+async fn replay_survives_an_inflight_failure_and_an_unrelated_hour_long_retry() {
+    exercise_active_replay(true).await;
+}
+
+async fn exercise_active_replay(racing: bool) {
     use crate::{
         events::CurrentEngine,
         supervisor::{Builder, supervise},
@@ -2875,6 +2914,53 @@ async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery(
     };
     use tokio::{sync::watch, time::Instant};
     let mut scene = Scene::new().await;
+    if racing {
+        let mut monitor = scene
+            .db
+            .monitor(scene.account, scene.id)
+            .await
+            .unwrap()
+            .monitor;
+        monitor.failure_threshold = NonZeroU32::new(3).unwrap();
+        scene
+            .db
+            .update_monitor(scene.account, &monitor, AT)
+            .await
+            .unwrap();
+        monitor.name = "unrelated".into();
+        monitor.paused = true;
+        monitor.id = MonitorId(0);
+        let other = scene
+            .db
+            .create_monitor(scene.account, &monitor, None, AT)
+            .await
+            .unwrap()
+            .monitor
+            .id;
+        let channels = scene
+            .db
+            .monitor_channels(scene.account, scene.id)
+            .await
+            .unwrap();
+        scene
+            .db
+            .set_monitor_channels(scene.account, other, &[channels[0].id])
+            .await
+            .unwrap();
+        let incident = Incident {
+            monitor: other,
+            ..scene.incident()
+        };
+        let draft = NewOutbox {
+            monitor_name: "unrelated".into(),
+            ..scene.draft()
+        };
+        scene
+            .db
+            .open_incident(&incident, &scene.down(), Some(&draft))
+            .await
+            .unwrap();
+    }
     let up = MonitorState {
         status: Status::Up,
         since: Some(AT),
@@ -2902,7 +2988,10 @@ async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery(
     let current = CurrentEngine::supervised(checks);
     let sink = Arc::new(Passing::default());
     let mut config = EngineConfig::new(LocationId(2));
-    config.sender = Some(SenderId::new("active-peer").unwrap());
+    sink.fail_first
+        .store(racing, std::sync::atomic::Ordering::SeqCst);
+    config.shutdown_grace = Duration::from_millis(300);
+    config.sender = Some(SenderId::random("a").unwrap());
     let now = first_due(scene.id, Interval::MIN, AT);
     let builder = Builder {
         witness: witness.clone(),
@@ -2923,13 +3012,18 @@ async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery(
         current.contact.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(4), async {
+        if racing {
+            sink.entered.notified().await;
+            sink.retrying.notified().await;
+            return;
+        }
         while !current.scheduling() || current.stats().checks_completed == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(sink.0.lock().unwrap().is_empty());
+    assert!(sink.events.lock().unwrap().is_empty());
     let records = scene
         .spool
         .read(&scene.header.session)
@@ -2952,8 +3046,33 @@ async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery(
         );
         assert_eq!(scene.db.replay_revision().await.unwrap(), baseline + 1);
     }
+    if racing {
+        // The previous engine's first failure would persist Up with one
+        // failure. Release it after commit, before the five-second poll.
+        sink.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while current.stats().checks_completed == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            scene
+                .db
+                .account_states(scene.account)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|(id, _)| *id == scene.id)
+                .unwrap()
+                .1
+                .status,
+            Status::Down
+        );
+    }
     tokio::time::timeout(Duration::from_secs(12), async {
-        while sink.0.lock().unwrap().len() < 2 {
+        while sink.events.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2961,7 +3080,7 @@ async fn active_peer_reloads_replayed_down_and_claims_its_alert_before_recovery(
     .unwrap();
     shutdown.cancel();
     task.await.unwrap().unwrap();
-    assert_eq!(*sink.0.lock().unwrap(), ["down", "recovered"]);
+    assert_eq!(*sink.events.lock().unwrap(), ["down", "recovered"]);
     assert!(
         scene
             .db

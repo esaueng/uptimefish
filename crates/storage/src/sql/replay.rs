@@ -264,16 +264,30 @@ impl Replay<'_> {
         // The first application of each monitor wakes an existing holder,
         // even if another monitor or a later result batch fails. A retry
         // that found the receipt above leaves this revision unchanged.
-        sqlx::query(
+        let revision: i64 = sqlx::query_scalar(
             "INSERT INTO spool_applied (key,session,kind,target_id,applied_at)
              VALUES ('monitor_revision',$1,'revision',1,$2)
              ON CONFLICT (key) DO UPDATE SET target_id=spool_applied.target_id+1,
-             session=excluded.session, applied_at=excluded.applied_at",
+             session=excluded.session, applied_at=excluded.applied_at RETURNING target_id",
         )
         .bind(self.header.session.as_str())
         .bind(ms(self.now))
-        .execute(conn)
+        .fetch_one(&mut *conn)
         .await?;
+        if apply && group.state.is_some() {
+            sqlx::query(
+                "INSERT INTO spool_applied (key,session,kind,target_id,applied_at)
+                 VALUES ($1,$2,'revision',$3,$4)
+                 ON CONFLICT (key) DO UPDATE SET target_id=excluded.target_id,
+                 session=excluded.session, applied_at=excluded.applied_at",
+            )
+            .bind(format!("revision:{mid}"))
+            .bind(self.header.session.as_str())
+            .bind(revision)
+            .bind(ms(self.now))
+            .execute(conn)
+            .await?;
+        }
         Ok(apply)
     }
 
