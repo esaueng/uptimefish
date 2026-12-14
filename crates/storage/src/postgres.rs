@@ -144,6 +144,34 @@ impl PostgresStore {
         Self::from_pool_verified(pool).await
     }
 
+    /// A non-migrating primary pool that can be built during an outage.
+    /// No connection enters the pool until its schema and default account
+    /// are present. Recheck replacements too, including after a restore.
+    pub fn connect_lazy_verified(url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(MAX_CONNECTIONS)
+            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    verify_connection(conn)
+                        .await
+                        .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
+                    let initialized: bool =
+                        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts)")
+                            .fetch_one(conn)
+                            .await?;
+                    if !initialized {
+                        return Err(sqlx::Error::Protocol(
+                            "primary has no default account".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .connect_lazy(url)?;
+        Ok(Self::new(pool))
+    }
+
     /// Like [`connect_verified`](Self::connect_verified), for a pool built
     /// elsewhere.
     pub async fn from_pool_verified(pool: PgPool) -> Result<Self> {
@@ -318,7 +346,12 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// read-only transaction, so it never writes, creates the migrations table
 /// or takes the migration lock.
 async fn verify_migrations(pool: &PgPool) -> Result<()> {
-    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    let mut conn = pool.acquire().await?;
+    verify_connection(&mut conn).await
+}
+
+async fn verify_connection(conn: &mut PgConnection) -> Result<()> {
+    let mut tx = conn.begin_with("BEGIN READ ONLY").await?;
     // Resolved through `search_path`, as sqlx's own unqualified queries are.
     let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
         .bind(MIGRATIONS_TABLE)

@@ -63,11 +63,57 @@ pub struct Health {
 
 /// The whole application.
 pub fn router(api: ApiState, health: Health) -> Router {
+    server_router(api, health, false)
+}
+
+pub(crate) fn server_router(api: ApiState, health: Health, wait_for_primary: bool) -> Router {
+    let storage = health.storage.clone();
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
     let web = uptimefish_web::router(WebState::new(api.clone()));
-    with_middleware(uptimefish_api::router(api).merge(web).merge(readyz))
+    let routes = uptimefish_api::router(api).merge(web).merge(readyz);
+    with_middleware(if wait_for_primary {
+        until_primary_ready(routes, storage)
+    } else {
+        routes
+    })
+}
+
+/// Before the first verified primary read, even routes that do not
+/// normally touch storage must not advertise a working application.
+/// Keep liveness and the detailed readiness probe available throughout.
+fn until_primary_ready(app: Router, storage: Arc<dyn Storage>) -> Router {
+    let ready = Arc::new(tokio::sync::OnceCell::new());
+    app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let ready = ready.clone();
+            let storage = storage.clone();
+            async move {
+                if !matches!(request.uri().path(), "/healthz" | "/readyz") && ready.get().is_none()
+                {
+                    let probe = ready.get_or_try_init(|| async {
+                        storage
+                            .default_account()
+                            .await?
+                            .map(|_| ())
+                            .ok_or(uptimefish_storage::StorageError::NotFound)
+                    });
+                    if !matches!(
+                        tokio::time::timeout(STORAGE_PROBE_TIMEOUT, probe).await,
+                        Ok(Ok(_))
+                    ) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(header::CACHE_CONTROL, "no-store")],
+                        )
+                            .into_response();
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ))
 }
 
 /// Request ids, request spans, panic recovery and asset compression around

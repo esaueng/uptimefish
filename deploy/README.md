@@ -269,6 +269,22 @@ migrate` still migrates, so run it only against the primary. SQLite refuses
 that shares a database its own `checks.location_id`, so their results stay
 apart; ids from 4294967296 up belong to push agents.
 
+A paired witness node B with `migrate = false` may set
+`[database] standby_url` to a second PostgreSQL URL. Supply the URL
+through `UPTIMEFISH_STANDBY_DATABASE_URL_FILE` or the equivalent
+`UPTIMEFISH_DATABASE_STANDBY_URL_FILE`. Choose only one. Admin commands
+ignore this setting and continue to use the primary.
+
+When configured, the standby is required at startup. The server verifies
+its schema and reads its default account, then closes that connection.
+The witness client and peer listener can start while the primary is
+unavailable. Each new primary connection must pass schema and account
+checks before entering the pool. Until the first verified primary read,
+the dashboard and API return HTTP 503. The liveness probe stays available
+and `/readyz` reports storage availability. The standby never receives
+application writes. This setting alone does not run checks or send alerts
+during a primary outage.
+
 Unknown keys are errors, in the file and in the environment: any variable
 starting with `UPTIMEFISH_` must name a setting, apart from
 `UPTIMEFISH_CONFIG`, and `UPTIMEFISH_PASSWORD` and
