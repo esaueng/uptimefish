@@ -78,6 +78,18 @@ pub trait Storage: Send + Sync + 'static {
         Err(crate::StorageError::Invalid("spool replay is unsupported"))
     }
 
+    /// Reconcile one complete, immutable transition journal. Each monitor
+    /// commits independently. Returns missing or divergent monitors whose
+    /// incident/state changes were skipped, including on a retry.
+    async fn replay_transitions(
+        &self,
+        _header: &uptimefish_spool::Header,
+        _records: &[uptimefish_spool::Record],
+        _now: Timestamp,
+    ) -> Result<Vec<MonitorId>> {
+        Err(crate::StorageError::Invalid("spool replay is unsupported"))
+    }
+
     // Accounts.
 
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account>;

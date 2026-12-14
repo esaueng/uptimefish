@@ -169,6 +169,15 @@ impl Storage for Store {
         replay::results(self, header, batch, now).await
     }
 
+    async fn replay_transitions(
+        &self,
+        header: &uptimefish_spool::Header,
+        records: &[uptimefish_spool::Record],
+        now: Timestamp,
+    ) -> Result<Vec<MonitorId>> {
+        replay::transitions(self, header, records, now).await
+    }
+
     async fn create_account(&self, name: &str, now: Timestamp) -> Result<Account> {
         accounts::create_account(&self.pool, name, now).await
     }
