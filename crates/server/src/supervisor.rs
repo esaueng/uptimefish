@@ -177,6 +177,7 @@ pub(crate) struct Builder {
     pub storage: Arc<dyn Storage>,
     pub checker: Arc<dyn Probe>,
     pub dispatcher: Arc<dyn Notifier>,
+    pub standby_notifier: Option<crate::server::StandbyNotifier>,
     pub clock: Arc<dyn Clock>,
     pub current: CurrentEngine,
     pub standby: Option<(Replica, Signal)>,
@@ -213,6 +214,7 @@ impl Engines for Builder {
             let clock = self.clock.clone();
             let probe = self.checker.clone();
             let notifier = self.dispatcher.clone();
+            let standby_notifier = self.standby_notifier.clone();
             // Do not detach deliveries from the owner of a journal. A new
             // writer may start only after the previous one has sealed.
             return Started {
@@ -246,6 +248,10 @@ impl Engines for Builder {
                         return Err(retry("outage or grant changed during journal preparation"));
                     };
                     store.permit = Some(permit);
+                    let notifier = match standby_notifier {
+                        Some(make) => make(store.standby.clone()),
+                        None => notifier,
+                    };
                     let store = Arc::new(store);
                     let engine = store
                         .engine(config, probe, notifier)

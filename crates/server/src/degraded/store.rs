@@ -60,7 +60,7 @@ pub(super) struct Outstanding {
 pub(crate) struct JournalStore {
     pub(crate) permit: Option<crate::supervisor::Permit>,
     initial: Mutex<Option<Rows>>,
-    standby: Arc<dyn Storage>,
+    pub(crate) standby: Arc<dyn Storage>,
     writer: Writer,
     clock: Arc<dyn Clock>,
     subscriber_links: Option<Vec<u8>>,

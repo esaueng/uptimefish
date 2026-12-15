@@ -1931,6 +1931,7 @@ async fn exercise_activation(
         config: settings.engine_config(),
         storage: scene.db.clone(),
         checker: Arc::new(uptimefish_checker::Checker::new(settings.checker_config()).unwrap()),
+        standby_notifier: None,
         dispatcher: Arc::new(
             uptimefish_notify::Dispatcher::new(
                 settings.checks.network.clone(),
@@ -2766,6 +2767,7 @@ async fn drill(
     let mut config = EngineConfig::new(LocationId(2));
     config.sender = Some(SenderId::new("b").unwrap());
     let recovery = replica.recovery(gate.clone(), db.clone());
+    let normal = Arc::new(DrillSink::default());
     let builder = Builder {
         witness: witness.clone(),
         storage: db.clone(),
@@ -2773,7 +2775,11 @@ async fn drill(
         current: current.clone(),
         standby: Some((replica, signal)),
         checker: Arc::new(Timeout),
-        dispatcher: sink.clone(),
+        standby_notifier: Some({
+            let sink = sink.clone();
+            Arc::new(move |_| sink.clone())
+        }),
+        dispatcher: normal.clone(),
         clock: Arc::new(Fixed(first_due(scene.id, Interval::MIN, AT))),
     };
     let shutdown = CancellationToken::new();
@@ -2831,6 +2837,7 @@ async fn drill(
     shutdown.cancel();
     task.await.unwrap().unwrap();
     assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(normal.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3046,6 +3053,7 @@ async fn exercise_active_replay(racing: bool) {
         current: current.clone(),
         standby: None,
         checker: sink.clone(),
+        standby_notifier: None,
         dispatcher: sink.clone(),
         clock: Arc::new(Fixed(now)),
     };
@@ -3188,6 +3196,7 @@ async fn scheduling_with_failed_claims_does_not_release_the_replay_gate() {
         current: current.clone(),
         standby: None,
         checker: Arc::new(Timeout),
+        standby_notifier: None,
         dispatcher: Arc::new(DrillSink::default()),
         clock: Arc::new(Fixed(AT)),
     };

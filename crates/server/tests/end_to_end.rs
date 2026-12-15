@@ -1573,3 +1573,66 @@ async fn node_b_hands_the_lease_back_to_node_a_and_one_engine_runs_at_a_time() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn embedded_routes_use_the_supplied_notifier_and_keep_server_readiness() {
+    use uptimefish_notify::{Dispatcher, Network, Notifier};
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let notifier: Arc<dyn Notifier> =
+        Arc::new(Dispatcher::new(Network::Public, Duration::from_secs(5), None).unwrap());
+    let expected = notifier.clone();
+    let integration = server::Integration {
+        notifier,
+        standby_notifier: Arc::new(|_| panic!("no standby configured")),
+        routes: Box::new(move |state| {
+            assert!(Arc::ptr_eq(state.dispatcher(), &expected));
+            Router::new().route("/healthz", get(|| async { "embedded" }))
+        }),
+    };
+    let running = server::start_with(&config, Hooks::default(), integration)
+        .await
+        .unwrap();
+    let base = format!("http://{}", running.local_addr());
+    let response = reqwest::get(format!("{base}/healthz")).await.unwrap();
+    assert!(response.headers().contains_key("x-request-id"));
+    assert_eq!(response.text().await.unwrap(), "embedded");
+    assert_eq!(
+        reqwest::get(format!("{base}/")).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(readyz(&running).await.get("status").is_some());
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn conflicting_embedded_routes_never_start_the_witness() {
+    use uptimefish_notify::{Dispatcher, Network};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.witness = Some(uptimefish_server::config::WitnessConfig {
+        url: url::Url::parse(&format!("http://{addr}/")).unwrap(),
+        token: uptimefish_server::Secret::new(NODE_A_TOKEN),
+        node: None,
+        peer: None,
+    });
+    let integration = server::Integration {
+        notifier: Arc::new(Dispatcher::new(Network::Public, Duration::from_secs(5), None).unwrap()),
+        standby_notifier: Arc::new(|_| unreachable!()),
+        routes: Box::new(|_| Router::new().route("/readyz", get(|| async { "conflict" }))),
+    };
+    let failed =
+        tokio::spawn(
+            async move { server::start_with(&config, Hooks::default(), integration).await },
+        )
+        .await
+        .unwrap_err();
+    assert!(failed.is_panic());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .is_err()
+    );
+}
