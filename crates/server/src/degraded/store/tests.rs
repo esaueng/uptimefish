@@ -1931,6 +1931,7 @@ async fn exercise_activation(
         config: settings.engine_config(),
         storage: scene.db.clone(),
         checker: Arc::new(uptimefish_checker::Checker::new(settings.checker_config()).unwrap()),
+        standby_notifier: None,
         dispatcher: Arc::new(
             uptimefish_notify::Dispatcher::new(
                 settings.checks.network.clone(),
@@ -2773,7 +2774,11 @@ async fn drill(
         current: current.clone(),
         standby: Some((replica, signal)),
         checker: Arc::new(Timeout),
-        dispatcher: sink.clone(),
+        standby_notifier: Some({
+            let sink = sink.clone();
+            Arc::new(move |_| sink.clone())
+        }),
+        dispatcher: Arc::new(DrillSink::default()),
         clock: Arc::new(Fixed(first_due(scene.id, Interval::MIN, AT))),
     };
     let shutdown = CancellationToken::new();
@@ -3046,6 +3051,7 @@ async fn exercise_active_replay(racing: bool) {
         current: current.clone(),
         standby: None,
         checker: sink.clone(),
+        standby_notifier: None,
         dispatcher: sink.clone(),
         clock: Arc::new(Fixed(now)),
     };
@@ -3188,6 +3194,7 @@ async fn scheduling_with_failed_claims_does_not_release_the_replay_gate() {
         current: current.clone(),
         standby: None,
         checker: Arc::new(Timeout),
+        standby_notifier: None,
         dispatcher: Arc::new(DrillSink::default()),
         clock: Arc::new(Fixed(AT)),
     };

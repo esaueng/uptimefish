@@ -15,8 +15,8 @@ use uptimefish_api::mesh::{Tailscale, Twingate};
 use uptimefish_api::{ApiState, Clock as ApiClock, SystemClock};
 use uptimefish_checker::Checker;
 use uptimefish_engine::{Clock as EngineClock, Engine, EngineError, EngineHandle, MonotonicClock};
-use uptimefish_notify::Dispatcher;
-use uptimefish_storage::StorageError;
+use uptimefish_notify::{Dispatcher, Notifier};
+use uptimefish_storage::{Storage, StorageError};
 
 use crate::app::{self, Health};
 use crate::config::{Config, NOTIFICATION_TIMEOUT, SHUTDOWN_GRACE};
@@ -143,11 +143,46 @@ impl Running {
     }
 }
 
+/// Overrides for embedding the server. The normal API and engine share
+/// `notifier`. Only a journal-backed engine calls `standby_notifier`, with
+/// the replica it actually loaded. The factory must not block or send.
+/// The server still owns lease checks, journal replay and readiness.
+pub struct Integration {
+    /// Replace the API and web routes. Provide /healthz and leave /readyz
+    /// to the server. Use the supplied state for engine events and storage.
+    pub routes: Box<dyn FnOnce(ApiState) -> axum::Router + Send>,
+    /// Replaces the built-in dispatcher, including its SMTP configuration.
+    pub notifier: Arc<dyn Notifier>,
+    /// Build a notifier for each standby run, including after recovery.
+    pub standby_notifier: StandbyNotifier,
+}
+
+/// The argument is the verified standby, not the unavailable primary.
+pub type StandbyNotifier = Arc<dyn Fn(Arc<dyn Storage>) -> Arc<dyn Notifier> + Send + Sync>;
+
 /// Opens storage, builds the engine and API, and starts serving.
 ///
 /// Returns once the server listens; checks and requests run in the
 /// background until [`Running::shutdown`] or a failure.
 pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError> {
+    start_inner(config, hooks, None).await
+}
+
+/// Like [`start`], with application routes and notification delivery supplied
+/// by the caller. This does not change database migration settings.
+pub async fn start_with(
+    config: &Config,
+    hooks: Hooks,
+    integration: Integration,
+) -> Result<Running, StartError> {
+    start_inner(config, hooks, Some(integration)).await
+}
+
+async fn start_inner(
+    config: &Config,
+    hooks: Hooks,
+    integration: Option<Integration>,
+) -> Result<Running, StartError> {
     let api_clock = hooks.api_clock.unwrap_or_else(|| Arc::new(SystemClock));
     let engine_clock = hooks
         .engine_clock
@@ -262,11 +297,14 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     };
     let storage = database.storage();
     let checker = Checker::new(config.checker_config())?;
-    let dispatcher = Arc::new(Dispatcher::new(
-        config.checks.network.clone(),
-        NOTIFICATION_TIMEOUT,
-        config.smtp.as_ref(),
-    )?);
+    let dispatcher: Arc<dyn Notifier> = match &integration {
+        Some(custom) => custom.notifier.clone(),
+        None => Arc::new(Dispatcher::new(
+            config.checks.network.clone(),
+            NOTIFICATION_TIMEOUT,
+            config.smtp.as_ref(),
+        )?),
+    };
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
     let (checking, checking_rx) = watch::channel(false);
@@ -416,13 +454,17 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         _ => None,
     };
 
+    let (routes, standby_notifier) = match integration {
+        Some(custom) => ((custom.routes)(api), Some(custom.standby_notifier)),
+        None => (app::default_routes(api), None),
+    };
     let app = app::server_router(
-        api,
+        routes,
         Health {
             storage: storage.clone(),
             engine: current.clone(),
             shutdown: shutdown.clone(),
-            email_configured: config.smtp.is_some(),
+            email_configured: dispatcher.email_configured(),
             started_at,
             started: tokio::time::Instant::now(),
             witness: witness_state.clone(),
@@ -498,6 +540,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 storage,
                 checker: Arc::new(checker),
                 dispatcher,
+                standby_notifier,
                 clock: engine_clock,
                 current: current.clone(),
             };

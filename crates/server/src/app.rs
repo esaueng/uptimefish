@@ -63,17 +63,21 @@ pub struct Health {
 
 /// The whole application.
 pub fn router(api: ApiState, health: Health) -> Router {
-    server_router(api, health, false)
+    server_router(default_routes(api), health, false)
 }
 
-pub(crate) fn server_router(api: ApiState, health: Health, wait_for_primary: bool) -> Router {
+pub(crate) fn default_routes(api: ApiState) -> Router {
+    let web = uptimefish_web::router(WebState::new(api.clone()));
+    uptimefish_api::router(api).merge(web)
+}
+
+pub(crate) fn server_router(routes: Router, health: Health, wait_for_primary: bool) -> Router {
     let storage = health.storage.clone();
     let journal = health.engine.journal.clone();
     let readyz = Router::new()
         .route("/readyz", get(readyz))
         .with_state(health);
-    let web = uptimefish_web::router(WebState::new(api.clone()));
-    let routes = uptimefish_api::router(api).merge(web).merge(readyz);
+    let routes = routes.merge(readyz);
     with_middleware(if wait_for_primary {
         until_primary_ready(routes, storage, journal)
     } else {
