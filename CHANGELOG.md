@@ -17,12 +17,18 @@ cut.
 
 - Exhaustive Rust matches on `ServeError` must handle `PrimaryUnavailable`.
   Paired Node A drains and exits with this error after 90 seconds of
-  continuous PostgreSQL connectivity failure. Configure automatic restart.
+  continuous PostgreSQL connectivity failure. Configure automatic restart
+  and allow one extra PostgreSQL connection for A’s probe.
+  B still requires 90 seconds of peer silence. If A answers until it
+  drains, allow roughly three minutes plus drain and polling time from
+  database failure to standby monitoring.
 
 ### Added
 
 - A running engine reports its standby monitoring mode on witness renewals
-  so a compatible watchdog can notify operators of entry and recovery.
+  so operators can receive entry and recovery notifications. Upgrade both
+  the witness and the watchdog for these notifications. Older witnesses
+  ignore the optional `degraded` field.
 
 ## 0.11.0 - 2026-12-14
 
