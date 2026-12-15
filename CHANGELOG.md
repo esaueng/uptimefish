@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-15
+
 ### Breaking
 
 - Exhaustive Rust matches on `ServeError` must handle `PrimaryUnavailable`.
