@@ -102,17 +102,28 @@ trait Probes: Sync {
 /// succeeds, so cancellation drops it without a background health check.
 /// Connecting directly also preserves server replies such as SQLSTATE
 /// 53300 that a pool could retry until the probe deadline.
-struct Endpoint {
+pub(crate) struct Endpoint {
     options: PgConnectOptions,
     idle: Mutex<Option<PgConnection>>,
 }
 
 impl Endpoint {
-    fn new(url: &str) -> Result<Self, StorageError> {
+    pub(crate) fn new(url: &str) -> Result<Self, StorageError> {
         Ok(Self {
             options: url.parse::<PgConnectOptions>()?,
             idle: Mutex::new(None),
         })
+    }
+
+    async fn ping(&self) -> Result<(), sqlx::Error> {
+        let mut connection = self.take().await?;
+        sqlx::query("SELECT 1").execute(&mut connection).await?;
+        self.reuse(connection);
+        Ok(())
+    }
+
+    async fn down(&self) -> bool {
+        matches!(self.ping().await, Err(sqlx::Error::Io(_)))
     }
 
     async fn take(&self) -> Result<PgConnection, sqlx::Error> {
@@ -132,6 +143,47 @@ impl Endpoint {
     }
 }
 
+/// Only paired A runs this probe. A lost connection is discarded, so a
+/// subsequent tick must confirm the outage on a fresh connection. As on
+/// B, a PostgreSQL error response counts as contact.
+pub(crate) async fn primary_outage(primary: Option<Endpoint>) {
+    let Some(primary) = primary else {
+        return std::future::pending().await;
+    };
+    sustained_loss(|| primary.down()).await;
+}
+
+async fn sustained_loss<F: Future<Output = bool>>(mut probe: impl FnMut() -> F) {
+    let mut ticker = interval(PERIOD);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut previous_start = Instant::now();
+    // A timeout can wake slightly after its deadline. Bound this slack
+    // on A alone, leaving B’s eligibility and peer freshness unchanged.
+    const JITTER: Duration = Duration::from_millis(250);
+    let mut outage = Window::default();
+    loop {
+        let scheduled = ticker.tick().await;
+        let started = Instant::now();
+        let lost = timeout(TIMEOUT, probe()).await.unwrap_or(true);
+        let now = Instant::now();
+        // Two delayed completions can mask a missed tick. Discard stale
+        // evidence even when the preceding timeout was also slow.
+        if now - scheduled > TIMEOUT + JITTER || started - previous_start > SAMPLE_GAP {
+            outage = Window::default();
+        }
+        previous_start = started;
+        // A fresh probe after a scheduler pause can start a new window.
+        outage.sample(
+            now,
+            lost && now - started <= TIMEOUT + JITTER,
+            SAMPLE_GAP + JITTER,
+        );
+        if outage.sustained(now) {
+            return;
+        }
+    }
+}
+
 pub(crate) struct Databases {
     primary: Endpoint,
     standby: Endpoint,
@@ -144,18 +196,11 @@ impl Databases {
             standby: Endpoint::new(standby)?,
         })
     }
-
-    async fn ping(&self) -> Result<(), sqlx::Error> {
-        let mut connection = self.primary.take().await?;
-        sqlx::query("SELECT 1").execute(&mut connection).await?;
-        self.primary.reuse(connection);
-        Ok(())
-    }
 }
 
 impl Probes for Databases {
     async fn primary_down(&self) -> bool {
-        matches!(self.ping().await, Err(sqlx::Error::Io(_)))
+        self.primary.down().await
     }
 
     async fn standby(&self) -> Option<Replay> {
@@ -365,6 +410,126 @@ mod tests {
         silence.observe(Poller::Regular, false);
         assert!(!silence.sustained(Instant::now()));
         assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn primary_contact_resets_the_entire_exit_window() {
+        let start = Instant::now();
+        sustained_loss(|| std::future::ready(start.elapsed() != Duration::from_secs(85))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(180));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_refusals_and_late_timeouts_preserve_loss() {
+        let start = Instant::now();
+        let mut stall = true;
+        let loss = sustained_loss(|| {
+            stall = !stall;
+            let pending = stall;
+            async move {
+                if pending {
+                    return std::future::pending().await;
+                }
+                true
+            }
+        });
+        tokio::pin!(loss);
+        let mut poll = || {
+            loss.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        };
+        // Wake the timeout one millisecond late on every other tick.
+        let jitter = Duration::from_millis(1);
+        for _ in 0..9 {
+            assert!(poll().is_pending());
+            tokio::time::advance(PERIOD).await;
+            assert!(poll().is_pending());
+            tokio::time::advance(TIMEOUT + jitter).await;
+            assert!(poll().is_pending());
+            tokio::time::advance(PERIOD - TIMEOUT - jitter).await;
+        }
+        assert_eq!(start.elapsed(), ENTER_AFTER);
+        assert!(poll().is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_inflight_timeout_cannot_trigger_exit() {
+        let start = Instant::now();
+        let loss = sustained_loss(|| {
+            let at = start.elapsed().as_secs();
+            async move {
+                match at {
+                    85 => std::future::pending().await,
+                    92 => false, // The next probe reaches the recovered database.
+                    _ => true,
+                }
+            }
+        });
+        tokio::pin!(loss);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..17 {
+            assert!(loss.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(PERIOD).await;
+        }
+        assert!(loss.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(loss.as_mut().poll(&mut cx).is_pending());
+        loss.await;
+        assert_eq!(start.elapsed(), Duration::from_secs(185));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_timeouts_cannot_hide_a_missed_probe() {
+        let start = Instant::now();
+        let loss = sustained_loss(|| {
+            let at = start.elapsed().as_secs();
+            async move {
+                match at {
+                    80 | 85 => std::future::pending().await,
+                    91 => false,
+                    _ => true,
+                }
+            }
+        });
+        tokio::pin!(loss);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for secs in (0..=85).step_by(5).chain([91]) {
+            tokio::time::advance(Duration::from_secs(secs) - start.elapsed()).await;
+            assert!(loss.as_mut().poll(&mut cx).is_pending());
+            if secs == 80 {
+                tokio::time::advance(TIMEOUT).await;
+                assert!(loss.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        loss.await;
+        assert_eq!(start.elapsed(), Duration::from_secs(185));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_primary_samples_restart_the_exit_window() {
+        let loss = sustained_loss(|| std::future::ready(true));
+        tokio::pin!(loss);
+        assert!(
+            loss.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        tokio::time::advance(ENTER_AFTER).await;
+        let resumed = Instant::now();
+        loss.await;
+        assert_eq!(resumed.elapsed(), ENTER_AFTER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_primary_must_time_out_for_the_whole_window() {
+        let start = Instant::now();
+        sustained_loss(std::future::pending).await;
+        assert_eq!(start.elapsed(), ENTER_AFTER + TIMEOUT);
+        assert!(
+            timeout(ENTER_AFTER * 2, primary_outage(None))
+                .await
+                .is_err()
+        );
     }
 
     struct Fake {

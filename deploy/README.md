@@ -288,6 +288,20 @@ and `/readyz` reports storage availability. The standby never receives
 application writes. Local monitoring during an outage requires the
 conditions below.
 
+Paired Node A probes PostgreSQL every five seconds over one extra
+connection. After 90 seconds of continuous transport failures or probe
+timeouts (three seconds each), A drains, releases its lease and exits
+with `ServeError::PrimaryUnavailable`. Keep `Restart=on-failure` enabled.
+Any PostgreSQL reply, including a refusal due to connection limits,
+breaks the failure window. This cannot detect failures confined to the
+application pool. Standalone servers and B do not exit on this timer.
+
+B still needs its own 90 seconds of peer silence. If A keeps answering
+until it drains, allow roughly three minutes plus drain and polling time
+from the database failure. While scheduling, the lease holder includes
+`degraded` on renewals (true for standby checks, false for primary checks).
+Older witnesses ignore this field. Idle nodes omit it.
+
 With a standby configured, Node B also logs changes in outage eligibility.
 Every five seconds it checks both databases with a three-second timeout,
 using at most one additional connection on each. It reuses the peer poller

@@ -1066,3 +1066,41 @@ async fn a_holder_cut_off_past_its_deadline_renews_fast() {
     }
     assert_eq!(state.held_epoch(), Some(7));
 }
+
+#[tokio::test]
+async fn mode_only_on_renewal_while_scheduling_even_without_stats() {
+    let mock = Mock::start([grant(7); 5]).await;
+    let mut client = WitnessClient::new(&mock.config("/"), FAST).unwrap();
+    let current = crate::events::CurrentEngine::default();
+    client.engine = Some(current.clone());
+    current.journal.block();
+    client.lease(Some(7), None).await.unwrap();
+    let engine = crate::events::test_engine().await;
+    current.set(engine.handle());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(engine.run(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !current.scheduling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    client.lease(None, None).await.unwrap();
+    client.lease(Some(7), None).await.unwrap();
+    current.journal.replayed();
+    client.lease(Some(7), None).await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    client.lease(Some(7), None).await.unwrap();
+    assert_eq!(
+        mock.bodies(),
+        vec![
+            json!({"epoch":7}),
+            json!({}),
+            json!({"epoch":7,"degraded":true}),
+            json!({"epoch":7,"degraded":false}),
+            json!({"epoch":7})
+        ]
+    );
+}

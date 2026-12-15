@@ -78,6 +78,8 @@ pub enum StartError {
 /// The service stopped because something failed.
 #[derive(Debug, Error)]
 pub enum ServeError {
+    #[error("paired node A lost PostgreSQL connectivity for 90 seconds")]
+    PrimaryUnavailable,
     #[error("the HTTP server failed")]
     Http(#[source] io::Error),
     #[error("the engine failed")]
@@ -218,6 +220,22 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         );
     }
 
+    // An A that keeps answering peers while it cannot reach PostgreSQL
+    // prevents B from qualifying even after the lease expires.
+    let primary_watch = match (
+        &config.database,
+        config.witness.as_ref().and_then(|w| w.peer.as_ref()),
+    ) {
+        (crate::config::DatabaseUrl::Postgres(url), Some(peer))
+            if peer.node == witness::Node::A =>
+        {
+            Some(
+                crate::degraded::detect::Endpoint::new(url.expose())
+                    .map_err(StartError::Database)?,
+            )
+        }
+        _ => None,
+    };
     let probes = match (&config.database, &config.standby_url) {
         (
             crate::config::DatabaseUrl::Postgres(primary),
@@ -252,7 +270,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     // The engine's clock, so the start and the engine's times compare.
     let started_at = engine_clock.now();
     let (checking, checking_rx) = watch::channel(false);
-    let mut current = CurrentEngine::supervised(checking_rx.clone());
+    let current = CurrentEngine::supervised(checking_rx.clone());
     let replica = match &config.standby_url {
         Some(crate::config::DatabaseUrl::Postgres(url)) => {
             crate::degraded::activation::Replica::configure(
@@ -354,7 +372,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let (witness, lease) = match (&config.witness, lease) {
         (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
-            let client = Witness::spawn_publishing(
+            let client = Witness::spawn_reporting(
                 witness,
                 Arc::new(current.clone()),
                 hooks.witness_timing.unwrap_or_default(),
@@ -363,6 +381,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
                 // A hand-back stops at once when the service starts
                 // shutting down, not once the engine has drained.
                 shutdown.clone(),
+                Some(current.clone()),
             )?;
             (Some(client), Some(state))
         }
@@ -372,10 +391,6 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
     let standby = replica
         .zip(witness.as_ref().and_then(|w| w.peer_client.as_ref()))
         .map(|(replica, peer)| {
-            if current.journal.pending() {
-                peer.journal.block();
-            }
-            current.journal = peer.journal.clone();
             (
                 replica,
                 crate::degraded::detect::Signal {
@@ -502,6 +517,7 @@ pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError>
         shutdown.clone(),
         witness,
         database,
+        crate::degraded::detect::primary_outage(primary_watch),
     ));
     Ok(Running {
         addr,
@@ -544,13 +560,19 @@ async fn supervise(
     shutdown: CancellationToken,
     witness: Option<Witness>,
     database: Database,
+    primary_outage: impl Future<Output = ()>,
 ) -> Result<(), ServeError> {
     let mut http_done = None;
     let mut engine_done = None;
+    let mut unavailable = false;
     tokio::select! {
         // A requested shutdown wins over a task that ended because of it.
         biased;
         () = shutdown.cancelled() => tracing::info!("shutting down"),
+        () = primary_outage => {
+            tracing::error!("paired A lost PostgreSQL for 90s; draining before lease release");
+            unavailable = true;
+        }
         joined = &mut http => http_done = Some(joined),
         joined = &mut engine => engine_done = Some(joined),
     }
@@ -587,7 +609,11 @@ async fn supervise(
         Some(Ok(Err(error))) => Err(ServeError::Engine(error)),
         Some(Err(error)) => Err(ServeError::Panicked(error)),
     };
-    let result = engine_result.and(http_result);
+    let result = engine_result.and(http_result).and(if unavailable {
+        Err(ServeError::PrimaryUnavailable)
+    } else {
+        Ok(())
+    });
     match &result {
         Ok(()) => tracing::info!("stopped"),
         Err(error) => tracing::error!(error = %crate::report(error), "stopped after a failure"),
@@ -688,6 +714,7 @@ mod tests {
                 shutdown,
                 None,
                 Database::Sqlite(store),
+                std::future::pending(),
             )
             .await;
             assert!(result.is_ok(), "{result:?}");
@@ -715,6 +742,7 @@ mod tests {
             shutdown.clone(),
             None,
             Database::Sqlite(store),
+            std::future::pending(),
         )
         .await;
         assert!(
@@ -756,6 +784,49 @@ mod tests {
         async fn status(&self) -> Result<StatusReply, String> {
             Ok(StatusReply::Answered { holder: None })
         }
+    }
+
+    #[tokio::test]
+    async fn primary_loss_drains_before_releasing_and_exits_with_failure() {
+        let store = uptimefish_storage::SqliteStore::open_in_memory()
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let leases = Leases::default();
+        let shutdown = CancellationToken::new();
+        let (tx, state) = watch::channel(WitnessState::START);
+        let (_checking, checking) = watch::channel(true);
+        let witness = Witness::spawn_parts(
+            url::Url::parse("https://witness.invalid/").unwrap(),
+            leases.clone(),
+            Some((Node::A, ReadyA)),
+            Arc::new(NoFigures),
+            Timing::DEFAULT,
+            tx,
+            checking,
+            shutdown.clone(),
+        );
+        while state.borrow().held_epoch().is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let delay = Duration::from_secs(5);
+        let (http, engine) = draining(&shutdown, delay);
+        let earliest = Instant::now() + delay;
+        let result = supervise(
+            http,
+            engine,
+            [None, None],
+            shutdown,
+            Some(witness),
+            Database::Sqlite(store),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(matches!(result, Err(ServeError::PrimaryUnavailable)));
+        let released = leases.released.lock().unwrap();
+        assert_eq!(released.len(), 1);
+        assert!(released[0] >= earliest);
+        assert_eq!(state.borrow().held_epoch(), None);
     }
 
     /// Node A, always ready to take the lease.
@@ -869,6 +940,7 @@ mod tests {
             shutdown,
             Some(witness),
             Database::Sqlite(store),
+            std::future::pending(),
         )
         .await;
         assert!(result.is_ok(), "{result:?}");
@@ -904,6 +976,7 @@ mod tests {
             shutdown,
             Some(witness),
             Database::Sqlite(store),
+            std::future::pending(),
         ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         checking_tx.send_replace(false);
@@ -951,6 +1024,7 @@ mod tests {
             shutdown,
             Some(witness),
             Database::Sqlite(store),
+            std::future::pending(),
         )
         .await;
         assert!(result.is_ok(), "{result:?}");
