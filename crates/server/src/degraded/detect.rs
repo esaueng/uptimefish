@@ -159,20 +159,25 @@ async fn sustained_loss<F: Future<Output = bool>>(mut probe: impl FnMut() -> F) 
     let mut previous_start = Instant::now();
     // A timeout can wake slightly after its deadline. Bound this slack
     // on A alone, leaving B’s eligibility and peer freshness unchanged.
-    const COMPLETION_GAP: Duration = SAMPLE_GAP.saturating_add(Duration::from_millis(250));
+    const JITTER: Duration = Duration::from_millis(250);
     let mut outage = Window::default();
     loop {
-        ticker.tick().await;
+        let scheduled = ticker.tick().await;
         let started = Instant::now();
         let lost = timeout(TIMEOUT, probe()).await.unwrap_or(true);
         let now = Instant::now();
-        // A delayed in-flight probe can span a missing sample even if
-        // it began on schedule. Bound both starts and completions.
-        if started - previous_start > SAMPLE_GAP {
+        // Two delayed completions can mask a missed tick. Discard stale
+        // evidence even when the preceding timeout was also slow.
+        if now - scheduled > TIMEOUT + JITTER || started - previous_start > SAMPLE_GAP {
             outage = Window::default();
         }
         previous_start = started;
-        outage.sample(now, lost, COMPLETION_GAP);
+        // A fresh probe after a scheduler pause can start a new window.
+        outage.sample(
+            now,
+            lost && now - started <= TIMEOUT + JITTER,
+            SAMPLE_GAP + JITTER,
+        );
         if outage.sustained(now) {
             return;
         }
@@ -469,6 +474,33 @@ mod tests {
         assert!(loss.as_mut().poll(&mut cx).is_pending());
         tokio::time::advance(Duration::from_secs(7)).await;
         assert!(loss.as_mut().poll(&mut cx).is_pending());
+        loss.await;
+        assert_eq!(start.elapsed(), Duration::from_secs(185));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_timeouts_cannot_hide_a_missed_probe() {
+        let start = Instant::now();
+        let loss = sustained_loss(|| {
+            let at = start.elapsed().as_secs();
+            async move {
+                match at {
+                    80 | 85 => std::future::pending().await,
+                    91 => false,
+                    _ => true,
+                }
+            }
+        });
+        tokio::pin!(loss);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for secs in (0..=85).step_by(5).chain([91]) {
+            tokio::time::advance(Duration::from_secs(secs) - start.elapsed()).await;
+            assert!(loss.as_mut().poll(&mut cx).is_pending());
+            if secs == 80 {
+                tokio::time::advance(TIMEOUT).await;
+                assert!(loss.as_mut().poll(&mut cx).is_pending());
+            }
+        }
         loss.await;
         assert_eq!(start.elapsed(), Duration::from_secs(185));
     }
