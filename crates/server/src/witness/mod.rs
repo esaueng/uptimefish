@@ -531,9 +531,28 @@ impl Witness {
         checking: watch::Receiver<bool>,
         stopping: CancellationToken,
     ) -> Result<Self, BuildError> {
-        let client = WitnessClient::new(config, timing)?;
+        Self::spawn_reporting(config, figures, timing, tx, checking, stopping, None)
+    }
+
+    pub(crate) fn spawn_reporting(
+        config: &WitnessConfig,
+        figures: Arc<dyn Figures>,
+        timing: Timing,
+        tx: watch::Sender<WitnessState>,
+        checking: watch::Receiver<bool>,
+        stopping: CancellationToken,
+        engine: Option<crate::events::CurrentEngine>,
+    ) -> Result<Self, BuildError> {
+        let mut client = WitnessClient::new(config, timing)?;
+        client.engine = engine;
         let peer = match &config.peer {
-            Some(peer) => Some((peer.node, PeerClient::new(peer, &timing)?)),
+            Some(peer) => {
+                let mut link = PeerClient::new(peer, &timing)?;
+                if let Some(current) = &client.engine {
+                    link.journal = current.journal.clone();
+                }
+                Some((peer.node, link))
+            }
             None => None,
         };
         let peer_client = peer.as_ref().map(|(_, client)| client.clone());
@@ -740,6 +759,7 @@ struct Holder {
 
 /// The lease requests themselves.
 struct WitnessClient {
+    engine: Option<crate::events::CurrentEngine>,
     http: Client,
     lease_url: Url,
     release_url: Url,
@@ -764,6 +784,7 @@ impl WitnessClient {
         authorization.set_sensitive(true);
         Ok(Self {
             http,
+            engine: None,
             lease_url: endpoint(&config.url, "v1/lease"),
             release_url: endpoint(&config.url, "v1/lease/release"),
             authorization,
@@ -805,6 +826,11 @@ impl LeaseApi for WitnessClient {
         let mut body = serde_json::Map::new();
         if let Some(epoch) = epoch {
             body.insert("epoch".into(), epoch.into());
+            // Never interpret an idle engine (including replay or handover)
+            // as a return to normal monitoring. Independent of the stats window.
+            if let Some(current) = self.engine.as_ref().filter(|c| c.scheduling()) {
+                body.insert("degraded".into(), current.journal.pending().into());
+            }
         }
         if let Some(stats) = stats {
             body.insert(

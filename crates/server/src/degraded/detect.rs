@@ -102,17 +102,28 @@ trait Probes: Sync {
 /// succeeds, so cancellation drops it without a background health check.
 /// Connecting directly also preserves server replies such as SQLSTATE
 /// 53300 that a pool could retry until the probe deadline.
-struct Endpoint {
+pub(crate) struct Endpoint {
     options: PgConnectOptions,
     idle: Mutex<Option<PgConnection>>,
 }
 
 impl Endpoint {
-    fn new(url: &str) -> Result<Self, StorageError> {
+    pub(crate) fn new(url: &str) -> Result<Self, StorageError> {
         Ok(Self {
             options: url.parse::<PgConnectOptions>()?,
             idle: Mutex::new(None),
         })
+    }
+
+    async fn ping(&self) -> Result<(), sqlx::Error> {
+        let mut connection = self.take().await?;
+        sqlx::query("SELECT 1").execute(&mut connection).await?;
+        self.reuse(connection);
+        Ok(())
+    }
+
+    async fn down(&self) -> bool {
+        matches!(self.ping().await, Err(sqlx::Error::Io(_)))
     }
 
     async fn take(&self) -> Result<PgConnection, sqlx::Error> {
@@ -132,6 +143,31 @@ impl Endpoint {
     }
 }
 
+/// Only paired A runs this probe. A lost connection is discarded, so a
+/// subsequent tick must confirm the outage on a fresh connection. As on
+/// B, a PostgreSQL error response counts as contact.
+pub(crate) async fn primary_outage(primary: Option<Endpoint>) {
+    let Some(primary) = primary else {
+        return std::future::pending().await;
+    };
+    sustained_loss(|| primary.down()).await;
+}
+
+async fn sustained_loss<F: Future<Output = bool>>(mut probe: impl FnMut() -> F) {
+    let mut ticker = interval(PERIOD);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut outage = Window::default();
+    loop {
+        ticker.tick().await;
+        let lost = timeout(TIMEOUT, probe()).await.unwrap_or(true);
+        let now = Instant::now();
+        outage.sample(now, lost, SAMPLE_GAP);
+        if outage.sustained(now) {
+            return;
+        }
+    }
+}
+
 pub(crate) struct Databases {
     primary: Endpoint,
     standby: Endpoint,
@@ -144,18 +180,11 @@ impl Databases {
             standby: Endpoint::new(standby)?,
         })
     }
-
-    async fn ping(&self) -> Result<(), sqlx::Error> {
-        let mut connection = self.primary.take().await?;
-        sqlx::query("SELECT 1").execute(&mut connection).await?;
-        self.primary.reuse(connection);
-        Ok(())
-    }
 }
 
 impl Probes for Databases {
     async fn primary_down(&self) -> bool {
-        matches!(self.ping().await, Err(sqlx::Error::Io(_)))
+        self.primary.down().await
     }
 
     async fn standby(&self) -> Option<Replay> {
@@ -365,6 +394,25 @@ mod tests {
         silence.observe(Poller::Regular, false);
         assert!(!silence.sustained(Instant::now()));
         assert!(!eligible_now(&mut window, true, &silence, &rx, &contact));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn primary_contact_resets_the_entire_exit_window() {
+        let start = Instant::now();
+        sustained_loss(|| std::future::ready(start.elapsed() != Duration::from_secs(85))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(180));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_primary_must_time_out_for_the_whole_window() {
+        let start = Instant::now();
+        sustained_loss(std::future::pending).await;
+        assert_eq!(start.elapsed(), ENTER_AFTER + TIMEOUT);
+        assert!(
+            timeout(ENTER_AFTER * 2, primary_outage(None))
+                .await
+                .is_err()
+        );
     }
 
     struct Fake {
