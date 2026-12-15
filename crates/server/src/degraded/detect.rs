@@ -156,13 +156,20 @@ pub(crate) async fn primary_outage(primary: Option<Endpoint>) {
 async fn sustained_loss<F: Future<Output = bool>>(mut probe: impl FnMut() -> F) {
     let mut ticker = interval(PERIOD);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut outage = Window::default();
+    let mut previous_start = Instant::now();
+    let mut first_failure = None;
     loop {
         ticker.tick().await;
+        let started = Instant::now();
         let lost = timeout(TIMEOUT, probe()).await.unwrap_or(true);
         let now = Instant::now();
-        outage.sample(now, lost, SAMPLE_GAP);
-        if outage.sustained(now) {
+        // Check sampling cadence independently of query duration. A refusal
+        // followed by a timeout can finish over eight seconds apart.
+        if started - previous_start > SAMPLE_GAP || now - started > SAMPLE_GAP || !lost {
+            first_failure = None;
+        }
+        previous_start = started;
+        if lost && now - *first_failure.get_or_insert(now) >= ENTER_AFTER {
             return;
         }
     }
@@ -401,6 +408,54 @@ mod tests {
         let start = Instant::now();
         sustained_loss(|| std::future::ready(start.elapsed() != Duration::from_secs(85))).await;
         assert_eq!(start.elapsed(), Duration::from_secs(180));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_refusals_and_late_timeouts_preserve_loss() {
+        let start = Instant::now();
+        let mut stall = true;
+        let loss = sustained_loss(|| {
+            stall = !stall;
+            let pending = stall;
+            async move {
+                if pending {
+                    return std::future::pending().await;
+                }
+                true
+            }
+        });
+        tokio::pin!(loss);
+        let mut poll = || {
+            loss.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        };
+        // Wake the timeout one millisecond late on every other tick.
+        let jitter = Duration::from_millis(1);
+        for _ in 0..9 {
+            assert!(poll().is_pending());
+            tokio::time::advance(PERIOD).await;
+            assert!(poll().is_pending());
+            tokio::time::advance(TIMEOUT + jitter).await;
+            assert!(poll().is_pending());
+            tokio::time::advance(PERIOD - TIMEOUT - jitter).await;
+        }
+        assert_eq!(start.elapsed(), ENTER_AFTER);
+        assert!(poll().is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_primary_samples_restart_the_exit_window() {
+        let loss = sustained_loss(|| std::future::ready(true));
+        tokio::pin!(loss);
+        assert!(
+            loss.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        tokio::time::advance(ENTER_AFTER).await;
+        let resumed = Instant::now();
+        loss.await;
+        assert_eq!(resumed.elapsed(), ENTER_AFTER);
     }
 
     #[tokio::test(start_paused = true)]
