@@ -2767,6 +2767,7 @@ async fn drill(
     let mut config = EngineConfig::new(LocationId(2));
     config.sender = Some(SenderId::new("b").unwrap());
     let recovery = replica.recovery(gate.clone(), db.clone());
+    let normal = Arc::new(DrillSink::default());
     let builder = Builder {
         witness: witness.clone(),
         storage: db.clone(),
@@ -2778,7 +2779,7 @@ async fn drill(
             let sink = sink.clone();
             Arc::new(move |_| sink.clone())
         }),
-        dispatcher: Arc::new(DrillSink::default()),
+        dispatcher: normal.clone(),
         clock: Arc::new(Fixed(first_due(scene.id, Interval::MIN, AT))),
     };
     let shutdown = CancellationToken::new();
@@ -2836,6 +2837,7 @@ async fn drill(
     shutdown.cancel();
     task.await.unwrap().unwrap();
     assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(normal.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -1604,3 +1604,35 @@ async fn embedded_routes_use_the_supplied_notifier_and_keep_server_readiness() {
     assert!(readyz(&running).await.get("status").is_some());
     running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn conflicting_embedded_routes_never_start_the_witness() {
+    use uptimefish_notify::{Dispatcher, Network};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.witness = Some(uptimefish_server::config::WitnessConfig {
+        url: url::Url::parse(&format!("http://{addr}/")).unwrap(),
+        token: uptimefish_server::Secret::new(NODE_A_TOKEN),
+        node: None,
+        peer: None,
+    });
+    let integration = server::Integration {
+        notifier: Arc::new(Dispatcher::new(Network::Public, Duration::from_secs(5), None).unwrap()),
+        standby_notifier: Arc::new(|_| unreachable!()),
+        routes: Box::new(|_| Router::new().route("/readyz", get(|| async { "conflict" }))),
+    };
+    let failed =
+        tokio::spawn(
+            async move { server::start_with(&config, Hooks::default(), integration).await },
+        )
+        .await
+        .unwrap_err();
+    assert!(failed.is_panic());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .is_err()
+    );
+}

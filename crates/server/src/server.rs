@@ -407,6 +407,26 @@ async fn start_inner(
         None => None,
     };
 
+    // Finish caller code and route merging before any background client
+    // can acquire the lease. Even a conflicting /readyz can panic here.
+    let (routes, standby_notifier) = match integration {
+        Some(custom) => ((custom.routes)(api), Some(custom.standby_notifier)),
+        None => (app::default_routes(api), None),
+    };
+    let app = app::server_router(
+        routes,
+        Health {
+            storage: storage.clone(),
+            engine: current.clone(),
+            shutdown: shutdown.clone(),
+            email_configured: dispatcher.email_configured(),
+            started_at,
+            started: tokio::time::Instant::now(),
+            witness: lease.as_ref().map(|(_, state)| state.clone()),
+        },
+        config.standby_url.is_some(),
+    );
+
     let (witness, lease) = match (&config.witness, lease) {
         (Some(witness), Some((publish, state))) => {
             tracing::info!(url = %witness.url, "polling the witness for the alert lease");
@@ -453,24 +473,6 @@ async fn start_inner(
         }
         _ => None,
     };
-
-    let (routes, standby_notifier) = match integration {
-        Some(custom) => ((custom.routes)(api), Some(custom.standby_notifier)),
-        None => (app::default_routes(api), None),
-    };
-    let app = app::server_router(
-        routes,
-        Health {
-            storage: storage.clone(),
-            engine: current.clone(),
-            shutdown: shutdown.clone(),
-            email_configured: dispatcher.email_configured(),
-            started_at,
-            started: tokio::time::Instant::now(),
-            witness: witness_state.clone(),
-        },
-        config.standby_url.is_some(),
-    );
 
     // Started once nothing else can fail, so a failed start leaves no
     // watcher behind to open the network to a mesh. They end at shutdown,
