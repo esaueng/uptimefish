@@ -4,7 +4,7 @@
 //! then hold the lock through sync so a delivery cannot overtake its commit.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -64,18 +64,17 @@ pub(crate) struct JournalStore {
     writer: Writer,
     clock: Arc<dyn Clock>,
     subscriber_links: Option<Vec<u8>>,
-    progress_attempts: OnceLock<u32>,
     inner: Mutex<Inner>,
 }
 
 struct Inner {
     overlay: Recovery,
+    pending_refusals: HashMap<Key, uptimefish_spool::Pending<u64>>,
     accounts: HashMap<MonitorId, AccountId>,
     baseline: BTreeMap<MonitorId, MonitorState>,
     active: HashMap<MonitorId, MonitorRecord>,
     next_incident: u64,
     outbox: Outbox,
-    progress_failures: HashMap<OutboxId, u32>,
     errors: u64,
     result_failure_reported: bool,
 }
@@ -198,15 +197,14 @@ impl JournalStore {
             writer,
             clock,
             subscriber_links,
-            progress_attempts: OnceLock::new(),
             inner: Mutex::new(Inner {
                 overlay,
+                pending_refusals: HashMap::new(),
                 accounts: HashMap::new(),
                 baseline: BTreeMap::new(),
                 active: HashMap::new(),
                 next_incident,
                 outbox,
-                progress_failures: HashMap::new(),
                 errors,
                 result_failure_reported: false,
             }),
@@ -273,10 +271,7 @@ impl JournalStore {
             heartbeats: true,
         };
         config.agents_enabled = false;
-        let attempts = config.retry.max_attempts;
-        let engine = Engine::with_store(config, self.clone(), probe, notifier, self.clock.clone())?;
-        self.progress_attempts.get_or_init(|| attempts);
-        Ok(engine)
+        Engine::with_store(config, self.clone(), probe, notifier, self.clock.clone())
     }
 
     // A timer-driven sync can fail after append returned successfully.
@@ -833,31 +828,21 @@ impl EngineStore for JournalStore {
             .unwrap_or_default();
         drop(inner);
         if let Ref::Db(db) = reference {
-            match self.standby.outbox_progress(OutboxId(db)).await {
-                Ok(saved) => {
-                    progress.channels.extend(saved.channels);
-                    progress.subscribers.extend(saved.subscribers);
-                }
-                Err(e) if progress.channels.is_empty() && progress.subscribers.is_empty() => {
-                    return Err(e);
-                }
-                Err(error) => {
-                    // The engine retries this lookup once per attempt and
-                    // caches the result for the whole alert. Let it retry
-                    // transient failures, but on the last attempt retain
-                    // the recipients the journal already proves.
-                    let mut inner = self.inner.lock().await;
-                    let failures = inner.progress_failures.entry(id).or_default();
-                    *failures += 1;
-                    if *failures < self.progress_attempts.get().copied().unwrap_or(1) {
-                        return Err(error);
-                    }
-                    tracing::warn!(%error, outbox = db, "standby delivery history unavailable, using journal progress");
-                }
-            }
+            let saved = self.standby.outbox_progress(OutboxId(db)).await?;
+            progress.channels.extend(saved.channels);
+            progress.subscribers.extend(saved.subscribers);
         }
-        self.inner.lock().await.progress_failures.remove(&id);
         Ok(progress)
+    }
+
+    async fn fallback_progress(&self, id: OutboxId) -> OutboxProgress {
+        let inner = self.inner.lock().await;
+        inner
+            .outbox
+            .lookup(id)
+            .ok()
+            .and_then(|(reference, _)| inner.overlay.progress.get(&reference).cloned())
+            .unwrap_or_default()
     }
 
     async fn record_delivery(&self, d: &NewDelivery) -> Result<()> {
@@ -872,14 +857,44 @@ impl EngineStore for JournalStore {
             Some(k) => Key::from_bytes(*k.as_bytes()),
             None => Key::random().ok_or(StorageError::Invalid("no journal randomness"))?,
         };
-        if !inner.overlay.deliveries.insert(key) {
+        if inner.overlay.deliveries.contains(&key) {
             return Ok(());
         }
-        if d.ok {
+        let append = || {
+            self.writer.append(
+                d.at,
+                Body::Delivery {
+                    key,
+                    alert,
+                    channel: d.channel.map(|c| c.get()),
+                    subscriber: d.subscriber.map(|s| s.get()),
+                    kind: d.channel_kind.clone(),
+                    event: d.event.clone(),
+                    ok: d.ok,
+                    error_code: d.error_code.clone(),
+                    epoch: d.lease_epoch,
+                },
+            )
+        };
+        if d.error_code.as_deref() == Some("standby_email_limit") {
+            // Cancellation must leave the original acknowledgement available
+            // to a retry. Re-appending the same key would invalidate replay.
+            let ack = inner.pending_refusals.entry(key).or_insert_with(append);
+            let result = ack.await;
+            inner.pending_refusals.remove(&key);
+            if let Err(error) = result {
+                inner.failed(&error);
+                return Err(backend(error));
+            }
+        } else {
+            drop(append());
+        }
+        inner.overlay.deliveries.insert(key);
+        if d.ok || d.error_code.as_deref() == Some("standby_email_limit") {
             let progress = inner.overlay.progress.entry(alert).or_default();
             progress.channels.extend(d.channel);
             progress.subscribers.extend(d.subscriber);
-            if d.channel_kind == EMAIL_KIND {
+            if d.ok && d.channel_kind == EMAIL_KIND {
                 let n = inner
                     .overlay
                     .emails
@@ -888,20 +903,6 @@ impl EngineStore for JournalStore {
                 *n = n.saturating_add(1);
             }
         }
-        drop(self.writer.append(
-            d.at,
-            Body::Delivery {
-                key,
-                alert,
-                channel: d.channel.map(|c| c.get()),
-                subscriber: d.subscriber.map(|s| s.get()),
-                kind: d.channel_kind.clone(),
-                event: d.event.clone(),
-                ok: d.ok,
-                error_code: d.error_code.clone(),
-                epoch: d.lease_epoch,
-            },
-        ));
         Ok(())
     }
 

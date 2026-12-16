@@ -18,7 +18,7 @@
 //! - A new engine, in this process or another, takes over what is still
 //!   unsent and under [`OUTBOX_REPLAY_WINDOW`] old
 //!   ([`Storage::claim_outbox`](crate::Storage::claim_outbox)), skipping
-//!   channels and subscribers the delivery log already shows as delivered
+//!   channels and subscribers already delivered or denied by the standby quota
 //!   ([`Storage::outbox_progress`](crate::Storage::outbox_progress)). Once
 //!   it claims a row, the old holder's next fence fails and it stops, even
 //!   when the row comes back to the old holder's process under a later
@@ -277,8 +277,8 @@ pub struct OutboxClaim {
     pub more_pending: bool,
 }
 
-/// Who already got an outbox row's alert, from the delivery log's
-/// successful entries for it.
+/// Recipients to skip on takeover. Successful deliveries and terminal
+/// standby quota refusals both finish a recipient's part of this alert.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboxProgress {
     pub channels: BTreeSet<ChannelId>,

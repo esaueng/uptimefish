@@ -811,6 +811,16 @@ fn a_full_transition_journal_keeps_transitions_and_alerts_only() {
         Err(AppendError::TransitionsFull)
     ));
     assert_eq!(writer.stats().records_dropped, 2);
+    let mut refusal = bodies[3].clone();
+    if let Body::Delivery {
+        kind, error_code, ..
+    } = &mut refusal
+    {
+        *kind = "email".into();
+        *error_code = Some("standby_email_limit".into());
+    }
+    assert!(refusal.is_synced());
+    writer.append(at(2), refusal).wait().unwrap();
     for body in [&bodies[2], &bodies[4], &bodies[5], &bodies[6], &bodies[8]] {
         append_now(&writer, at(3), body.clone()).unwrap();
     }

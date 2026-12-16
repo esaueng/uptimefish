@@ -101,6 +101,12 @@ pub(crate) struct OutboxHold {
     pub replayed: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct Progress {
+    pub known: OutboxProgress,
+    pub complete: bool,
+}
+
 /// The parts of one row's alert still without a final outcome: the
 /// channels' fan-out, each channel it queues, and the subscriber notices.
 /// The part that finishes last marks the row sent.
@@ -114,7 +120,7 @@ pub(crate) struct Pending {
     parts: AtomicUsize,
     /// For a replayed row, who already got it, read once for the channels
     /// and the notices both.
-    pub progress: OnceCell<OutboxProgress>,
+    pub progress: OnceCell<Progress>,
 }
 
 impl Pending {

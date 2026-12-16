@@ -233,6 +233,7 @@ async fn standby_retries_keep_successful_recipients_and_skip_finished_rows() {
         (Some(1), None, true),
         (None, Some(2), true),
         (Some(3), None, false),
+        (Some(4), None, false),
     ] {
         drop(writer.append(
             at(30),
@@ -244,7 +245,7 @@ async fn standby_retries_keep_successful_recipients_and_skip_finished_rows() {
                 kind: "email".into(),
                 event: "down".into(),
                 ok,
-                error_code: None,
+                error_code: (channel == Some(4)).then(|| "standby_email_limit".into()),
                 epoch: Some(7),
             },
         ));
@@ -261,7 +262,7 @@ async fn standby_retries_keep_successful_recipients_and_skip_finished_rows() {
         }
     ));
     let progress = &snapshot.progress[&Ref::Db(11)];
-    assert_eq!(progress.channels, [ChannelId(1)].into());
+    assert_eq!(progress.channels, [ChannelId(1), ChannelId(4)].into());
     assert_eq!(progress.subscribers, [SubscriberId(2)].into());
 }
 

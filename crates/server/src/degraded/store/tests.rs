@@ -331,6 +331,97 @@ async fn exercise_engine(scene: &Scene, refused: Option<uptimefish_spool::DropRe
     assert!(scene.db.newest_result_at(scene.id).await.unwrap().is_none());
 }
 
+struct Gate {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    initial: std::cell::Cell<bool>,
+    entered: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+impl uptimefish_spool::DiskSpace for Gate {
+    fn space(&self, dir: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
+        if self.initial.replace(false) || !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return SystemDisk.space(dir);
+        } else if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+            let _ = self.release.recv();
+        }
+        SystemDisk.space(dir)
+    }
+}
+
+#[tokio::test]
+async fn refusal_waits_for_the_writer_before_reporting_progress() {
+    let scene = Scene::new().await;
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = scene
+        .spool
+        .create(
+            &scene.header,
+            Limits::default(),
+            Gate {
+                armed: armed.clone(),
+                initial: true.into(),
+                entered: Some(entered).into(),
+                release: wait,
+            },
+        )
+        .unwrap();
+    let store = scene.load_writer(writer).await;
+    let (incident, row) = store
+        .open_incident(&scene.incident(), &scene.down(), None, Some(&scene.draft()))
+        .await
+        .unwrap();
+    let delivery = NewDelivery {
+        account: scene.account,
+        channel: Some(ChannelId(4)),
+        incident: Some(incident.id),
+        channel_kind: EMAIL_KIND.into(),
+        event: "down".into(),
+        at: AT,
+        ok: false,
+        error_code: Some("standby_email_limit".into()),
+        key: DeliveryKey::random(),
+        outbox: row,
+        lease_epoch: Some(7),
+        subscriber: None,
+    };
+    armed.store(true, std::sync::atomic::Ordering::Release);
+    let barrier = store.writer.flush();
+    blocked.await.unwrap();
+    let mut save = Box::pin(store.record_delivery(&delivery));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(save.as_mut().poll(&mut cx).is_pending());
+    drop(save);
+    let mut save = Box::pin(store.record_delivery(&delivery));
+    let pending = save.as_mut().poll(&mut cx).is_pending();
+    release.send(()).unwrap();
+    assert!(pending);
+    barrier.await.unwrap();
+    save.await.unwrap();
+    assert!(
+        store
+            .outbox_progress(row.unwrap())
+            .await
+            .unwrap()
+            .channels
+            .contains(&ChannelId(4))
+    );
+    assert_eq!(store.monthly_emails(scene.account, AT).await.unwrap(), 0);
+    store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    assert_eq!(
+        session
+            .transitions()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .filter(|r| matches!(r.body, Body::Delivery { .. }))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn interrupted_delivery_reclaims_only_pending_recipients_and_preserves_monthly_count() {
     let scene = Scene::new().await;
@@ -543,8 +634,12 @@ async fn standby_claim_retries_keep_progress_and_completion_survives_a_restart()
         store.outbox_progress(id).await,
         Err(StorageError::Backend(_))
     ));
+    assert!(matches!(
+        store.outbox_progress(id).await,
+        Err(StorageError::Backend(_))
+    ));
     assert_eq!(
-        store.outbox_progress(id).await.unwrap().channels,
+        store.fallback_progress(id).await.channels,
         [ChannelId(1)].into()
     );
     assert!(store.outbox_sent(id, &owner, &token, AT).await.unwrap());
@@ -1747,22 +1842,6 @@ async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
     store.writer.close().await.unwrap();
     // Hold the writer on a space check before it processes either
     // reset. A fast sync cannot make the cancellation point disappear.
-    struct Gate {
-        initial: std::cell::Cell<bool>,
-        entered: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
-        release: std::sync::mpsc::Receiver<()>,
-    }
-    impl uptimefish_spool::DiskSpace for Gate {
-        fn space(&self, dir: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
-            if self.initial.replace(false) {
-                return SystemDisk.space(dir);
-            } else if let Some(entered) = self.entered.take() {
-                let _ = entered.send(());
-                let _ = self.release.recv();
-            }
-            SystemDisk.space(dir)
-        }
-    }
     let (entered, blocked) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let writer = scene
@@ -1774,6 +1853,7 @@ async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
                 ..Limits::default()
             },
             Gate {
+                armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 initial: true.into(),
                 entered: Some(entered).into(),
                 release: wait,

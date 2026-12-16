@@ -275,14 +275,18 @@ impl Recovery {
                     ok,
                     key,
                     ref kind,
+                    ref error_code,
                     channel,
                     subscriber,
                     ..
                 } => {
-                    if !overlay.deliveries.insert(key) || !ok {
+                    if !overlay.deliveries.insert(key)
+                        || (!ok && error_code.as_deref() != Some("standby_email_limit"))
+                    {
                         continue;
                     }
-                    if kind == uptimefish_storage::EMAIL_KIND
+                    if ok
+                        && kind == uptimefish_storage::EMAIL_KIND
                         && let Some(&account) = overlay.accounts.get(&alert)
                     {
                         let month = uptimefish_storage::month_bounds(record.at).0;

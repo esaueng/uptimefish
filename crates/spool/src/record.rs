@@ -161,23 +161,30 @@ pub enum Body {
 }
 
 impl Body {
+    // Replay needs this terminal outcome even if the alert has other
+    // recipients outstanding when the standby stops.
+    fn quota_refusal(&self) -> bool {
+        matches!(self, Body::Delivery { ok: false, error_code: Some(code), .. } if code == "standby_email_limit")
+    }
+
     /// Whether [`Writer::append`](crate::Writer::append) syncs the record
     /// before acknowledging it. The others ride along with the next sync,
     /// at most [`Limits::sync_interval`](crate::Limits::sync_interval) later.
     pub fn is_synced(&self) -> bool {
-        matches!(
-            self,
-            Body::IncidentOpen { .. }
-                | Body::IncidentResolve { .. }
-                | Body::Alert { .. }
-                | Body::AlertDone { .. }
-                | Body::OutboxSent { .. }
-        )
+        self.quota_refusal()
+            || matches!(
+                self,
+                Body::IncidentOpen { .. }
+                    | Body::IncidentResolve { .. }
+                    | Body::Alert { .. }
+                    | Body::AlertDone { .. }
+                    | Body::OutboxSent { .. }
+            )
     }
 
     /// Whether the record is dropped once `transitions.jsonl` is full.
     pub(crate) fn is_droppable(&self) -> bool {
-        matches!(self, Body::State { .. } | Body::Delivery { .. })
+        !self.quota_refusal() && matches!(self, Body::State { .. } | Body::Delivery { .. })
     }
 }
 
