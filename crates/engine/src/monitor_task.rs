@@ -217,6 +217,9 @@ impl MonitorTask {
             None => self.reload().await,
         }
         loop {
+            if self.shared.clock.interrupted() {
+                return;
+            }
             if let Some(msg) = self.deferred.take() {
                 if !self.handle(msg).await {
                     return;
@@ -582,6 +585,9 @@ impl MonitorTask {
             },
         };
         let started_at = shared.clock.now();
+        if shared.clock.interrupted() {
+            return;
+        }
         let result = {
             let _in_flight = InFlight::start(&shared.counters);
             shared.probe.check(&record.monitor, started_at).await
@@ -621,7 +627,11 @@ impl MonitorTask {
             // A failed reload can leave the old record installed even
             // after reconciliation has seen a pause. Keep the completed
             // probe in history without changing state on stale settings.
-            Some(current) if self.retry_reload.is_none() && !switched_kind(&record, current) => {
+            Some(current)
+                if !shared.clock.interrupted()
+                    && self.retry_reload.is_none()
+                    && !switched_kind(&record, current) =>
+            {
                 self.process(&record, Some(&result), &result.outcome, started_at)
                     .await
                     .stored
@@ -714,6 +724,9 @@ impl MonitorTask {
             Err(_) => tracing::warn!("heartbeat grace read timed out"),
         }
         let now = self.shared.clock.now();
+        if self.shared.clock.interrupted() {
+            return;
+        }
         let result = CheckResult {
             monitor: self.id,
             location: self.shared.config.location,

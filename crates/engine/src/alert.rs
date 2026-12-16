@@ -416,6 +416,9 @@ impl Alerts {
     /// who holds the row, so this attempt is not made either: it waits for
     /// the next, as a failed attempt would, or stops once none is left.
     async fn fence(&self, pending: Option<&Pending>, attempt: u32) -> Fence {
+        if self.clock.interrupted() {
+            return Fence::Stop;
+        }
         let Some(pending) = pending else {
             return Fence::Send;
         };
@@ -616,6 +619,7 @@ impl Alerts {
         let reserved = if email {
             match self.reserve_email(alert.account).await {
                 Some(reserved) => reserved,
+                None if self.clock.interrupted() => return,
                 None => {
                     tracing::warn!("monthly alert email limit reached; skipping");
                     let at = self.clock.now();
@@ -652,6 +656,14 @@ impl Alerts {
             .unwrap_or(Err(DeliveryError::Timeout));
             // When the server answered, not when the log write finished.
             let at = self.clock.now();
+            // Keep interrupted transport attempts pending for takeover.
+            // Always persist a confirmed delivery, even during shutdown.
+            if matches!(result, Err(DeliveryError::Clock | DeliveryError::Timeout))
+                && self.clock.interrupted()
+            {
+                self.release_email(alert.account, reserved).await;
+                return;
+            }
             self.log(
                 channel,
                 alert,
@@ -690,10 +702,13 @@ impl Alerts {
         self.finish(pending).await;
     }
 
-    /// Takes one of `account`'s monthly emails, or `None` at the limit.
+    /// Takes one of `account`'s monthly emails, or `None` at the limit or on interruption.
     /// A [`Reserved::Email`] is given back when the email is logged as sent
     /// (see [`Self::record`]) or by [`Self::release_email`].
     async fn reserve_email(&self, account: AccountId) -> Option<Reserved> {
+        if self.clock.interrupted() {
+            return None;
+        }
         let limits = self.config.limits.limits(account).await;
         if limits.monthly_alert_emails.is_none() {
             return Some(Reserved::Nothing);
@@ -997,6 +1012,9 @@ impl Alerts {
         email: &OutgoingEmail,
     ) -> bool {
         let Some(reserved) = self.reserve_email(run.account).await else {
+            if self.clock.interrupted() {
+                return false;
+            }
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
             let at = self.clock.now();
             self.log_notice(run, subscriber, false, Some(EMAIL_LIMIT), Reserved::Nothing)
@@ -1027,6 +1045,14 @@ impl Alerts {
             .unwrap_or(Err(DeliveryError::Timeout));
             // When the server answered, not when the log write finished.
             let at = self.clock.now();
+            // Keep interrupted transport attempts pending for takeover.
+            // Always persist a confirmed delivery, even during shutdown.
+            if matches!(result, Err(DeliveryError::Clock | DeliveryError::Timeout))
+                && self.clock.interrupted()
+            {
+                self.release_email(run.account, reserved).await;
+                return false;
+            }
             self.log_notice(
                 run,
                 subscriber,
