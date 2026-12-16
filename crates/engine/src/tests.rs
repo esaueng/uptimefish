@@ -1207,6 +1207,7 @@ struct Sent {
 /// A notifier that records attempts and answers from a per-channel script.
 #[derive(Default)]
 struct FakeNotifier {
+    interrupt_on_reply: Mutex<Option<Arc<TestClock>>>,
     script: Mutex<HashMap<String, VecDeque<std::result::Result<(), DeliveryError>>>>,
     delay: Mutex<HashMap<String, Duration>>,
     sent: Mutex<Vec<Sent>>,
@@ -1299,6 +1300,9 @@ impl Notifier for FakeNotifier {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if let Some(clock) = self.interrupt_on_reply.lock().unwrap().take() {
+            clock.interrupted.store(true, Ordering::SeqCst);
+        }
         self.script
             .lock()
             .unwrap()
@@ -1318,6 +1322,9 @@ impl Notifier for FakeNotifier {
     ) -> std::result::Result<(), DeliveryError> {
         self.email_accounts.lock().unwrap().push(account);
         self.emails.lock().unwrap().push(email.clone());
+        if let Some(clock) = self.interrupt_on_reply.lock().unwrap().take() {
+            clock.interrupted.store(true, Ordering::SeqCst);
+        }
         self.email_script
             .lock()
             .unwrap()
@@ -1358,6 +1365,7 @@ fn heartbeat_monitor(id: u64, interval_secs: u32, grace: Duration, threshold: u3
 struct TestClock {
     time: MonotonicClock,
     back_ms: AtomicI64,
+    interrupted: std::sync::atomic::AtomicBool,
 }
 
 impl TestClock {
@@ -1365,6 +1373,7 @@ impl TestClock {
         Self {
             time: MonotonicClock::starting_at(start),
             back_ms: AtomicI64::new(0),
+            interrupted: Default::default(),
         }
     }
 
@@ -1375,6 +1384,10 @@ impl TestClock {
 }
 
 impl Clock for TestClock {
+    fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+    }
+
     fn now(&self) -> Timestamp {
         let back = self.back_ms.load(Ordering::Relaxed);
         ts(self.time.now().as_unix_millis() - back)
@@ -6029,5 +6042,23 @@ async fn expired_replay_grace_does_not_rearm_a_future_saved_miss() {
     let engine = h.start();
     tokio::time::sleep(61 * SEC).await;
     assert_eq!(h.store.incidents()[0].started_at, ts(T0 + 60_000));
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_interruption_during_a_probe_keeps_history_without_opening_an_incident() {
+    let h = Harness::new();
+    h.add(http_monitor(1, 60, 1));
+    h.probe.set(1, down());
+    *h.probe.delay.lock().unwrap() = 5 * SEC;
+    let engine = h.start();
+    let slot = h.first_slot(1, 60);
+    h.sleep_past(slot).await;
+    assert_eq!(h.probe.calls(1), [slot]);
+    h.clock.interrupted.store(true, Ordering::SeqCst);
+    tokio::time::sleep(120 * SEC).await;
+    assert_eq!(h.probe.calls(1), [slot]);
+    assert_eq!(h.store.results(1).len(), 1);
+    assert!(h.store.incidents().is_empty());
     engine.stop().await;
 }

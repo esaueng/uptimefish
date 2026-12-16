@@ -9,6 +9,13 @@ use uptimefish_core::Timestamp;
 /// The current time, for results, states, incidents and the schedule.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
+
+    /// A latched clock discontinuity requiring the host to restart the engine.
+    /// Stop initiating checks and deliveries while confirmed sends drain.
+    /// The host must also request shutdown and guard its transport on resume.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
 
 /// The system wall clock. Steps when the wall clock is adjusted, so prefer

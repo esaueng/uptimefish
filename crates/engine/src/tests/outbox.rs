@@ -1848,3 +1848,47 @@ async fn epochs_decide_who_may_take_a_row() {
         backend.finish().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn clock_interruption_preserves_confirmations_and_leaves_interrupted_mail_pending() {
+    for subscriber in [false, true] {
+        for confirmed in [true, false] {
+            let h = Harness::new();
+            h.add(http_monitor(1, 60, 1));
+            let address = "sub@example.com";
+            let answer = if confirmed {
+                Ok(())
+            } else {
+                Err(DeliveryError::Clock)
+            };
+            if subscriber {
+                h.subscriber(1, address, &[1]);
+                h.notifier
+                    .email_script
+                    .lock()
+                    .unwrap()
+                    .insert(address.into(), [answer].into());
+            } else {
+                h.link(1, 10, "email", address);
+                h.notifier.script(address, vec![answer]);
+            }
+            h.probe.set(1, up());
+            let left = h
+                .store
+                .seed(1, down_event(), ts(T0 - 10_000), "b:dead", Some(1));
+            *h.notifier.interrupt_on_reply.lock().unwrap() = Some(h.clock.clone());
+            let engine = h.start();
+            settle().await;
+            assert!(h.clock.interrupted());
+            tokio::time::sleep(120 * SEC).await;
+            assert!(h.probe.calls(1).is_empty());
+            engine.stop().await;
+            assert_eq!(h.store.row(left.id).sent_at.is_some(), confirmed);
+            assert_eq!(
+                h.store
+                    .with(|s| s.deliveries.iter().filter(|d| d.ok).count()),
+                usize::from(confirmed)
+            );
+        }
+    }
+}

@@ -11,6 +11,10 @@ cut.
 
 ## Unreleased
 
+- Embedded engines can signal a clock discontinuity with `Clock::interrupted`
+  while the host restarts. Confirmed deliveries drain and interrupted
+  attempts remain pending. Existing clocks default to uninterrupted.
+
 ## 0.12.0 - 2026-12-15
 
 ### Breaking
