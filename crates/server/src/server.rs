@@ -165,7 +165,7 @@ pub type StandbyNotifier = Arc<dyn Fn(Arc<dyn Storage>) -> Arc<dyn Notifier> + S
 /// Returns once the server listens; checks and requests run in the
 /// background until [`Running::shutdown`] or a failure.
 pub async fn start(config: &Config, hooks: Hooks) -> Result<Running, StartError> {
-    start_inner(config, hooks, None).await
+    start_inner(config, hooks, None, None).await
 }
 
 /// Like [`start`], with application routes and notification delivery supplied
@@ -175,13 +175,26 @@ pub async fn start_with(
     hooks: Hooks,
     integration: Integration,
 ) -> Result<Running, StartError> {
-    start_inner(config, hooks, Some(integration)).await
+    start_inner(config, hooks, Some(integration), None).await
+}
+
+/// Like [`start_with`], with one engine limits source shared across
+/// normal scheduling, lease changes and journal-backed standby runs.
+/// API limits remain the responsibility of the supplied routes.
+pub async fn start_with_limits(
+    config: &Config,
+    hooks: Hooks,
+    integration: Integration,
+    limits: Arc<dyn uptimefish_engine::LimitsSource>,
+) -> Result<Running, StartError> {
+    start_inner(config, hooks, Some(integration), Some(limits)).await
 }
 
 async fn start_inner(
     config: &Config,
     hooks: Hooks,
     integration: Option<Integration>,
+    limits: Option<Arc<dyn uptimefish_engine::LimitsSource>>,
 ) -> Result<Running, StartError> {
     let api_clock = hooks.api_clock.unwrap_or_else(|| Arc::new(SystemClock));
     let engine_clock = hooks
@@ -334,7 +347,10 @@ async fn start_inner(
         .as_ref()
         .map(|_| watch::channel(WitnessState::START));
     // Once: every engine this process builds shares its alerts' sender.
-    let engine_config = config.engine_config();
+    let mut engine_config = config.engine_config();
+    if let Some(limits) = limits {
+        engine_config.limits = limits;
+    }
     // Built here either way, so bad settings stop the start. With a
     // witness the supervisor builds the engines it runs, and this one,
     // never run, is dropped.

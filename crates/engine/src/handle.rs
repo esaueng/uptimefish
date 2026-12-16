@@ -288,7 +288,7 @@ pub struct EngineStats {
     pub checks_in_flight: u64,
     /// Checks finished since start.
     pub checks_completed: u64,
-    /// Slots skipped because a monitor fell behind, since start.
+    /// Slots skipped due to scheduling delays or admission limits since start.
     pub skipped_slots: u64,
     /// Notifications delivered since start.
     pub notifications_sent: u64,

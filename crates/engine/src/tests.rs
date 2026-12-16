@@ -2563,6 +2563,39 @@ async fn a_stuck_maintenance_claim_holds_up_no_check() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_skips_slots_without_health_changes_and_resumes() {
+    use std::sync::atomic::AtomicBool;
+    struct Gate(AtomicBool);
+    #[async_trait]
+    impl crate::LimitsSource for Gate {
+        async fn limits(&self, _: AccountId) -> Limits {
+            Limits::UNLIMITED
+        }
+        fn admit_check(&self, _: &Check) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let mut h = Harness::new();
+    h.config.limits = gate.clone();
+    h.add(http_monitor(1, 60, 1));
+    let engine = h.start();
+    tokio::time::sleep(130 * SEC).await;
+    let stats = engine.handle.stats();
+    assert!((2..=3).contains(&stats.skipped_slots));
+    assert_eq!(stats.checks_completed, 0);
+    assert!(h.probe.calls(1).is_empty());
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    gate.0.store(true, Ordering::Relaxed);
+    tokio::time::sleep(60 * SEC).await;
+    settle().await;
+    assert_eq!(h.probe.calls(1).len(), 1);
+    assert_eq!(h.store.results(1).len(), 1);
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_gives_up_at_the_grace_deadline() {
     let mut h = Harness::new();
     h.config.shutdown_grace = 10 * SEC;

@@ -588,6 +588,14 @@ impl MonitorTask {
         if shared.clock.interrupted() {
             return;
         }
+        if !shared.config.limits.admit_check(&record.monitor.check) {
+            let interval = record.monitor.interval;
+            let next = next_due(self.id, interval, due, started_at);
+            let missed = slots_skipped(due, next, interval.duration());
+            Counters::add(&shared.counters.skipped_slots, missed.saturating_add(1));
+            self.set_next(Some(Next::Check(next)));
+            return;
+        }
         let result = {
             let _in_flight = InFlight::start(&shared.counters);
             shared.probe.check(&record.monitor, started_at).await

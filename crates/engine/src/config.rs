@@ -210,6 +210,14 @@ impl Default for Retention {
 #[async_trait]
 pub trait LimitsSource: Send + Sync + 'static {
     async fn limits(&self, account: AccountId) -> Limits;
+
+    /// Called once immediately before each locally scheduled network check.
+    /// Return false to skip this slot without changing health or recording a
+    /// result. Must be fast and synchronous. Heartbeats and agent results
+    /// never pass through this hook.
+    fn admit_check(&self, _check: &uptimefish_core::Check) -> bool {
+        true
+    }
 }
 
 #[async_trait]
