@@ -105,7 +105,7 @@ pub trait EngineStore: Send + Sync + 'static {
         now: Timestamp,
         limit: u32,
     ) -> Result<OutboxClaim>;
-    /// The channels and subscribers already sent the row's alert.
+    /// Recipients already delivered or denied by the standby quota.
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress>;
     async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned>;
     async fn monitor_channels(&self, account: AccountId, id: MonitorId) -> Result<Vec<Channel>>;

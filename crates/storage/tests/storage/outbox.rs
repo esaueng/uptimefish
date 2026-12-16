@@ -1354,11 +1354,21 @@ async fn progress_comes_from_successful_deliveries(store: Arc<dyn Storage>) {
     ] {
         store.record_delivery(&delivery).await.unwrap();
     }
+    let blocked = store
+        .create_channel(acme.id, &channel("blocked"), now())
+        .await
+        .unwrap();
+    for (channel, subscriber) in [(Some(blocked.id), None), (None, Some(SubscriberId(43)))] {
+        let mut refusal = attempt(acme.id, channel, down, subscriber, false);
+        refusal.channel_kind = EMAIL_KIND.into();
+        refusal.error_code = Some("standby_email_limit".into());
+        store.record_delivery(&refusal).await.unwrap();
+    }
     let progress = store.outbox_progress(down).await.unwrap();
-    assert_eq!(progress.channels, [ok.id].into_iter().collect());
+    assert_eq!(progress.channels, [ok.id, blocked.id].into_iter().collect());
     assert_eq!(
         progress.subscribers,
-        [SubscriberId(41)].into_iter().collect()
+        [SubscriberId(41), SubscriberId(43)].into_iter().collect()
     );
     let progress = store.outbox_progress(up).await.unwrap();
     assert_eq!(progress.channels, [failed.id].into_iter().collect());

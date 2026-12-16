@@ -566,7 +566,7 @@ pub(super) async fn sent(
 
 pub(super) async fn progress(pool: &Pool, id: OutboxId) -> Result<OutboxProgress> {
     let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT channel_id, subscriber_id FROM deliveries WHERE outbox_id = $1 AND ok = TRUE",
+        "SELECT channel_id, subscriber_id FROM deliveries WHERE outbox_id = $1 AND (ok = TRUE OR error_code = 'standby_email_limit')",
     )
     .bind(sql_id(id.get()))
     .fetch_all(pool)

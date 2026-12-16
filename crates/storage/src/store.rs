@@ -727,8 +727,7 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<bool>;
 
-    /// The channels and subscribers the delivery log shows as delivered
-    /// for the row, for a replay to skip.
+    /// Recipients already delivered or denied by the standby quota, for replay to skip.
     async fn outbox_progress(&self, id: OutboxId) -> Result<OutboxProgress>;
 
     /// A monitor's outbox rows, newest first.

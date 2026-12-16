@@ -875,11 +875,11 @@ impl EngineStore for JournalStore {
         if !inner.overlay.deliveries.insert(key) {
             return Ok(());
         }
-        if d.ok {
+        if d.ok || d.error_code.as_deref() == Some("standby_email_limit") {
             let progress = inner.overlay.progress.entry(alert).or_default();
             progress.channels.extend(d.channel);
             progress.subscribers.extend(d.subscriber);
-            if d.channel_kind == EMAIL_KIND {
+            if d.ok && d.channel_kind == EMAIL_KIND {
                 let n = inner
                     .overlay
                     .emails

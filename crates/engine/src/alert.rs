@@ -36,7 +36,7 @@
 //!
 //! An alert taken over from another holder ([`OutboxHold::replayed`]) goes
 //! the same way, with a fresh retry budget, except that the channels and
-//! subscribers the delivery log already shows as delivered for its row are
+//! subscribers already delivered or denied by the standby quota are
 //! skipped ([`Store::outbox_progress`]). One that gave up or was skipped
 //! before is tried again. If that log cannot be read, the alert goes to
 //! every channel and subscriber, as a duplicate is better than a missed
