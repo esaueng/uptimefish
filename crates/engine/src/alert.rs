@@ -38,9 +38,8 @@
 //! the same way, with a fresh retry budget, except that the channels and
 //! subscribers already delivered or denied by the standby quota are
 //! skipped ([`Store::outbox_progress`]). One that gave up or was skipped
-//! before is tried again. If that log cannot be read, the alert goes to
-//! every channel and subscriber, as a duplicate is better than a missed
-//! alert.
+//! before is tried again. If the log cannot be read, send non-email
+//! channels and leave email pending for a later takeover.
 //!
 //! # Subscriber notices
 //!
@@ -374,7 +373,7 @@ impl Alerts {
             channels.retain(|channel| {
                 let done = progress.channels.contains(&channel.id);
                 if done {
-                    tracing::info!(channel = %channel.id, "already delivered before the takeover; skipping");
+                    tracing::info!(channel = %channel.id, "recipient already handled before takeover; skipping");
                 }
                 !done
             });
@@ -453,8 +452,8 @@ impl Alerts {
 
     /// For an alert taken over from another holder, the channels and
     /// subscribers already sent it, read once per alert. The read is
-    /// retried as a channel lookup is; if it still fails, nobody is
-    /// skipped. `None` for any other alert.
+    /// retried as a channel lookup is. Cache a failed read separately
+    /// from a successful lookup with no prior recipients.
     async fn progress<'p>(&self, pending: Option<&'p Pending>) -> Option<&'p OutboxProgress> {
         let pending = pending.filter(|pending| pending.hold.replayed)?;
         let id = pending.hold.id;
@@ -464,7 +463,7 @@ impl Alerts {
                 let mut attempt = 1;
                 loop {
                     match self.store.outbox_progress(id).await {
-                        Ok(progress) => return progress,
+                        Ok(progress) => return Some(progress),
                         Err(error) if attempt < self.config.retry.max_attempts => {
                             let delay = self.config.retry.backoff(attempt, jitter());
                             tracing::warn!(%error, outbox = %id, attempt, ?delay, "could not read who already has the alert; will retry");
@@ -472,14 +471,14 @@ impl Alerts {
                             attempt += 1;
                         }
                         Err(error) => {
-                            tracing::warn!(%error, outbox = %id, attempt, "could not read who already has the alert; sending it to everyone, which may repeat it");
-                            return OutboxProgress::default();
+                            tracing::warn!(%error, outbox = %id, attempt, "could not read who already has the alert; leaving email pending for takeover");
+                            return None;
                         }
                     }
                 }
             })
             .await;
-        Some(progress)
+        progress.as_ref()
     }
 
     /// One part of the alert has a final outcome. The last one marks the
@@ -609,6 +608,9 @@ impl Alerts {
             }
         };
         let email = matches!(config, ChannelConfig::Email { .. });
+        if email && pending.is_some_and(|p| p.progress.get() == Some(&None)) {
+            return;
+        }
         let reserved = if email {
             match self.reserve_email(alert.account).await {
                 Some(reserved) => reserved,
@@ -934,10 +936,13 @@ impl Alerts {
             return false;
         };
         let progress = self.progress(run.pending).await;
+        if run.pending.is_some_and(|p| p.progress.get() == Some(&None)) {
+            return false;
+        }
         for target in run.targets {
             let subscriber = &target.subscriber;
             if progress.is_some_and(|progress| progress.subscribers.contains(&subscriber.id)) {
-                tracing::info!(subscriber = %subscriber.id, "notice already sent before the takeover; skipping");
+                tracing::info!(subscriber = %subscriber.id, "notice already handled before takeover; skipping");
                 continue;
             }
             let token = signer.sign(

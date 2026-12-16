@@ -114,7 +114,7 @@ pub(crate) struct Pending {
     parts: AtomicUsize,
     /// For a replayed row, who already got it, read once for the channels
     /// and the notices both.
-    pub progress: OnceCell<OutboxProgress>,
+    pub progress: OnceCell<Option<OutboxProgress>>,
 }
 
 impl Pending {

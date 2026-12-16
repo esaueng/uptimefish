@@ -872,9 +872,30 @@ impl EngineStore for JournalStore {
             Some(k) => Key::from_bytes(*k.as_bytes()),
             None => Key::random().ok_or(StorageError::Invalid("no journal randomness"))?,
         };
-        if !inner.overlay.deliveries.insert(key) {
+        if inner.overlay.deliveries.contains(&key) {
             return Ok(());
         }
+        let ack = self.writer.append(
+            d.at,
+            Body::Delivery {
+                key,
+                alert,
+                channel: d.channel.map(|c| c.get()),
+                subscriber: d.subscriber.map(|s| s.get()),
+                kind: d.channel_kind.clone(),
+                event: d.event.clone(),
+                ok: d.ok,
+                error_code: d.error_code.clone(),
+                epoch: d.lease_epoch,
+            },
+        );
+        if d.error_code.as_deref() == Some("standby_email_limit")
+            && let Err(error) = ack.await
+        {
+            inner.failed(&error);
+            return Err(backend(error));
+        }
+        inner.overlay.deliveries.insert(key);
         if d.ok || d.error_code.as_deref() == Some("standby_email_limit") {
             let progress = inner.overlay.progress.entry(alert).or_default();
             progress.channels.extend(d.channel);
@@ -888,20 +909,6 @@ impl EngineStore for JournalStore {
                 *n = n.saturating_add(1);
             }
         }
-        drop(self.writer.append(
-            d.at,
-            Body::Delivery {
-                key,
-                alert,
-                channel: d.channel.map(|c| c.get()),
-                subscriber: d.subscriber.map(|s| s.get()),
-                kind: d.channel_kind.clone(),
-                event: d.event.clone(),
-                ok: d.ok,
-                error_code: d.error_code.clone(),
-                epoch: d.lease_epoch,
-            },
-        ));
         Ok(())
     }
 
