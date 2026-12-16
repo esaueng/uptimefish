@@ -2603,6 +2603,15 @@ async fn admission_skips_slots_without_health_changes_and_resumes() {
     h.sleep_past(first.saturating_add(275 * SEC)).await;
     let counts = figures(&engine);
     assert_eq!((counts.expected, counts.stored), (1, 1));
+    // Wake the 300 s slot after the 360 s and 420 s slots also fell due.
+    // Only the 300 s slot was explicitly denied. The other two remain owed.
+    let before = engine.handle.stats().skipped_slots;
+    tokio::time::advance(150 * SEC).await;
+    settle().await;
+    assert_eq!(engine.handle.stats().skipped_slots, before + 3);
+    h.sleep_past(first.saturating_add(525 * SEC)).await;
+    let counts = figures(&engine);
+    assert_eq!((counts.expected, counts.stored), (3, 1));
     engine.stop().await;
 }
 
