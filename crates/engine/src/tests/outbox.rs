@@ -1320,10 +1320,15 @@ async fn unreadable_takeover_history_leaves_email_pending_but_sends_webhooks() {
         let left = h
             .store
             .seed(1, down_event(), ts(T0 - 10_000), "b:dead", Some(1));
-        h.store.with(|s| s.fail_progress = u32::MAX);
+        h.link(1, 12, "webhook", "completed");
+        h.store.with(|s| {
+            s.fail_progress = u32::MAX;
+            s.local_progress.channels.insert(ChannelId(12));
+        });
         let engine = h.start();
         tokio::time::sleep(600 * SEC).await;
         assert_eq!(h.notifier.events("hook"), ["down"]);
+        assert!(h.notifier.events("completed").is_empty());
         assert!(h.notifier.events("ops@example.com").is_empty());
         assert!(h.notifier.emails().is_empty());
         assert!(h.store.row(left.id).sent_at.is_none());

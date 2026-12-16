@@ -188,6 +188,7 @@ struct StoreInner {
     progress_reads: u32,
     /// Upcoming `outbox_progress` reads to fail with a backend error.
     fail_progress: u32,
+    local_progress: OutboxProgress,
     /// How long the next `claim_outbox` call takes.
     slow_outbox_claim: Duration,
 }
@@ -859,6 +860,10 @@ impl Store for FakeStore {
             }
             Ok(progress)
         })
+    }
+
+    async fn fallback_progress(&self, _: OutboxId) -> OutboxProgress {
+        self.with(|s| s.local_progress.clone())
     }
 
     async fn prune_outbox(&self, before: Timestamp) -> Result<OutboxPruned> {

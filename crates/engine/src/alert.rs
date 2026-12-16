@@ -78,7 +78,7 @@ use crate::config::EngineConfig;
 use crate::engine::Grace;
 use crate::handle::Counters;
 use crate::lanes::Lanes;
-use crate::outbox::{OutboxHold, Pending};
+use crate::outbox::{OutboxHold, Pending, Progress};
 use crate::retry::{RetryPolicy, jitter};
 use crate::store::Store;
 use uptimefish_notify::Notifier;
@@ -463,7 +463,7 @@ impl Alerts {
                 let mut attempt = 1;
                 loop {
                     match self.store.outbox_progress(id).await {
-                        Ok(progress) => return Some(progress),
+                        Ok(known) => return Progress { known, complete: true },
                         Err(error) if attempt < self.config.retry.max_attempts => {
                             let delay = self.config.retry.backoff(attempt, jitter());
                             tracing::warn!(%error, outbox = %id, attempt, ?delay, "could not read who already has the alert; will retry");
@@ -472,13 +472,13 @@ impl Alerts {
                         }
                         Err(error) => {
                             tracing::warn!(%error, outbox = %id, attempt, "could not read who already has the alert; leaving email pending for takeover");
-                            return None;
+                            return Progress { known: self.store.fallback_progress(id).await, complete: false };
                         }
                     }
                 }
             })
             .await;
-        progress.as_ref()
+        Some(&progress.known)
     }
 
     /// One part of the alert has a final outcome. The last one marks the
@@ -608,7 +608,9 @@ impl Alerts {
             }
         };
         let email = matches!(config, ChannelConfig::Email { .. });
-        if email && pending.is_some_and(|p| p.progress.get() == Some(&None)) {
+        if email
+            && pending.is_some_and(|p| p.progress.get().is_some_and(|progress| !progress.complete))
+        {
             return;
         }
         let reserved = if email {
@@ -936,7 +938,10 @@ impl Alerts {
             return false;
         };
         let progress = self.progress(run.pending).await;
-        if run.pending.is_some_and(|p| p.progress.get() == Some(&None)) {
+        if run
+            .pending
+            .is_some_and(|p| p.progress.get().is_some_and(|progress| !progress.complete))
+        {
             return false;
         }
         for target in run.targets {

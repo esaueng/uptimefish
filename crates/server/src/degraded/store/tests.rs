@@ -332,13 +332,14 @@ async fn exercise_engine(scene: &Scene, refused: Option<uptimefish_spool::DropRe
 }
 
 struct Gate {
+    armed: Arc<std::sync::atomic::AtomicBool>,
     initial: std::cell::Cell<bool>,
     entered: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>,
     release: std::sync::mpsc::Receiver<()>,
 }
 impl uptimefish_spool::DiskSpace for Gate {
     fn space(&self, dir: &std::path::Path) -> std::io::Result<uptimefish_spool::Space> {
-        if self.initial.replace(false) {
+        if self.initial.replace(false) || !self.armed.load(std::sync::atomic::Ordering::Acquire) {
             return SystemDisk.space(dir);
         } else if let Some(entered) = self.entered.take() {
             let _ = entered.send(());
@@ -353,12 +354,14 @@ async fn refusal_waits_for_the_writer_before_reporting_progress() {
     let scene = Scene::new().await;
     let (entered, blocked) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = scene
         .spool
         .create(
             &scene.header,
             Limits::default(),
             Gate {
+                armed: armed.clone(),
                 initial: true.into(),
                 entered: Some(entered).into(),
                 release: wait,
@@ -384,10 +387,14 @@ async fn refusal_waits_for_the_writer_before_reporting_progress() {
         lease_epoch: Some(7),
         subscriber: None,
     };
+    armed.store(true, std::sync::atomic::Ordering::Release);
     let barrier = store.writer.flush();
     blocked.await.unwrap();
     let mut save = Box::pin(store.record_delivery(&delivery));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(save.as_mut().poll(&mut cx).is_pending());
+    drop(save);
+    let mut save = Box::pin(store.record_delivery(&delivery));
     let pending = save.as_mut().poll(&mut cx).is_pending();
     release.send(()).unwrap();
     assert!(pending);
@@ -403,6 +410,16 @@ async fn refusal_waits_for_the_writer_before_reporting_progress() {
     );
     assert_eq!(store.monthly_emails(scene.account, AT).await.unwrap(), 0);
     store.seal().await.unwrap();
+    let session = scene.spool.read(&scene.header.session).unwrap();
+    assert_eq!(
+        session
+            .transitions()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .filter(|r| matches!(r.body, Body::Delivery { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -617,8 +634,12 @@ async fn standby_claim_retries_keep_progress_and_completion_survives_a_restart()
         store.outbox_progress(id).await,
         Err(StorageError::Backend(_))
     ));
+    assert!(matches!(
+        store.outbox_progress(id).await,
+        Err(StorageError::Backend(_))
+    ));
     assert_eq!(
-        store.outbox_progress(id).await.unwrap().channels,
+        store.fallback_progress(id).await.channels,
         [ChannelId(1)].into()
     );
     assert!(store.outbox_sent(id, &owner, &token, AT).await.unwrap());
@@ -1832,6 +1853,7 @@ async fn cancelling_a_batch_cannot_skip_the_second_reset_at_the_cap() {
                 ..Limits::default()
             },
             Gate {
+                armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 initial: true.into(),
                 entered: Some(entered).into(),
                 release: wait,
