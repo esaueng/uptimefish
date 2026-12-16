@@ -41,6 +41,10 @@ pub enum DeliveryError {
     InvalidMessage,
     #[error("delivery timed out")]
     Timeout,
+    /// The account's standby email allowance is exhausted. Retrying this
+    /// alert would not restore capacity or change its delivery outcome.
+    #[error("standby email allowance exhausted")]
+    StandbyEmailLimit,
     #[error("the destination is rate limiting requests")]
     RateLimited { retry_after: Option<Duration> },
     #[error("the destination returned HTTP {status}")]
@@ -101,6 +105,7 @@ impl DeliveryError {
             Self::EmailUnavailable => "email_unavailable",
             Self::InvalidMessage => "invalid_message",
             Self::Timeout => "timeout",
+            Self::StandbyEmailLimit => "standby_email_limit",
             Self::RateLimited { .. } => "rate_limited",
             Self::HttpUnavailable { .. } => "http_unavailable",
             Self::HttpRejected { .. } => "http_rejected",
