@@ -2563,6 +2563,59 @@ async fn a_stuck_maintenance_claim_holds_up_no_check() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_skips_slots_without_health_changes_and_resumes() {
+    use std::sync::atomic::AtomicBool;
+    struct Gate(AtomicBool);
+    #[async_trait]
+    impl crate::LimitsSource for Gate {
+        async fn limits(&self, _: AccountId) -> Limits {
+            Limits::UNLIMITED
+        }
+        fn admit_check(&self, _: &Check) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let mut h = Harness::new();
+    h.config.limits = gate.clone();
+    h.add(http_monitor(1, 60, 1));
+    let engine = h.start();
+    let first = h.first_slot(1, 60);
+    for n in 0..3 {
+        h.sleep_past(first.saturating_add(n * 60 * SEC)).await;
+        settle().await;
+        assert_eq!(engine.handle.stats().skipped_slots, u64::from(n + 1));
+    }
+    let stats = engine.handle.stats();
+    let counts = figures(&engine);
+    assert!(!counts.span.is_zero());
+    assert_eq!((counts.expected, counts.stored), (0, 0));
+    assert_eq!(stats.checks_completed, 0);
+    assert!(h.probe.calls(1).is_empty());
+    assert!(h.store.results(1).is_empty());
+    assert!(h.store.incidents().is_empty());
+    gate.0.store(true, Ordering::Relaxed);
+    h.sleep_past(first.saturating_add(180 * SEC)).await;
+    settle().await;
+    assert_eq!(h.probe.calls(1).len(), 1);
+    assert_eq!(h.store.results(1).len(), 1);
+    gate.0.store(false, Ordering::Relaxed);
+    h.sleep_past(first.saturating_add(275 * SEC)).await;
+    let counts = figures(&engine);
+    assert_eq!((counts.expected, counts.stored), (1, 1));
+    // Wake the 300 s slot after the 360 s and 420 s slots also fell due.
+    // Only the 300 s slot was explicitly denied. The other two remain owed.
+    let before = engine.handle.stats().skipped_slots;
+    tokio::time::advance(150 * SEC).await;
+    settle().await;
+    assert_eq!(engine.handle.stats().skipped_slots, before + 3);
+    h.sleep_past(first.saturating_add(525 * SEC)).await;
+    let counts = figures(&engine);
+    assert_eq!((counts.expected, counts.stored), (3, 1));
+    engine.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_gives_up_at_the_grace_deadline() {
     let mut h = Harness::new();
     h.config.shutdown_grace = 10 * SEC;

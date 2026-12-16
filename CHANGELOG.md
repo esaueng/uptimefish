@@ -11,6 +11,11 @@ cut.
 
 ## Unreleased
 
+- Embedded servers can share an engine limits source with
+  `server::start_with_limits`. Its optional `LimitsSource::admit_check` hook
+  can skip a scheduled network check without changing monitor health.
+  Skips count toward `skipped_slots`. Existing sources allow all checks.
+
 - Embedded engines can signal a clock discontinuity with `Clock::interrupted`
   while the host restarts. Confirmed deliveries drain. Interrupted
   outbox-backed attempts remain pending. Maintenance notices have no outbox

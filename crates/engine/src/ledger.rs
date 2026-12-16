@@ -87,7 +87,8 @@ pub struct Throughput {
     /// counts while it has an active check booked: it is not paused and
     /// this node can run its check type. Monitors in a maintenance window
     /// count, as their results are still stored. Heartbeat monitors do not:
-    /// they store a result only when a ping is overdue.
+    /// they store a result only when a ping is overdue. Slots explicitly
+    /// denied by the local admission policy are excluded.
     pub expected: u64,
     /// Results stored for the slots in the window, at most one a slot.
     pub stored: u64,
@@ -143,6 +144,17 @@ impl Ledger {
     pub fn end(&self, booking: Booking, end: End) {
         let now = self.clock.now();
         self.inner().end(booking, end, now.as_unix_millis());
+    }
+
+    /// Split the booking around just the denied slot. If the task is
+    /// already late, intervening slots still count as missed. Hold one
+    /// lock so readers never see the monitor disappear from the schedule.
+    pub fn exclude(&self, booking: Booking, monitor: MonitorId, due: Timestamp) -> Booking {
+        let now = self.clock.now();
+        let mut inner = self.inner();
+        inner.end(booking, End::Changed { pending: due }, now.as_unix_millis());
+        let interval = booking.interval();
+        inner.book(monitor, interval, due.saturating_add(interval.duration()))
     }
 
     /// The result for `monitor`'s slot at `slot` was stored.
@@ -258,7 +270,9 @@ impl Inner {
             let seen = self.monitors.entry(slots.monitor).or_default();
             seen.counted_through = seen.counted_through.max(Some(last));
         }
-        self.ended.push(slots);
+        if slots.from < until {
+            self.ended.push(slots);
+        }
     }
 
     fn credit(&mut self, monitor: MonitorId, slot: i64, now: i64) {
