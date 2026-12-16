@@ -227,7 +227,11 @@ pub fn router(state: WebState) -> Router {
             get(subscriptions::unsubscribe_form).post(subscriptions::unsubscribe),
         )
         .route(assets::ROUTE, get(assets::serve))
-        .route(theme_pack::ROUTE, get(theme_pack::serve))
+        .route(
+            theme_pack::ROUTE,
+            // Loading a page's stylesheet is not activity of its own.
+            get(theme_pack::serve).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
         .fallback(error::not_found)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

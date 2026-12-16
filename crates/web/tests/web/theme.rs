@@ -38,6 +38,17 @@ fn theme_link(html: &str) -> Option<String> {
 }
 
 async fn page(app: &App, account: AccountId, slug: &str, look: PageLook, use_theme: bool) {
+    page_with(app, account, slug, true, look, use_theme).await;
+}
+
+async fn page_with(
+    app: &App,
+    account: AccountId,
+    slug: &str,
+    published: bool,
+    look: PageLook,
+    use_theme: bool,
+) {
     app.store
         .create_status_page(
             account,
@@ -45,7 +56,7 @@ async fn page(app: &App, account: AccountId, slug: &str, look: PageLook, use_the
                 slug: slug.into(),
                 title: format!("{slug} status"),
                 description: String::new(),
-                published: true,
+                published,
                 custom_hostname: None,
                 bar_window: None,
                 look: Some(look),
@@ -77,18 +88,23 @@ async fn signed_in_pages_link_the_accounts_stylesheet() {
     let html = &page.text;
     assert!(html.find("app.css").unwrap() < html.find(&href).unwrap());
 
-    let css = app.get(&href).send().await;
+    let css = app.get(&href).cookie(&owner).send().await;
     css.ok();
     assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
     assert_eq!(
         css.header("cache-control"),
-        Some("public, max-age=31536000, immutable")
+        Some("private, max-age=31536000, immutable")
     );
     assert!(css.text.contains("--bg: #052939;"));
     assert!(css.text.contains("--r-card: 0px;"));
     assert!(css.text.contains(r#":root:not([data-look="plain"])"#));
     let etag = css.header("etag").unwrap().to_owned();
-    let again = app.get(&href).header("if-none-match", &etag).send().await;
+    let again = app
+        .get(&href)
+        .cookie(&owner)
+        .header("if-none-match", &etag)
+        .send()
+        .await;
     assert_eq!(again.status, StatusCode::NOT_MODIFIED);
 
     // A changed pack gets a new URL; the old one is gone.
@@ -98,8 +114,9 @@ async fn signed_in_pages_link_the_accounts_stylesheet() {
     let page = app.get("/").cookie(&owner).send().await;
     let new_href = theme_link(&page.ok().text).unwrap();
     assert_ne!(new_href, href);
-    assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
-    app.get(&new_href).send().await.ok();
+    let old = app.get(&href).cookie(&owner).send().await;
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+    app.get(&new_href).cookie(&owner).send().await.ok();
 }
 
 #[tokio::test]
@@ -147,7 +164,12 @@ async fn status_pages_show_the_theme_only_when_opted_in_with_the_fish_look() {
 
     let themed = app.get("/status/themed").send().await;
     let href = theme_link(&themed.ok().text).expect("a theme link");
-    app.get(&href).send().await.ok();
+    let css = app.get(&href).send().await;
+    css.ok();
+    assert_eq!(
+        css.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
     for slug in ["fish", "basic"] {
         let other = app.get(&format!("/status/{slug}")).send().await;
         assert_eq!(theme_link(&other.ok().text), None, "{slug}");
@@ -232,5 +254,44 @@ async fn owners_and_admins_can_reset_to_the_fish_look() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+/// A theme only the dashboard uses is private to the account, even though
+/// its URL can be predicted: a pack that only sets a radius has a handful
+/// of possible stylesheets.
+#[tokio::test]
+async fn a_dashboard_only_theme_is_private_to_the_account() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    set_theme(
+        &app,
+        account,
+        &json!({ "schema": 1, "name": "Square", "radius": 0 }),
+    )
+    .await;
+    let page = app.get("/").cookie(&owner).send().await;
+    let href = theme_link(&page.ok().text).expect("a theme link");
+    app.get(&href).cookie(&owner).send().await.ok();
+    assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
+    let other = app.other_account("other@example.com").await;
+    assert_ne!(other, account);
+    let stranger = app.login("other@example.com").await;
+    let refused = app.get(&href).cookie(&stranger).send().await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+
+    // Pages that do not show it keep it private; one that does makes it
+    // public.
+    page_with(&app, account, "unpublished", false, PageLook::Fish, true).await;
+    page_with(&app, account, "basic", true, PageLook::Plain, true).await;
+    page_with(&app, account, "fish", true, PageLook::Fish, false).await;
+    assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
+    page_with(&app, account, "themed", true, PageLook::Fish, true).await;
+    let public = app.get(&href).send().await;
+    public.ok();
+    assert_eq!(
+        public.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
     );
 }

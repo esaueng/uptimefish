@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://uptime.fish/schemas/theme-pack-1.json",
   "title": "Uptime Fish theme pack",
-  "description": "An account's colours, fonts and corner radius, laid over the Fish look. Parts left out keep the Fish look's values. The server also checks WCAG contrast: text colours (text, text_2, muted, accent and the five status colours) need 4.5:1 against bg, surface, surface_2 and surface_3; focus and border_strong need 3:1 against them; primary_text on primary, danger_text on danger, text, text_2 and muted on button, and bg on down need 4.5:1. A dark palette's bg must be darker than its text, a light palette's lighter.",
+  "description": "An account's colours, fonts and corner radius, laid over the Fish look. Parts left out keep the Fish look's values. The server also checks WCAG contrast: text colours (text, text_2, muted, accent and the five status colours) need 4.5:1 against bg, surface, surface_2 and surface_3; focus and border_strong need 3:1 against them; primary_text on primary, danger_text on danger, text, text_2 and muted on button, and bg on down need 4.5:1; up, warn, down and maint need 3:1 against border; and those four and text need 4.5:1 on a 10% tint of each status colour over bg, surface and surface_2. A dark palette's bg must be darker than its text, a light palette's lighter.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "name"],

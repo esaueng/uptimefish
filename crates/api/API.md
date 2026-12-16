@@ -444,13 +444,20 @@ the built-in looks do: 4.5:1 for `text`, `text_2`, `muted`, `accent` and
 the five status colours against `bg` and the three surfaces; 3:1 for
 `focus` and `border_strong` against them; 4.5:1 for `primary_text` on
 `primary`, `danger_text` on `danger`, `text`, `text_2` and `muted` on
-`button`, and `bg` on `down`. A dark palette's `bg` must be darker than its
-`text`, and a light one's lighter. Each problem names its path, such as
-`dark.muted`, and the ratio it reached.
+`button`, and `bg` on `down`; 3:1 for `up`, `warn`, `down` and `maint`
+against `border`, which paints empty uptime squares and the shapes cut out
+of down and maintenance squares; and 4.5:1 for those four colours and
+`text` on a 10% tint of each status colour over `bg`, `surface` and
+`surface_2`, where badges and notices sit. A dark palette's `bg` must be
+darker than its `text`, and a light one's lighter. Every problem is
+reported at once, each with its path, such as `dark.muted`, and for
+contrast the ratio it reached.
 
 Pages load the compiled pack from `/theme/{account}/{hash}.css`, a
 same-origin stylesheet named by its content, so the Content Security Policy
-is unchanged and the file is cached for good.
+is unchanged. The account's signed-in users may load it (privately cached);
+anyone may (publicly cached) while a published status page shows the
+theme. Otherwise it answers 404.
 
 ```sh
 curl -X PUT https://status.example.com/api/v1/theme \
