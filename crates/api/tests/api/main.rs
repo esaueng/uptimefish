@@ -14,4 +14,5 @@ mod pages;
 mod ping;
 mod roles;
 mod subscriptions;
+mod theme;
 mod tokens;

@@ -28,6 +28,7 @@ pub fn page(slug: &str) -> StatusPageInput {
         bar_window: Some(BarWindow::Hours24),
         look: Default::default(),
         subscriptions_enabled: Some(false),
+        use_theme: None,
     }
 }
 

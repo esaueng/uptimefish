@@ -67,6 +67,11 @@ pub struct PageInput {
     /// to off; an update without it keeps the setting.
     #[serde(default)]
     pub subscriptions_enabled: Option<bool>,
+    /// Whether the page shows the account's theme pack (`/theme`), which
+    /// applies to the `fish` look only. New pages default to off; an
+    /// update without it keeps the setting.
+    #[serde(default)]
+    pub use_theme: Option<bool>,
 }
 
 /// A named group of monitors on a status page.
@@ -93,6 +98,7 @@ struct PageView {
     subscriptions_enabled: bool,
     /// Subscriptions are on and the server can send email.
     subscriptions_available: bool,
+    use_theme: bool,
     created_at: Timestamp,
     updated_at: Timestamp,
     sections: Vec<SectionView>,
@@ -130,6 +136,7 @@ impl PageView {
             look: page.look,
             subscriptions_enabled: page.subscriptions_enabled,
             subscriptions_available: page.subscriptions_enabled && email,
+            use_theme: page.use_theme,
             created_at: page.created_at,
             updated_at: page.updated_at,
             sections: sections
@@ -158,7 +165,7 @@ fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
 /// Checks the input and returns it in storage's form. Every monitor must
 /// be the caller's and appear once, so storing them cannot fail halfway.
 /// Settings the input leaves out (`bar_window`, `look`,
-/// `subscriptions_enabled`) are left to the write itself: the defaults for
+/// `subscriptions_enabled`, `use_theme`) are left to the write itself: the defaults for
 /// a new page, and on an update whatever the stored page has when the write
 /// happens, so leaving them out never undoes a concurrent change.
 async fn checked(
@@ -249,6 +256,7 @@ async fn checked(
         bar_window: input.bar_window,
         look: input.look,
         subscriptions_enabled: input.subscriptions_enabled,
+        use_theme: input.use_theme,
     };
     let layout = match input.sections {
         Some(sections) => PageLayout::Sections(

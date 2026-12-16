@@ -539,6 +539,7 @@ async fn a_full_page_says_it_is_not_taking_subscribers() {
         bar_window: Some(page.bar_window),
         look: Some(page.look),
         subscriptions_enabled: Some(true),
+        use_theme: None,
     };
     app.store
         .update_status_page(account, page.id, &input, app.now())
@@ -592,6 +593,7 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         bar_window: Some(page.bar_window),
         look: Some(page.look),
         subscriptions_enabled: Some(true),
+        use_theme: None,
     };
     app.store
         .update_status_page(account, page.id, &input, app.now())

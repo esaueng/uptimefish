@@ -534,6 +534,7 @@ async fn fill(store: &dyn Storage, account: &Account, name: &str) -> MonitorId {
                 bar_window: None,
                 look: None,
                 subscriptions_enabled: Some(true),
+                use_theme: None,
             },
             now(),
         )

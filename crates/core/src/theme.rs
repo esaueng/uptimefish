@@ -1,0 +1,942 @@
+//! Theme packs: an account's own colours, fonts and corner radius, laid
+//! over the Uptime Fish look.
+//!
+//! A theme pack is data, never code. It names a fixed set of design tokens
+//! (the public theming contract, version [`THEME_SCHEMA`]) and the server
+//! compiles it into a small stylesheet with [`ThemePack::css`]. People and
+//! agents edit the pack; templates, scripts and `app.css` stay as shipped,
+//! so a themed install keeps upgrading.
+//!
+//! Every value is checked before it is stored: colours must be `#rrggbb`,
+//! fonts come from a fixed list of system font stacks, and
+//! [`ThemePack::validate`] holds each palette to the same WCAG contrast
+//! rules the built-in looks meet (4.5:1 for text, 3:1 for graphics). A
+//! pack's text never reaches the stylesheet except as a parsed colour,
+//! number or one of the listed font stacks, so it cannot inject CSS.
+//!
+//! The JSON Schema in [`THEME_JSON_SCHEMA`] describes the same format for
+//! tools and agents.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// The theme pack format this build reads and writes.
+pub const THEME_SCHEMA: u32 = 1;
+
+/// The longest name a theme pack may have, in characters.
+pub const MAX_THEME_NAME_CHARS: usize = 60;
+
+/// The largest corner radius, in CSS pixels.
+pub const MAX_RADIUS: u8 = 16;
+
+/// The minimum contrast for text (WCAG 2 AA, 1.4.3).
+pub const TEXT_CONTRAST: f64 = 4.5;
+
+/// The minimum contrast for focus rings, edges and status glyphs (WCAG 2,
+/// 1.4.11).
+pub const GRAPHIC_CONTRAST: f64 = 3.0;
+
+/// A JSON Schema (draft 2020-12) for theme packs, for tools and agents.
+/// [`ThemePack::validate`] also checks what a schema cannot: contrast.
+pub const THEME_JSON_SCHEMA: &str = include_str!("../theme.schema.json");
+
+/// An account's theme: colours for dark and light, fonts and corner
+/// radius. Each part is optional; what a pack leaves out keeps the Fish
+/// look's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemePack {
+    /// The format version: [`THEME_SCHEMA`].
+    pub schema: u32,
+    /// A name for people, such as "Acme brand".
+    pub name: String,
+    /// The colours used while the page is dark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<Palette>,
+    /// The colours used while the page is light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<Palette>,
+    #[serde(default, skip_serializing_if = "Fonts::is_empty")]
+    pub fonts: Fonts,
+    /// Corner radius of cards, buttons and fields, in CSS pixels, from 0
+    /// (square) to [`MAX_RADIUS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u8>,
+}
+
+/// One colour scheme. Every colour is required, so the whole scheme can be
+/// checked for contrast; hover and pressed shades are derived from these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Palette {
+    /// The page behind everything.
+    pub bg: Color,
+    /// Cards and panels.
+    pub surface: Color,
+    /// Raised areas inside cards, such as table headers.
+    pub surface_2: Color,
+    /// The highest surface, and the current navigation entry.
+    pub surface_3: Color,
+    /// Quiet dividers.
+    pub border: Color,
+    /// Field and control edges (3:1 against every background).
+    pub border_strong: Color,
+    /// Body text.
+    pub text: Color,
+    /// Secondary text.
+    pub text_2: Color,
+    /// Hints and labels.
+    pub muted: Color,
+    /// Links.
+    pub accent: Color,
+    /// The keyboard focus ring (3:1 against every background).
+    pub focus: Color,
+    /// Primary buttons.
+    pub primary: Color,
+    /// Labels on primary buttons.
+    pub primary_text: Color,
+    /// Secondary buttons, labelled in `text`.
+    pub button: Color,
+    /// Destructive buttons.
+    pub danger: Color,
+    /// Labels on destructive buttons.
+    pub danger_text: Color,
+    /// Up: also used as text, so 4.5:1 against every background.
+    pub up: Color,
+    /// Degraded.
+    pub warn: Color,
+    /// Down. The page colour is also written on it, so `bg` on `down`
+    /// must reach 4.5:1 too.
+    pub down: Color,
+    /// Paused.
+    pub paused: Color,
+    /// In maintenance.
+    pub maint: Color,
+}
+
+/// The palette's colours by name, in declaration order. The names are the
+/// pack's JSON keys and the public token names.
+pub const PALETTE_KEYS: [&str; 21] = [
+    "bg",
+    "surface",
+    "surface_2",
+    "surface_3",
+    "border",
+    "border_strong",
+    "text",
+    "text_2",
+    "muted",
+    "accent",
+    "focus",
+    "primary",
+    "primary_text",
+    "button",
+    "danger",
+    "danger_text",
+    "up",
+    "warn",
+    "down",
+    "paused",
+    "maint",
+];
+
+/// Font choices. Only these system font stacks are offered: nothing is
+/// downloaded, and the page's Content Security Policy stays as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fonts {
+    /// Body text, tables and controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<FontStack>,
+    /// Page and card headings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headings: Option<FontStack>,
+}
+
+impl Fonts {
+    fn is_empty(&self) -> bool {
+        self.body.is_none() && self.headings.is_none()
+    }
+}
+
+/// A font stack made of fonts that ship with common systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontStack {
+    /// The system's interface font: the Fish look's body text.
+    System,
+    /// Georgia: the Fish look's headings.
+    Serif,
+    /// A book serif such as Charter or Cambria.
+    Book,
+    /// Rounded sans-serif.
+    Rounded,
+    /// Humanist sans-serif such as Gill Sans or Calibri.
+    Humanist,
+    /// Geometric sans-serif such as Avenir or Montserrat.
+    Geometric,
+    /// Monospace.
+    Mono,
+}
+
+impl FontStack {
+    /// Every stack, for forms and documentation.
+    pub const ALL: [Self; 7] = [
+        Self::System,
+        Self::Serif,
+        Self::Book,
+        Self::Rounded,
+        Self::Humanist,
+        Self::Geometric,
+        Self::Mono,
+    ];
+
+    /// The stack's name in a pack.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Serif => "serif",
+            Self::Book => "book",
+            Self::Rounded => "rounded",
+            Self::Humanist => "humanist",
+            Self::Geometric => "geometric",
+            Self::Mono => "mono",
+        }
+    }
+
+    /// The CSS `font-family` value. The non-default stacks follow
+    /// modernfontstacks.com (CC0).
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::System => {
+                r#"system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif"#
+            }
+            Self::Serif => r#"Georgia, "Times New Roman", serif"#,
+            Self::Book => r#"Charter, "Bitstream Charter", "Sitka Text", Cambria, serif"#,
+            Self::Rounded => {
+                r#"ui-rounded, "Hiragino Maru Gothic ProN", Quicksand, Comfortaa, Manjari, "Arial Rounded MT", "Arial Rounded MT Bold", Calibri, source-sans-pro, sans-serif"#
+            }
+            Self::Humanist => {
+                r#"Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", source-sans-pro, sans-serif"#
+            }
+            Self::Geometric => {
+                r#"Avenir, Montserrat, Corbel, "URW Gothic", source-sans-pro, sans-serif"#
+            }
+            Self::Mono => {
+                r#"ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace"#
+            }
+        }
+    }
+}
+
+/// An sRGB colour, written `#rrggbb` (`#RRGGBB` is read too).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Color(pub [u8; 3]);
+
+impl Color {
+    pub const WHITE: Self = Self([0xff, 0xff, 0xff]);
+    pub const BLACK: Self = Self([0, 0, 0]);
+
+    /// The WCAG 2 relative luminance, from 0 (black) to 1 (white).
+    pub fn luminance(self) -> f64 {
+        let channel = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [r, g, b] = self.0;
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    /// `amount` (0 to 1) of the way from this colour to `other`, per
+    /// channel, as CSS `color-mix(in srgb, ...)` does.
+    #[must_use]
+    pub fn mix(self, other: Self, amount: f64) -> Self {
+        let amount = amount.clamp(0.0, 1.0);
+        let mut out = [0; 3];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let from = f64::from(self.0[i]);
+            let to = f64::from(other.0[i]);
+            // In 0..=255 by construction, so the cast cannot truncate.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                *slot = (from + (to - from) * amount).round() as u8;
+            }
+        }
+        Self(out)
+    }
+
+    /// This colour moved `amount` of the way away from `label`: toward
+    /// white under a darker label, toward black under a lighter one. The
+    /// label's contrast against the result never drops.
+    #[must_use]
+    pub fn away_from(self, label: Self, amount: f64) -> Self {
+        let target = if label.luminance() <= self.luminance() {
+            Self::WHITE
+        } else {
+            Self::BLACK
+        };
+        self.mix(target, amount)
+    }
+
+    fn rgba(self, alpha: &str) -> String {
+        let [r, g, b] = self.0;
+        format!("rgba({r}, {g}, {b}, {alpha})")
+    }
+}
+
+/// The WCAG 2 contrast ratio of two colours, from 1 to 21.
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let (a, b) = (a.luminance(), b.luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl fmt::Debug for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// A colour that is not `#rrggbb`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected a colour written #rrggbb, such as \"#1a2b3c\"")]
+pub struct ColorError;
+
+impl FromStr for Color {
+    type Err = ColorError;
+
+    fn from_str(text: &str) -> Result<Self, ColorError> {
+        let hex = text.strip_prefix('#').ok_or(ColorError)?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ColorError);
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| ColorError);
+        Ok(Self([byte(0)?, byte(2)?, byte(4)?]))
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse()
+            .map_err(|_| serde::de::Error::custom(format!("{text:?}: {ColorError}")))
+    }
+}
+
+/// One thing wrong with a theme pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    /// Where, as a dotted path such as `dark.muted`; empty for the whole
+    /// pack.
+    pub path: String,
+    pub message: String,
+}
+
+impl Problem {
+    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.path, self.message)
+        }
+    }
+}
+
+/// Which scheme a palette is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Dark,
+    Light,
+}
+
+impl Scheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// How far hover and pressed shades move away from their label.
+const HOVER: f64 = 0.12;
+const PRESSED: f64 = 0.24;
+
+impl ThemePack {
+    /// Reads a pack from JSON. The error says what could not be read, such
+    /// as an unknown key or a colour that is not `#rrggbb`; it does not
+    /// check contrast, which [`validate`](Self::validate) does.
+    pub fn from_json(value: serde_json::Value) -> Result<Self, Problem> {
+        serde_json::from_value(value).map_err(|error| Problem::new("", error.to_string()))
+    }
+
+    /// Reads and validates a pack: every problem, or none.
+    pub fn parse(value: serde_json::Value) -> Result<Self, Vec<Problem>> {
+        let pack = Self::from_json(value).map_err(|problem| vec![problem])?;
+        let problems = pack.validate();
+        if problems.is_empty() {
+            Ok(pack)
+        } else {
+            Err(problems)
+        }
+    }
+
+    /// Everything wrong with the pack; empty when it may be stored.
+    pub fn validate(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        if self.schema != THEME_SCHEMA {
+            problems.push(Problem::new(
+                "schema",
+                format!("this server reads theme packs of schema {THEME_SCHEMA}"),
+            ));
+        }
+        let name = self.name.trim();
+        if name.is_empty() {
+            problems.push(Problem::new("name", "give the theme a name"));
+        } else if self.name.chars().count() > MAX_THEME_NAME_CHARS {
+            problems.push(Problem::new(
+                "name",
+                format!("at most {MAX_THEME_NAME_CHARS} characters"),
+            ));
+        } else if self.name.chars().any(char::is_control) {
+            problems.push(Problem::new("name", "no control characters"));
+        }
+        if let Some(radius) = self.radius
+            && radius > MAX_RADIUS
+        {
+            problems.push(Problem::new(
+                "radius",
+                format!("from 0 to {MAX_RADIUS} pixels"),
+            ));
+        }
+        if let Some(palette) = &self.dark {
+            palette.check(Scheme::Dark, &mut problems);
+        }
+        if let Some(palette) = &self.light {
+            palette.check(Scheme::Light, &mut problems);
+        }
+        problems
+    }
+
+    /// The pack as a stylesheet to load after `app.css`. Its rules apply
+    /// only to the Fish look: Basic (`data-look="plain"`) stays as shipped,
+    /// so a person can always switch to it. Call it on a valid pack.
+    pub fn css(&self) -> String {
+        const FISH: &str = r#":root:not([data-look="plain"])"#;
+        let mut css = String::from("/* Uptime Fish theme pack, generated by the server. */\n");
+        let mut shared = Vec::new();
+        if let Some(body) = self.fonts.body {
+            shared.push(format!("--ui: {};", body.css()));
+        }
+        if let Some(headings) = self.fonts.headings {
+            shared.push(format!("--serif: {};", headings.css()));
+        }
+        if let Some(radius) = self.radius {
+            let radius = radius.min(MAX_RADIUS);
+            let small = (u16::from(radius) * 2).div_ceil(3);
+            shared.push(format!("--r1: {small}px; --r-chip: {small}px;"));
+            for token in [
+                "--r2",
+                "--r3",
+                "--r4",
+                "--r",
+                "--r-card",
+                "--r-pill",
+                "--r-button",
+            ] {
+                shared.push(format!("{token}: {radius}px;"));
+            }
+        }
+        if !shared.is_empty() {
+            block(&mut css, FISH, None, &shared, false);
+        }
+        // The same conditions as app.css: dark unless the system prefers
+        // light, and the person's own choice in data-theme over both. These
+        // selectors are more specific than app.css's token blocks.
+        if let Some(dark) = &self.dark {
+            let tokens = dark.tokens();
+            css.push_str("@media not all and (prefers-color-scheme: light) {\n");
+            block(
+                &mut css,
+                &format!(r#"  {FISH}:not([data-theme="light"])"#),
+                Some("color-scheme: dark;"),
+                &tokens,
+                true,
+            );
+            css.push_str("}\n");
+            block(
+                &mut css,
+                &format!(r#"{FISH}[data-theme="dark"]"#),
+                Some("color-scheme: dark;"),
+                &tokens,
+                false,
+            );
+        }
+        if let Some(light) = &self.light {
+            let tokens = light.tokens();
+            css.push_str("@media (prefers-color-scheme: light) {\n");
+            block(
+                &mut css,
+                &format!(r#"  {FISH}:not([data-theme="dark"])"#),
+                Some("color-scheme: light;"),
+                &tokens,
+                true,
+            );
+            css.push_str("}\n");
+            block(
+                &mut css,
+                &format!(r#"{FISH}[data-theme="light"]"#),
+                Some("color-scheme: light;"),
+                &tokens,
+                false,
+            );
+        }
+        css
+    }
+}
+
+/// Writes `selector { first tokens… }`, indented one more level when
+/// `nested`.
+fn block(css: &mut String, selector: &str, first: Option<&str>, tokens: &[String], nested: bool) {
+    let indent = if nested { "    " } else { "  " };
+    css.push_str(selector);
+    css.push_str(" {\n");
+    for line in first.into_iter().chain(tokens.iter().map(String::as_str)) {
+        css.push_str(indent);
+        css.push_str(line);
+        css.push('\n');
+    }
+    css.push_str(if nested { "  }\n" } else { "}\n" });
+}
+
+impl Palette {
+    /// The palette's colours with their keys, in [`PALETTE_KEYS`] order.
+    pub fn entries(&self) -> [(&'static str, Color); 21] {
+        [
+            ("bg", self.bg),
+            ("surface", self.surface),
+            ("surface_2", self.surface_2),
+            ("surface_3", self.surface_3),
+            ("border", self.border),
+            ("border_strong", self.border_strong),
+            ("text", self.text),
+            ("text_2", self.text_2),
+            ("muted", self.muted),
+            ("accent", self.accent),
+            ("focus", self.focus),
+            ("primary", self.primary),
+            ("primary_text", self.primary_text),
+            ("button", self.button),
+            ("danger", self.danger),
+            ("danger_text", self.danger_text),
+            ("up", self.up),
+            ("warn", self.warn),
+            ("down", self.down),
+            ("paused", self.paused),
+            ("maint", self.maint),
+        ]
+    }
+
+    /// Checks the scheme's direction and every contrast pair the built-in
+    /// looks are held to.
+    fn check(&self, scheme: Scheme, problems: &mut Vec<Problem>) {
+        let name = scheme.as_str();
+        let at = |key: &str| format!("{name}.{key}");
+        let darker_bg = self.bg.luminance() < self.text.luminance();
+        match scheme {
+            Scheme::Dark if !darker_bg => problems.push(Problem::new(
+                at("bg"),
+                "a dark palette needs a background darker than its text",
+            )),
+            Scheme::Light if darker_bg => problems.push(Problem::new(
+                at("bg"),
+                "a light palette needs a background lighter than its text",
+            )),
+            _ => {}
+        }
+        let backgrounds = [
+            ("bg", self.bg),
+            ("surface", self.surface),
+            ("surface_2", self.surface_2),
+            ("surface_3", self.surface_3),
+        ];
+        let mut need = |fg: (&str, Color), bg: (&str, Color), min: f64, what: &str| {
+            let ratio = contrast(fg.1, bg.1);
+            if ratio < min {
+                problems.push(Problem::new(
+                    at(fg.0),
+                    format!(
+                        "{what} {} on {name}.{} ({}) is {:.2}:1; it needs at least {min}:1",
+                        fg.1,
+                        bg.0,
+                        bg.1,
+                        floor2(ratio),
+                    ),
+                ));
+            }
+        };
+        // Text, links and the status colours, which are also used as text.
+        for fg in [
+            ("text", self.text),
+            ("text_2", self.text_2),
+            ("muted", self.muted),
+            ("accent", self.accent),
+            ("up", self.up),
+            ("warn", self.warn),
+            ("down", self.down),
+            ("paused", self.paused),
+            ("maint", self.maint),
+        ] {
+            for bg in backgrounds {
+                need(fg, bg, TEXT_CONTRAST, "text");
+            }
+        }
+        // Graphics: the focus ring and control edges.
+        for fg in [("focus", self.focus), ("border_strong", self.border_strong)] {
+            for bg in backgrounds {
+                need(fg, bg, GRAPHIC_CONTRAST, "edge");
+            }
+        }
+        // Button labels. Hover and pressed shades move away from the
+        // label, so they only gain contrast.
+        need(
+            ("primary_text", self.primary_text),
+            ("primary", self.primary),
+            TEXT_CONTRAST,
+            "label",
+        );
+        need(
+            ("danger_text", self.danger_text),
+            ("danger", self.danger),
+            TEXT_CONTRAST,
+            "label",
+        );
+        for fg in [
+            ("text", self.text),
+            ("text_2", self.text_2),
+            ("muted", self.muted),
+        ] {
+            need(fg, ("button", self.button), TEXT_CONTRAST, "label");
+        }
+        // The incident ribbon writes the page colour on a down chip.
+        need(("bg", self.bg), ("down", self.down), TEXT_CONTRAST, "label");
+    }
+
+    /// The palette as `--token: value;` declarations, with the derived
+    /// hover, pressed, soft and chart shades.
+    fn tokens(&self) -> Vec<String> {
+        let hover = |fill: Color, label: Color| fill.away_from(label, HOVER);
+        let pressed = |fill: Color, label: Color| fill.away_from(label, PRESSED);
+        let mut out = vec![
+            format!("--bg: {};", self.bg),
+            format!("--surface: {};", self.surface),
+            format!("--surface-2: {};", self.surface_2),
+            format!("--surface-3: {};", self.surface_3),
+            format!("--border: {};", self.border),
+            format!("--border-strong: {};", self.border_strong),
+            format!("--text: {};", self.text),
+            format!("--text-2: {};", self.text_2),
+            format!("--muted: {};", self.muted),
+            format!("--accent: {};", self.accent),
+            format!("--focus: {};", self.focus),
+            format!("--primary-bg: {};", self.primary),
+            format!("--primary-text: {};", self.primary_text),
+            format!(
+                "--primary-hover: {};",
+                hover(self.primary, self.primary_text)
+            ),
+            format!(
+                "--primary-active: {};",
+                pressed(self.primary, self.primary_text)
+            ),
+            format!("--btn-bg: {};", self.button),
+            format!("--btn-hover: {};", hover(self.button, self.text)),
+            format!("--btn-active: {};", pressed(self.button, self.text)),
+            format!("--btn-edge: {};", self.border_strong),
+            format!("--danger-bg: {};", self.danger),
+            format!("--danger-text: {};", self.danger_text),
+            format!("--danger-hover: {};", hover(self.danger, self.danger_text)),
+            format!(
+                "--danger-active: {};",
+                pressed(self.danger, self.danger_text)
+            ),
+            format!("--hi: {};", self.surface_3),
+            format!("--none: {};", self.border),
+        ];
+        for (name, color) in [
+            ("up", self.up),
+            ("warn", self.warn),
+            ("down", self.down),
+            ("paused", self.paused),
+            ("maint", self.maint),
+        ] {
+            out.push(format!("--{name}: {color};"));
+            out.push(format!("--{name}-text: {color};"));
+            if name != "paused" {
+                out.push(format!("--{name}-soft: {};", color.rgba("0.10")));
+                out.push(format!("--{name}-line: {color};"));
+            }
+        }
+        out.push(format!("--chart-line: {};", self.up));
+        out.push(format!("--chart-fill: {};", self.up.rgba("0.10")));
+        out.push(format!("--chart-line-2: {};", self.muted));
+        out
+    }
+}
+
+/// `ratio` rounded down to two decimals, so a message never shows a
+/// failing ratio as the minimum.
+fn floor2(ratio: f64) -> f64 {
+    (ratio * 100.0).floor() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn c(text: &str) -> Color {
+        text.parse().unwrap()
+    }
+
+    /// The Fish look's own dark palette, from app.css.
+    fn fish_dark() -> Palette {
+        Palette {
+            bg: c("#052939"),
+            surface: c("#0a3142"),
+            surface_2: c("#0f394b"),
+            surface_3: c("#164357"),
+            border: c("#2a5162"),
+            border_strong: c("#6a8f9a"),
+            text: c("#ffeccb"),
+            text_2: c("#f3e3c4"),
+            muted: c("#a9c3c6"),
+            accent: c("#ffeccb"),
+            focus: c("#ffe6b6"),
+            primary: c("#ffe6b6"),
+            primary_text: c("#052939"),
+            button: c("#1b475a"),
+            danger: c("#ff8a5c"),
+            danger_text: c("#052939"),
+            up: c("#7fd6b4"),
+            warn: c("#f2a65a"),
+            down: c("#ff8a5c"),
+            paused: c("#a7bcc2"),
+            maint: c("#e5b660"),
+        }
+    }
+
+    fn pack() -> ThemePack {
+        ThemePack {
+            schema: 1,
+            name: "Harbour".into(),
+            dark: Some(fish_dark()),
+            light: None,
+            fonts: Fonts {
+                body: Some(FontStack::Humanist),
+                headings: None,
+            },
+            radius: Some(10),
+        }
+    }
+
+    #[test]
+    fn colours_parse_and_print() {
+        assert_eq!(c("#1A2b3C").to_string(), "#1a2b3c");
+        for bad in ["1a2b3c", "#1a2b3", "#1a2b3cd", "#gggggg", "red", "#fff", ""] {
+            assert!(bad.parse::<Color>().is_err(), "{bad}");
+        }
+        assert!((contrast(Color::BLACK, Color::WHITE) - 21.0).abs() < 1e-9);
+        assert_eq!(Color::BLACK.mix(Color::WHITE, 0.5), c("#808080"));
+    }
+
+    #[test]
+    fn the_fish_palette_passes() {
+        assert_eq!(pack().validate(), []);
+    }
+
+    #[test]
+    fn packs_round_trip_through_json() {
+        let pack = pack();
+        let value = serde_json::to_value(&pack).unwrap();
+        assert_eq!(value["dark"]["bg"], "#052939");
+        assert_eq!(value["fonts"], json!({"body": "humanist"}));
+        assert!(value.get("light").is_none());
+        assert_eq!(ThemePack::parse(value).unwrap(), pack);
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_refused() {
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["dark"]["sparkle"] = json!("#ffffff");
+        let problems = ThemePack::parse(value).unwrap_err();
+        assert!(problems[0].message.contains("sparkle"), "{problems:?}");
+
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["dark"]["bg"] = json!("red; background: url(x)");
+        let problems = ThemePack::parse(value).unwrap_err();
+        assert!(problems[0].message.contains("#rrggbb"), "{problems:?}");
+
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["fonts"]["body"] = json!("Comic Sans");
+        assert!(ThemePack::parse(value).is_err());
+
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["dark"].as_object_mut().unwrap().remove("maint");
+        let problems = ThemePack::parse(value).unwrap_err();
+        assert!(problems[0].message.contains("maint"), "{problems:?}");
+    }
+
+    #[test]
+    fn names_schema_and_radius_are_checked() {
+        let mut bad = pack();
+        bad.schema = 2;
+        bad.name = "  ".into();
+        bad.radius = Some(MAX_RADIUS + 1);
+        let paths: Vec<_> = bad.validate().into_iter().map(|p| p.path).collect();
+        assert_eq!(paths, ["schema", "name", "radius"]);
+        bad.name = "x".repeat(MAX_THEME_NAME_CHARS + 1);
+        assert!(bad.validate().iter().any(|p| p.path == "name"));
+        bad.name = "tab\there".into();
+        assert!(bad.validate().iter().any(|p| p.path == "name"));
+    }
+
+    #[test]
+    fn low_contrast_is_refused_with_the_pair_named() {
+        let mut bad = pack();
+        let dark = bad.dark.as_mut().unwrap();
+        dark.muted = c("#3a5a6a");
+        let problems = bad.validate();
+        assert!(!problems.is_empty());
+        assert!(
+            problems.iter().all(|p| p.path == "dark.muted"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].message.contains("on dark.bg (#052939)")
+                && problems[0].message.contains("4.5:1"),
+            "{}",
+            problems[0]
+        );
+    }
+
+    #[test]
+    fn a_palette_must_suit_its_scheme() {
+        let mut bad = pack();
+        bad.light = bad.dark;
+        assert!(
+            bad.validate()
+                .iter()
+                .any(|p| p.path == "light.bg" && p.message.contains("lighter"))
+        );
+    }
+
+    #[test]
+    fn hover_and_pressed_shades_only_gain_contrast() {
+        for fill in [c("#ffe6b6"), c("#102e39"), c("#808080"), c("#ff8a5c")] {
+            for label in [Color::BLACK, Color::WHITE, c("#052939"), c("#fdf5e4")] {
+                let base = contrast(fill, label);
+                for amount in [HOVER, PRESSED] {
+                    assert!(contrast(fill.away_from(label, amount), label) >= base - 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn css_is_scoped_to_the_fish_look_and_each_scheme() {
+        let css = pack().css();
+        assert!(
+            css.contains(":root:not([data-look=\"plain\"]) {\n  --ui: Seravek, \"Gill Sans Nova\"")
+        );
+        assert!(css.contains("--r1: 7px; --r-chip: 7px;"));
+        assert!(css.contains("--r-card: 10px;"));
+        assert!(css.contains("@media not all and (prefers-color-scheme: light) {\n  :root:not([data-look=\"plain\"]):not([data-theme=\"light\"]) {\n    color-scheme: dark;\n    --bg: #052939;"));
+        assert!(css.contains(
+            ":root:not([data-look=\"plain\"])[data-theme=\"dark\"] {\n  color-scheme: dark;"
+        ));
+        assert!(css.contains("--up-soft: rgba(127, 214, 180, 0.10);"));
+        assert!(!css.contains("data-theme=\"light\"] {"), "no light palette");
+        assert_eq!(css.matches('{').count(), css.matches('}').count());
+        // Only the pack's parsed values reach the stylesheet.
+        assert!(!css.contains("Harbour"));
+    }
+
+    #[test]
+    fn an_empty_pack_is_just_a_name() {
+        let pack = ThemePack::parse(json!({"schema": 1, "name": "Plain fish"})).unwrap();
+        assert_eq!(pack.css().lines().count(), 1);
+    }
+
+    #[test]
+    fn the_json_schema_matches_the_types() {
+        let schema: serde_json::Value = serde_json::from_str(THEME_JSON_SCHEMA).unwrap();
+        let palette = &schema["$defs"]["palette"];
+        let mut keys: Vec<_> = palette["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut required: Vec<_> = palette["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect();
+        let mut expected: Vec<_> = PALETTE_KEYS.iter().map(|k| (*k).to_owned()).collect();
+        keys.sort();
+        required.sort();
+        expected.sort();
+        assert_eq!(keys, expected);
+        assert_eq!(required, expected);
+        assert_eq!(
+            fish_dark().entries().map(|(k, _)| k).to_vec(),
+            PALETTE_KEYS.to_vec()
+        );
+        let fonts: Vec<_> = schema["$defs"]["font"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(fonts, FontStack::ALL.map(FontStack::as_str).to_vec());
+        assert_eq!(schema["properties"]["schema"]["const"], THEME_SCHEMA);
+        assert_eq!(
+            schema["properties"]["radius"]["maximum"],
+            u64::from(MAX_RADIUS)
+        );
+        assert_eq!(
+            schema["properties"]["name"]["maxLength"],
+            MAX_THEME_NAME_CHARS
+        );
+    }
+}

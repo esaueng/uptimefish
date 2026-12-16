@@ -14,6 +14,7 @@ pub(crate) mod pages;
 mod ping;
 pub(crate) mod public;
 pub(crate) mod results;
+pub(crate) mod theme;
 pub(crate) mod tokens;
 pub(crate) mod users;
 
@@ -130,6 +131,12 @@ pub fn router(state: ApiState) -> Router {
                 .delete(channels::delete),
         )
         .route("/channels/{id}/test", post(channels::test))
+        .route(
+            "/theme",
+            get(theme::get).put(theme::put).delete(theme::delete),
+        )
+        .route("/theme/validate", post(theme::validate))
+        .route("/theme/schema", get(theme::schema))
         .route("/status-pages", get(pages::list).post(pages::create))
         .route(
             "/status-pages/{id}",

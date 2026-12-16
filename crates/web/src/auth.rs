@@ -9,22 +9,34 @@ use uptimefish_storage::Role;
 
 use crate::error::WebError;
 use crate::state::WebState;
+use crate::theme_pack;
 
 /// The signed-in user of a page request. Only a session cookie counts: a
 /// request with an API token, or with no valid session, is sent to the login
 /// page, with the page it asked for to return to.
+///
+/// It also carries the URL of the account's theme stylesheet, if it has a
+/// theme pack, for the page frame.
 #[derive(Debug, Clone)]
-pub(crate) struct SignedIn(pub CurrentUser);
+pub(crate) struct SignedIn {
+    user: CurrentUser,
+    theme: Option<String>,
+}
 
 impl SignedIn {
+    /// The account's theme stylesheet URL, if it has a theme pack.
+    pub(crate) fn theme_css(&self) -> Option<&str> {
+        self.theme.as_deref()
+    }
+
     /// 403 unless the user may change data.
     pub(crate) fn require_admin(&self) -> Result<(), WebError> {
-        Ok(self.0.require(Role::Admin)?)
+        Ok(self.user.require(Role::Admin)?)
     }
 
     /// 403 unless the user is an owner.
     pub(crate) fn require_owner(&self) -> Result<(), WebError> {
-        Ok(self.0.require(Role::Owner)?)
+        Ok(self.user.require(Role::Owner)?)
     }
 }
 
@@ -32,7 +44,7 @@ impl std::ops::Deref for SignedIn {
     type Target = CurrentUser;
 
     fn deref(&self) -> &CurrentUser {
-        &self.0
+        &self.user
     }
 }
 
@@ -46,7 +58,10 @@ impl FromRequestParts<WebState> for SignedIn {
         match <CurrentUser as OptionalFromRequestParts<WebState>>::from_request_parts(parts, state)
             .await
         {
-            Ok(Some(user)) if user.is_session() => Ok(Self(user)),
+            Ok(Some(user)) if user.is_session() => {
+                let theme = theme_pack::link(state, user.account()).await;
+                Ok(Self { user, theme })
+            }
             Ok(_) => Err(to_login(parts)),
             Err(error) => Err(WebError::from(error).into_response()),
         }

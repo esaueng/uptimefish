@@ -15,7 +15,7 @@ use crate::{
 macro_rules! columns {
     () => {
         "id, account_id, slug, title, description, published, custom_hostname, created_at, \
-         updated_at, bar_window, subscriptions_enabled, look"
+         updated_at, bar_window, subscriptions_enabled, look, use_theme"
     };
 }
 
@@ -33,6 +33,7 @@ struct PageRow {
     bar_window: String,
     subscriptions_enabled: bool,
     look: String,
+    use_theme: bool,
 }
 
 impl TryFrom<PageRow> for StatusPage {
@@ -56,6 +57,7 @@ impl TryFrom<PageRow> for StatusPage {
                 .parse()
                 .map_err(|_| StorageError::bad_value("look"))?,
             subscriptions_enabled: row.subscriptions_enabled,
+            use_theme: row.use_theme,
             created_at: time(row.created_at),
             updated_at: time(row.updated_at),
         })
@@ -72,8 +74,8 @@ pub(super) async fn create(
     let page = page.normalized()?;
     let row: PageRow = sqlx::query_as(concat!(
         "INSERT INTO status_pages (account_id, slug, title, description, published, \
-         custom_hostname, created_at, updated_at, bar_window, subscriptions_enabled, look) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10) RETURNING ",
+         custom_hostname, created_at, updated_at, bar_window, subscriptions_enabled, look, \
+         use_theme) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11) RETURNING ",
         columns!()
     ))
     .bind(sql_id(account.get()))
@@ -86,6 +88,7 @@ pub(super) async fn create(
     .bind(page.bar_window.unwrap_or_default().as_str())
     .bind(page.subscriptions_enabled.unwrap_or(false))
     .bind(page.look.unwrap_or_default().as_str())
+    .bind(page.use_theme.unwrap_or(false))
     .fetch_one(&mut *conn)
     .await?;
     let page = StatusPage::try_from(row)?;
@@ -137,8 +140,8 @@ pub(super) async fn update(
     let row: PageRow = sqlx::query_as(concat!(
         "UPDATE status_pages SET slug = $1, title = $2, description = $3, published = $4, \
          custom_hostname = $5, updated_at = $6, bar_window = COALESCE($9, bar_window), \
-         subscriptions_enabled = COALESCE($10, subscriptions_enabled), look = COALESCE($11, look) \
-         WHERE id = $7 AND account_id = $8 RETURNING ",
+         subscriptions_enabled = COALESCE($10, subscriptions_enabled), look = COALESCE($11, look), \
+         use_theme = COALESCE($12, use_theme) WHERE id = $7 AND account_id = $8 RETURNING ",
         columns!()
     ))
     .bind(&page.slug)
@@ -152,6 +155,7 @@ pub(super) async fn update(
     .bind(page.bar_window.map(BarWindow::as_str))
     .bind(page.subscriptions_enabled)
     .bind(page.look.map(PageLook::as_str))
+    .bind(page.use_theme)
     .fetch_one(&mut *conn)
     .await?;
     row.try_into()

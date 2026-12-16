@@ -33,6 +33,9 @@ pub use crate::routes::public::{
     unsubscribe,
 };
 pub use crate::routes::results::UptimeView;
+pub use crate::routes::theme::{
+    THEME_SETTING, account_theme, clear_account_theme, set_account_theme,
+};
 pub use crate::routes::tokens::create_api_token;
 pub use crate::routes::users::{
     UserChange, change_own_password, create_user, delete_user, update_user,

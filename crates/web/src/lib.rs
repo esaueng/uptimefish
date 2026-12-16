@@ -36,6 +36,12 @@
 //! Collapsed dashboard groups are kept in the `uf_collapsed` cookie the
 //! same way.
 //!
+//! An account's theme pack (`PUT /api/v1/theme`) is compiled into a
+//! stylesheet served at `/theme/{account}/{hash}.css` and linked after
+//! `app.css` on signed-in pages, and on status pages that opt in with the
+//! fish look. Its rules apply to the fish look only, so Basic is never
+//! themed.
+//!
 //! # Security
 //!
 //! - **Sign-in** reuses the API's session cookie, login rate limits and
@@ -81,6 +87,7 @@ mod security;
 mod state;
 mod strip;
 mod theme;
+mod theme_pack;
 
 pub use security::CONTENT_SECURITY_POLICY;
 pub use state::WebState;
@@ -141,6 +148,7 @@ pub fn router(state: WebState) -> Router {
         .route("/logout", post(login::logout))
         .route("/account", get(account::show))
         .route("/account/password", post(account::change_password))
+        .route("/account/theme/reset", post(account::reset_theme))
         .route("/monitors/new", get(monitors::new_form))
         .route("/monitors", post(monitors::create))
         .route("/monitors/check-fields", get(monitors::check_fields))
@@ -219,6 +227,7 @@ pub fn router(state: WebState) -> Router {
             get(subscriptions::unsubscribe_form).post(subscriptions::unsubscribe),
         )
         .route(assets::ROUTE, get(assets::serve))
+        .route(theme_pack::ROUTE, get(theme_pack::serve))
         .fallback(error::not_found)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

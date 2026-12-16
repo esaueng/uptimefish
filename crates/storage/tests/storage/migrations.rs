@@ -201,6 +201,7 @@ async fn old_pages_stay_plain(store: &dyn Storage) {
         bar_window: Some(page.bar_window),
         look: Some(PageLook::Fish),
         subscriptions_enabled: Some(page.subscriptions_enabled),
+        use_theme: None,
     };
     let fish = store
         .update_status_page(AccountId(1), page.id, &input, ts(BASE))

@@ -512,6 +512,7 @@ impl App {
                     bar_window: Some(uptimefish_storage::BarWindow::Days90),
                     look: Default::default(),
                     subscriptions_enabled: Some(false),
+                    use_theme: None,
                 },
                 self.now(),
             )
