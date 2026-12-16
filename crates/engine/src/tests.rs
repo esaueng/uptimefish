@@ -108,6 +108,7 @@ struct StoreInner {
     append_delay: Duration,
     /// Emails sent this month before the test started.
     prior_emails: u32,
+    interrupt_on_count: Option<Arc<TestClock>>,
     /// How long the next `record_delivery` of a sent email takes, after the
     /// email is already in the log.
     slow_email_log: Option<Duration>,
@@ -924,6 +925,9 @@ impl Store for FakeStore {
 
     async fn monthly_emails(&self, _account: AccountId, _at: Timestamp) -> Result<u32> {
         Ok(self.with(|s| {
+            if let Some(clock) = s.interrupt_on_count.take() {
+                clock.interrupted.store(true, Ordering::SeqCst);
+            }
             s.prior_emails
                 + s.deliveries
                     .iter()

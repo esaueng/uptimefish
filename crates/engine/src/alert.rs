@@ -619,6 +619,7 @@ impl Alerts {
         let reserved = if email {
             match self.reserve_email(alert.account).await {
                 Some(reserved) => reserved,
+                None if self.clock.interrupted() => return,
                 None => {
                     tracing::warn!("monthly alert email limit reached; skipping");
                     let at = self.clock.now();
@@ -701,10 +702,13 @@ impl Alerts {
         self.finish(pending).await;
     }
 
-    /// Takes one of `account`'s monthly emails, or `None` at the limit.
+    /// Takes one of `account`'s monthly emails, or `None` at the limit or on interruption.
     /// A [`Reserved::Email`] is given back when the email is logged as sent
     /// (see [`Self::record`]) or by [`Self::release_email`].
     async fn reserve_email(&self, account: AccountId) -> Option<Reserved> {
+        if self.clock.interrupted() {
+            return None;
+        }
         let limits = self.config.limits.limits(account).await;
         if limits.monthly_alert_emails.is_none() {
             return Some(Reserved::Nothing);
@@ -1008,6 +1012,9 @@ impl Alerts {
         email: &OutgoingEmail,
     ) -> bool {
         let Some(reserved) = self.reserve_email(run.account).await else {
+            if self.clock.interrupted() {
+                return false;
+            }
             tracing::warn!("monthly alert email limit reached; subscriber notice skipped");
             let at = self.clock.now();
             self.log_notice(run, subscriber, false, Some(EMAIL_LIMIT), Reserved::Nothing)

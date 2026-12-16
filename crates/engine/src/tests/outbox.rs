@@ -1892,3 +1892,34 @@ async fn clock_interruption_preserves_confirmations_and_leaves_interrupted_mail_
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_quota_lookup_does_not_complete_the_alert() {
+    for subscriber in [false, true] {
+        let mut h = Harness::new();
+        h.config.limits = Arc::new(Limits {
+            monthly_alert_emails: Some(1),
+            ..Limits::UNLIMITED
+        });
+        h.store.with(|s| {
+            s.prior_emails = 1;
+            s.interrupt_on_count = Some(h.clock.clone());
+        });
+        h.add(http_monitor(1, 60, 1));
+        if subscriber {
+            h.subscriber(1, "sub@example.com", &[1]);
+        } else {
+            h.link(1, 10, "email", "ops@example.com");
+        }
+        h.probe.set(1, up());
+        let row = h
+            .store
+            .seed(1, down_event(), ts(T0 - 10_000), "b:dead", Some(1));
+        let engine = h.start();
+        settle().await;
+        assert!(h.clock.interrupted());
+        engine.stop().await;
+        assert!(h.store.with(|s| s.deliveries.is_empty()));
+        assert!(h.store.row(row.id).sent_at.is_none());
+    }
+}
