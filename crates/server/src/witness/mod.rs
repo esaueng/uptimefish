@@ -112,7 +112,8 @@
 //!   its length in minutes. A slot counts whether or not its check runs, so
 //!   a task that is stuck, or whose checks panic, still adds its slots. A
 //!   slot never started because the monitor was paused, edited or removed
-//!   first was never owed, and does not count;
+//!   first was never owed, and does not count. An explicit admission
+//!   refusal also removes just that slot from the expected results;
 //! - `results_per_minute` is the number of those slots whose result was
 //!   stored, divided the same way. A result counts for the slot its check
 //!   ran for, whenever its write succeeds, so a failing database shows as a

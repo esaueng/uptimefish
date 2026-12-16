@@ -2843,8 +2843,22 @@ async fn drill(
     let (checking, checks) = watch::channel(false);
     let mut current = CurrentEngine::supervised(checks);
     current.journal = gate.clone();
+    #[derive(Default)]
+    struct Admission(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl uptimefish_engine::LimitsSource for Admission {
+        async fn limits(&self, _: uptimefish_storage::AccountId) -> uptimefish_core::Limits {
+            uptimefish_core::Limits::UNLIMITED
+        }
+        fn admit_check(&self, _: &uptimefish_core::Check) -> bool {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+    let admission = Arc::new(Admission::default());
     let sink = Arc::new(DrillSink::default());
     let mut config = EngineConfig::new(LocationId(2));
+    config.limits = admission.clone();
     config.sender = Some(SenderId::new("b").unwrap());
     let recovery = replica.recovery(gate.clone(), db.clone());
     let normal = Arc::new(DrillSink::default());
@@ -2873,6 +2887,7 @@ async fn drill(
     tokio::time::timeout(Duration::from_secs(6), sink.1.notified())
         .await
         .unwrap();
+    assert!(admission.0.load(std::sync::atomic::Ordering::SeqCst));
     assert!(gate.pending() && gate.hold_lease());
     let ids = recovery.spool.pending().unwrap();
     assert_eq!(ids.len(), 1);

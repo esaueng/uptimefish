@@ -2580,18 +2580,29 @@ async fn admission_skips_slots_without_health_changes_and_resumes() {
     h.config.limits = gate.clone();
     h.add(http_monitor(1, 60, 1));
     let engine = h.start();
-    tokio::time::sleep(130 * SEC).await;
+    let first = h.first_slot(1, 60);
+    for n in 0..3 {
+        h.sleep_past(first.saturating_add(n * 60 * SEC)).await;
+        settle().await;
+        assert_eq!(engine.handle.stats().skipped_slots, u64::from(n + 1));
+    }
     let stats = engine.handle.stats();
-    assert!((2..=3).contains(&stats.skipped_slots));
+    let counts = figures(&engine);
+    assert!(!counts.span.is_zero());
+    assert_eq!((counts.expected, counts.stored), (0, 0));
     assert_eq!(stats.checks_completed, 0);
     assert!(h.probe.calls(1).is_empty());
     assert!(h.store.results(1).is_empty());
     assert!(h.store.incidents().is_empty());
     gate.0.store(true, Ordering::Relaxed);
-    tokio::time::sleep(60 * SEC).await;
+    h.sleep_past(first.saturating_add(180 * SEC)).await;
     settle().await;
     assert_eq!(h.probe.calls(1).len(), 1);
     assert_eq!(h.store.results(1).len(), 1);
+    gate.0.store(false, Ordering::Relaxed);
+    h.sleep_past(first.saturating_add(275 * SEC)).await;
+    let counts = figures(&engine);
+    assert_eq!((counts.expected, counts.stored), (1, 1));
     engine.stop().await;
 }
 
