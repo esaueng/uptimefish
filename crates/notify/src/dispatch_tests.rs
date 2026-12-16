@@ -462,3 +462,14 @@ async fn a_slow_http_response_exceeds_the_attempt_deadline() {
     assert!(error.is_retryable());
     mock.received.abort();
 }
+
+#[test]
+fn standby_quota_is_a_terminal_delivery_outcome() {
+    let blocked = DeliveryError::StandbyEmailLimit;
+    assert_eq!(blocked.code(), "standby_email_limit");
+    assert!(!blocked.is_retryable());
+    assert_eq!(blocked.retry_after(), None);
+    let provider = DeliveryError::RateLimited { retry_after: None };
+    assert!(provider.is_retryable());
+    assert_ne!(provider.code(), blocked.code());
+}
