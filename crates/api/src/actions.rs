@@ -34,7 +34,7 @@ pub use crate::routes::public::{
 };
 pub use crate::routes::results::UptimeView;
 pub use crate::routes::theme::{
-    THEME_SETTING, account_theme, clear_account_theme, set_account_theme,
+    THEME_SETTING, account_theme, account_theme_and_shown, clear_account_theme, set_account_theme,
 };
 pub use crate::routes::tokens::create_api_token;
 pub use crate::routes::users::{

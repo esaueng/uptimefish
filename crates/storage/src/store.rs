@@ -1188,4 +1188,14 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Returns whether the setting existed.
     async fn delete_setting(&self, account: AccountId, key: &str) -> Result<bool>;
+
+    /// The setting `key` (the theme pack), and whether a published status
+    /// page of the account shows the account's theme (`use_theme` on, fish
+    /// look), read in one statement so the two agree: a theme only the
+    /// dashboard ever used is never reported as shown.
+    async fn setting_and_theme_shown(
+        &self,
+        account: AccountId,
+        key: &str,
+    ) -> Result<(Option<Value>, bool)>;
 }

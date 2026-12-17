@@ -24,10 +24,10 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
+use uptimefish_api::actions;
 use uptimefish_api::auth::CurrentUser;
-use uptimefish_api::{ApiError, actions};
 use uptimefish_core::theme::ThemePack;
-use uptimefish_storage::{AccountId, PageLook};
+use uptimefish_storage::AccountId;
 
 use crate::assets::hex;
 use crate::state::WebState;
@@ -85,34 +85,27 @@ pub(crate) async fn serve(
         return not_found();
     }
     let account = AccountId(account);
-    let pack = match actions::account_theme(state.api(), account).await {
-        Ok(Some(pack)) => pack,
-        Ok(None) => return not_found(),
+    let member = user.is_some_and(|user| user.account() == account);
+    // A stranger's pack and the pages that may show it come from one read,
+    // so a pack no page showed is never served to them, however the
+    // account's admins change things while the request runs.
+    let read = if member {
+        actions::account_theme(state.api(), account)
+            .await
+            .map(|pack| (pack, false))
+    } else {
+        actions::account_theme_and_shown(state.api(), account).await
+    };
+    let (pack, shown) = match read {
+        Ok((Some(pack), shown)) => (pack, shown),
+        Ok((None, _)) => return not_found(),
         Err(error) => return error.into_response(),
     };
     let (css, hash) = compiled(&pack);
     if requested != hash {
         return not_found();
     }
-    let member = user.is_some_and(|user| user.account() == account);
-    let mut access = Access {
-        member,
-        shown: false,
-        current: None,
-    };
-    if !member {
-        access.shown = match shown_publicly(&state, account).await {
-            Ok(shown) => shown,
-            Err(error) => return error.into_response(),
-        };
-        if access.shown {
-            access.current = match actions::account_theme(state.api(), account).await {
-                Ok(again) => again.map(|again| compiled(&again).1),
-                Err(error) => return error.into_response(),
-            };
-        }
-    }
-    let Some(cache) = access.cache(&hash) else {
+    let Some(cache) = cache(member, shown) else {
         return not_found();
     };
     let etag = HeaderValue::from_str(&format!("\"{hash}\"")).expect("hex is a valid header");
@@ -143,40 +136,16 @@ pub(crate) async fn serve(
         .into_response()
 }
 
-/// What a request for a stylesheet found, beyond the pack it read.
-struct Access {
-    /// The request is signed in to the stylesheet's account.
-    member: bool,
-    /// A published status page shows the account's theme.
-    shown: bool,
-    /// The current pack's hash, read again after `shown`.
-    current: Option<String>,
-}
-
-impl Access {
-    /// How to cache the stylesheet whose hash is `served`, or `None` to
-    /// refuse it. The pack and the pages are separate reads, so a stranger
-    /// gets it only if the pack is still the current one after the pages
-    /// were read: otherwise a pack replaced in between, which no page ever
-    /// showed, could be served and cached publicly.
-    fn cache(&self, served: &str) -> Option<&'static str> {
-        if self.member {
-            Some(PRIVATE_CACHE)
-        } else if self.shown && self.current.as_deref() == Some(served) {
-            Some(PUBLIC_CACHE)
-        } else {
-            None
-        }
+/// How to cache a stylesheet, or `None` to refuse it: privately for the
+/// account's users, publicly while a published status page shows it.
+fn cache(member: bool, shown: bool) -> Option<&'static str> {
+    if member {
+        Some(PRIVATE_CACHE)
+    } else if shown {
+        Some(PUBLIC_CACHE)
+    } else {
+        None
     }
-}
-
-/// Whether the account has a published status page that shows its theme:
-/// one with "Use the account's theme" on and the fish look.
-async fn shown_publicly(state: &WebState, account: AccountId) -> Result<bool, ApiError> {
-    let pages = state.api().storage().status_pages(account).await?;
-    Ok(pages
-        .iter()
-        .any(|page| page.published && page.use_theme && page.look == PageLook::Fish))
 }
 
 #[cfg(test)]
@@ -184,22 +153,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strangers_get_only_a_theme_still_shown_after_the_pages_were_read() {
-        let access = |member, shown, current: Option<&str>| Access {
-            member,
-            shown,
-            current: current.map(str::to_owned),
-        };
-        assert_eq!(access(true, false, None).cache("a"), Some(PRIVATE_CACHE));
-        assert_eq!(
-            access(false, true, Some("a")).cache("a"),
-            Some(PUBLIC_CACHE)
-        );
-        assert_eq!(access(false, false, Some("a")).cache("a"), None);
-        // Replaced (or removed) while the pages were read: pack "a" was read
-        // first, then a page was published showing pack "b".
-        assert_eq!(access(false, true, Some("b")).cache("a"), None);
-        assert_eq!(access(false, true, None).cache("a"), None);
+    fn only_members_and_shown_themes_are_served() {
+        assert_eq!(cache(true, false), Some(PRIVATE_CACHE));
+        assert_eq!(cache(true, true), Some(PRIVATE_CACHE));
+        assert_eq!(cache(false, true), Some(PUBLIC_CACHE));
+        assert_eq!(cache(false, false), None);
     }
 
     #[test]

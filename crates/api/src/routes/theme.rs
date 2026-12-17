@@ -57,6 +57,30 @@ pub async fn account_theme(
     }
 }
 
+/// The account's theme pack, read together with whether a published status
+/// page shows it, so the answer is about this pack: see
+/// [`Storage::setting_and_theme_shown`](uptimefish_storage::Storage::setting_and_theme_shown).
+/// An unreadable pack counts as none, as in [`account_theme`].
+pub async fn account_theme_and_shown(
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(Option<ThemePack>, bool), ApiError> {
+    let (value, shown) = state
+        .storage()
+        .setting_and_theme_shown(account, THEME_SETTING)
+        .await?;
+    let Some(value) = value else {
+        return Ok((None, shown));
+    };
+    match ThemePack::from_json(value) {
+        Ok(pack) => Ok((Some(pack), shown)),
+        Err(problem) => {
+            tracing::warn!(account = account.get(), %problem, "ignoring an unreadable theme pack");
+            Ok((None, shown))
+        }
+    }
+}
+
 /// Checks `value` and stores it as the account's theme pack. Owners and
 /// admins only. Refused with 422 `invalid_theme`, listing every problem,
 /// when the pack is not valid.

@@ -19,6 +19,28 @@ pub(super) async fn get(pool: &Pool, account: AccountId, key: &str) -> Result<Op
     Ok(row.map(|(value,)| value.0))
 }
 
+/// The setting `key`, and whether a published status page of the account
+/// shows the account's theme (`use_theme` on, fish look), from one
+/// statement, so the two describe the same moment.
+pub(super) async fn with_theme_shown(
+    pool: &Pool,
+    account: AccountId,
+    key: &str,
+) -> Result<(Option<Value>, bool)> {
+    check_key(key)?;
+    let (value, shown): (Option<Json<Value>>, i64) = sqlx::query_as(
+        "SELECT (SELECT value FROM settings WHERE account_id = $1 AND key = $2), \
+         CAST(CASE WHEN EXISTS (SELECT 1 FROM status_pages WHERE account_id = $1 \
+         AND published = TRUE AND use_theme = TRUE AND look = 'fish') \
+         THEN 1 ELSE 0 END AS BIGINT)",
+    )
+    .bind(sql_id(account.get()))
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
+    Ok((value.map(|value| value.0), shown != 0))
+}
+
 pub(super) async fn list(pool: &Pool, account: AccountId) -> Result<Vec<(String, Value)>> {
     let rows: Vec<(String, Json<Value>)> =
         sqlx::query_as("SELECT key, value FROM settings WHERE account_id = $1 ORDER BY key")
