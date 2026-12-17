@@ -16,9 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use uptimefish_api::actions;
-use uptimefish_core::theme::{
-    FontStack, MAX_RADIUS, PALETTE_KEYS, Palette, Problem, THEME_SCHEMA, ThemePack,
-};
+use uptimefish_core::theme::{FontStack, PALETTE_KEYS, Palette, Problem, THEME_SCHEMA, ThemePack};
 use url::form_urlencoded;
 
 use super::{html, html_with};
@@ -205,7 +203,8 @@ impl Draft {
     fn pack(&self) -> Value {
         let mut pack = Map::new();
         pack.insert("schema".into(), json!(THEME_SCHEMA));
-        pack.insert("name".into(), json!(self.name.trim()));
+        // As typed, as the API stores it: the checks refuse a blank name.
+        pack.insert("name".into(), json!(self.name));
         let mut fonts = Map::new();
         for (key, value) in [("body", &self.body), ("headings", &self.headings)] {
             if !value.is_empty() {
@@ -215,11 +214,13 @@ impl Draft {
         if !fonts.is_empty() {
             pack.insert("fonts".into(), Value::Object(fonts));
         }
-        if !self.radius.is_empty() {
-            let radius = self
-                .radius
+        // Typed as text, so a malformed number reaches the checks rather
+        // than arriving blank and clearing the radius.
+        let radius = self.radius.trim();
+        if !radius.is_empty() {
+            let radius = radius
                 .parse::<u64>()
-                .map_or_else(|_| json!(self.radius), |n| json!(n));
+                .map_or_else(|_| json!(radius), |n| json!(n));
             pack.insert("radius".into(), radius);
         }
         for (scheme, on) in [("dark", self.dark), ("light", self.light)] {
@@ -234,38 +235,14 @@ impl Draft {
         Value::Object(pack)
     }
 
-    /// The draft as a pack to preview, whether or not it passes the
-    /// checks: values that do not read keep the Fish look's, so only
-    /// parsed colours, numbers and listed fonts reach the stylesheet.
-    fn preview_pack(&self) -> ThemePack {
+    /// The draft as a pack to preview, when it passes the checks. Its name
+    /// does not matter here, so a new theme previews before it is named.
+    /// A draft that fails is not previewed: its colours could hide the very
+    /// messages that say what is wrong.
+    fn preview_pack(&self) -> Result<ThemePack, Vec<Problem>> {
         let mut value = self.pack();
-        let pack = value.as_object_mut().expect("an object");
-        pack.insert("name".into(), json!("Preview"));
-        if let Some(Value::Object(fonts)) = pack.get_mut("fonts") {
-            fonts.retain(|_, font| {
-                font.as_str()
-                    .is_some_and(|f| FontStack::ALL.iter().any(|s| s.as_str() == f))
-            });
-        }
-        match pack.get("radius").and_then(Value::as_u64) {
-            Some(radius) if radius <= u64::from(MAX_RADIUS) => {}
-            _ => {
-                pack.remove("radius");
-            }
-        }
-        for scheme in ["dark", "light"] {
-            if let Some(Value::Object(palette)) = pack.get_mut(scheme) {
-                for (key, color) in palette.iter_mut() {
-                    let reads = color
-                        .as_str()
-                        .is_some_and(|c| c.parse::<uptimefish_core::theme::Color>().is_ok());
-                    if !reads {
-                        *color = json!(fish_colour(scheme, key));
-                    }
-                }
-            }
-        }
-        ThemePack::from_json(value).unwrap_or_else(|_| ThemePack::fish())
+        value["name"] = json!("Preview");
+        ThemePack::parse(value)
     }
 
     /// The query string that previews this draft.
@@ -439,15 +416,20 @@ pub(crate) async fn save(
 }
 
 /// `GET /account/theme/preview.css`: the stylesheet of the draft in the
-/// query, checked or not, for the editor's preview. Owners and admins
-/// only, and never cached.
+/// query, for the editor's preview. A draft that fails the checks gets an
+/// empty 422, which the editor's script takes as "keep the last preview".
+/// Owners and admins only, and never cached.
 pub(crate) async fn preview_css(
     user: SignedIn,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let css = Draft::from_pairs(pairs).preview_pack().css();
+    let (status, css) = match Draft::from_pairs(pairs).preview_pack() {
+        Ok(pack) => (StatusCode::OK, pack.css()),
+        Err(_) => (StatusCode::UNPROCESSABLE_ENTITY, String::new()),
+    };
     Ok((
+        status,
         [
             (
                 header::CONTENT_TYPE,
@@ -502,23 +484,39 @@ mod tests {
         assert_eq!(pack["fonts"], json!({"body": "mono"}));
     }
 
-    /// The preview shows any draft, but only parsed values reach the
-    /// stylesheet: a tampered colour, font or radius keeps the Fish look's.
+    /// Only a draft that passes the checks is previewed, named or not; a
+    /// tampered value fails them, so it never reaches a stylesheet.
     #[test]
-    fn the_preview_never_writes_what_it_cannot_read() {
-        let draft = Draft::from_pairs(pairs(&[
-            ("dark", "on"),
+    fn only_drafts_that_pass_are_previewed() {
+        let mut fish = Draft::from_pack(None);
+        fish.dark = true;
+        let css = fish.preview_pack().unwrap().css();
+        assert!(css.contains("--bg: #052939;"), "{css}");
+        for (key, value) in [
             ("dark.bg", "red;}body{display:none"),
-            ("dark.text", "#ff0000"),
+            ("dark.down", "#0a3142"),
             ("body", "Comic Sans"),
             ("radius", "99"),
-        ]));
-        let css = draft.preview_pack().css();
-        assert!(css.contains("--bg: #052939;"), "{css}");
-        assert!(css.contains("--text: #ff0000;"), "{css}");
-        assert!(!css.contains("display"), "{css}");
-        assert!(!css.contains("Comic"), "{css}");
-        assert!(!css.contains("99px"), "{css}");
+            ("radius", "1e"),
+        ] {
+            let mut draft = Draft::from_pack(None);
+            draft.dark = true;
+            match key {
+                "body" => draft.body = value.to_owned(),
+                "radius" => draft.radius = value.to_owned(),
+                _ => {
+                    draft.colours.insert(key.to_owned(), value.to_owned());
+                }
+            }
+            assert!(draft.preview_pack().is_err(), "{key}: {value}");
+        }
+    }
+
+    /// The name is stored as typed, as the API stores it.
+    #[test]
+    fn names_are_kept_as_typed() {
+        let draft = Draft::from_pairs(pairs(&[("name", " Harbour ")]));
+        assert_eq!(draft.pack()["name"], " Harbour ");
     }
 
     #[test]

@@ -20,7 +20,7 @@
       {% if let Some(message) = errors.get(font.name) %}<p class="error" id="e-{{ font.name }}">{{ message }}</p>{% endif %}
     </div>
     {% endfor %}
-    {% call m::input("radius", "Corner radius", radius, "number", "In pixels: 0 for square, up to 16. Blank keeps the Fish look's.", errors) %}{% endcall %}
+    {% call m::input("radius", "Corner radius", radius, "text", "In pixels: 0 for square, up to 16. Blank keeps the Fish look's.", errors) %}{% endcall %}
   </div>
   {% for scheme in schemes %}
   <fieldset class="group">
@@ -38,6 +38,7 @@
     </div>
   </fieldset>
   {% endfor %}
+  <p id="theme-preview-status" class="notice warn" role="status" hidden>Some colours do not pass the contrast checks yet, so the page still previews the last version that did. Save to see what to fix.</p>
   <div class="form-actions">
     <button type="submit" class="button primary">Save theme</button>
     <a class="button" href="/account">Cancel</a>

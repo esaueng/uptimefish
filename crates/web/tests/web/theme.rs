@@ -509,24 +509,112 @@ async fn the_editor_shows_each_problem_by_its_field_and_saves_nothing() {
     );
 }
 
-/// The preview compiles any draft, checked or not, but only from values
-/// it can read, and is never cached.
+/// The preview compiles a draft that passes the checks, named or not, and
+/// is never cached. One that fails gets an empty 422, so its colours can
+/// never hide the editor's own messages.
 #[tokio::test]
-async fn the_preview_stylesheet_compiles_the_draft() {
+async fn the_preview_stylesheet_compiles_only_drafts_that_pass() {
     let app = app().await;
     let owner = app.setup().await;
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("dark", "on");
+    for (key, value) in fish_dark_fields() {
+        query.append_pair(&key, &value);
+    }
+    query.append_pair("radius", "3");
+    query.append_pair("body", "mono");
     let css = app
-        .get("/account/theme/preview.css?dark=on&dark.bg=%23000000&dark.text=red%3B%7D&radius=3")
+        .get(&format!("/account/theme/preview.css?{}", query.finish()))
         .cookie(&owner)
         .send()
         .await;
     css.ok();
     assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
     assert_eq!(css.header("cache-control"), Some("no-store"));
-    assert!(css.text.contains("--bg: #000000;"), "{}", css.text);
-    assert!(css.text.contains("--text: #ffeccb;"), "{}", css.text);
+    assert!(css.text.contains("--bg: #052939;"), "{}", css.text);
     assert!(css.text.contains("--r-card: 3px;"), "{}", css.text);
-    assert!(!css.text.contains("red"), "{}", css.text);
+
+    for bad in [
+        // Down as dark as the cards: its own error text would vanish.
+        "dark=on&dark.down=%230a3142",
+        "dark=on&dark.text=red%3B%7D",
+        "radius=1e",
+        "body=Comic+Sans",
+    ] {
+        let refused = app
+            .get(&format!("/account/theme/preview.css?{bad}"))
+            .cookie(&owner)
+            .send()
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(refused.text, "", "{bad}");
+        assert_eq!(refused.header("cache-control"), Some("no-store"), "{bad}");
+    }
+}
+
+/// A malformed radius is reported, never taken as blank: blank would put
+/// the Fish look's corners back without a word.
+#[tokio::test]
+async fn a_malformed_radius_is_refused_not_cleared() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut pack = harbour();
+    pack["radius"] = json!(8);
+    set_theme(&app, account, &pack).await;
+    let page = app.get("/account/theme").cookie(&owner).send().await;
+    assert!(
+        page.ok()
+            .text
+            .contains(r#"id="f-radius" name="radius" type="text" value="8""#),
+        "{}",
+        page.text
+    );
+    let refused = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&[("name", "Harbour"), ("radius", "1e")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused
+            .text
+            .contains(r#"id="f-radius" name="radius" type="text" value="1e" aria-invalid="true""#),
+        "{}",
+        refused.text
+    );
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored.unwrap()["radius"], 8);
+}
+
+/// The editor stores the name as typed, as the API does, so opening and
+/// saving a theme an agent wrote changes nothing.
+#[tokio::test]
+async fn saving_keeps_the_name_as_typed() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let saved = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&[("name", " Harbour "), ("radius", "0")])
+        .send()
+        .await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        Some(json!({"schema": 1, "name": " Harbour ", "radius": 0}))
+    );
 }
 
 #[tokio::test]
