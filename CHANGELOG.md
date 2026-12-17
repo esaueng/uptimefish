@@ -11,6 +11,12 @@ cut.
 
 ## Unreleased
 
+- A theme editor under Account → Theme (`/account/theme`) for owners and
+  admins: colour pickers for dark and light, fonts and corner radius, with a
+  live preview of the page as you change them. It saves the same theme pack
+  as the API, through the same contrast checks, and shows each problem by
+  its field.
+
 - Theming tools for people and agents: `GET /api/v1/theme/fish` returns the
   Fish look's colours as a valid pack to start from, and
   `GET /api/v1/theme/guide` serves a theming guide
