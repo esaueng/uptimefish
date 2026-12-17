@@ -396,8 +396,12 @@ const SOFT: f64 = 0.10;
 const PACK_KEYS: [&str; 6] = ["schema", "name", "dark", "light", "fonts", "radius"];
 
 /// Reads a pack's JSON by hand, so that every unknown key and malformed
-/// value is reported with its path rather than only the first.
-fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
+/// value is reported with its path rather than only the first. Returns the
+/// pack read so far, with neutral stand-ins for the parts that could not be
+/// read (which are already reported), so [`ThemePack::validate`] can check
+/// the rest in the same pass. `null` is refused like any other wrong type,
+/// as the JSON Schema does: leave a part out instead.
+fn read(value: &serde_json::Value) -> Result<(ThemePack, Vec<Problem>), Vec<Problem>> {
     use serde_json::Value;
     let mut problems = Vec::new();
     let Value::Object(map) = value else {
@@ -416,7 +420,7 @@ fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
             Some(n) => n,
             None => {
                 problems.push(Problem::new("schema", format!("must be {THEME_SCHEMA}")));
-                0
+                THEME_SCHEMA
             }
         },
         None => {
@@ -424,25 +428,25 @@ fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
                 "schema",
                 format!("required; it is {THEME_SCHEMA}"),
             ));
-            0
+            THEME_SCHEMA
         }
     };
     let name = match map.get("name") {
         Some(Value::String(name)) => name.clone(),
         Some(_) => {
             problems.push(Problem::new("name", "must be a string"));
-            String::new()
+            UNREAD_NAME.to_owned()
         }
         None => {
             problems.push(Problem::new("name", "required"));
-            String::new()
+            UNREAD_NAME.to_owned()
         }
     };
     let dark = read_palette(map.get("dark"), "dark", &mut problems);
     let light = read_palette(map.get("light"), "light", &mut problems);
     let mut fonts = Fonts::default();
     match map.get("fonts") {
-        None | Some(Value::Null) => {}
+        None => {}
         Some(Value::Object(given)) => {
             for (key, value) in given {
                 let slot = match key.as_str() {
@@ -461,7 +465,6 @@ fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
                     .and_then(|text| FontStack::ALL.into_iter().find(|f| f.as_str() == text));
                 match found {
                     Some(font) => *slot = Some(font),
-                    None if value.is_null() => {}
                     None => problems.push(Problem::new(
                         format!("fonts.{key}"),
                         format!(
@@ -475,7 +478,7 @@ fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
         Some(_) => problems.push(Problem::new("fonts", "must be an object")),
     }
     let radius = match map.get("radius") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(value) => match value.as_u64().and_then(|n| u8::try_from(n).ok()) {
             Some(radius) => Some(radius),
             None => {
@@ -487,19 +490,20 @@ fn read(value: &serde_json::Value) -> Result<ThemePack, Vec<Problem>> {
             }
         },
     };
-    if problems.is_empty() {
-        Ok(ThemePack {
-            schema,
-            name,
-            dark,
-            light,
-            fonts,
-            radius,
-        })
-    } else {
-        Err(problems)
-    }
+    let pack = ThemePack {
+        schema,
+        name,
+        dark,
+        light,
+        fonts,
+        radius,
+    };
+    Ok((pack, problems))
 }
+
+/// The name [`read`] stands in for one it could not read, so `validate`
+/// does not report it twice.
+const UNREAD_NAME: &str = "(unread)";
 
 /// Reads one palette, reporting each missing, malformed or unknown colour.
 fn read_palette(
@@ -509,7 +513,7 @@ fn read_palette(
 ) -> Option<Palette> {
     use serde_json::Value;
     let map = match value {
-        None | Some(Value::Null) => return None,
+        None => return None,
         Some(Value::Object(map)) => map,
         Some(_) => {
             problems.push(Problem::new(scheme, "must be an object of colours"));
@@ -558,8 +562,8 @@ impl ThemePack {
     /// [`validate`](Self::validate) finds, so a tool can fix them all at
     /// once.
     pub fn parse(value: serde_json::Value) -> Result<Self, Vec<Problem>> {
-        let pack = read(&value)?;
-        let problems = pack.validate();
+        let (pack, mut problems) = read(&value)?;
+        problems.extend(pack.validate());
         if problems.is_empty() {
             Ok(pack)
         } else {
@@ -853,12 +857,18 @@ impl Palette {
         // Badges and notices sit on a 10% tint of their status colour over
         // the page or a card (never the top surface, which only marks the
         // current navigation entry), labelled in the status colour or in
-        // `text`.
+        // `text`, with links in `accent`.
         for (status, color) in squares {
             for (bg_name, bg) in &backgrounds[..3] {
                 let (bg_name, bg) = (*bg_name, *bg);
                 let tint = bg.mix(color, SOFT);
-                for (label, label_color) in [(status, color), ("text", self.text)] {
+                let labels = [
+                    (status, color),
+                    ("text", self.text),
+                    // Links in notices, such as a maintenance notice's.
+                    ("accent", self.accent),
+                ];
+                for (label, label_color) in labels {
                     let ratio = contrast(label_color, tint);
                     if ratio < TEXT_CONTRAST {
                         problems.push(Problem::new(
@@ -1048,6 +1058,15 @@ mod tests {
 
         assert_eq!(paths(json!([])), [""]);
         assert_eq!(paths(json!({})), ["schema", "name"]);
+        // `null` is not a way to leave a part out, as in the JSON Schema.
+        for key in ["dark", "fonts", "radius"] {
+            let mut value = serde_json::to_value(pack()).unwrap();
+            value[key] = serde_json::Value::Null;
+            assert_eq!(paths(value), [key]);
+        }
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["fonts"]["headings"] = serde_json::Value::Null;
+        assert_eq!(paths(value), ["fonts.headings"]);
     }
 
     /// An agent can fix everything in one pass: every malformed value is
@@ -1060,6 +1079,7 @@ mod tests {
         value["radius"] = json!(400);
         value["fonts"]["serif"] = json!("book");
         value["custom_css"] = json!("body {}");
+        value["light"] = serde_json::to_value(fish_dark()).unwrap();
         let mut paths: Vec<_> = ThemePack::parse(value)
             .unwrap_err()
             .into_iter()
@@ -1073,9 +1093,19 @@ mod tests {
                 "dark.bg",
                 "dark.muted",
                 "fonts.serif",
+                "light.bg",
                 "radius"
             ]
         );
+
+        // A value that reads but is out of range is reported in the same
+        // pass as one that does not read.
+        let mut value = serde_json::to_value(pack()).unwrap();
+        value["sparkle"] = json!(true);
+        value["radius"] = json!(MAX_RADIUS + 1);
+        let problems = ThemePack::parse(value).unwrap_err();
+        let paths: Vec<_> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["sparkle", "radius"]);
     }
 
     /// Uptime squares paint empty days and the shapes cut out of down,
@@ -1100,6 +1130,39 @@ mod tests {
                 "{status}: {problems:?}"
             );
         }
+    }
+
+    /// Notices hold links in `accent` over a status tint.
+    #[test]
+    fn notice_links_keep_their_contrast_on_the_tint() {
+        let mut bad = pack();
+        let dark = bad.dark.as_mut().unwrap();
+        for surface in [
+            &mut dark.bg,
+            &mut dark.surface,
+            &mut dark.surface_2,
+            &mut dark.surface_3,
+        ] {
+            *surface = Color::BLACK;
+        }
+        for status in [
+            &mut dark.up,
+            &mut dark.warn,
+            &mut dark.down,
+            &mut dark.maint,
+        ] {
+            *status = Color::WHITE;
+        }
+        dark.text = Color::WHITE;
+        dark.accent = c("#777777");
+        assert!(contrast(dark.accent, Color::BLACK) >= TEXT_CONTRAST);
+        let problems = bad.validate();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.path == "dark.accent" && p.message.contains("maint tint")),
+            "{problems:?}"
+        );
     }
 
     /// Badges are labelled in their status colour over a tint of it, which

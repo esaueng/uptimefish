@@ -91,10 +91,7 @@ async fn signed_in_pages_link_the_accounts_stylesheet() {
     let css = app.get(&href).cookie(&owner).send().await;
     css.ok();
     assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
-    assert_eq!(
-        css.header("cache-control"),
-        Some("private, max-age=31536000, immutable")
-    );
+    assert_eq!(css.header("cache-control"), Some("private, no-cache"));
     assert!(css.text.contains("--bg: #052939;"));
     assert!(css.text.contains("--r-card: 0px;"));
     assert!(css.text.contains(r#":root:not([data-look="plain"])"#));
@@ -166,10 +163,7 @@ async fn status_pages_show_the_theme_only_when_opted_in_with_the_fish_look() {
     let href = theme_link(&themed.ok().text).expect("a theme link");
     let css = app.get(&href).send().await;
     css.ok();
-    assert_eq!(
-        css.header("cache-control"),
-        Some("public, max-age=31536000, immutable")
-    );
+    assert_eq!(css.header("cache-control"), Some("public, max-age=30"));
     for slug in ["fish", "basic"] {
         let other = app.get(&format!("/status/{slug}")).send().await;
         assert_eq!(theme_link(&other.ok().text), None, "{slug}");
@@ -290,8 +284,54 @@ async fn a_dashboard_only_theme_is_private_to_the_account() {
     page_with(&app, account, "themed", true, PageLook::Fish, true).await;
     let public = app.get(&href).send().await;
     public.ok();
-    assert_eq!(
-        public.header("cache-control"),
-        Some("public, max-age=31536000, immutable")
-    );
+    assert_eq!(public.header("cache-control"), Some("public, max-age=30"));
+}
+
+/// Access ends when it should: a member's revalidation after signing out,
+/// and a stranger's request once no published page shows the theme.
+#[tokio::test]
+async fn access_ends_with_the_session_and_the_last_page() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    set_theme(&app, account, &harbour()).await;
+    let page = app.get("/").cookie(&owner).send().await;
+    let href = theme_link(&page.ok().text).unwrap();
+    let css = app.get(&href).cookie(&owner).send().await;
+    let etag = css.ok().header("etag").unwrap().to_owned();
+    app.post("/logout").cookie(&owner).send().await;
+    let after = app
+        .get(&href)
+        .cookie(&owner)
+        .header("if-none-match", &etag)
+        .send()
+        .await;
+    assert_eq!(after.status, StatusCode::NOT_FOUND);
+
+    page_with(&app, account, "themed", true, PageLook::Fish, true).await;
+    app.get(&href).send().await.ok();
+    let pages = app.store.status_pages(account).await.unwrap();
+    let mut input = StatusPageInput {
+        slug: "themed".into(),
+        title: "themed status".into(),
+        description: String::new(),
+        published: false,
+        custom_hostname: None,
+        bar_window: None,
+        look: None,
+        subscriptions_enabled: None,
+        use_theme: None,
+    };
+    app.store
+        .update_status_page(account, pages[0].id, &input, app.now())
+        .await
+        .unwrap();
+    assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
+    input.published = true;
+    input.use_theme = Some(false);
+    app.store
+        .update_status_page(account, pages[0].id, &input, app.now())
+        .await
+        .unwrap();
+    assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
 }

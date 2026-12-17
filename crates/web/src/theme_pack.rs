@@ -4,17 +4,21 @@
 //! served at `/theme/{account}/{hash}.css`, where `hash` is taken from the
 //! CSS itself. Pages link it after `app.css`: signed-in pages always, and a
 //! public status page when its owner turned "Use the account's theme" on
-//! and it has the fish look. The URL changes whenever the CSS does, so the
-//! file is cached for good, and the Content Security Policy needs no
-//! change: it is a same-origin stylesheet, never an inline style.
+//! and it has the fish look. The URL changes whenever the CSS does, and the
+//! Content Security Policy needs no change: it is a same-origin stylesheet,
+//! never an inline style.
 //!
-//! Who may load it: the account's own signed-in users, privately cached;
-//! and anyone, publicly cached, while the account has a published status
-//! page that shows the theme. Otherwise, and when the hash is not the
-//! account's current one, it answers 404. A pack's hash can be predicted
-//! (a pack that only sets a radius has 17 possible stylesheets), so the
-//! hash alone is not what keeps a dashboard-only theme private. A page left
-//! open across a change falls back to the Fish look until it reloads.
+//! Who may load it: the account's own signed-in users, and anyone while
+//! the account has a published status page that shows the theme.
+//! Otherwise, and when the hash is not the account's current one, it
+//! answers 404. A pack's hash can be predicted (a pack that only sets a
+//! radius has 17 possible stylesheets), so the hash alone is not what keeps
+//! a dashboard-only theme private. Caching follows the access rule rather
+//! than the hash: a member's copy is revalidated on every use, so it is not
+//! reused after signing out, and a public copy lives as long as the status
+//! page that links it (30 seconds), so it is not served long after the last
+//! page stops showing the theme. A page left open across a change falls
+//! back to the Fish look until it reloads.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -31,11 +35,12 @@ use crate::state::WebState;
 /// The stylesheet route.
 pub(crate) const ROUTE: &str = "/theme/{account}/{file}";
 
-/// A hashed URL never changes content. Shown on a public status page.
-const PUBLIC_CACHE: &str = "public, max-age=31536000, immutable";
+/// A theme a published status page shows: cached as long as the page.
+const PUBLIC_CACHE: &str = crate::pages::public::CACHE_CONTROL;
 
-/// The same, for a theme only the account's users may load.
-const PRIVATE_CACHE: &str = "private, max-age=31536000, immutable";
+/// A theme only the account's users may load: kept by their browser, but
+/// checked with the server (a 304) before each use, so signing out ends it.
+const PRIVATE_CACHE: &str = "private, no-cache";
 
 /// The pack's CSS and the hash that names it: the first 16 bytes of its
 /// SHA-256, in hex.
@@ -89,14 +94,26 @@ pub(crate) async fn serve(
     if requested != hash {
         return not_found();
     }
-    let cache = if user.is_some_and(|user| user.account() == account) {
-        PRIVATE_CACHE
-    } else {
-        match shown_publicly(&state, account).await {
-            Ok(true) => PUBLIC_CACHE,
-            Ok(false) => return not_found(),
+    let member = user.is_some_and(|user| user.account() == account);
+    let mut access = Access {
+        member,
+        shown: false,
+        current: None,
+    };
+    if !member {
+        access.shown = match shown_publicly(&state, account).await {
+            Ok(shown) => shown,
             Err(error) => return error.into_response(),
+        };
+        if access.shown {
+            access.current = match actions::account_theme(state.api(), account).await {
+                Ok(again) => again.map(|again| compiled(&again).1),
+                Err(error) => return error.into_response(),
+            };
         }
+    }
+    let Some(cache) = access.cache(&hash) else {
+        return not_found();
     };
     let etag = HeaderValue::from_str(&format!("\"{hash}\"")).expect("hex is a valid header");
     let cached = headers
@@ -126,6 +143,33 @@ pub(crate) async fn serve(
         .into_response()
 }
 
+/// What a request for a stylesheet found, beyond the pack it read.
+struct Access {
+    /// The request is signed in to the stylesheet's account.
+    member: bool,
+    /// A published status page shows the account's theme.
+    shown: bool,
+    /// The current pack's hash, read again after `shown`.
+    current: Option<String>,
+}
+
+impl Access {
+    /// How to cache the stylesheet whose hash is `served`, or `None` to
+    /// refuse it. The pack and the pages are separate reads, so a stranger
+    /// gets it only if the pack is still the current one after the pages
+    /// were read: otherwise a pack replaced in between, which no page ever
+    /// showed, could be served and cached publicly.
+    fn cache(&self, served: &str) -> Option<&'static str> {
+        if self.member {
+            Some(PRIVATE_CACHE)
+        } else if self.shown && self.current.as_deref() == Some(served) {
+            Some(PUBLIC_CACHE)
+        } else {
+            None
+        }
+    }
+}
+
 /// Whether the account has a published status page that shows its theme:
 /// one with "Use the account's theme" on and the fish look.
 async fn shown_publicly(state: &WebState, account: AccountId) -> Result<bool, ApiError> {
@@ -133,4 +177,34 @@ async fn shown_publicly(state: &WebState, account: AccountId) -> Result<bool, Ap
     Ok(pages
         .iter()
         .any(|page| page.published && page.use_theme && page.look == PageLook::Fish))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strangers_get_only_a_theme_still_shown_after_the_pages_were_read() {
+        let access = |member, shown, current: Option<&str>| Access {
+            member,
+            shown,
+            current: current.map(str::to_owned),
+        };
+        assert_eq!(access(true, false, None).cache("a"), Some(PRIVATE_CACHE));
+        assert_eq!(
+            access(false, true, Some("a")).cache("a"),
+            Some(PUBLIC_CACHE)
+        );
+        assert_eq!(access(false, false, Some("a")).cache("a"), None);
+        // Replaced (or removed) while the pages were read: pack "a" was read
+        // first, then a page was published showing pack "b".
+        assert_eq!(access(false, true, Some("b")).cache("a"), None);
+        assert_eq!(access(false, true, None).cache("a"), None);
+    }
+
+    #[test]
+    fn caching_follows_access() {
+        assert_eq!(PRIVATE_CACHE, "private, no-cache");
+        assert_eq!(PUBLIC_CACHE, "public, max-age=30");
+    }
 }

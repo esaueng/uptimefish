@@ -449,15 +449,17 @@ against `border`, which paints empty uptime squares and the shapes cut out
 of down and maintenance squares; and 4.5:1 for those four colours and
 `text` on a 10% tint of each status colour over `bg`, `surface` and
 `surface_2`, where badges and notices sit. A dark palette's `bg` must be
-darker than its `text`, and a light one's lighter. Every problem is
-reported at once, each with its path, such as `dark.muted`, and for
+darker than its `text`, and a light one's lighter. Links in `accent` are
+held to the same 4.5:1 on those tints. `null` is not accepted in place of
+a part; leave it out. Every problem is reported at once, each with its path, such as `dark.muted`, and for
 contrast the ratio it reached.
 
 Pages load the compiled pack from `/theme/{account}/{hash}.css`, a
 same-origin stylesheet named by its content, so the Content Security Policy
-is unchanged. The account's signed-in users may load it (privately cached);
-anyone may (publicly cached) while a published status page shows the
-theme. Otherwise it answers 404.
+is unchanged. The account's signed-in users may load it (`private,
+no-cache`, so it is checked again on each use); anyone may while a published
+status page shows the theme (`public, max-age=30`, like the page).
+Otherwise it answers 404.
 
 ```sh
 curl -X PUT https://status.example.com/api/v1/theme \
