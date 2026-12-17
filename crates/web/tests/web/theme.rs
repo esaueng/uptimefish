@@ -584,6 +584,10 @@ async fn a_malformed_radius_is_refused_not_cleared() {
         "{}",
         refused.text
     );
+    // While the errors show, the page keeps the saved theme, not a
+    // preview of a draft that fails.
+    let link = theme_link(&refused.text).expect("the saved theme's link");
+    assert!(link.starts_with("/theme/"), "{link}");
     let stored = app
         .store
         .setting(account, "appearance.theme")

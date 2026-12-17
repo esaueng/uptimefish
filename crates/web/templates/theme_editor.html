@@ -38,7 +38,8 @@
     </div>
   </fieldset>
   {% endfor %}
-  <p id="theme-preview-status" class="notice warn" role="status" hidden>Some colours do not pass the contrast checks yet, so the page still previews the last version that did. Save to see what to fix.</p>
+  {#- Always present and empty until needed, so screen readers announce it. -#}
+  <div id="theme-preview-status" role="status"></div>
   <div class="form-actions">
     <button type="submit" class="button primary">Save theme</button>
     <a class="button" href="/account">Cancel</a>

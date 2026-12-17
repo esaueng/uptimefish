@@ -331,8 +331,12 @@ fn editor(
         || schemes
             .iter()
             .any(|s: &SchemeForm| s.colours.iter().any(|c| !c.problems.is_empty()));
+    // Preview the draft when it passes; otherwise keep the account's saved
+    // theme, as the script does while editing.
     let mut layout = Layout::signed_in("Theme", "account", user);
-    layout.theme_css = Some(format!("{PREVIEW_ROUTE}?{}", draft.query()));
+    if draft.preview_pack().is_ok() {
+        layout.theme_css = Some(format!("{PREVIEW_ROUTE}?{}", draft.query()));
+    }
     EditorPage {
         layout,
         route: ROUTE,
