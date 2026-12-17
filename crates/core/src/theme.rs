@@ -550,6 +550,20 @@ fn read_palette(
 }
 
 impl ThemePack {
+    /// The Fish look's colours as a pack, to start a theme from: change
+    /// what you like and leave out what you don't. Fonts and corners are
+    /// left out, so they stay the Fish look's.
+    pub fn fish() -> Self {
+        Self {
+            schema: THEME_SCHEMA,
+            name: "Fish".to_owned(),
+            dark: Some(Palette::FISH_DARK),
+            light: Some(Palette::FISH_LIGHT),
+            fonts: Fonts::default(),
+            radius: None,
+        }
+    }
+
     /// Reads a pack from JSON. The error says what could not be read, such
     /// as an unknown key or a colour that is not `#rrggbb`; it does not
     /// check contrast, which [`validate`](Self::validate) does.
@@ -699,7 +713,67 @@ fn block(css: &mut String, selector: &str, first: Option<&str>, tokens: &[String
     css.push_str(if nested { "  }\n" } else { "}\n" });
 }
 
+/// `#rrggbb` as a number, for the built-in palettes.
+const fn rgb(hex: u32) -> Color {
+    let [_, r, g, b] = hex.to_be_bytes();
+    Color([r, g, b])
+}
+
 impl Palette {
+    /// The Fish look's dark colours, as `app.css` sets them.
+    pub const FISH_DARK: Self = Self {
+        bg: rgb(0x05_29_39),
+        surface: rgb(0x0a_31_42),
+        surface_2: rgb(0x0f_39_4b),
+        surface_3: rgb(0x16_43_57),
+        border: rgb(0x2a_51_62),
+        border_strong: rgb(0x6a_8f_9a),
+        text: rgb(0xff_ec_cb),
+        text_2: rgb(0xf3_e3_c4),
+        muted: rgb(0xa9_c3_c6),
+        accent: rgb(0xff_ec_cb),
+        focus: rgb(0xff_e6_b6),
+        primary: rgb(0xff_e6_b6),
+        primary_text: rgb(0x05_29_39),
+        button: rgb(0x1b_47_5a),
+        danger: rgb(0xff_8a_5c),
+        danger_text: rgb(0x05_29_39),
+        up: rgb(0x7f_d6_b4),
+        warn: rgb(0xf2_a6_5a),
+        down: rgb(0xff_8a_5c),
+        paused: rgb(0xa7_bc_c2),
+        maint: rgb(0xe5_b6_60),
+    };
+
+    /// The Fish look's light colours, as `app.css` sets them, except for
+    /// two status colours. A pack's status colour is also its text and
+    /// badge label, on a 10% tint, so `warn` is the Fish look's darker
+    /// warning text colour and `down` is a shade darker than the Fish
+    /// look's (`#b23a10`, still the `danger` button).
+    pub const FISH_LIGHT: Self = Self {
+        bg: rgb(0xfd_f5_e4),
+        surface: rgb(0xff_fa_f0),
+        surface_2: rgb(0xf7_ec_d6),
+        surface_3: rgb(0xef_e1_c4),
+        border: rgb(0xdc_cd_b0),
+        border_strong: rgb(0x6d_7f_7b),
+        text: rgb(0x10_2e_39),
+        text_2: rgb(0x1d_3d_48),
+        muted: rgb(0x46_63_6b),
+        accent: rgb(0x10_2e_39),
+        focus: rgb(0x10_2e_39),
+        primary: rgb(0x10_2e_39),
+        primary_text: rgb(0xfd_f5_e4),
+        button: rgb(0xf1_e4_c8),
+        danger: rgb(0xb2_3a_10),
+        danger_text: rgb(0xfd_f5_e4),
+        up: rgb(0x0a_6e_55),
+        warn: rgb(0x8a_4a_08),
+        down: rgb(0xa8_36_0e),
+        paused: rgb(0x4c_61_68),
+        maint: rgb(0x7a_54_10),
+    };
+
     /// A palette from its colours in [`PALETTE_KEYS`] order.
     fn from_colors(c: [Color; 21]) -> Self {
         Self {
@@ -963,31 +1037,8 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// The Fish look's own dark palette, from app.css.
     fn fish_dark() -> Palette {
-        Palette {
-            bg: c("#052939"),
-            surface: c("#0a3142"),
-            surface_2: c("#0f394b"),
-            surface_3: c("#164357"),
-            border: c("#2a5162"),
-            border_strong: c("#6a8f9a"),
-            text: c("#ffeccb"),
-            text_2: c("#f3e3c4"),
-            muted: c("#a9c3c6"),
-            accent: c("#ffeccb"),
-            focus: c("#ffe6b6"),
-            primary: c("#ffe6b6"),
-            primary_text: c("#052939"),
-            button: c("#1b475a"),
-            danger: c("#ff8a5c"),
-            danger_text: c("#052939"),
-            up: c("#7fd6b4"),
-            warn: c("#f2a65a"),
-            down: c("#ff8a5c"),
-            paused: c("#a7bcc2"),
-            maint: c("#e5b660"),
-        }
+        Palette::FISH_DARK
     }
 
     fn pack() -> ThemePack {
@@ -1017,6 +1068,18 @@ mod tests {
     #[test]
     fn the_fish_palette_passes() {
         assert_eq!(pack().validate(), []);
+    }
+
+    /// The starting pack agents and the CLI hand out is valid as it is,
+    /// and reads back from its own JSON.
+    #[test]
+    fn the_fish_pack_is_a_valid_start() {
+        let fish = ThemePack::fish();
+        assert_eq!(fish.validate(), []);
+        let value = serde_json::to_value(&fish).unwrap();
+        assert_eq!(value["light"]["bg"], "#fdf5e4");
+        assert_eq!(value["dark"]["maint"], "#e5b660");
+        assert_eq!(ThemePack::parse(value).unwrap(), fish);
     }
 
     #[test]

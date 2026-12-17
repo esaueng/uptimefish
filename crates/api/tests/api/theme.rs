@@ -235,3 +235,173 @@ async fn status_pages_opt_into_the_theme_and_keep_it_when_left_out() {
     assert_eq!(kept.body["use_theme"], true);
     assert_eq!(kept.body["look"], "fish");
 }
+
+/// Agents start from the Fish colours rather than inventing all of them:
+/// the starting pack is valid as served and may be stored as it is.
+#[tokio::test]
+async fn the_fish_pack_is_a_valid_place_to_start() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let fish = app.get("/api/v1/theme/fish").auth(&viewer).send().await;
+    fish.expect(StatusCode::OK, "");
+    let pack = fish.body["theme"].clone();
+    assert_eq!(pack["name"], "Fish");
+    assert_eq!(pack["dark"]["bg"], "#052939");
+    assert_eq!(pack["light"]["bg"], "#fdf5e4");
+    let checked = app
+        .post("/api/v1/theme/validate")
+        .auth(&viewer)
+        .json(pack.clone())
+        .send()
+        .await;
+    assert_eq!(checked.body["valid"], true, "{}", checked.text);
+    let put = app
+        .put("/api/v1/theme")
+        .auth(&owner)
+        .json(pack.clone())
+        .send()
+        .await;
+    put.expect(StatusCode::OK, "");
+    assert_eq!(put.body["theme"], pack);
+    app.get("/api/v1/theme/fish")
+        .send()
+        .await
+        .expect(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+/// The guide an agent reads names every endpoint, colour and font, so it
+/// cannot fall behind the format unnoticed.
+#[tokio::test]
+async fn the_guide_is_served_and_covers_the_format() {
+    use uptimefish_core::theme::{FontStack, MAX_RADIUS, PALETTE_KEYS};
+
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let guide = app.get("/api/v1/theme/guide").auth(&viewer).send().await;
+    guide.expect(StatusCode::OK, "");
+    assert_eq!(
+        guide.headers["content-type"],
+        "text/markdown; charset=utf-8"
+    );
+    let text = &guide.text;
+    for path in [
+        "GET /theme`",
+        "PUT /theme`",
+        "DELETE /theme`",
+        "POST /theme/validate`",
+        "GET /theme/schema`",
+        "GET /theme/fish`",
+        "GET /api/v1/theme/guide`",
+    ] {
+        assert!(text.contains(path), "{path}");
+    }
+    for key in PALETTE_KEYS {
+        assert!(text.contains(&format!("`{key}`")), "{key}");
+    }
+    for font in FontStack::ALL {
+        assert!(text.contains(&format!("`{}`", font.as_str())), "{font:?}");
+    }
+    assert!(text.contains(&format!("from 0 (square) to {MAX_RADIUS}")));
+    app.get("/api/v1/theme/guide")
+        .send()
+        .await
+        .expect(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+/// The guide's example pack is valid as printed, so an agent that copies
+/// it gets a pack the server takes.
+#[tokio::test]
+async fn the_guides_example_pack_is_valid() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let guide = app.get("/api/v1/theme/guide").auth(&owner).send().await;
+    let example = guide
+        .text
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .map(|(json, _)| json)
+        .expect("a JSON example");
+    let pack: Value = serde_json::from_str(example).unwrap();
+    let checked = app
+        .post("/api/v1/theme/validate")
+        .auth(&owner)
+        .json(pack)
+        .send()
+        .await;
+    assert_eq!(checked.body["valid"], true, "{}", checked.text);
+}
+
+/// The guide's steps for turning the theme on for a status page: build
+/// the update from the page as read, and keep its sections, names and
+/// settings.
+#[tokio::test]
+async fn the_guides_status_page_steps_keep_the_page() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let api = app.monitor(&owner, "API").await;
+    let web = app.monitor(&owner, "Web").await;
+    let created = app
+        .post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(json!({
+            "slug": "acme", "title": "Acme", "description": "Our services",
+            "published": true, "bar_window": "90d", "subscriptions_enabled": true,
+            "custom_hostname": "status.acme.io",
+            "sections": [
+                { "name": "Core", "monitors": [{ "monitor": api, "display_name": "Public API" }] },
+                { "name": "", "monitors": [{ "monitor": web }] }
+            ]
+        }))
+        .send()
+        .await;
+    created.expect(StatusCode::CREATED, "");
+    let path = format!("/api/v1/status-pages/{}", created.body["id"]);
+    let read = app.get(&path).auth(&owner).send().await;
+
+    // As THEMING.md says: keep these, drop section ids and the rest, and
+    // set the look and the theme.
+    let mut body = read.body.clone();
+    let page = body.as_object_mut().unwrap();
+    for key in [
+        "id",
+        "monitors",
+        "subscriptions_available",
+        "created_at",
+        "updated_at",
+    ] {
+        page.remove(key);
+    }
+    for section in page["sections"].as_array_mut().unwrap() {
+        section.as_object_mut().unwrap().remove("id");
+    }
+    page.insert("look".into(), json!("fish"));
+    page.insert("use_theme".into(), json!(true));
+
+    let updated = app.put(&path).auth(&owner).json(body).send().await;
+    updated.expect(StatusCode::OK, "");
+    assert_eq!(updated.body["use_theme"], true);
+    assert_eq!(updated.body["look"], "fish");
+    for key in [
+        "slug",
+        "title",
+        "description",
+        "published",
+        "custom_hostname",
+        "bar_window",
+        "subscriptions_enabled",
+        "monitors",
+    ] {
+        assert_eq!(updated.body[key], read.body[key], "{key}");
+    }
+    let names = |page: &Value| -> Vec<Value> {
+        page["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| json!([s["name"], s["monitors"]]))
+            .collect()
+    };
+    assert_eq!(names(&updated.body), names(&read.body));
+}

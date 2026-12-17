@@ -412,9 +412,10 @@ An account can lay its own colours, fonts and corner radius over the Fish
 look: on every signed-in page, and on status pages with `use_theme` on and
 the `fish` look. The Basic look is never changed, so a person can always
 switch to it. A pack is data, never code, so it is safe to let an AI agent
-write one: give the agent an API token with the admin role, this section and
-`GET /theme/schema`, and have it `POST /theme/validate` until the pack is
-valid before it `PUT`s it.
+write one: give the agent an API token with the admin role and point it at
+`GET /theme/guide` ([THEMING.md](THEMING.md)). It starts from
+`GET /theme/fish` and `POST`s to `/theme/validate` until the pack is valid,
+then `PUT`s it.
 
 | Method and path | Role | Result |
 |---|---|---|
@@ -423,6 +424,8 @@ valid before it `PUT`s it.
 | `DELETE /theme` | admin | 204, back to the Fish look |
 | `POST /theme/validate` | any | `{"valid", "problems": [{path, message}], "css"?}`; stores nothing |
 | `GET /theme/schema` | any | the format as a JSON Schema (`application/schema+json`) |
+| `GET /theme/fish` | any | `{"theme": pack}`: the Fish look's colours as a valid pack to start from |
+| `GET /theme/guide` | any | the theming guide for people and agents (`text/markdown`) |
 
 A pack is `{schema: 1, name, dark?, light?, fonts?: {body?, headings?},
 radius?}`:
@@ -446,9 +449,9 @@ the five status colours against `bg` and the three surfaces; 3:1 for
 `primary`, `danger_text` on `danger`, `text`, `text_2` and `muted` on
 `button`, and `bg` on `down`; 3:1 for `up`, `warn`, `down` and `maint`
 against `border`, which paints empty uptime squares and the shapes cut out
-of down and maintenance squares; and 4.5:1 for those four colours and
-`text` on a 10% tint of each status colour over `bg`, `surface` and
-`surface_2`, where badges and notices sit. A dark palette's `bg` must be
+of down and maintenance squares; and, on a 10% tint of each of those four
+over `bg`, `surface` and `surface_2`, where badges and notices sit, 4.5:1
+for that colour itself and for `text`. A dark palette's `bg` must be
 darker than its `text`, and a light one's lighter. Links in `accent` are
 held to the same 4.5:1 on those tints. `null` is not accepted in place of
 a part; leave it out. Every problem is reported at once, each with its path, such as `dark.muted`, and for

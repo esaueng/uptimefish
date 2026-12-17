@@ -367,3 +367,37 @@ fn spool_status_does_not_require_database_credentials() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("pending sessions"));
 }
+
+/// `theme` works on files alone: no configuration or database is read,
+/// and an invalid pack fails with every problem on standard error.
+#[test]
+fn theme_commands_need_no_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let offline = |args: &[&str]| {
+        run(uptimefish(dir.path())
+            .env_remove("UPTIMEFISH_DATABASE_URL")
+            .env("UPTIMEFISH_DATABASE_URL_FILE", dir.path().join("missing"))
+            .args(args))
+    };
+    let fish = offline(&["theme", "fish"]);
+    assert!(fish.status.success(), "{}", stderr(&fish));
+    let pack = dir.path().join("fish.json");
+    std::fs::write(&pack, &fish.stdout).unwrap();
+    let pack = pack.to_str().unwrap();
+
+    let valid = offline(&["theme", "validate", pack]);
+    assert!(valid.status.success(), "{}", stderr(&valid));
+    assert_eq!(String::from_utf8_lossy(&valid.stdout).trim(), "valid");
+    let css = offline(&["theme", "css", pack]);
+    assert!(String::from_utf8_lossy(&css.stdout).contains("--bg: #052939;"));
+
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, r#"{"schema": 1, "name": "Bad", "radius": 99}"#).unwrap();
+    let invalid = offline(&["theme", "validate", bad.to_str().unwrap()]);
+    assert!(!invalid.status.success());
+    assert!(
+        stderr(&invalid).contains("radius: "),
+        "{}",
+        stderr(&invalid)
+    );
+}

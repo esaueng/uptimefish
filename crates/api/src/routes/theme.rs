@@ -4,8 +4,10 @@
 //! The pack is stored as the account setting [`THEME_SETTING`] and checked
 //! by [`ThemePack::validate`] before it is: an invalid pack is refused with
 //! every problem listed, so a tool can fix them all in one go.
-//! `POST /theme/validate` checks a pack without storing it, and
-//! `GET /theme/schema` serves the format as a JSON Schema.
+//! `POST /theme/validate` checks a pack without storing it,
+//! `GET /theme/schema` serves the format as a JSON Schema, `GET /theme/fish`
+//! the Fish look's colours as a pack to start from, and `GET /theme/guide`
+//! a guide for people and agents ([`THEME_GUIDE`]).
 
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -19,6 +21,9 @@ use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
 use crate::extract::Json;
 use crate::state::ApiState;
+
+/// How to write a theme pack, for people and agents, in Markdown.
+pub const THEME_GUIDE: &str = include_str!("../../THEMING.md");
 
 /// The account setting that holds the theme pack.
 pub const THEME_SETTING: &str = "appearance.theme";
@@ -179,6 +184,27 @@ pub(super) async fn schema(_current: CurrentUser) -> Response {
             HeaderValue::from_static("application/schema+json"),
         )],
         THEME_JSON_SCHEMA,
+    )
+        .into_response()
+}
+
+/// `GET /theme/fish`: the Fish look's colours as a valid pack, to start a
+/// theme from.
+pub(super) async fn fish(_current: CurrentUser) -> Response {
+    axum::Json(ThemeView {
+        theme: Some(ThemePack::fish()),
+    })
+    .into_response()
+}
+
+/// `GET /theme/guide`: how to write a theme pack, in Markdown.
+pub(super) async fn guide(_current: CurrentUser) -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/markdown; charset=utf-8"),
+        )],
+        THEME_GUIDE,
     )
         .into_response()
 }
