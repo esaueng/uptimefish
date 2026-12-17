@@ -1,0 +1,92 @@
+// The theme editor's live preview. As its fields change, the page's theme
+// stylesheet (link#theme-pack) is pointed at a preview of the draft, so the
+// page shows the colours, fonts and corners before they are saved.
+//
+// The server previews only a draft that passes the checks, and answers 422
+// for one that does not: its colours could hide the messages that say what
+// is wrong. Then the page keeps the last preview that passed and says so.
+
+const WAITING =
+  "Some values do not pass the checks yet, so the page still previews the last version that did. Save to see what to fix.";
+
+let timer = 0;
+// Bumped by every edit and every replaced form, so only the newest
+// check may change the page.
+let generation = 0;
+
+function themeLink() {
+  let link = document.getElementById("theme-pack");
+  if (!link) {
+    link = document.createElement("link");
+    link.id = "theme-pack";
+    link.rel = "stylesheet";
+    document.head.append(link);
+  }
+  return link;
+}
+
+function say(text) {
+  const status = document.getElementById("theme-preview-status");
+  if (!status) {
+    return;
+  }
+  if (!text) {
+    status.replaceChildren();
+    return;
+  }
+  const notice = document.createElement("p");
+  notice.className = "notice warn";
+  notice.textContent = text;
+  status.replaceChildren(notice);
+}
+
+async function preview(form, mine) {
+  if (!form.dataset.preview) {
+    return;
+  }
+  const href = `${form.dataset.preview}?${new URLSearchParams(new FormData(form))}`;
+  let passes = false;
+  try {
+    const response = await fetch(href, { credentials: "same-origin" });
+    // A login page after an expired session is HTML, not a preview.
+    const type = response.headers.get("content-type") || "";
+    passes = response.ok && type.startsWith("text/css");
+  } catch {
+    return;
+  }
+  if (mine !== generation) {
+    return;
+  }
+  say(passes ? "" : WAITING);
+  const link = themeLink();
+  if (passes && link.getAttribute("href") !== href) {
+    link.setAttribute("href", href);
+  }
+}
+
+function schedule(form) {
+  generation += 1;
+  const mine = generation;
+  clearTimeout(timer);
+  // Colour pickers fire many input events while dragging: wait for a pause.
+  timer = setTimeout(() => preview(form, mine), 150);
+}
+
+function changed(event) {
+  const form = event.target.closest?.("#theme-editor");
+  if (form) {
+    schedule(form);
+  }
+}
+
+document.addEventListener("input", changed);
+document.addEventListener("change", changed);
+
+// A save that comes back with problems replaces the form, but htmx keeps
+// the page's head: preview the form as it now stands.
+document.addEventListener("htmx:afterSettle", () => {
+  const form = document.getElementById("theme-editor");
+  if (form) {
+    schedule(form);
+  }
+});

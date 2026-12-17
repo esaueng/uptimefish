@@ -32,8 +32,8 @@ async fn set_theme(app: &App, account: AccountId, pack: &Value) {
 
 /// The theme stylesheet a page links, if any.
 fn theme_link(html: &str) -> Option<String> {
-    let at = html.find(r#"<link rel="stylesheet" href="/theme/"#)?;
-    let href = &html[at + r#"<link rel="stylesheet" href=""#.len()..];
+    let at = html.find(r#"rel="stylesheet" href="/theme/"#)?;
+    let href = &html[at + r#"rel="stylesheet" href=""#.len()..];
     Some(href[..href.find('"').unwrap()].to_owned())
 }
 
@@ -377,4 +377,277 @@ fn the_fish_starting_pack_follows_app_css() {
         };
         assert_eq!(color.to_string(), expected, "light {key}");
     }
+}
+
+/// The Fish look's dark colours as editor form fields.
+fn fish_dark_fields() -> Vec<(String, String)> {
+    harbour()["dark"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (format!("dark.{key}"), value.as_str().unwrap().to_owned()))
+        .collect()
+}
+
+fn fields(list: &[(String, String)]) -> Vec<(&str, &str)> {
+    list.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+#[tokio::test]
+async fn the_editor_starts_from_the_fish_colours_and_previews_them() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let page = app.get("/account/theme").cookie(&owner).send().await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"id="theme-editor""#));
+    assert!(html.contains(r##"name="dark.bg" type="color" value="#052939""##));
+    assert!(html.contains(r##"name="light.bg" type="color" value="#fdf5e4""##));
+    // The page's theme stylesheet is the draft's preview, for the script
+    // to keep current.
+    assert!(
+        html.contains(
+            r#"<link id="theme-pack" rel="stylesheet" href="/account/theme/preview.css?"#
+        ),
+        "{html}"
+    );
+    let account = app.get("/account").cookie(&owner).send().await;
+    assert!(
+        account
+            .ok()
+            .text
+            .contains(r#"href="/account/theme">Make a theme"#)
+    );
+}
+
+#[tokio::test]
+async fn the_editor_saves_a_theme_that_passes_the_checks() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut form = fish_dark_fields();
+    form.extend(
+        [
+            ("name", "Harbour"),
+            ("dark", "on"),
+            ("radius", "0"),
+            ("body", ""),
+            ("headings", ""),
+            // A light colour without its scheme ticked is not saved.
+            ("light.bg", "#ffffff"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    let saved = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&fields(&form))
+        .send()
+        .await;
+    assert_eq!(
+        saved.redirect(),
+        Some("/account/theme?saved=1"),
+        "{}",
+        saved.text
+    );
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(harbour()));
+
+    let page = app
+        .get("/account/theme?saved=1")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains("The theme is saved."));
+    assert!(html.contains(r#"value="Harbour""#));
+    assert!(html.contains("The saved theme as JSON"));
+}
+
+#[tokio::test]
+async fn the_editor_shows_each_problem_by_its_field_and_saves_nothing() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut form = fish_dark_fields();
+    for (key, value) in &mut form {
+        if key == "dark.muted" {
+            *value = "#3a5a6a".to_owned();
+        }
+    }
+    form.extend([("name", ""), ("dark", "on")].map(|(k, v)| (k.to_owned(), v.to_owned())));
+    let refused = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&fields(&form))
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let html = &refused.text;
+    assert!(html.contains("The theme was not saved."));
+    assert!(
+        html.contains(r#"id="f-name" name="name" type="text" value="" aria-invalid="true""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r##"name="dark.muted" type="color" value="#3a5a6a" aria-invalid="true""##),
+        "{html}"
+    );
+    assert!(
+        html.contains("Text #3a5a6a on dark.bg (#052939) is"),
+        "{html}"
+    );
+    assert!(
+        app.store
+            .setting(account, "appearance.theme")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The preview compiles a draft that passes the checks, named or not, and
+/// is never cached. One that fails gets an empty 422, so its colours can
+/// never hide the editor's own messages.
+#[tokio::test]
+async fn the_preview_stylesheet_compiles_only_drafts_that_pass() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("dark", "on");
+    for (key, value) in fish_dark_fields() {
+        query.append_pair(&key, &value);
+    }
+    query.append_pair("radius", "3");
+    query.append_pair("body", "mono");
+    let css = app
+        .get(&format!("/account/theme/preview.css?{}", query.finish()))
+        .cookie(&owner)
+        .send()
+        .await;
+    css.ok();
+    assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    assert_eq!(css.header("cache-control"), Some("no-store"));
+    assert!(css.text.contains("--bg: #052939;"), "{}", css.text);
+    assert!(css.text.contains("--r-card: 3px;"), "{}", css.text);
+
+    for bad in [
+        // Down as dark as the cards: its own error text would vanish.
+        "dark=on&dark.down=%230a3142",
+        "dark=on&dark.text=red%3B%7D",
+        "radius=1e",
+        "body=Comic+Sans",
+    ] {
+        let refused = app
+            .get(&format!("/account/theme/preview.css?{bad}"))
+            .cookie(&owner)
+            .send()
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(refused.text, "", "{bad}");
+        assert_eq!(refused.header("cache-control"), Some("no-store"), "{bad}");
+    }
+}
+
+/// A malformed radius is reported, never taken as blank: blank would put
+/// the Fish look's corners back without a word.
+#[tokio::test]
+async fn a_malformed_radius_is_refused_not_cleared() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut pack = harbour();
+    pack["radius"] = json!(8);
+    set_theme(&app, account, &pack).await;
+    let page = app.get("/account/theme").cookie(&owner).send().await;
+    assert!(
+        page.ok()
+            .text
+            .contains(r#"id="f-radius" name="radius" type="text" value="8""#),
+        "{}",
+        page.text
+    );
+    let refused = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&[("name", "Harbour"), ("radius", "1e")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused
+            .text
+            .contains(r#"id="f-radius" name="radius" type="text" value="1e" aria-invalid="true""#),
+        "{}",
+        refused.text
+    );
+    // While the errors show, the page keeps the saved theme, not a
+    // preview of a draft that fails.
+    let link = theme_link(&refused.text).expect("the saved theme's link");
+    assert!(link.starts_with("/theme/"), "{link}");
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored.unwrap()["radius"], 8);
+}
+
+/// The editor stores the name as typed, as the API does, so opening and
+/// saving a theme an agent wrote changes nothing.
+#[tokio::test]
+async fn saving_keeps_the_name_as_typed() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let saved = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&[("name", " Harbour "), ("radius", "0")])
+        .send()
+        .await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        Some(json!({"schema": 1, "name": " Harbour ", "radius": 0}))
+    );
+}
+
+#[tokio::test]
+async fn only_owners_and_admins_can_use_the_editor() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let account = app.account_of(OWNER).await;
+    for path in ["/account/theme", "/account/theme/preview.css"] {
+        let refused = app.get(path).cookie(&viewer).send().await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let refused = app
+        .post("/account/theme")
+        .cookie(&viewer)
+        .form(&[("name", "Mine")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(
+        app.store
+            .setting(account, "appearance.theme")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let account_page = app.get("/account").cookie(&viewer).send().await;
+    assert!(!account_page.ok().text.contains(r#"href="/account/theme""#));
+    // Signed out, the editor asks for a login.
+    let signed_out = app.get("/account/theme").send().await;
+    assert!(signed_out.status.is_redirection() || signed_out.status == StatusCode::UNAUTHORIZED);
 }

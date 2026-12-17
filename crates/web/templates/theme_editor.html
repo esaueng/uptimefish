@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block content %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/account">Your account</a></nav>
+<div class="page-head"><div><h1>{{ layout.title }}</h1><p class="subtitle">The account's colours, fonts and corners. This page previews them as you go, in the Uptime Fish look; Basic is never changed.</p></div></div>
+{% if saved %}<div class="notice success" role="status">The theme is saved. Every signed-in page uses it, and status pages that use the account's theme.</div>{% endif %}
+{% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>
+{% else %}{% if previewing %}<div class="notice info" role="status">This page previews changes that are not saved yet.</div>{% endif %}{% endif %}
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="card form" data-preview="{{ preview_route }}" novalidate>
+  {#- Enter in a text field presses the first submit button: make that Save. -#}
+  <button type="submit" class="visually-hidden" tabindex="-1">Save theme</button>
+  {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
+  <div class="row">
+    {% for font in fonts %}
+    <div class="field{% if errors.has(font.name) %} has-error{% endif %}">
+      <label for="f-{{ font.name }}">{{ font.label }}</label>
+      <select id="f-{{ font.name }}" name="{{ font.name }}"{% if errors.has(font.name) %} aria-invalid="true" aria-describedby="e-{{ font.name }}"{% endif %}>
+        {% for option in font.options %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+      </select>
+      {% if let Some(message) = errors.get(font.name) %}<p class="error" id="e-{{ font.name }}">{{ message }}</p>{% endif %}
+    </div>
+    {% endfor %}
+    {% call m::input("radius", "Corner radius", radius, "text", "In pixels: 0 for square, up to 16. Blank keeps the Fish look's.", errors) %}{% endcall %}
+  </div>
+  {% for scheme in schemes %}
+  <fieldset class="group">
+    <legend>{{ scheme.title }}</legend>
+    {% call m::checkbox(scheme.scheme, "Use these colours", scheme.on, "Otherwise this scheme keeps the Fish look's colours.") %}{% endcall %}
+    <div class="colour-grid">
+      {% for colour in scheme.colours %}
+      <div class="field colour{% if !colour.problems.is_empty() %} has-error{% endif %}">
+        <label for="f-{{ colour.name }}">{{ colour.label }}</label>
+        <input id="f-{{ colour.name }}" name="{{ colour.name }}" type="color" value="{{ colour.value }}"{% if !colour.problems.is_empty() %} aria-invalid="true" aria-describedby="e-{{ colour.name }}"{% else %}{% if !colour.hint.is_empty() %} aria-describedby="h-{{ colour.name }}"{% endif %}{% endif %}>
+        {% if !colour.hint.is_empty() %}<p class="hint" id="h-{{ colour.name }}">{{ colour.hint }}</p>{% endif %}
+        {% if !colour.problems.is_empty() %}<div class="error" id="e-{{ colour.name }}">{% for problem in colour.problems %}<p>{{ problem }}</p>{% endfor %}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </fieldset>
+  {% endfor %}
+  {#- Always present and empty until needed, so screen readers announce it. -#}
+  <div id="theme-preview-status" role="status"></div>
+  <div class="form-actions">
+    <button type="submit" class="button primary">Save theme</button>
+    <a class="button" href="/account">Cancel</a>
+  </div>
+</form>
+{% if let Some(json) = stored_json %}
+<details class="card theme-json">
+  <summary>The saved theme as JSON</summary>
+  <p class="hint">The same pack the API and the <code>uptimefish theme</code> command read and write. An AI agent can start from it: see the theming guide at <code>/api/v1/theme/guide</code>.</p>
+  <pre class="snippet"><code>{{ json }}</code></pre>
+</details>
+<form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false">
+  <button type="submit" class="button">Reset to the Fish look</button>
+</form>
+{% endif %}
+{% endblock %}

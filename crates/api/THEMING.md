@@ -9,6 +9,8 @@ fonts and corner radius. It is laid over the Fish look on every signed-in
 page, and on status pages that opt in. It is data, never code: every
 value is checked, so a pack cannot break pages, leak data or hide text.
 The Basic look is never changed, so people can always switch to it.
+People who would rather pick colours than write JSON can use the editor
+under **Account → Theme** in the dashboard: it saves the same pack.
 
 ## What you need
 

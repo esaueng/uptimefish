@@ -12,3 +12,4 @@ import "./groups.js";
 import "./bulk.js";
 import "./chart.js";
 import "./forms.js";
+import "./theme_editor.js";

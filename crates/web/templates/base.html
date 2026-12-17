@@ -13,7 +13,7 @@
 <title>{{ layout.title }} · Uptime Fish</title>
 <link rel="icon" href="{{ layout.favicon() }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ layout.asset("app.css") }}">
-{% if let Some(href) = layout.theme_css %}<link rel="stylesheet" href="{{ href }}">
+{% if let Some(href) = layout.theme_css %}<link id="theme-pack" rel="stylesheet" href="{{ href }}">
 {% endif %}{#- Runs before first paint so a theme chosen in another tab, or on a
     cached page, never flashes. -#}
 <script src="{{ layout.asset("theme-init.js") }}"></script>

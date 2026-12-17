@@ -16,14 +16,22 @@
   <div class="fields">
     {% if let Some(name) = theme %}
     <dl class="pairs"><dt>Theme</dt><dd>{{ name }}</dd></dl>
-    {% if let Some(nav) = layout.user %}{% if nav.can_edit %}
-    <form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false">
-      <button type="submit" class="button">Reset to the Fish look</button>
-    </form>
-    {% endif %}{% endif %}
     {% else %}
-    <p>This account uses the Fish look. An owner or admin can set a theme pack with the API (<code>PUT /api/v1/theme</code>), for example from an AI agent.</p>
+    <p>This account uses the Fish look.</p>
     {% endif %}
+    {% if let Some(nav) = layout.user %}{% if nav.can_edit %}
+    <p class="hint">Pick colours, fonts and corners in the editor, or have an AI agent write a theme pack with the API: see <code>/api/v1/theme/guide</code>.</p>
+    <div class="actions">
+      <a class="button" href="/account/theme">{% if theme.is_some() %}Edit the theme{% else %}Make a theme{% endif %}</a>
+      {% if theme.is_some() %}
+      <form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false">
+        <button type="submit" class="button">Reset to the Fish look</button>
+      </form>
+      {% endif %}
+    </div>
+    {% else %}
+    <p class="hint">An owner or admin can change it.</p>
+    {% endif %}{% endif %}
   </div>
 </section>
 <section class="card form-grid" aria-labelledby="password-heading">

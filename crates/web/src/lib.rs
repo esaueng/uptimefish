@@ -98,7 +98,10 @@ use axum::routing::{get, post};
 /// The dashboard, status pages and assets. Merge it with the API's router;
 /// see the crate docs.
 pub fn router(state: WebState) -> Router {
-    use pages::{account, agents, auth as login, channels, dashboard, incidents, monitors, public};
+    use pages::{
+        account, agents, auth as login, channels, dashboard, incidents, monitors, public,
+        theme_editor,
+    };
     use pages::{maintenance, networks, shell, status_pages, subscriptions, tokens, users};
 
     Router::new()
@@ -149,6 +152,11 @@ pub fn router(state: WebState) -> Router {
         .route("/account", get(account::show))
         .route("/account/password", post(account::change_password))
         .route("/account/theme/reset", post(account::reset_theme))
+        .route(
+            theme_editor::ROUTE,
+            get(theme_editor::show).post(theme_editor::save),
+        )
+        .route(theme_editor::PREVIEW_ROUTE, get(theme_editor::preview_css))
         .route("/monitors/new", get(monitors::new_form))
         .route("/monitors", post(monitors::create))
         .route("/monitors/check-fields", get(monitors::check_fields))
