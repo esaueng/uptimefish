@@ -137,6 +137,8 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/theme/validate", post(theme::validate))
         .route("/theme/schema", get(theme::schema))
+        .route("/theme/fish", get(theme::fish))
+        .route("/theme/guide", get(theme::guide))
         .route("/status-pages", get(pages::list).post(pages::create))
         .route(
             "/status-pages/{id}",

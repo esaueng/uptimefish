@@ -11,6 +11,13 @@ cut.
 
 ## Unreleased
 
+- Theming tools for people and agents: `GET /api/v1/theme/fish` returns the
+  Fish look's colours as a valid pack to start from, and
+  `GET /api/v1/theme/guide` serves a theming guide
+  ([crates/api/THEMING.md](crates/api/THEMING.md)) an agent can follow with
+  just an API token. `uptimefish theme fish|validate|css|schema|guide` does
+  the same offline, with no configuration or database.
+
 - Theme packs: an account can lay its own colours, fonts and corner radius
   over the Fish look with `PUT /api/v1/theme`, for example from an AI agent.
   Packs are data, not CSS: colours are `#rrggbb`, fonts come from a list of

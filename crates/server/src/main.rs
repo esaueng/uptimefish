@@ -1,4 +1,5 @@
-//! `uptimefish`: serve, migrate, create users and check the config.
+//! `uptimefish`: serve, migrate, create users, check the config and theme
+//! packs.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,6 +45,10 @@ enum Command {
     },
     /// Validate the configuration and print it, with secrets hidden.
     CheckConfig,
+    /// Work on theme pack files offline: start from the Fish colours,
+    /// check a pack, or compile it. No configuration or database is read.
+    #[command(subcommand)]
+    Theme(commands::ThemeCommand),
     /// Serve the public demo from a temporary SQLite file. Everyone who
     /// signs in with the login on its login page gets a copy of their own
     /// with made-up monitors, to change as they like for two hours.
@@ -99,6 +104,18 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Command::Theme(action) = &command {
+        return match commands::theme(action, std::io::stdin().lock()) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Command::Version = command {
         println!("uptimefish {VERSION}");
         return ExitCode::SUCCESS;
@@ -119,9 +136,11 @@ fn main() -> ExitCode {
     // often readable by the service alone.
     let purpose = match command {
         Command::Spool(_) | Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
-        Command::Serve | Command::CheckConfig | Command::Version | Command::Demo { .. } => {
-            Purpose::Serve
-        }
+        Command::Serve
+        | Command::CheckConfig
+        | Command::Version
+        | Command::Demo { .. }
+        | Command::Theme(_) => Purpose::Serve,
     };
     let config = match Config::load_for(purpose, cli.config.as_deref()) {
         Ok(config) => config,
@@ -173,7 +192,9 @@ fn main() -> ExitCode {
                 println!("created {} user {}", user.role, user.email);
                 Ok(())
             }
-            Command::CheckConfig | Command::Version | Command::Demo { .. } => Ok(()),
+            Command::CheckConfig | Command::Version | Command::Demo { .. } | Command::Theme(_) => {
+                Ok(())
+            }
         }
     });
     match result {

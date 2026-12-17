@@ -235,3 +235,77 @@ async fn status_pages_opt_into_the_theme_and_keep_it_when_left_out() {
     assert_eq!(kept.body["use_theme"], true);
     assert_eq!(kept.body["look"], "fish");
 }
+
+/// Agents start from the Fish colours rather than inventing all of them:
+/// the starting pack is valid as served and may be stored as it is.
+#[tokio::test]
+async fn the_fish_pack_is_a_valid_place_to_start() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let fish = app.get("/api/v1/theme/fish").auth(&viewer).send().await;
+    fish.expect(StatusCode::OK, "");
+    let pack = fish.body["theme"].clone();
+    assert_eq!(pack["name"], "Fish");
+    assert_eq!(pack["dark"]["bg"], "#052939");
+    assert_eq!(pack["light"]["bg"], "#fdf5e4");
+    let checked = app
+        .post("/api/v1/theme/validate")
+        .auth(&viewer)
+        .json(pack.clone())
+        .send()
+        .await;
+    assert_eq!(checked.body["valid"], true, "{}", checked.text);
+    let put = app
+        .put("/api/v1/theme")
+        .auth(&owner)
+        .json(pack.clone())
+        .send()
+        .await;
+    put.expect(StatusCode::OK, "");
+    assert_eq!(put.body["theme"], pack);
+    app.get("/api/v1/theme/fish")
+        .send()
+        .await
+        .expect(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+/// The guide an agent reads names every endpoint, colour and font, so it
+/// cannot fall behind the format unnoticed.
+#[tokio::test]
+async fn the_guide_is_served_and_covers_the_format() {
+    use uptimefish_core::theme::{FontStack, MAX_RADIUS, PALETTE_KEYS};
+
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let guide = app.get("/api/v1/theme/guide").auth(&viewer).send().await;
+    guide.expect(StatusCode::OK, "");
+    assert_eq!(
+        guide.headers["content-type"],
+        "text/markdown; charset=utf-8"
+    );
+    let text = &guide.text;
+    for path in [
+        "GET /theme`",
+        "PUT /theme`",
+        "DELETE /theme`",
+        "POST /theme/validate`",
+        "GET /theme/schema`",
+        "GET /theme/fish`",
+        "GET /api/v1/theme/guide`",
+    ] {
+        assert!(text.contains(path), "{path}");
+    }
+    for key in PALETTE_KEYS {
+        assert!(text.contains(&format!("`{key}`")), "{key}");
+    }
+    for font in FontStack::ALL {
+        assert!(text.contains(&format!("`{}`", font.as_str())), "{font:?}");
+    }
+    assert!(text.contains(&format!("from 0 (square) to {MAX_RADIUS}")));
+    app.get("/api/v1/theme/guide")
+        .send()
+        .await
+        .expect(StatusCode::UNAUTHORIZED, "unauthorized");
+}

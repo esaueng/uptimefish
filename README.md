@@ -42,6 +42,12 @@ the account menu to follow the device again. These
 preferences stay in the browser. Public status pages use the look selected
 by the page owner.
 
+To go further, an account can lay its own colours, fonts and corner radius
+over the Fish look with a theme pack. A pack is checked data, not CSS, so you
+can hand the job to an AI agent with an API token. See
+[crates/api/THEMING.md](crates/api/THEMING.md), which includes a prompt to
+give the agent.
+
 On the Monitors page, expand a row for recent checks and uptime figures,
 or follow the monitor name to see its history. Status counts cover all
 monitors even when the list is filtered.
@@ -143,6 +149,7 @@ incidents. Setup, settings and hardening are in
 | [deploy/README.md](deploy/README.md) | Installing, configuring and operating the server |
 | [deploy/config.example.toml](deploy/config.example.toml) | Every configuration key with its default |
 | [crates/api/API.md](crates/api/API.md) | The REST API, authentication and CSRF rules |
+| [crates/api/THEMING.md](crates/api/THEMING.md) | Theme packs: restyling the dashboard and status pages, by hand or with an agent |
 | [crates/notify/README.md](crates/notify/README.md) | Webhook payloads and signatures |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Building, testing and sending changes |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release |

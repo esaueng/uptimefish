@@ -335,3 +335,46 @@ async fn access_ends_with_the_session_and_the_last_page() {
         .unwrap();
     assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
 }
+
+/// The Fish palettes handed out as a starting pack are the Fish look's
+/// colours in app.css, except for the two light status colours the pack
+/// format needs darker (see `Palette::FISH_LIGHT`).
+#[test]
+fn the_fish_starting_pack_follows_app_css() {
+    use uptimefish_core::theme::Palette;
+
+    let css = include_str!("../../assets/app.css").replace("\r\n", "\n");
+    let block = |opening: &str| -> std::collections::HashMap<String, String> {
+        let start = css.find(opening).unwrap_or_else(|| panic!("{opening}"));
+        let body = &css[start + opening.len()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        body.lines()
+            .filter_map(|line| {
+                let (name, value) = line.trim().strip_prefix("--")?.split_once(':')?;
+                Some((
+                    name.to_owned(),
+                    value.trim().trim_end_matches(';').to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let token = |key: &str| match key {
+        "primary" => "primary-bg".to_owned(),
+        "button" => "btn-bg".to_owned(),
+        "danger" => "danger-bg".to_owned(),
+        key => key.replace('_', "-"),
+    };
+    let dark = block("\n:root {\n");
+    let light = block("\n:root[data-theme=\"light\"] {\n");
+    for (key, color) in Palette::FISH_DARK.entries() {
+        assert_eq!(color.to_string(), dark[&token(key)], "dark {key}");
+    }
+    for (key, color) in Palette::FISH_LIGHT.entries() {
+        let expected = match key {
+            "warn" => light["warn-text"].clone(),
+            "down" => "#a8360e".to_owned(),
+            key => light[&token(key)].clone(),
+        };
+        assert_eq!(color.to_string(), expected, "light {key}");
+    }
+}

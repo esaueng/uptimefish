@@ -412,9 +412,10 @@ An account can lay its own colours, fonts and corner radius over the Fish
 look: on every signed-in page, and on status pages with `use_theme` on and
 the `fish` look. The Basic look is never changed, so a person can always
 switch to it. A pack is data, never code, so it is safe to let an AI agent
-write one: give the agent an API token with the admin role, this section and
-`GET /theme/schema`, and have it `POST /theme/validate` until the pack is
-valid before it `PUT`s it.
+write one: give the agent an API token with the admin role and point it at
+`GET /theme/guide` ([THEMING.md](THEMING.md)). It starts from
+`GET /theme/fish` and `POST`s to `/theme/validate` until the pack is valid,
+then `PUT`s it.
 
 | Method and path | Role | Result |
 |---|---|---|
@@ -423,6 +424,8 @@ valid before it `PUT`s it.
 | `DELETE /theme` | admin | 204, back to the Fish look |
 | `POST /theme/validate` | any | `{"valid", "problems": [{path, message}], "css"?}`; stores nothing |
 | `GET /theme/schema` | any | the format as a JSON Schema (`application/schema+json`) |
+| `GET /theme/fish` | any | `{"theme": pack}`: the Fish look's colours as a valid pack to start from |
+| `GET /theme/guide` | any | the theming guide for people and agents (`text/markdown`) |
 
 A pack is `{schema: 1, name, dark?, light?, fonts?: {body?, headings?},
 radius?}`:

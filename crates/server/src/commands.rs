@@ -1,7 +1,9 @@
-//! One-shot database, account, configuration and journal commands.
+//! One-shot database, account, configuration, journal and theme commands.
 
 mod spool;
+mod theme;
 pub use spool::{SpoolCommand, spool, spool_status};
+pub use theme::{ThemeCommand, theme};
 
 use std::io::IsTerminal;
 
