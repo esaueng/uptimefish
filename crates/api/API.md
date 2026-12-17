@@ -449,9 +449,9 @@ the five status colours against `bg` and the three surfaces; 3:1 for
 `primary`, `danger_text` on `danger`, `text`, `text_2` and `muted` on
 `button`, and `bg` on `down`; 3:1 for `up`, `warn`, `down` and `maint`
 against `border`, which paints empty uptime squares and the shapes cut out
-of down and maintenance squares; and 4.5:1 for those four colours and
-`text` on a 10% tint of each status colour over `bg`, `surface` and
-`surface_2`, where badges and notices sit. A dark palette's `bg` must be
+of down and maintenance squares; and, on a 10% tint of each of those four
+over `bg`, `surface` and `surface_2`, where badges and notices sit, 4.5:1
+for that colour itself and for `text`. A dark palette's `bg` must be
 darker than its `text`, and a light one's lighter. Links in `accent` are
 held to the same 4.5:1 on those tints. `null` is not accepted in place of
 a part; leave it out. Every problem is reported at once, each with its path, such as `dark.muted`, and for

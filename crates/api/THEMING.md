@@ -14,48 +14,61 @@ The Basic look is never changed, so people can always switch to it.
 
 - The server's address, such as `https://status.example.com`.
 - An API token for an owner or admin, created under **API tokens** in the
-  dashboard. A read-only token can look but cannot store a pack.
+  dashboard, without **read-only**. A read-only token may only make `GET`
+  requests: it can read this guide and the packs, but not validate or store
+  one.
 
-Send the token as `Authorization: Bearer <token>` on every request below.
-Every path is under `/api/v1`.
+Send the token as `Authorization: Bearer <token>` on every request below,
+and `Content-Type: application/json` with every body. Every path is under
+`/api/v1`.
 
 ## The workflow
 
-1. **Start from what is there.** `GET /theme` returns the account's pack,
-   or `{"theme": null}` when it has none. `GET /theme/fish` returns the
-   Fish look's own colours as a valid pack: start from it rather than
-   inventing every colour.
+1. **Start from what is there.** `GET /theme` answers `{"theme": pack}`
+   with the account's pack, or `{"theme": null}` when it has none.
+   `GET /theme/fish` answers `{"theme": pack}` with the Fish look's own
+   colours as a valid pack: start from it rather than inventing every
+   colour. The pack is the value of `theme`, not the whole answer.
 2. **Edit.** Change what you want; leave out what should stay Fish.
-3. **Check.** `POST /theme/validate` with the pack. It stores nothing and
-   answers `{"valid", "problems", "css"?}`. Each problem has a `path`,
+3. **Check.** `POST /theme/validate` with the pack itself as the body. It
+   stores nothing and answers `{"valid", "problems", "css"?}`. Each problem has a `path`,
    such as `dark.muted`, and a message that names the colours it compared
    and the contrast it reached. Fix every problem and check again.
-4. **Store.** `PUT /theme` with the valid pack. It takes effect on the
-   next page load.
+4. **Store.** `PUT /theme` with the valid pack as the body. It takes
+   effect on the next page load.
 5. **Undo.** `DELETE /theme` goes back to the plain Fish look. The
    dashboard's account page has the same reset.
 
 Status pages show the pack only when **Use the account's theme** is ticked
 in the page's settings and their look is Fish. Over the API, that is
 `use_theme: true` and `look: "fish"`. `PUT /status-pages/{id}` replaces the
-whole page, so send its current fields along with them.
+whole page, and refuses fields it does not take, so build the body from
+`GET /status-pages/{id}`:
+
+- keep `slug`, `title`, `description`, `published`, `custom_hostname`,
+  `bar_window` and `subscriptions_enabled`;
+- keep `sections`, but drop each section's `id`; each keeps its `name` and
+  `monitors`;
+- drop `id`, `monitors`, `subscriptions_available`, `created_at` and
+  `updated_at`;
+- set `look` to `"fish"` and `use_theme` to `true`.
 
 ## The format
 
 ```json
 {
   "schema": 1,
-  "name": "Acme",
-  "dark": { "bg": "#0b1d2a", "...": "all 21 colours" },
-  "light": { "bg": "#fbf7ef", "...": "all 21 colours" },
+  "name": "Square and geometric",
   "fonts": { "body": "humanist", "headings": "geometric" },
-  "radius": 6
+  "radius": 0
 }
 ```
 
-Only `schema` (always `1`) and `name` are required. Leave out `dark`,
-`light`, `fonts` or `radius` to keep the Fish look's. A palette, when
-given, lists all 21 colours as `#rrggbb`. `GET /theme/schema` describes
+Only `schema` (always `1`) and `name` are required. The pack above keeps
+the Fish colours and changes only fonts and corners. Add `dark`, `light`
+or both to change colours: a palette, when given, lists all 21 colours
+below as `#rrggbb`, so copy one from `GET /theme/fish` and edit it. Leave
+out what should stay Fish. `GET /theme/schema` describes
 the format as a JSON Schema.
 
 | Colour | Paints |
@@ -92,9 +105,9 @@ so you can adjust and check again rather than calculate.
 - 4.5:1 for `primary_text` on `primary`, `danger_text` on `danger`,
   `text`, `text_2` and `muted` on `button`, and `bg` on `down`.
 - 3:1 for `up`, `warn`, `down` and `maint` against `border`.
-- 4.5:1 for `up`, `warn`, `down`, `maint`, `text` and `accent` on a 10%
-  tint of each of `up`, `warn`, `down` and `maint` over `bg`, `surface`
-  and `surface_2`.
+- Badges and notices sit on a 10% tint of a status colour over `bg`,
+  `surface` and `surface_2`. On the tint of each of `up`, `warn`, `down`
+  and `maint`, that colour itself, `text` and `accent` need 4.5:1.
 - A dark palette's `bg` is darker than its `text`; a light one's is
   lighter.
 

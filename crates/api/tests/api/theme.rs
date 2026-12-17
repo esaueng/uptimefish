@@ -309,3 +309,98 @@ async fn the_guide_is_served_and_covers_the_format() {
         .await
         .expect(StatusCode::UNAUTHORIZED, "unauthorized");
 }
+
+/// The guide's example pack is valid as printed, so an agent that copies
+/// it gets a pack the server takes.
+#[tokio::test]
+async fn the_guides_example_pack_is_valid() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let guide = app.get("/api/v1/theme/guide").auth(&owner).send().await;
+    let example = guide
+        .text
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .map(|(json, _)| json)
+        .expect("a JSON example");
+    let pack: Value = serde_json::from_str(example).unwrap();
+    let checked = app
+        .post("/api/v1/theme/validate")
+        .auth(&owner)
+        .json(pack)
+        .send()
+        .await;
+    assert_eq!(checked.body["valid"], true, "{}", checked.text);
+}
+
+/// The guide's steps for turning the theme on for a status page: build
+/// the update from the page as read, and keep its sections, names and
+/// settings.
+#[tokio::test]
+async fn the_guides_status_page_steps_keep_the_page() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let api = app.monitor(&owner, "API").await;
+    let web = app.monitor(&owner, "Web").await;
+    let created = app
+        .post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(json!({
+            "slug": "acme", "title": "Acme", "description": "Our services",
+            "published": true, "bar_window": "90d", "subscriptions_enabled": true,
+            "sections": [
+                { "name": "Core", "monitors": [{ "monitor": api, "display_name": "Public API" }] },
+                { "name": "", "monitors": [{ "monitor": web }] }
+            ]
+        }))
+        .send()
+        .await;
+    created.expect(StatusCode::CREATED, "");
+    let path = format!("/api/v1/status-pages/{}", created.body["id"]);
+    let read = app.get(&path).auth(&owner).send().await;
+
+    // As THEMING.md says: keep these, drop section ids and the rest, and
+    // set the look and the theme.
+    let mut body = read.body.clone();
+    let page = body.as_object_mut().unwrap();
+    for key in [
+        "id",
+        "monitors",
+        "subscriptions_available",
+        "created_at",
+        "updated_at",
+    ] {
+        page.remove(key);
+    }
+    for section in page["sections"].as_array_mut().unwrap() {
+        section.as_object_mut().unwrap().remove("id");
+    }
+    page.insert("look".into(), json!("fish"));
+    page.insert("use_theme".into(), json!(true));
+
+    let updated = app.put(&path).auth(&owner).json(body).send().await;
+    updated.expect(StatusCode::OK, "");
+    assert_eq!(updated.body["use_theme"], true);
+    assert_eq!(updated.body["look"], "fish");
+    for key in [
+        "slug",
+        "title",
+        "description",
+        "published",
+        "custom_hostname",
+        "bar_window",
+        "subscriptions_enabled",
+        "monitors",
+    ] {
+        assert_eq!(updated.body[key], read.body[key], "{key}");
+    }
+    let names = |page: &Value| -> Vec<Value> {
+        page["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| json!([s["name"], s["monitors"]]))
+            .collect()
+    };
+    assert_eq!(names(&updated.body), names(&read.body));
+}
