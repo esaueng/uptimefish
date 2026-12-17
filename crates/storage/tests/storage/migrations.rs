@@ -1243,9 +1243,14 @@ async fn postgres_the_index_build_blocks_no_delivery_writes() {
         tokio::spawn(PostgresStore::from_pool(pool))
     };
     // Wait until the migration holds a lock on deliveries stronger than a
-    // reader's or writer's: the build has begun.
+    // reader's or writer's: the build has begun. It may first wait its turn
+    // for the index build and migration locks, which belong to the whole
+    // database: every other test migrating a schema of it at the same time
+    // goes one by one with this one, so allow as long as the migration
+    // itself is given below, not a fixed number of polls.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut building = false;
-    for _ in 0..500 {
+    while tokio::time::Instant::now() < deadline {
         building = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = to_regclass('deliveries') \
              AND pid <> $1 AND mode NOT IN ('AccessShareLock', 'RowExclusiveLock'))",
