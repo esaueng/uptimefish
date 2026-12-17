@@ -588,6 +588,15 @@ async fn a_malformed_radius_is_refused_not_cleared() {
     // preview of a draft that fails.
     let link = theme_link(&refused.text).expect("the saved theme's link");
     assert!(link.starts_with("/theme/"), "{link}");
+    // htmx keeps the page's head when it swaps in the refused form, so the
+    // form names the same stylesheet for the editor's script to restore.
+    assert!(
+        refused
+            .text
+            .contains(&format!(r#"data-theme-css="{link}""#)),
+        "{}",
+        refused.text
+    );
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -619,6 +628,181 @@ async fn saving_keeps_the_name_as_typed() {
         stored,
         Some(json!({"schema": 1, "name": " Harbour ", "radius": 0}))
     );
+}
+
+/// The form fields that save `pack` from the editor.
+fn pack_fields(pack: &uptimefish_core::theme::ThemePack) -> Vec<(String, String)> {
+    let mut form = vec![
+        ("name".to_owned(), pack.name.clone()),
+        (
+            "body".to_owned(),
+            pack.fonts.body.map_or("", |f| f.as_str()).to_owned(),
+        ),
+        (
+            "headings".to_owned(),
+            pack.fonts.headings.map_or("", |f| f.as_str()).to_owned(),
+        ),
+        (
+            "radius".to_owned(),
+            pack.radius.map_or_else(String::new, |r| r.to_string()),
+        ),
+    ];
+    for (scheme, palette) in [("dark", pack.dark), ("light", pack.light)] {
+        if let Some(palette) = palette {
+            form.push((scheme.to_owned(), "on".to_owned()));
+            for (key, colour) in palette.entries() {
+                form.push((format!("{scheme}.{key}"), colour.to_string()));
+            }
+        }
+    }
+    form
+}
+
+#[tokio::test]
+async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
+    use uptimefish_core::theme::{PRESETS, Preset};
+
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let page = app.get("/account/theme").cookie(&owner).send().await;
+    let html = &page.ok().text;
+    assert!(
+        html.contains(r#"href="/account/theme?start=fish""#),
+        "{html}"
+    );
+    for preset in &PRESETS {
+        assert!(
+            html.contains(&format!(r#"href="/account/theme?start={}""#, preset.slug)),
+            "{}",
+            preset.slug
+        );
+        assert!(html.contains(preset.name), "{}", preset.name);
+    }
+    assert!(!html.contains(r#"aria-current="true""#));
+
+    // Opening one fills the form and previews it, but saves nothing.
+    let sonar = Preset::find("sonar").unwrap();
+    let page = app
+        .get("/account/theme?start=sonar")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Sonar""#), "{html}");
+    assert!(html.contains(&format!(
+        r#"name="dark.bg" type="color" value="{}""#,
+        sonar.dark.bg
+    )));
+    assert!(html.contains(&format!(
+        r#"name="light.bg" type="color" value="{}""#,
+        sonar.light.bg
+    )));
+    assert!(html.contains(r#"<option value="mono" selected>"#), "{html}");
+    assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
+    assert!(html.contains("This page previews changes that are not saved yet."));
+    assert!(
+        html.contains(
+            r#"<link id="theme-pack" rel="stylesheet" href="/account/theme/preview.css?"#
+        )
+    );
+    assert!(html.contains(r#"data-theme-css="/account/theme/preview.css?"#));
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+
+    // Saving the form as opened stores the built-in theme as it is.
+    let form = pack_fields(&sonar.pack());
+    let saved = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&fields(&form))
+        .send()
+        .await;
+    assert_eq!(
+        saved.redirect(),
+        Some("/account/theme?saved=1"),
+        "{}",
+        saved.text
+    );
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
+
+    // Starting from the Fish look, or from a theme that does not exist,
+    // leaves the saved theme alone.
+    let page = app
+        .get("/account/theme?start=fish")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r##"name="dark.bg" type="color" value="#052939""##));
+    assert!(html.contains(r#"href="/account/theme?start=fish" aria-current="true""#));
+    let page = app
+        .get("/account/theme?start=nope")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Sonar""#));
+    assert!(!html.contains(r#"aria-current="true""#));
+    // A link that says "saved" does not mark a theme just opened as saved.
+    let page = app
+        .get("/account/theme?start=coral&saved=1")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Coral""#));
+    assert!(!html.contains("The theme is saved."));
+    assert!(html.contains("This page previews changes that are not saved yet."));
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
+}
+
+/// After a refused save htmx swaps in a new form but keeps the page's
+/// head, so the script puts back the stylesheet the server chose. Other
+/// swaps on the page settle too, such as the aquarium's poll: they must not
+/// undo a preview, cancel a pending one or clear its notice.
+#[test]
+fn the_preview_script_restores_the_stylesheet_only_for_a_new_form() {
+    let js = std::str::from_utf8(
+        uptimefish_web::assets::ASSETS
+            .iter()
+            .find(|a| a.name == "theme_editor.js")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    assert!(js.contains(r#"let shownForm = document.getElementById("theme-editor");"#));
+    let settle = &js[js
+        .find(r#"document.addEventListener("htmx:afterSettle", () => {"#)
+        .expect("an afterSettle handler")..];
+    let guard = "  if (!form || form === shownForm) {\n    return;\n  }\n  shownForm = form;\n";
+    let guarded = settle
+        .find(guard)
+        .expect("the handler skips the form it has shown");
+    for effect in [
+        "generation += 1;",
+        "clearTimeout(timer);",
+        "say(\"\");",
+        "form.dataset.themeCss",
+    ] {
+        let at = settle.find(effect).unwrap_or_else(|| panic!("{effect}"));
+        assert!(at > guarded, "{effect} runs before the guard");
+    }
 }
 
 #[tokio::test]

@@ -44,7 +44,8 @@ by the page owner.
 
 To go further, an account can lay its own colours, fonts and corner radius
 over the Fish look with a theme pack. Owners and admins can pick them under
-**Account → Theme**, with a live preview. A pack is checked data, not CSS, so
+**Account → Theme**, with a live preview, or start from one of the five
+built-in themes there. A pack is checked data, not CSS, so
 you can also hand the job to an AI agent with an API token. See
 [crates/api/THEMING.md](crates/api/THEMING.md), which includes a prompt to
 give the agent.
