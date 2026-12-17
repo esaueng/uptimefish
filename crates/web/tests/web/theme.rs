@@ -771,6 +771,40 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
     assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
 }
 
+/// After a refused save htmx swaps in a new form but keeps the page's
+/// head, so the script puts back the stylesheet the server chose. Other
+/// swaps on the page settle too, such as the aquarium's poll: they must not
+/// undo a preview, cancel a pending one or clear its notice.
+#[test]
+fn the_preview_script_restores_the_stylesheet_only_for_a_new_form() {
+    let js = std::str::from_utf8(
+        uptimefish_web::assets::ASSETS
+            .iter()
+            .find(|a| a.name == "theme_editor.js")
+            .unwrap()
+            .bytes,
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    assert!(js.contains(r#"let shownForm = document.getElementById("theme-editor");"#));
+    let settle = &js[js
+        .find(r#"document.addEventListener("htmx:afterSettle", () => {"#)
+        .expect("an afterSettle handler")..];
+    let guard = "  if (!form || form === shownForm) {\n    return;\n  }\n  shownForm = form;\n";
+    let guarded = settle
+        .find(guard)
+        .expect("the handler skips the form it has shown");
+    for effect in [
+        "generation += 1;",
+        "clearTimeout(timer);",
+        "say(\"\");",
+        "form.dataset.themeCss",
+    ] {
+        let at = settle.find(effect).unwrap_or_else(|| panic!("{effect}"));
+        assert!(at > guarded, "{effect} runs before the guard");
+    }
+}
+
 #[tokio::test]
 async fn only_owners_and_admins_can_use_the_editor() {
     let app = app().await;
