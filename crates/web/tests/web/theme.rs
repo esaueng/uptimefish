@@ -621,6 +621,136 @@ async fn saving_keeps_the_name_as_typed() {
     );
 }
 
+/// The form fields that save `pack` from the editor.
+fn pack_fields(pack: &uptimefish_core::theme::ThemePack) -> Vec<(String, String)> {
+    let mut form = vec![
+        ("name".to_owned(), pack.name.clone()),
+        (
+            "body".to_owned(),
+            pack.fonts.body.map_or("", |f| f.as_str()).to_owned(),
+        ),
+        (
+            "headings".to_owned(),
+            pack.fonts.headings.map_or("", |f| f.as_str()).to_owned(),
+        ),
+        (
+            "radius".to_owned(),
+            pack.radius.map_or_else(String::new, |r| r.to_string()),
+        ),
+    ];
+    for (scheme, palette) in [("dark", pack.dark), ("light", pack.light)] {
+        if let Some(palette) = palette {
+            form.push((scheme.to_owned(), "on".to_owned()));
+            for (key, colour) in palette.entries() {
+                form.push((format!("{scheme}.{key}"), colour.to_string()));
+            }
+        }
+    }
+    form
+}
+
+#[tokio::test]
+async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
+    use uptimefish_core::theme::{PRESETS, Preset};
+
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let page = app.get("/account/theme").cookie(&owner).send().await;
+    let html = &page.ok().text;
+    assert!(
+        html.contains(r#"href="/account/theme?start=fish""#),
+        "{html}"
+    );
+    for preset in &PRESETS {
+        assert!(
+            html.contains(&format!(r#"href="/account/theme?start={}""#, preset.slug)),
+            "{}",
+            preset.slug
+        );
+        assert!(html.contains(preset.name), "{}", preset.name);
+    }
+    assert!(!html.contains(r#"aria-current="true""#));
+
+    // Opening one fills the form and previews it, but saves nothing.
+    let sonar = Preset::find("sonar").unwrap();
+    let page = app
+        .get("/account/theme?start=sonar")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Sonar""#), "{html}");
+    assert!(html.contains(&format!(
+        r#"name="dark.bg" type="color" value="{}""#,
+        sonar.dark.bg
+    )));
+    assert!(html.contains(&format!(
+        r#"name="light.bg" type="color" value="{}""#,
+        sonar.light.bg
+    )));
+    assert!(html.contains(r#"<option value="mono" selected>"#), "{html}");
+    assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
+    assert!(html.contains("This page previews changes that are not saved yet."));
+    assert!(
+        html.contains(
+            r#"<link id="theme-pack" rel="stylesheet" href="/account/theme/preview.css?"#
+        )
+    );
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+
+    // Saving the form as opened stores the built-in theme as it is.
+    let form = pack_fields(&sonar.pack());
+    let saved = app
+        .post("/account/theme")
+        .cookie(&owner)
+        .form(&fields(&form))
+        .send()
+        .await;
+    assert_eq!(
+        saved.redirect(),
+        Some("/account/theme?saved=1"),
+        "{}",
+        saved.text
+    );
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
+
+    // Starting from the Fish look, or from a theme that does not exist,
+    // leaves the saved theme alone.
+    let page = app
+        .get("/account/theme?start=fish")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r##"name="dark.bg" type="color" value="#052939""##));
+    assert!(html.contains(r#"href="/account/theme?start=fish" aria-current="true""#));
+    let page = app
+        .get("/account/theme?start=nope")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Sonar""#));
+    assert!(!html.contains(r#"aria-current="true""#));
+    let stored = app
+        .store
+        .setting(account, "appearance.theme")
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
+}
+
 #[tokio::test]
 async fn only_owners_and_admins_can_use_the_editor() {
     let app = app().await;

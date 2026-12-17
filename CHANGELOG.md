@@ -11,6 +11,11 @@ cut.
 
 ## Unreleased
 
+- Five built-in themes in the theme editor: Deep Sea, Kelp, Coral, Sonar
+  and Newsprint, each with dark and light colours, fonts and corners. Under
+  **Start from**, choosing one, or the Fish look, opens it as an unsaved
+  draft to preview, change and save.
+
 - A theme editor under Account → Theme (`/account/theme`) for owners and
   admins: colour pickers for dark and light, fonts and corner radius, with a
   live preview of the page as you change them. It saves the same theme pack

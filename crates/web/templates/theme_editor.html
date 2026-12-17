@@ -1,11 +1,26 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{#- A small card in a scheme's colours. SVG fills are attributes, not styles, so the page's style policy allows them. -#}
+{% macro swatch(s) %}<svg viewBox="0 0 72 40" aria-hidden="true" focusable="false"><rect width="72" height="40" fill="{{ s.bg }}"/><rect x="6" y="6" width="60" height="28" rx="3" fill="{{ s.surface }}"/><rect x="12" y="12" width="30" height="4" rx="1" fill="{{ s.text }}"/><rect x="12" y="22" width="18" height="6" rx="1" fill="{{ s.primary }}"/><rect x="40" y="22" width="6" height="6" fill="{{ s.up }}"/><rect x="48" y="22" width="6" height="6" fill="{{ s.warn }}"/><rect x="56" y="22" width="6" height="6" fill="{{ s.down }}"/></svg>{% endmacro %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/account">Your account</a></nav>
 <div class="page-head"><div><h1>{{ layout.title }}</h1><p class="subtitle">The account's colours, fonts and corners. This page previews them as you go, in the Uptime Fish look; Basic is never changed.</p></div></div>
 {% if saved %}<div class="notice success" role="status">The theme is saved. Every signed-in page uses it, and status pages that use the account's theme.</div>{% endif %}
 {% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>
 {% else %}{% if previewing %}<div class="notice info" role="status">This page previews changes that are not saved yet.</div>{% endif %}{% endif %}
+<section class="card presets" aria-labelledby="start-from">
+  <h2 id="start-from">Start from</h2>
+  <p class="hint">Opens a theme here to preview and change. Nothing is saved until you save the theme.</p>
+  <ul class="preset-list">
+    {% for theme in start_from %}
+    <li><a class="preset" href="{{ route }}?start={{ theme.slug }}"{% if theme.current %} aria-current="true"{% endif %}>
+      <span class="preset-swatches">{% call swatch(theme.dark) %}{% endcall %}{% call swatch(theme.light) %}{% endcall %}</span>
+      <span class="preset-name">{{ theme.name }}</span>
+      <span class="hint">{{ theme.description }}</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+</section>
 <form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="card form" data-preview="{{ preview_route }}" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save theme</button>

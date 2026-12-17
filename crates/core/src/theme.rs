@@ -22,6 +22,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+mod presets;
+
+pub use presets::{PRESETS, Preset};
+
 /// The theme pack format this build reads and writes.
 pub const THEME_SCHEMA: u32 = 1;
 

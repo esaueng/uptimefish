@@ -6,6 +6,9 @@
 //! is open the page previews the draft: its theme stylesheet points at
 //! `/account/theme/preview.css` with the form's values, which
 //! `js/theme_editor.js` keeps current as fields change.
+//!
+//! The themes that come with Uptime Fish are offered above the form:
+//! choosing one opens it as an unsaved draft, previewed like any other.
 
 use std::collections::HashMap;
 
@@ -16,7 +19,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use uptimefish_api::actions;
-use uptimefish_core::theme::{FontStack, PALETTE_KEYS, Palette, Problem, THEME_SCHEMA, ThemePack};
+use uptimefish_core::theme::{
+    FontStack, PALETTE_KEYS, PRESETS, Palette, Preset, Problem, THEME_SCHEMA, ThemePack,
+};
 use url::form_urlencoded;
 
 use super::{html, html_with};
@@ -89,6 +94,68 @@ pub(crate) struct FontField {
     pub options: Vec<SelectOption>,
 }
 
+/// A few of a scheme's colours, drawn as a small picture of a card.
+pub(crate) struct Swatch {
+    pub bg: String,
+    pub surface: String,
+    pub text: String,
+    pub primary: String,
+    pub up: String,
+    pub warn: String,
+    pub down: String,
+}
+
+impl Swatch {
+    fn of(palette: &Palette) -> Self {
+        Self {
+            bg: palette.bg.to_string(),
+            surface: palette.surface.to_string(),
+            text: palette.text.to_string(),
+            primary: palette.primary.to_string(),
+            up: palette.up.to_string(),
+            warn: palette.warn.to_string(),
+            down: palette.down.to_string(),
+        }
+    }
+}
+
+/// A theme to start from: the Fish look or one that comes with Uptime
+/// Fish.
+pub(crate) struct StartFrom {
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub dark: Swatch,
+    pub light: Swatch,
+    /// The draft on the page was opened from it.
+    pub current: bool,
+}
+
+/// The slug that starts from the Fish look's colours.
+const FISH: &str = "fish";
+
+/// The themes to start from, with `current` marked.
+fn start_from(current: Option<&str>) -> Vec<StartFrom> {
+    let fish = StartFrom {
+        slug: FISH,
+        name: "Fish",
+        description: "The Uptime Fish look's own colours, to change as you like.",
+        dark: Swatch::of(&Palette::FISH_DARK),
+        light: Swatch::of(&Palette::FISH_LIGHT),
+        current: current == Some(FISH),
+    };
+    std::iter::once(fish)
+        .chain(PRESETS.iter().map(|preset| StartFrom {
+            slug: preset.slug,
+            name: preset.name,
+            description: preset.description,
+            dark: Swatch::of(&preset.dark),
+            light: Swatch::of(&preset.light),
+            current: current == Some(preset.slug),
+        }))
+        .collect()
+}
+
 /// One scheme's colours.
 pub(crate) struct SchemeForm {
     /// `dark` or `light`.
@@ -105,6 +172,7 @@ struct EditorPage {
     layout: Layout,
     route: &'static str,
     preview_route: &'static str,
+    start_from: Vec<StartFrom>,
     theme_name: String,
     fonts: Vec<FontField>,
     radius: String,
@@ -131,8 +199,11 @@ struct Draft {
     dark: bool,
     light: bool,
     colours: HashMap<String, String>,
-    /// The draft is not the stored pack: it came back with problems.
+    /// The draft is not the stored pack: it came back with problems, or
+    /// was opened from a theme to start from.
     preview: bool,
+    /// The theme to start from that the draft was opened from.
+    started_from: Option<&'static str>,
     saved: bool,
 }
 
@@ -155,6 +226,19 @@ impl Draft {
             }
         }
         draft
+    }
+
+    /// The unsaved draft of a theme to start from, by its slug.
+    fn start_from(slug: &str) -> Option<Self> {
+        let (mut draft, slug) = if slug == FISH {
+            (Self::from_pack(None), FISH)
+        } else {
+            let preset = Preset::find(slug)?;
+            (Self::from_pack(Some(&preset.pack())), preset.slug)
+        };
+        draft.preview = true;
+        draft.started_from = Some(slug);
+        Some(draft)
     }
 
     /// The draft of a stored pack, or of the Fish look when there is none.
@@ -341,6 +425,7 @@ fn editor(
         layout,
         route: ROUTE,
         preview_route: PREVIEW_ROUTE,
+        start_from: start_from(draft.started_from),
         theme_name: draft.name.clone(),
         fonts: vec![
             FontField {
@@ -379,7 +464,8 @@ fn sentence(message: &str) -> String {
 }
 
 /// `GET /account/theme`: the editor, filled from the stored pack or the
-/// Fish look's colours. Owners and admins only.
+/// Fish look's colours, or with `?start=` a theme to start from, as an
+/// unsaved draft. Owners and admins only.
 pub(crate) async fn show(
     State(state): State<WebState>,
     user: SignedIn,
@@ -387,7 +473,12 @@ pub(crate) async fn show(
 ) -> Result<Response, WebError> {
     user.require_admin()?;
     let stored = actions::account_theme(state.api(), user.account()).await?;
-    let mut draft = Draft::from_pack(stored.as_ref());
+    let start = pairs
+        .iter()
+        .find_map(|(key, value)| (key == "start").then_some(value.as_str()));
+    let mut draft = start
+        .and_then(Draft::start_from)
+        .unwrap_or_else(|| Draft::from_pack(stored.as_ref()));
     draft.saved = Draft::from_pairs(pairs).saved;
     html(&editor(&user, &draft, Vec::new(), stored.as_ref()))
 }
@@ -514,6 +605,31 @@ mod tests {
             }
             assert!(draft.preview_pack().is_err(), "{key}: {value}");
         }
+    }
+
+    #[test]
+    fn a_theme_to_start_from_opens_as_an_unsaved_draft() {
+        for preset in &PRESETS {
+            let draft = Draft::start_from(preset.slug).unwrap();
+            assert!(draft.preview && draft.dark && draft.light);
+            assert_eq!(draft.started_from, Some(preset.slug));
+            assert_eq!(draft.pack(), serde_json::to_value(preset.pack()).unwrap());
+            assert!(draft.preview_pack().is_ok(), "{}", preset.name);
+        }
+        let fish = Draft::start_from(FISH).unwrap();
+        assert_eq!(fish.pack(), Draft::from_pack(None).pack());
+        assert!(fish.preview);
+        assert!(Draft::start_from("nope").is_none());
+        let list = start_from(Some("kelp"));
+        assert_eq!(list.len(), PRESETS.len() + 1);
+        assert_eq!(list[0].slug, FISH);
+        assert_eq!(
+            list.iter()
+                .filter(|t| t.current)
+                .map(|t| t.slug)
+                .collect::<Vec<_>>(),
+            ["kelp"]
+        );
     }
 
     /// The name is stored as typed, as the API stores it.

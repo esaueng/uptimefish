@@ -762,6 +762,15 @@ fieldset.plain { display: grid; gap: var(--s2); margin-bottom: var(--s3); }
 .colour-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--s3); }
 .field.colour input[type="color"] { width: 100%; height: 34px; padding: 2px; border: 1px solid var(--btn-edge); border-radius: var(--r2); background: var(--surface); cursor: pointer; }
 .field.colour .error p { margin: 0; }
+.presets { margin-bottom: var(--s4); }
+.presets h2 { margin: 0; }
+.preset-list { list-style: none; margin: var(--s3) 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: var(--s3); }
+.preset { display: flex; flex-direction: column; gap: 4px; height: 100%; padding: var(--s2); border: 1px solid var(--border); border-radius: var(--r2); background: var(--surface-2); color: var(--text); text-decoration: none; }
+.preset:hover { border-color: var(--border-strong); }
+.preset[aria-current="true"] { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.preset-swatches { display: flex; gap: 4px; }
+.preset-swatches svg { flex: 1; min-width: 0; height: auto; border: 1px solid var(--border); border-radius: var(--r1); }
+.preset-name { font-weight: 600; }
 .theme-json { margin-top: var(--s4); }
 .theme-json summary { cursor: pointer; font-weight: 550; }
 .theme-json pre { margin-top: var(--s2); }
