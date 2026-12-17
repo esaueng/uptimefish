@@ -348,6 +348,7 @@ async fn the_guides_status_page_steps_keep_the_page() {
         .json(json!({
             "slug": "acme", "title": "Acme", "description": "Our services",
             "published": true, "bar_window": "90d", "subscriptions_enabled": true,
+            "custom_hostname": "status.acme.io",
             "sections": [
                 { "name": "Core", "monitors": [{ "monitor": api, "display_name": "Public API" }] },
                 { "name": "", "monitors": [{ "monitor": web }] }

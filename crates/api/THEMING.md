@@ -15,8 +15,8 @@ The Basic look is never changed, so people can always switch to it.
 - The server's address, such as `https://status.example.com`.
 - An API token for an owner or admin, created under **API tokens** in the
   dashboard, without **read-only**. A read-only token may only make `GET`
-  requests: it can read this guide and the packs, but not validate or store
-  one.
+  and `HEAD` requests: it can read this guide and the packs, but not
+  validate or store one.
 
 Send the token as `Authorization: Bearer <token>` on every request below,
 and `Content-Type: application/json` with every body. Every path is under
