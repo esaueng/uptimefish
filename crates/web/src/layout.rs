@@ -7,6 +7,7 @@ use axum::response::Response;
 use uptimefish_api::auth::CurrentUser;
 use uptimefish_storage::Role;
 
+use crate::auth::SignedIn;
 use crate::state::WebState;
 use crate::{assets, theme};
 
@@ -52,6 +53,9 @@ pub(crate) struct Layout {
     /// signed-in pages start `unknown`, and the aquarium's mood element
     /// fetches the account's sea once loaded and every 30 seconds after.
     pub sea: &'static str,
+    /// The account's theme stylesheet, loaded after `app.css`, when it has
+    /// a theme pack.
+    pub theme_css: Option<String>,
 }
 
 /// The signed-in user, as the frame shows them.
@@ -95,6 +99,7 @@ impl Layout {
             theme: prefs.theme,
             look: prefs.look,
             sea: "calm",
+            theme_css: None,
         }
     }
 
@@ -102,7 +107,7 @@ impl Layout {
     pub(crate) fn signed_in(
         title: impl Into<String>,
         section: &'static str,
-        current: &CurrentUser,
+        current: &SignedIn,
     ) -> Self {
         let prefs = theme::current();
         Self {
@@ -116,6 +121,7 @@ impl Layout {
             theme: prefs.theme,
             look: prefs.look,
             sea: "unknown",
+            theme_css: current.theme_css().map(str::to_owned),
         }
     }
 

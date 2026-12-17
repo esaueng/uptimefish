@@ -42,6 +42,9 @@ pub struct StatusPage {
     /// Whether visitors may subscribe by email. Subscribing also needs the
     /// server to have SMTP configured.
     pub subscriptions_enabled: bool,
+    /// Whether the page shows the account's theme pack (the setting
+    /// `appearance.theme`). Packs apply to the fish look only.
+    pub use_theme: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -66,6 +69,10 @@ pub struct StatusPageInput {
     /// page, and on an update whatever the stored page has when the write
     /// happens.
     pub subscriptions_enabled: Option<bool>,
+    /// Whether the page shows the account's theme pack, or `None` to leave
+    /// it: off for a new page, and on an update whatever the stored page
+    /// has when the write happens.
+    pub use_theme: Option<bool>,
 }
 
 /// The uptime bars a status page shows for each monitor.
@@ -367,6 +374,7 @@ mod tests {
             bar_window: Some(BarWindow::Hours24),
             look: Default::default(),
             subscriptions_enabled: Some(false),
+            use_theme: None,
         };
         assert_eq!(
             input.normalized().unwrap().custom_hostname.as_deref(),

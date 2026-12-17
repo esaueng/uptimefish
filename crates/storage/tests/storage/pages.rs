@@ -9,6 +9,8 @@ use crate::harness::{account, monitor, now, suite, ts};
 
 suite!(
     pages_round_trip,
+    the_theme_choice_is_kept_unless_given,
+    the_theme_and_its_pages_are_read_together,
     slugs_and_hostnames_are_unique,
     page_monitors
 );
@@ -23,6 +25,7 @@ fn page(slug: &str, host: Option<&str>) -> StatusPageInput {
         bar_window: Some(uptimefish_storage::BarWindow::Days90),
         look: Default::default(),
         subscriptions_enabled: Some(false),
+        use_theme: None,
     }
 }
 
@@ -96,6 +99,96 @@ async fn pages_round_trip(store: Arc<dyn Storage>) {
         store.delete_status_page(acme.id, created.id).await,
         Err(StorageError::NotFound)
     ));
+}
+
+async fn the_theme_choice_is_kept_unless_given(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let plain = store
+        .create_status_page(acme.id, &page("plain", None), ts(1))
+        .await
+        .unwrap();
+    assert!(!plain.use_theme);
+    let mut input = page("acme", None);
+    input.use_theme = Some(true);
+    let created = store
+        .create_status_page(acme.id, &input, ts(1))
+        .await
+        .unwrap();
+    assert!(created.use_theme);
+    input.use_theme = None;
+    input.title = "Renamed".into();
+    let kept = store
+        .update_status_page(acme.id, created.id, &input, ts(2))
+        .await
+        .unwrap();
+    assert!(kept.use_theme);
+    assert_eq!(kept.title, "Renamed");
+    input.use_theme = Some(false);
+    let off = store
+        .update_status_page(acme.id, created.id, &input, ts(3))
+        .await
+        .unwrap();
+    assert!(!off.use_theme);
+    assert_eq!(store.status_page(acme.id, created.id).await.unwrap(), off);
+}
+
+async fn the_theme_and_its_pages_are_read_together(store: Arc<dyn Storage>) {
+    let key = "appearance.theme";
+    let acme = account(&*store, "Acme").await;
+    let other = account(&*store, "Other").await;
+    assert_eq!(
+        store.setting_and_theme_shown(acme.id, key).await.unwrap(),
+        (None, false)
+    );
+    let pack = serde_json::json!({ "schema": 1, "name": "Square", "radius": 0 });
+    store.set_setting(acme.id, key, &pack).await.unwrap();
+    assert_eq!(
+        store.setting_and_theme_shown(acme.id, key).await.unwrap(),
+        (Some(pack.clone()), false)
+    );
+    // Only a published page with the theme on and the fish look shows it.
+    let mut input = page("acme", None);
+    input.look = Some(uptimefish_storage::PageLook::Fish);
+    input.use_theme = Some(true);
+    input.published = false;
+    let created = store
+        .create_status_page(acme.id, &input, ts(1))
+        .await
+        .unwrap();
+    let mut basic = page("basic", None);
+    basic.use_theme = Some(true);
+    store
+        .create_status_page(acme.id, &basic, ts(1))
+        .await
+        .unwrap();
+    let mut off = page("off", None);
+    off.look = Some(uptimefish_storage::PageLook::Fish);
+    store
+        .create_status_page(acme.id, &off, ts(1))
+        .await
+        .unwrap();
+    // Another account's page shows only its own theme.
+    let mut theirs = page("theirs", None);
+    theirs.look = Some(uptimefish_storage::PageLook::Fish);
+    theirs.use_theme = Some(true);
+    store
+        .create_status_page(other.id, &theirs, ts(1))
+        .await
+        .unwrap();
+    assert!(!store.setting_and_theme_shown(acme.id, key).await.unwrap().1);
+    input.published = true;
+    store
+        .update_status_page(acme.id, created.id, &input, ts(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.setting_and_theme_shown(acme.id, key).await.unwrap(),
+        (Some(pack), true)
+    );
+    assert_eq!(
+        store.setting_and_theme_shown(other.id, key).await.unwrap(),
+        (None, true)
+    );
 }
 
 async fn slugs_and_hostnames_are_unique(store: Arc<dyn Storage>) {

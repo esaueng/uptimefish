@@ -118,6 +118,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
         bar_window: Some(uptimefish_storage::BarWindow::Days90),
         look: Default::default(),
         subscriptions_enabled: Some(false),
+        use_theme: None,
     };
     let a_page = store
         .create_status_page(a.id, &page_input, now())

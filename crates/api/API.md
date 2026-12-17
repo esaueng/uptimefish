@@ -81,7 +81,7 @@ Every error has this shape and an HTTP status to match:
 | 410 | `link_expired` |
 | 413 | `payload_too_large` (bodies over 64 KiB; pings over 1 KiB; agent result batches over 256 KiB as sent or 1 MiB inflated) |
 | 415 | `unsupported_media_type`, `unsupported_encoding` |
-| 422 | `invalid`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
+| 422 | `invalid`, `invalid_theme`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
 | 429 | `rate_limited` (with `Retry-After`), `email_limit_reached` |
 | 500 | `internal` |
 | 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s); 503 `retry_later` (agent results not stored yet, with `Retry-After`) |
@@ -380,7 +380,7 @@ A test notification is logged in the delivery log and answers:
 
 Body: `{slug, title, description?, published?, custom_hostname?, monitors?:
 [{monitor, display_name?}], sections?: [{name, monitors}], bar_window?,
-look?, subscriptions_enabled?}`. Slugs are 1–63 lowercase letters, digits or
+look?, subscriptions_enabled?, use_theme?}`. Slugs are 1–63 lowercase letters, digits or
 inner hyphens, unique across all accounts (409 `slug_taken`). Monitors are
 shown in the given order, each once across the page, and must be the
 account's.
@@ -393,8 +393,10 @@ section's name. Pages made before sections have one unnamed section.
 (90 daily bars). `look` is `plain` (the default) or `fish`, the Uptime
 Fish look; visitors' own theme and look choices never change it.
 `subscriptions_enabled` (default false) lets visitors subscribe by email.
-On update, `bar_window`, `look` and `subscriptions_enabled` keep their
-values when left out.
+`use_theme` (default false) lays the account's [theme pack](#theme-pack)
+over the page; it applies to the `fish` look only. On update, `bar_window`,
+`look`, `subscriptions_enabled` and `use_theme` keep their values when left
+out.
 
 A page is the body's fields plus `id`, `created_at`, `updated_at`,
 `sections: [{id, name, monitors}]`, `monitors` (every section's, flattened,
@@ -403,6 +405,67 @@ for older clients) and `subscriptions_available`: subscriptions are on
 
 A subscriber is `{id, email, confirmed, created_at, confirmed_at}`; only
 confirmed subscribers get email.
+
+## Theme pack
+
+An account can lay its own colours, fonts and corner radius over the Fish
+look: on every signed-in page, and on status pages with `use_theme` on and
+the `fish` look. The Basic look is never changed, so a person can always
+switch to it. A pack is data, never code, so it is safe to let an AI agent
+write one: give the agent an API token with the admin role, this section and
+`GET /theme/schema`, and have it `POST /theme/validate` until the pack is
+valid before it `PUT`s it.
+
+| Method and path | Role | Result |
+|---|---|---|
+| `GET /theme` | any | `{"theme": pack}`, or `{"theme": null}` for the Fish look |
+| `PUT /theme` | admin | `{"theme": pack}`; 422 `invalid_theme` listing every problem |
+| `DELETE /theme` | admin | 204, back to the Fish look |
+| `POST /theme/validate` | any | `{"valid", "problems": [{path, message}], "css"?}`; stores nothing |
+| `GET /theme/schema` | any | the format as a JSON Schema (`application/schema+json`) |
+
+A pack is `{schema: 1, name, dark?, light?, fonts?: {body?, headings?},
+radius?}`:
+
+- `name`: 1–60 characters.
+- `dark` and `light`: the colours for each scheme, every one `#rrggbb`. A
+  palette gives all of `bg`, `surface`, `surface_2`, `surface_3`,
+  `border`, `border_strong`, `text`, `text_2`, `muted`, `accent`, `focus`,
+  `primary`, `primary_text`, `button`, `danger`, `danger_text`, `up`,
+  `warn`, `down`, `paused` and `maint`; hover and pressed shades are
+  derived. A scheme left out keeps the Fish look's colours.
+- `fonts.body` and `fonts.headings`: one of `system`, `serif`, `book`,
+  `rounded`, `humanist`, `geometric` or `mono`, stacks of fonts that ship
+  with common systems. Nothing is downloaded.
+- `radius`: corners in CSS pixels, 0–16.
+
+Unknown keys are refused. Each palette must also pass the contrast checks
+the built-in looks do: 4.5:1 for `text`, `text_2`, `muted`, `accent` and
+the five status colours against `bg` and the three surfaces; 3:1 for
+`focus` and `border_strong` against them; 4.5:1 for `primary_text` on
+`primary`, `danger_text` on `danger`, `text`, `text_2` and `muted` on
+`button`, and `bg` on `down`; 3:1 for `up`, `warn`, `down` and `maint`
+against `border`, which paints empty uptime squares and the shapes cut out
+of down and maintenance squares; and 4.5:1 for those four colours and
+`text` on a 10% tint of each status colour over `bg`, `surface` and
+`surface_2`, where badges and notices sit. A dark palette's `bg` must be
+darker than its `text`, and a light one's lighter. Links in `accent` are
+held to the same 4.5:1 on those tints. `null` is not accepted in place of
+a part; leave it out. Every problem is reported at once, each with its path, such as `dark.muted`, and for
+contrast the ratio it reached.
+
+Pages load the compiled pack from `/theme/{account}/{hash}.css`, a
+same-origin stylesheet named by its content, so the Content Security Policy
+is unchanged. The account's signed-in users may load it (`private,
+no-cache`, so it is checked again on each use); anyone may while a published
+status page shows the theme (`public, max-age=30`, like the page).
+Otherwise it answers 404.
+
+```sh
+curl -X PUT https://status.example.com/api/v1/theme \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"schema": 1, "name": "Square", "fonts": {"headings": "geometric"}, "radius": 0}'
+```
 
 ## Private networks (owner)
 

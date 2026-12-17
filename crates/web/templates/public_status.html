@@ -29,7 +29,8 @@
 <title>{{ title }}</title>
 <link rel="icon" href="{{ mark() }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ asset("app.css") }}">
-<script src="{{ asset("theme-init.js") }}"></script>
+{% if let Some(href) = theme_css %}<link rel="stylesheet" href="{{ href }}">
+{% endif %}<script src="{{ asset("theme-init.js") }}"></script>
 <script type="module" src="{{ asset("public.js") }}"></script>
 </head>
 <body class="public">

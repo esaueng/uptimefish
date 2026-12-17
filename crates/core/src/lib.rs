@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod result;
 pub mod schedule;
 pub mod state;
+pub mod theme;
 pub mod time;
 
 pub use id::{LocationId, MonitorId};

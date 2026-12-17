@@ -176,6 +176,7 @@ pub(crate) async fn seed_account(
                 // The owner opted this page into the fish look.
                 look: Some(uptimefish_storage::PageLook::Fish),
                 subscriptions_enabled: Some(true),
+                use_theme: None,
             },
             Timestamp::from_unix_millis(now),
         )

@@ -69,6 +69,8 @@ pub(crate) struct PageForm {
     /// `plain` or `fish`.
     pub look: &'static str,
     pub subscriptions_enabled: bool,
+    /// Lay the account's theme pack over the fish look.
+    pub use_theme: bool,
     pub sections: Vec<SectionChoice>,
     pub monitors: Vec<MonitorChoice>,
     /// A `listed_{id}` field named a monitor not on the form: deleted
@@ -189,6 +191,7 @@ impl PageForm {
                 bar_window: page.bar_window.as_str(),
                 look: page.look.as_str(),
                 subscriptions_enabled: page.subscriptions_enabled,
+                use_theme: page.use_theme,
                 sections,
                 monitors: choices,
                 unknown: false,
@@ -204,6 +207,7 @@ impl PageForm {
                 bar_window: BarWindow::default().as_str(),
                 look: PageLook::default().as_str(),
                 subscriptions_enabled: false,
+                use_theme: false,
                 sections,
                 monitors: choices,
                 unknown: false,
@@ -215,12 +219,13 @@ impl PageForm {
 
     /// Reads posted fields over the choices: `slug`, `title`,
     /// `description`, `published`, `custom_hostname`, `bar_window`,
-    /// `look`, `subscriptions_enabled`, `section_name_{n}` for each section from 1,
+    /// `look`, `subscriptions_enabled`, `use_theme`, `section_name_{n}` for each section from 1,
     /// and per monitor `listed_{id}`, `section_{id}`, `position_{id}` and
     /// `display_name_{id}`. Returns the `op` button pressed, if any.
     fn read(&mut self, fields: Vec<(String, String)>) -> Option<Op> {
         self.published = false;
         self.subscriptions_enabled = false;
+        self.use_theme = false;
         self.unknown = false;
         self.bad_look = false;
         self.bad_bar_window = false;
@@ -251,6 +256,7 @@ impl PageForm {
                     Err(_) => self.bad_look = true,
                 },
                 "subscriptions_enabled" => self.subscriptions_enabled = !value.is_empty(),
+                "use_theme" => self.use_theme = !value.is_empty(),
                 "op" => op = Op::parse(&value),
                 _ => {
                     if let Some(n) = name.strip_prefix("section_name_") {
@@ -440,6 +446,7 @@ impl PageForm {
             bar_window: self.bar_window.parse().ok(),
             look: self.look.parse().ok(),
             subscriptions_enabled: Some(self.subscriptions_enabled),
+            use_theme: Some(self.use_theme),
         })
     }
 }

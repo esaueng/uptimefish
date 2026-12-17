@@ -33,6 +33,7 @@
       <label class="check"><input type="radio" name="look" value="fish"{% if form.look == "fish" %} checked{% endif %}><span><strong>Uptime Fish</strong> <span class="hint">Illustrated watch log with a maritime theme</span></span></label>
     </div>
     {% if let Some(message) = errors.get("look") %}<p class="error" id="e-look">{{ message }}</p>{% endif %}
+    {% call m::checkbox("use_theme", "Use the account's theme", form.use_theme, "Lays the account's own colours, fonts and corners over the Uptime Fish look. Basic is not changed.") %}{% endcall %}
   </fieldset>
 
   <fieldset class="group">

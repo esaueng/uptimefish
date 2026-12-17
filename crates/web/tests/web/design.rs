@@ -396,6 +396,7 @@ async fn status_pages_take_the_owners_look() {
         bar_window: Some(page.bar_window),
         look: Some(uptimefish_storage::PageLook::Fish),
         subscriptions_enabled: Some(false),
+        use_theme: None,
     };
     app.store
         .update_status_page(account, page.id, &input, app.now())
@@ -738,23 +739,46 @@ fn incident_timestamps_can_wrap_in_their_own_grid() {
     assert!(css.contains(".timing .stat .v { white-space: normal; overflow-wrap: anywhere; }"));
 }
 
-/// The WCAG 2 contrast ratio of two `#rrggbb` colours.
+/// The WCAG 2 contrast ratio of two `#rrggbb` colours, by the same
+/// function that checks theme packs.
 fn contrast(a: &str, b: &str) -> f64 {
-    fn luminance(hex: &str) -> f64 {
-        let hex = hex.strip_prefix('#').unwrap_or_else(|| panic!("{hex}"));
-        assert_eq!(hex.len(), 6, "{hex}");
-        let channel = |i: usize| {
-            let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
-            if c <= 0.039_28 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    let colour = |hex: &str| {
+        hex.parse::<uptimefish_core::theme::Color>()
+            .unwrap_or_else(|_| panic!("{hex}"))
+    };
+    uptimefish_core::theme::contrast(colour(a), colour(b))
+}
+
+/// Theme packs override the Fish look's tokens with selectors that are
+/// more specific than app.css's token blocks: `:root` plus two attribute
+/// conditions. A new block that sets the palette with a more specific
+/// selector would quietly beat every theme pack, so this lists them.
+#[test]
+fn theme_packs_outrank_every_token_block() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
+    let css = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let mut selectors = Vec::new();
+    let mut at = 0;
+    for line in css.split_inclusive('\n') {
+        at += line.len();
+        if !line.trim_start().starts_with("--bg:") {
+            continue;
+        }
+        let open = css[..at].rfind('{').unwrap();
+        let line = css[..open].rfind('\n').unwrap();
+        selectors.push(css[line + 1..open].trim().to_owned());
     }
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    assert_eq!(
+        selectors,
+        [
+            ":root",
+            r#":root:not([data-theme="dark"])"#,
+            r#":root[data-theme="light"]"#,
+            r#":root[data-look="plain"]"#,
+            r#":root[data-look="plain"]:not([data-theme="dark"])"#,
+            r#":root[data-look="plain"][data-theme="light"]"#,
+        ]
+    );
 }
 
 /// Every text colour meets WCAG AA (4.5:1) on every background, in both

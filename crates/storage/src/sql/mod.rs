@@ -1485,6 +1485,14 @@ impl Storage for Store {
     async fn delete_setting(&self, account: AccountId, key: &str) -> Result<bool> {
         settings::delete(&self.pool, account, key).await
     }
+
+    async fn setting_and_theme_shown(
+        &self,
+        account: AccountId,
+        key: &str,
+    ) -> Result<(Option<Value>, bool)> {
+        settings::with_theme_shown(&self.pool, account, key).await
+    }
 }
 
 /// Opens the incident, writes its outbox row if there is a draft, and saves

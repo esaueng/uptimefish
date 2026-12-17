@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://uptime.fish/schemas/theme-pack-1.json",
+  "title": "Uptime Fish theme pack",
+  "description": "An account's colours, fonts and corner radius, laid over the Fish look. Parts left out keep the Fish look's values. The server also checks WCAG contrast: text colours (text, text_2, muted, accent and the five status colours) need 4.5:1 against bg, surface, surface_2 and surface_3; focus and border_strong need 3:1 against them; primary_text on primary, danger_text on danger, text, text_2 and muted on button, and bg on down need 4.5:1; up, warn, down and maint need 3:1 against border; and those four, text and accent need 4.5:1 on a 10% tint of each status colour over bg, surface and surface_2. A dark palette's bg must be darker than its text, a light palette's lighter.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name"],
+  "properties": {
+    "schema": { "const": 1, "description": "The theme pack format version." },
+    "name": { "type": "string", "minLength": 1, "maxLength": 60, "description": "A name for people." },
+    "dark": { "$ref": "#/$defs/palette", "description": "Colours while the page is dark." },
+    "light": { "$ref": "#/$defs/palette", "description": "Colours while the page is light." },
+    "fonts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "body": { "$ref": "#/$defs/font", "description": "Body text, tables and controls. Fish default: system." },
+        "headings": { "$ref": "#/$defs/font", "description": "Page and card headings. Fish default: serif." }
+      }
+    },
+    "radius": { "type": "integer", "minimum": 0, "maximum": 16, "description": "Corner radius of cards, buttons and fields in CSS pixels. Fish default: 6." }
+  },
+  "$defs": {
+    "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+    "font": {
+      "enum": ["system", "serif", "book", "rounded", "humanist", "geometric", "mono"],
+      "description": "A stack of fonts that ship with common systems; nothing is downloaded."
+    },
+    "palette": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bg", "surface", "surface_2", "surface_3", "border", "border_strong",
+        "text", "text_2", "muted", "accent", "focus", "primary", "primary_text",
+        "button", "danger", "danger_text", "up", "warn", "down", "paused", "maint"
+      ],
+      "properties": {
+        "bg": { "$ref": "#/$defs/color", "description": "The page behind everything." },
+        "surface": { "$ref": "#/$defs/color", "description": "Cards and panels." },
+        "surface_2": { "$ref": "#/$defs/color", "description": "Raised areas inside cards, such as table headers." },
+        "surface_3": { "$ref": "#/$defs/color", "description": "The highest surface, and the current navigation entry." },
+        "border": { "$ref": "#/$defs/color", "description": "Quiet dividers, and empty uptime squares." },
+        "border_strong": { "$ref": "#/$defs/color", "description": "Field and control edges." },
+        "text": { "$ref": "#/$defs/color", "description": "Body text, and labels on secondary buttons." },
+        "text_2": { "$ref": "#/$defs/color", "description": "Secondary text." },
+        "muted": { "$ref": "#/$defs/color", "description": "Hints and labels; the chart's second line." },
+        "accent": { "$ref": "#/$defs/color", "description": "Links." },
+        "focus": { "$ref": "#/$defs/color", "description": "The keyboard focus ring." },
+        "primary": { "$ref": "#/$defs/color", "description": "Primary buttons. Hover and pressed shades are derived." },
+        "primary_text": { "$ref": "#/$defs/color", "description": "Labels on primary buttons." },
+        "button": { "$ref": "#/$defs/color", "description": "Secondary buttons. Hover and pressed shades are derived." },
+        "danger": { "$ref": "#/$defs/color", "description": "Destructive buttons." },
+        "danger_text": { "$ref": "#/$defs/color", "description": "Labels on destructive buttons." },
+        "up": { "$ref": "#/$defs/color", "description": "Up; also the response-time chart's line." },
+        "warn": { "$ref": "#/$defs/color", "description": "Degraded." },
+        "down": { "$ref": "#/$defs/color", "description": "Down." },
+        "paused": { "$ref": "#/$defs/color", "description": "Paused." },
+        "maint": { "$ref": "#/$defs/color", "description": "In maintenance." }
+      }
+    }
+  }
+}

@@ -19,7 +19,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use uptimefish_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
 use uptimefish_core::{MonitorId, Timestamp};
-use uptimefish_storage::{BarWindow, Page, StatusPage, Uptime};
+use uptimefish_storage::{BarWindow, Page, PageLook, StatusPage, Uptime};
 
 use super::{StatusView, html};
 use crate::assets;
@@ -27,6 +27,7 @@ use crate::error::{WebError, sentence};
 use crate::format;
 use crate::state::WebState;
 use crate::strip::{Square, square};
+use crate::theme_pack;
 
 /// Status pages may be cached briefly, by browsers and shared caches.
 pub(crate) const CACHE_CONTROL: &str = "public, max-age=30";
@@ -92,6 +93,9 @@ pub(crate) struct Overall {
 struct PublicPage {
     /// The owner's choice, `plain` or `fish`; never the visitor's.
     look: &'static str,
+    /// The account's theme stylesheet, when the page uses it and has the
+    /// fish look, which packs apply to.
+    theme_css: Option<String>,
     title: String,
     description: String,
     overall: Overall,
@@ -312,8 +316,14 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
         .map(|(_, incident)| incident)
         .partition(|incident| incident.open);
 
+    let theme_css = if page.use_theme && page.look == PageLook::Fish {
+        theme_pack::link(state, page.account).await
+    } else {
+        None
+    };
     Ok(PublicPage {
         look: page.look.as_str(),
+        theme_css,
         title: page.title.clone(),
         description: page.description.clone(),
         overall: overall(view.status),

@@ -11,6 +11,16 @@ cut.
 
 ## Unreleased
 
+- Theme packs: an account can lay its own colours, fonts and corner radius
+  over the Fish look with `PUT /api/v1/theme`, for example from an AI agent.
+  Packs are data, not CSS: colours are `#rrggbb`, fonts come from a list of
+  system stacks, and every palette must pass the same WCAG contrast checks
+  as the built-in looks. `POST /api/v1/theme/validate` lists every problem
+  and `GET /api/v1/theme/schema` serves a JSON Schema. Status pages opt in
+  with `use_theme` (migration 0009); Basic is never themed, and the Account
+  page can reset to the Fish look. After migrating, an older build refuses
+  to start against the database.
+
 - Embedded servers can share an engine limits source with
   `server::start_with_limits`. Its optional `LimitsSource::admit_check` hook
   can skip a scheduled network check without changing monitor health.
