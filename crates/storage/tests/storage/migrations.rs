@@ -445,7 +445,9 @@ async fn postgres_verified_open_refuses_a_missing_migration() {
             }])
         );
         assert!(
-            error.to_string().contains("lacks migration 0009 status page theme"),
+            error
+                .to_string()
+                .contains("lacks migration 0009 status page theme"),
             "{error}"
         );
     }
