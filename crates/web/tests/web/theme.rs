@@ -588,6 +588,15 @@ async fn a_malformed_radius_is_refused_not_cleared() {
     // preview of a draft that fails.
     let link = theme_link(&refused.text).expect("the saved theme's link");
     assert!(link.starts_with("/theme/"), "{link}");
+    // htmx keeps the page's head when it swaps in the refused form, so the
+    // form names the same stylesheet for the editor's script to restore.
+    assert!(
+        refused
+            .text
+            .contains(&format!(r#"data-theme-css="{link}""#)),
+        "{}",
+        refused.text
+    );
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -697,6 +706,7 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
             r#"<link id="theme-pack" rel="stylesheet" href="/account/theme/preview.css?"#
         )
     );
+    assert!(html.contains(r#"data-theme-css="/account/theme/preview.css?"#));
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -743,6 +753,16 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
     let html = &page.ok().text;
     assert!(html.contains(r#"value="Sonar""#));
     assert!(!html.contains(r#"aria-current="true""#));
+    // A link that says "saved" does not mark a theme just opened as saved.
+    let page = app
+        .get("/account/theme?start=coral&saved=1")
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &page.ok().text;
+    assert!(html.contains(r#"value="Coral""#));
+    assert!(!html.contains("The theme is saved."));
+    assert!(html.contains("This page previews changes that are not saved yet."));
     let stored = app
         .store
         .setting(account, "appearance.theme")

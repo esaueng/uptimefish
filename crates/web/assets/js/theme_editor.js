@@ -83,10 +83,25 @@ document.addEventListener("input", changed);
 document.addEventListener("change", changed);
 
 // A save that comes back with problems replaces the form, but htmx keeps
-// the page's head: preview the form as it now stands.
+// the page's head. Show the stylesheet the server chose for the new page,
+// as a full load would: the draft's preview when it passes, otherwise the
+// saved theme, or none.
 document.addEventListener("htmx:afterSettle", () => {
   const form = document.getElementById("theme-editor");
-  if (form) {
-    schedule(form);
+  if (!form) {
+    return;
+  }
+  // Drop any check still on its way for the old form.
+  generation += 1;
+  clearTimeout(timer);
+  say("");
+  const href = form.dataset.themeCss || "";
+  if (href) {
+    const link = themeLink();
+    if (link.getAttribute("href") !== href) {
+      link.setAttribute("href", href);
+    }
+  } else {
+    document.getElementById("theme-pack")?.remove();
   }
 });

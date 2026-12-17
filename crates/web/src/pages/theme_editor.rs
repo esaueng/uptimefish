@@ -479,7 +479,9 @@ pub(crate) async fn show(
     let mut draft = start
         .and_then(Draft::start_from)
         .unwrap_or_else(|| Draft::from_pack(stored.as_ref()));
-    draft.saved = Draft::from_pairs(pairs).saved;
+    // Only the saved theme was saved: a theme just opened to start from
+    // is not, whatever the link says.
+    draft.saved = draft.started_from.is_none() && Draft::from_pairs(pairs).saved;
     html(&editor(&user, &draft, Vec::new(), stored.as_ref()))
 }
 

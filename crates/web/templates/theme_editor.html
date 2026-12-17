@@ -21,7 +21,7 @@
     {% endfor %}
   </ul>
 </section>
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="card form" data-preview="{{ preview_route }}" novalidate>
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="card form" data-preview="{{ preview_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save theme</button>
   {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
