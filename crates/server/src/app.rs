@@ -40,7 +40,7 @@ use crate::events::CurrentEngine;
 use crate::witness::{Lease, Role, WitnessState};
 
 /// How long the readiness probe waits for storage.
-const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the readiness probe reports on.
 #[derive(Clone)]

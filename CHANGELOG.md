@@ -16,6 +16,10 @@ cut.
   can skip a scheduled network check without changing monitor health.
   Skips count toward `skipped_slots`. Existing sources allow all checks.
 
+- Paired servers now allow two seconds for the peer database check, matching
+  `/readyz`. This gives the standby time to verify a replacement connection
+  to a remote primary.
+
 - Embedded engines can signal a clock discontinuity with `Clock::interrupted`
   while the host restarts. Confirmed deliveries drain. Interrupted
   outbox-backed attempts remain pending. Maintenance notices have no outbox

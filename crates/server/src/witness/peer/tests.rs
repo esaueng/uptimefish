@@ -297,6 +297,21 @@ async fn the_peer_is_asked_only_while_it_matters() {
     assert_eq!(poll_every(&WitnessState::START, now, &timing), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_reconnecting_peer_has_two_seconds_for_storage() {
+    let replacement = async {
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        Ok::<u64, ()>(0)
+    };
+    assert!(storage_ready(replacement).await);
+    assert!(!storage_ready(async { Err(()) }).await);
+
+    let start = Instant::now();
+    assert!(!storage_ready(std::future::pending::<Result<u64, ()>>()).await);
+    assert_eq!(start.elapsed(), 2 * SEC);
+    assert!(start.elapsed() < PEER_REQUEST_TIMEOUT);
+}
+
 // The listener and its client, over loopback.
 
 /// A peer listener for node A in `state`, with an empty database.
