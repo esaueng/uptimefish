@@ -211,8 +211,6 @@ use crate::secret::Secret;
 
 /// The path of the one route the peer listener serves.
 pub const STATUS_PATH: &str = "/v1/peer/status";
-/// How long the status waits for the database.
-const STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A node, as the witness names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -741,6 +739,15 @@ pub fn router(endpoint: PeerEndpoint) -> Router {
         .with_state(endpoint)
 }
 
+// A standby can need a fresh, schema-verified connection to the remote
+// primary. Give it the same budget as /readyz, inside the peer request deadline.
+async fn storage_ready<E>(probe: impl Future<Output = Result<u64, E>>) -> bool {
+    matches!(
+        tokio::time::timeout(crate::app::STORAGE_PROBE_TIMEOUT, probe).await,
+        Ok(Ok(_))
+    )
+}
+
 /// `GET /v1/peer/status`: this node's [`PeerStatus`], with the peer token.
 async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Response {
     let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
@@ -750,10 +757,7 @@ async fn status(State(endpoint): State<PeerEndpoint>, headers: HeaderMap) -> Res
     // Record before probing, then refresh before replying so a slow
     // probe cannot shorten the period after we advertise idle.
     endpoint.engine.contact.note();
-    let storage_ok = matches!(
-        tokio::time::timeout(STORAGE_PROBE_TIMEOUT, endpoint.storage.count_users()).await,
-        Ok(Ok(_))
-    );
+    let storage_ok = storage_ready(endpoint.storage.count_users()).await;
     // Sample the deadline before the supervisor flag. A start that
     // sets the flag later must recheck its permission at a later time.
     endpoint.engine.contact.note();
