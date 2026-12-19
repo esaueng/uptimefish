@@ -43,7 +43,7 @@ pub use crate::routes::transfer::{
     ExportMaintenance, ExportMonitor, ExportStatusPage, ExportStatusPageMonitor,
     ExportStatusPageSection, ImportCounts, ImportItem, ImportItemKind, ImportItemStatus,
     ImportMode, ImportOptions, ImportReport, ImportSourceFormat, MAX_IMPORT_BYTES, account_counts,
-    export_account, import_account,
+    export_account, export_account_with_secrets, import_account,
 };
 pub use crate::routes::users::{
     UserChange, change_own_password, create_user, delete_user, update_user,

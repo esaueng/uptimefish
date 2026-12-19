@@ -130,23 +130,26 @@ async fn native_export_and_import_round_trip_across_accounts() {
     assert_eq!(redacted.body["channels"][0]["redacted"]["kind"], "slack");
     assert!(!redacted.body.to_string().contains("SECRET"));
 
-    // Export with secrets includes channel config.
-    let full = app
-        .get("/api/v1/export?include_secrets=true")
+    // Secrets are never served over HTTP, even to the owner.
+    app.get("/api/v1/export?include_secrets=true")
         .auth(&owner)
         .send()
-        .await;
-    full.expect(StatusCode::OK, "");
-    assert_eq!(full.body["include_secrets"], true);
-    assert_eq!(
-        full.body["channels"][0]["config"]["url"],
-        "https://hooks.slack.com/services/T00/B00/SECRET"
-    );
+        .await
+        .expect(StatusCode::BAD_REQUEST, "");
 
-    // Import into a second account (using a unique slug so it does not collide globally).
+    // Import into a second account (using a unique slug so it does not collide
+    // globally), with the channel's secret filled in as an operator's
+    // `uptimefish export --include-secrets` would carry it.
     let _ = app.other_account("other@example.com").await;
     let other = app.session("other@example.com").await;
-    let mut bundle = full.body.clone();
+    let mut bundle = redacted.body.clone();
+    bundle["include_secrets"] = json!(true);
+    bundle["channels"][0] = json!({
+        "name": "Ops Slack",
+        "kind": "slack",
+        "enabled": true,
+        "config": {"kind": "slack", "url": "https://hooks.slack.com/services/T00/B00/SECRET"}
+    });
     bundle["status_pages"][0]["slug"] = json!("other-status");
 
     // Dry-run first writes nothing.
@@ -423,17 +426,12 @@ async fn transfer_enforces_roles_and_accepts_large_payloads() {
     let owner = app.setup_owner().await;
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
 
-    // Viewer can read redacted export, but cannot include secrets or import.
+    // Viewer can read the redacted export, but cannot import.
     app.get("/api/v1/export")
         .auth(&viewer)
         .send()
         .await
         .expect(StatusCode::OK, "");
-    app.get("/api/v1/export?include_secrets=true")
-        .auth(&viewer)
-        .send()
-        .await
-        .expect(StatusCode::FORBIDDEN, "forbidden");
     app.post("/api/v1/import")
         .auth(&viewer)
         .json(json!({"monitors": []}))
@@ -469,4 +467,183 @@ async fn transfer_enforces_roles_and_accepts_large_payloads() {
         .await;
     big.expect(StatusCode::OK, "");
     assert_eq!(big.body["counts"]["monitors_created"], 180);
+}
+
+#[tokio::test]
+async fn monitors_sharing_a_name_keep_their_own_references() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+
+    let mut ids = Vec::new();
+    for url in ["https://a.example/", "https://b.example/"] {
+        let res = app
+            .post("/api/v1/monitors")
+            .auth(&owner)
+            .json(json!({
+                "name": "API",
+                "check": {"type": "http", "url": url, "method": "GET", "headers": [], "accepted_status": [{"min": 200, "max": 299}], "follow_redirects": true},
+                "interval": 60,
+                "timeout": 10000,
+                "failure_threshold": 1
+            }))
+            .send()
+            .await;
+        res.expect(StatusCode::CREATED, "");
+        ids.push(res.body["id"].as_u64().unwrap());
+    }
+    app.post("/api/v1/status-pages")
+        .auth(&owner)
+        .json(json!({
+            "slug": "dup-status",
+            "title": "Dup",
+            "sections": [{"name": "B only", "monitors": [{"monitor": ids[1]}]}]
+        }))
+        .send()
+        .await
+        .expect(StatusCode::CREATED, "");
+
+    let export = app.get("/api/v1/export").auth(&owner).send().await;
+    export.expect(StatusCode::OK, "");
+    let names: Vec<&str> = export.body["monitors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["API", "API (2)"]);
+    let section_ref = &export.body["status_pages"][0]["sections"][0]["monitors"][0]["monitor"];
+    assert_eq!(section_ref, "API (2)");
+
+    let _ = app.other_account("other@example.com").await;
+    let other = app.session("other@example.com").await;
+    let mut bundle = export.body.clone();
+    bundle["status_pages"][0]["slug"] = json!("dup-status-copy");
+    let imported = app
+        .post("/api/v1/import")
+        .auth(&other)
+        .json(bundle)
+        .send()
+        .await;
+    imported.expect(StatusCode::OK, "");
+    assert_eq!(imported.body["counts"]["monitors_created"], 2);
+
+    let monitors = app.get("/api/v1/monitors").auth(&other).send().await;
+    let items = monitors.body["items"].as_array().unwrap();
+    let b = items.iter().find(|m| m["name"] == "API (2)").unwrap();
+    assert_eq!(b["check"]["url"], "https://b.example/");
+}
+
+#[tokio::test]
+async fn legacy_monitors_sharing_a_name_are_both_imported() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let res = app
+        .post("/api/v1/import")
+        .auth(&owner)
+        .json(json!({"monitors": [
+            {"id": 1, "name": "Web", "type": "http", "url": "https://a.example/", "interval": 60, "active": true},
+            {"id": 2, "name": "Web", "type": "http", "url": "https://b.example/", "interval": 60, "active": true}
+        ]}))
+        .send()
+        .await;
+    res.expect(StatusCode::OK, "");
+    assert_eq!(res.body["counts"]["monitors_created"], 2);
+    assert_eq!(res.body["counts"]["monitors_skipped"], 0);
+}
+
+#[tokio::test]
+async fn overwrite_replaces_a_monitors_notification_channels() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let channel = app
+        .post("/api/v1/channels")
+        .auth(&owner)
+        .json(json!({
+            "name": "Old Hook",
+            "config": {"kind": "webhook", "url": "https://hooks.example/old"}
+        }))
+        .send()
+        .await;
+    channel.expect(StatusCode::CREATED, "");
+    let channel_id = channel.body["id"].as_u64().unwrap();
+    let monitor = app
+        .post("/api/v1/monitors")
+        .auth(&owner)
+        .json(json!({
+            "name": "Checkout",
+            "check": {"type": "http", "url": "https://shop.example/", "method": "GET", "headers": [], "accepted_status": [{"min": 200, "max": 299}], "follow_redirects": true},
+            "interval": 60,
+            "timeout": 10000,
+            "failure_threshold": 1
+        }))
+        .send()
+        .await;
+    monitor.expect(StatusCode::CREATED, "");
+    let monitor_id = monitor.body["id"].as_u64().unwrap();
+    app.put(&format!(
+        "/api/v1/monitors/{monitor_id}/channels/{channel_id}"
+    ))
+    .auth(&owner)
+    .send()
+    .await
+    .expect(StatusCode::OK, "");
+
+    let mut bundle = app.get("/api/v1/export").auth(&owner).send().await.body;
+    bundle["channels"] = json!([]);
+    bundle["monitors"][0]["channels"] = json!([]);
+    let res = app
+        .post("/api/v1/import?mode=overwrite")
+        .auth(&owner)
+        .json(bundle)
+        .send()
+        .await;
+    res.expect(StatusCode::OK, "");
+    assert_eq!(res.body["counts"]["monitors_updated"], 1);
+
+    let linked = app
+        .get(&format!("/api/v1/monitors/{monitor_id}/channels"))
+        .auth(&owner)
+        .send()
+        .await;
+    linked.expect(StatusCode::OK, "");
+    assert_eq!(linked.body["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_preview_counts_a_repeated_slug_as_the_import_would() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let page = json!({"slug": "twice", "title": "Twice", "published": false});
+    let bundle = json!({
+        "format": "uptimefish",
+        "version": 1,
+        "exported_at": 0,
+        "status_pages": [page.clone(), page]
+    });
+    for (query, created, other_key, other) in [
+        ("dry_run=true", 1, "status_pages_skipped", 1),
+        ("dry_run=true&mode=overwrite", 1, "status_pages_updated", 1),
+    ] {
+        let res = app
+            .post(&format!("/api/v1/import?{query}"))
+            .auth(&owner)
+            .json(bundle.clone())
+            .send()
+            .await;
+        res.expect(StatusCode::OK, "");
+        assert_eq!(
+            res.body["counts"]["status_pages_created"], created,
+            "{query}"
+        );
+        assert_eq!(res.body["counts"][other_key], other, "{query}");
+    }
+    let live = app
+        .post("/api/v1/import")
+        .auth(&owner)
+        .json(bundle)
+        .send()
+        .await;
+    live.expect(StatusCode::OK, "");
+    assert_eq!(live.body["counts"]["status_pages_created"], 1);
+    assert_eq!(live.body["counts"]["status_pages_skipped"], 1);
 }

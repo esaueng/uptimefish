@@ -80,7 +80,7 @@ async fn only_admins_and_owners_can_access_import_and_export() {
 }
 
 #[tokio::test]
-async fn export_downloads_json_and_respects_include_secrets() {
+async fn export_downloads_json_without_channel_secrets() {
     let app = app().await;
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
@@ -114,13 +114,14 @@ async fn export_downloads_json_and_respects_include_secrets() {
     assert_eq!(parsed["format"], "uptimefish");
     assert_eq!(parsed["monitors"][0]["name"], "Homepage");
 
-    let with_secrets = app
+    // Asking for secrets changes nothing: they are never served over HTTP.
+    let asked = app
         .get("/settings/transfer/export?include_secrets=on")
         .cookie(&owner)
         .send()
         .await;
-    with_secrets.ok();
-    assert!(with_secrets.text.contains("TOPSECRET"));
+    asked.ok();
+    assert!(!asked.text.contains("TOPSECRET"));
 }
 
 #[tokio::test]

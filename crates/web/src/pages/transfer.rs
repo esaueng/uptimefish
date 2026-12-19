@@ -3,10 +3,9 @@
 //! Uptime Kuma JSON backups.
 
 use askama::Template;
-use axum::extract::{Multipart, Query, State};
+use axum::extract::{Multipart, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
 use uptimefish_api::actions::{
     AccountExportCounts, ImportItem, ImportItemStatus, ImportMode, ImportOptions, ImportReport,
     MAX_IMPORT_BYTES, account_counts, export_account, import_account,
@@ -30,19 +29,6 @@ const MAX_PREVIEW_ECHO_BYTES: usize = 2 * 1024 * 1024;
 /// One-line console snippet for exporting all resources from a signed-in
 /// Uptime Worker (`wgsglobalservices/uptimeworker`) browser session.
 const UPTIME_WORKER_SNIPPET: &str = r#"(async()=>{const g=async u=>(await fetch(u,{credentials:"include"})).json();const[m,t,n,sp,mt]=await Promise.all([g("/api/monitors"),g("/api/tags"),g("/api/notifications"),g("/api/status-pages"),g("/api/maintenances")]);const statusPageDetails=await Promise.all((sp.statusPages||[]).map(p=>g("/api/status-page/"+encodeURIComponent(p.slug)).catch(()=>({config:p}))));const b=new Blob([JSON.stringify({monitors:m.monitors||[],tags:t.tags||[],notifications:n.notifications||[],statusPages:sp.statusPages||[],statusPageDetails,maintenances:mt.maintenances||[]},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="uptimeworker-export.json";a.click();})();"#;
-
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct ExportParams {
-    include_secrets: Option<String>,
-}
-
-impl ExportParams {
-    fn include_secrets(&self) -> bool {
-        self.include_secrets
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true"))
-    }
-}
 
 struct ReportItemView {
     kind: &'static str,
@@ -314,19 +300,14 @@ pub(crate) async fn show(
 pub(crate) async fn export_download(
     State(state): State<WebState>,
     user: SignedIn,
-    Query(params): Query<ExportParams>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let bundle = export_account(state.api(), &user, params.include_secrets()).await?;
+    let bundle = export_account(state.api(), &user).await?;
     let body = serde_json::to_vec_pretty(&bundle).map_err(|error| {
         tracing::error!(%error, "export serialization failed");
         WebError::from(uptimefish_api::ApiError::internal())
     })?;
-    let filename = if params.include_secrets() {
-        "attachment; filename=\"uptimefish-export-with-secrets.json\""
-    } else {
-        "attachment; filename=\"uptimefish-export.json\""
-    };
+    let filename = "attachment; filename=\"uptimefish-export.json\"";
     Ok((
         [
             (

@@ -353,12 +353,36 @@ fn parse_legacy_object(
     let mut group_order: Vec<i64> = Vec::new();
     let mut monitor_names_by_id: HashMap<i64, String> = HashMap::new();
 
-    for entry in raw_monitors {
+    // Status pages and maintenance refer to monitors by name once imported,
+    // and two legacy monitors may share one; give repeats a suffix so each
+    // keeps its own references.
+    let named: Vec<(usize, String)> = raw_monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let obj = entry.as_object()?;
+            if str_field(obj, &["type"]).is_some_and(|t| t.eq_ignore_ascii_case("group")) {
+                return None;
+            }
+            let name = str_field(obj, &["name"])?;
+            (!name.trim().is_empty()).then_some((index, name))
+        })
+        .collect();
+    let unique_monitor_names: HashMap<usize, String> = named
+        .iter()
+        .map(|(index, _)| *index)
+        .zip(super::unique_names(named.iter().map(|(_, n)| n.as_str())))
+        .collect();
+
+    for (index, entry) in raw_monitors.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
             continue;
         };
         let monitor_type = str_field(obj, &["type"]).unwrap_or_default().to_lowercase();
-        let name = str_field(obj, &["name"]).unwrap_or_default();
+        let name = match unique_monitor_names.get(&index) {
+            Some(unique) if monitor_type != "group" => unique.clone(),
+            _ => str_field(obj, &["name"]).unwrap_or_default(),
+        };
         let id = int_field(obj, &["id"]);
         if monitor_type == "group" {
             if let Some(id) = id
@@ -411,7 +435,7 @@ fn parse_legacy_object(
 
     // 4. Convert non-group monitors.
     let mut monitors: Vec<ParsedMonitor> = Vec::new();
-    for entry in raw_monitors {
+    for (index, entry) in raw_monitors.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
             monitors.push(ParsedMonitor::Failed {
                 name: "(unnamed)".into(),
@@ -436,12 +460,16 @@ fn parse_legacy_object(
         }
 
         let monitor_channels = extract_monitor_channels(obj, &notification_names_by_id);
-        monitors.push(parse_legacy_monitor(
-            obj,
-            group_name,
-            monitor_tags,
-            monitor_channels,
-        ));
+        let mut parsed = parse_legacy_monitor(obj, group_name, monitor_tags, monitor_channels);
+        if let Some(unique) = unique_monitor_names.get(&index) {
+            match &mut parsed {
+                ParsedMonitor::Ready { monitor, .. } => monitor.name.clone_from(unique),
+                ParsedMonitor::Unsupported { name, .. } | ParsedMonitor::Failed { name, .. } => {
+                    name.clone_from(unique);
+                }
+            }
+        }
+        monitors.push(parsed);
     }
 
     // 5. Convert status pages (handles both `statusPageDetails` and `statusPages`).

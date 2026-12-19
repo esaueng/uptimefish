@@ -756,11 +756,13 @@ JSON document (`format: "uptimefish"`, `version: 1`) containing groups,
 tags, notification channels, monitors, status pages and current
 maintenance windows.
 
-By default (`?include_secrets=false`), notification channel secrets are
-omitted and channels carry redacted metadata only. Pass
-`?include_secrets=true` (admin or owner only) to include channel
-configuration secrets for full backup and restore. Heartbeat ping tokens
-are stored hashed only and are never exported.
+Notification channel secrets are always omitted, as every other channel
+read omits them: channels carry redacted metadata only. A server operator
+can export them with `uptimefish export --include-secrets`, which reads the
+database directly. Heartbeat ping tokens are stored hashed only and are
+never exported. Monitor names need not be unique, but the export refers to
+monitors by name, so a repeated name is exported with a suffix such as
+` (2)`.
 
 ### `POST /import`
 

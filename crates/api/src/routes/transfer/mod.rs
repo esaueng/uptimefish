@@ -3,9 +3,10 @@
 //! backups.
 //!
 //! Exports are name-referenced JSON documents (version 1) containing groups,
-//! tags, notification channels (secrets omitted by default unless
-//! `include_secrets=true`), monitors, status pages and upcoming/active
-//! maintenance windows.
+//! tags, notification channels, monitors, status pages and upcoming/active
+//! maintenance windows. Over HTTP, channel secrets are always left out, as
+//! every other channel read does; only an operator with direct database
+//! access can export them, through the `uptimefish export` command.
 //!
 //! Imports auto-detect native Uptime Fish exports, Uptime Worker API /
 //! bundle payloads and Uptime Kuma backups, validate every item through the
@@ -62,10 +63,7 @@ pub struct AccountExportCounts {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ExportQuery {
-    #[serde(default)]
-    include_secrets: bool,
-}
+pub(super) struct ExportQuery {}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +77,9 @@ pub(super) struct ImportQuery {
 pub(super) async fn export_handler(
     State(state): State<ApiState>,
     current: CurrentUser,
-    Query(query): Query<ExportQuery>,
+    Query(ExportQuery {}): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
-    let bundle = export_account(&state, &current, query.include_secrets).await?;
+    let bundle = export_account(&state, &current).await?;
     Ok(axum::Json(bundle).into_response())
 }
 
@@ -133,15 +131,33 @@ pub async fn account_counts(
 }
 
 /// Exports the caller's account configuration as a portable JSON bundle.
-/// Including notification channel secrets requires owner or admin.
+/// Notification channel secrets are left out, as every channel read leaves
+/// them out.
 pub async fn export_account(
+    state: &ApiState,
+    current: &CurrentUser,
+) -> Result<ExportBundle, ApiError> {
+    export_bundle(state, current, false).await
+}
+
+/// Exports like [`export_account`], with notification channel secrets.
+///
+/// Only for operators who already hold the database, such as the
+/// `uptimefish export` command; never serve this over HTTP, where stored
+/// channel secrets are write-only.
+pub async fn export_account_with_secrets(
+    state: &ApiState,
+    current: &CurrentUser,
+) -> Result<ExportBundle, ApiError> {
+    current.require(Role::Owner)?;
+    export_bundle(state, current, true).await
+}
+
+async fn export_bundle(
     state: &ApiState,
     current: &CurrentUser,
     include_secrets: bool,
 ) -> Result<ExportBundle, ApiError> {
-    if include_secrets {
-        current.require(Role::Admin)?;
-    }
     let storage = state.storage();
     let account = current.account();
     let now = state.now();
@@ -188,10 +204,11 @@ pub async fn export_account(
         .collect();
 
     let records = storage.monitors(account).await?;
-    let monitor_names: HashMap<MonitorId, String> = records
-        .iter()
-        .map(|r| (r.monitor.id, r.monitor.name.clone()))
-        .collect();
+    // Monitors are referenced by name in the bundle, and names need not be
+    // unique; give repeats a suffix so each keeps its own references.
+    let unique = unique_names(records.iter().map(|r| r.monitor.name.as_str()));
+    let monitor_names: HashMap<MonitorId, String> =
+        records.iter().map(|r| r.monitor.id).zip(unique).collect();
 
     let mut tags_by_monitor: HashMap<MonitorId, Vec<String>> = HashMap::new();
     for (monitor_id, tag_id) in storage.monitor_tags(account).await? {
@@ -216,7 +233,7 @@ pub async fn export_account(
             .collect();
         monitor_channels.sort();
         export_monitors.push(ExportMonitor {
-            name: record.monitor.name.clone(),
+            name: monitor_names[&id].clone(),
             check: record.monitor.check.clone(),
             interval: record.monitor.interval,
             timeout: record.monitor.timeout,
@@ -358,6 +375,7 @@ pub async fn import_account(
         .into_iter()
         .map(|p| (p.slug.to_lowercase(), p.id))
         .collect();
+    let mut planned_pages: HashSet<String> = HashSet::new();
 
     let mut existing_windows: HashSet<(String, i64, i64)> = storage
         .maintenance_windows(account, MaintenanceFilter::Current(now), Page::new(1000, 0))
@@ -1016,7 +1034,7 @@ pub async fn import_account(
                                 ApiError::from(error).message()
                             ));
                         }
-                        if !resolved_channels.is_empty()
+                        if (!resolved_channels.is_empty() || was_update)
                             && let Err(error) = set_monitor_channels(
                                 state,
                                 current,
@@ -1159,7 +1177,10 @@ pub async fn import_account(
                 }
 
                 let existing_id = page_ids.get(&slug).copied();
-                if existing_id.is_some() && mode == ImportMode::Skip {
+                // A dry run saves nothing, so remember its planned slugs to
+                // predict a repeat the way a real import treats it.
+                let planned = planned_pages.contains(&slug);
+                if (existing_id.is_some() || planned) && mode == ImportMode::Skip {
                     counts.status_pages_skipped += 1;
                     items.push(ImportItem {
                         kind: ImportItemKind::StatusPage,
@@ -1204,7 +1225,7 @@ pub async fn import_account(
                 }
 
                 if dry_run {
-                    if existing_id.is_some() {
+                    if existing_id.is_some() || !planned_pages.insert(slug.clone()) {
                         counts.status_pages_updated += 1;
                         items.push(ImportItem {
                             kind: ImportItemKind::StatusPage,
@@ -1463,4 +1484,49 @@ pub async fn import_account(
         counts,
         items,
     })
+}
+
+/// Makes names unique, ignoring case, in their order: a repeat gets the
+/// first free suffix ` (2)`, ` (3)`, ….
+pub(super) fn unique_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let names: Vec<&str> = names.into_iter().map(str::trim).collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    // Names that appear once keep their spelling even when a suffixed
+    // repeat earlier in the list could have claimed it.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for name in &names {
+        *counts.entry(name.to_lowercase()).or_default() += 1;
+    }
+    for name in names {
+        let key = name.to_lowercase();
+        if taken.insert(key.clone()) {
+            out.push(name.to_owned());
+            continue;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{name} ({n})");
+            let candidate_key = candidate.to_lowercase();
+            if !counts.contains_key(&candidate_key) && taken.insert(candidate_key) {
+                out.push(candidate);
+                break;
+            }
+            n += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_names;
+
+    #[test]
+    fn repeated_names_get_a_suffix_that_no_other_name_uses() {
+        assert_eq!(
+            unique_names(["API", "api", "API (2)", "Web", "API"]),
+            ["API", "api (3)", "API (2)", "Web", "API (4)"]
+        );
+    }
 }

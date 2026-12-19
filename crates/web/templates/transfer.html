@@ -17,7 +17,7 @@
       <dt>Maintenance</dt><dd>{{ counts.maintenance }}</dd>
     </dl>
     <form class="form" method="get" action="/settings/transfer/export" hx-boost="false">
-      {% call m::checkbox("include_secrets", "Include notification channel secrets", false, "Off by default. Turn on only for a private backup or migration; the file will hold webhook URLs, bot tokens and API keys.") %}{% endcall %}
+      <p class="hint">Notification channel secrets, such as webhook URLs, bot tokens and API keys, are left out: enter them again after importing. A server operator can include them with <code>uptimefish export --include-secrets</code>.</p>
       <p class="hint">Heartbeat ping tokens are stored hashed only and are never exported; imported heartbeat monitors receive fresh ping URLs.</p>
       <div class="form-actions">
         <button type="submit" class="button primary">{% call i::icon("arrow-down") %}{% endcall %}Download JSON export</button>

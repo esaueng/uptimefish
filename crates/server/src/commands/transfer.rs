@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use uptimefish_api::actions::{
     ImportItemStatus, ImportMode, ImportOptions, ImportReport, MAX_IMPORT_BYTES, export_account,
-    import_account,
+    export_account_with_secrets, import_account,
 };
 use uptimefish_api::auth::{AuthMethod, CurrentUser};
 use uptimefish_api::{ApiConfig, ApiState, Clock, SystemClock};
@@ -63,9 +63,12 @@ pub async fn export(config: &Config, include_secrets: bool) -> Result<String, Co
             .map_err(CommandError::Storage)?;
         let state = api_state(config, &database)?;
         let actor = cli_owner(account.id);
-        let bundle = export_account(&state, &actor, include_secrets)
-            .await
-            .map_err(|e| CommandError::Invalid(e.message().to_owned()))?;
+        let bundle = if include_secrets {
+            export_account_with_secrets(&state, &actor).await
+        } else {
+            export_account(&state, &actor).await
+        }
+        .map_err(|e| CommandError::Invalid(e.message().to_owned()))?;
         serde_json::to_string_pretty(&bundle)
             .map_err(|e| CommandError::Invalid(format!("could not format export JSON: {e}")))
     }
