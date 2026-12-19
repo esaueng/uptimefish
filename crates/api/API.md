@@ -79,7 +79,7 @@ Every error has this shape and an HTTP status to match:
 | 405 | `method_not_allowed` |
 | 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done`, `in_use`, `too_many_tokens` |
 | 410 | `link_expired` |
-| 413 | `payload_too_large` (bodies over 64 KiB; pings over 1 KiB; agent result batches over 256 KiB as sent or 1 MiB inflated) |
+| 413 | `payload_too_large` (bodies over 64 KiB; imports over 10 MiB; pings over 1 KiB; agent result batches over 256 KiB as sent or 1 MiB inflated) |
 | 415 | `unsupported_media_type`, `unsupported_encoding` |
 | 422 | `invalid`, `invalid_theme`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
 | 429 | `rate_limited` (with `Retry-After`), `email_limit_reached` |
@@ -746,3 +746,45 @@ IP address per minute (429 with `Retry-After`).
 ### `GET /healthz`
 
 200 `{"status": "ok"}` while the process serves requests.
+
+## Import and export
+
+### `GET /export`
+
+Exports the caller's account configuration as a portable, name-referenced
+JSON document (`format: "uptimefish"`, `version: 1`) containing groups,
+tags, notification channels, monitors, status pages and current
+maintenance windows.
+
+By default (`?include_secrets=false`), notification channel secrets are
+omitted and channels carry redacted metadata only. Pass
+`?include_secrets=true` (admin or owner only) to include channel
+configuration secrets for full backup and restore. Heartbeat ping tokens
+are stored hashed only and are never exported.
+
+### `POST /import`
+
+Admin or owner. Accepts JSON payloads up to 10 MiB and automatically
+detects:
+
+- **Uptime Fish** native exports (`format: "uptimefish"`, `version: 1`)
+- **Uptime Worker** (`wgsglobalservices/uptimeworker`) API responses
+  (`GET /api/monitors`, `GET /api/dashboard/bootstrap`, or a combined
+  bundle with `monitors`, `notifications`, `tags`, `statusPages`,
+  `statusPageDetails`, `maintenances`)
+- **Uptime Kuma** JSON backups (`monitorList`, `notificationList`)
+- A bare JSON array of monitors
+
+Query parameters:
+
+- `mode`: `skip` (default) leaves existing monitors, channels and status
+  pages with matching names/slugs untouched; `overwrite` updates them.
+- `dry_run`: `true` validates and previews every item without writing to
+  storage.
+
+Returns 200 with a structured report (`source_format`, `dry_run`, `mode`,
+`counts`, and per-item `items` including `status`, `reason`, `warnings`
+and newly issued `ping_url`s for heartbeat monitors). Unsupported legacy
+types (such as ICMP `ping` or `websocket-upgrade`) and redacted Uptime
+Worker notification channels are reported clearly instead of failing the
+whole import.

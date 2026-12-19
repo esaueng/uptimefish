@@ -38,6 +38,13 @@ pub use crate::routes::theme::{
     set_account_theme,
 };
 pub use crate::routes::tokens::create_api_token;
+pub use crate::routes::transfer::{
+    AccountExportCounts, EXPORT_FORMAT, EXPORT_VERSION, ExportBundle, ExportChannel, ExportGroup,
+    ExportMaintenance, ExportMonitor, ExportStatusPage, ExportStatusPageMonitor,
+    ExportStatusPageSection, ImportCounts, ImportItem, ImportItemKind, ImportItemStatus,
+    ImportMode, ImportOptions, ImportReport, ImportSourceFormat, MAX_IMPORT_BYTES, account_counts,
+    export_account, import_account,
+};
 pub use crate::routes::users::{
     UserChange, change_own_password, create_user, delete_user, update_user,
 };
