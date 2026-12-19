@@ -647,3 +647,143 @@ async fn a_preview_counts_a_repeated_slug_as_the_import_would() {
     assert_eq!(live.body["counts"]["status_pages_created"], 1);
     assert_eq!(live.body["counts"]["status_pages_skipped"], 1);
 }
+
+#[tokio::test]
+async fn overwrite_keeps_channels_when_a_listed_channel_is_not_imported() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let channel = app
+        .post("/api/v1/channels")
+        .auth(&owner)
+        .json(json!({
+            "name": "Ops",
+            "config": {"kind": "webhook", "url": "https://hooks.example/ops"}
+        }))
+        .send()
+        .await;
+    channel.expect(StatusCode::CREATED, "");
+    let channel_id = channel.body["id"].as_u64().unwrap();
+    let monitor = app
+        .post("/api/v1/monitors")
+        .auth(&owner)
+        .json(json!({
+            "name": "Checkout",
+            "check": {"type": "http", "url": "https://shop.example/", "method": "GET", "headers": [], "accepted_status": [{"min": 200, "max": 299}], "follow_redirects": true},
+            "interval": 60,
+            "timeout": 10000,
+            "failure_threshold": 1
+        }))
+        .send()
+        .await;
+    monitor.expect(StatusCode::CREATED, "");
+    let monitor_id = monitor.body["id"].as_u64().unwrap();
+    app.put(&format!(
+        "/api/v1/monitors/{monitor_id}/channels/{channel_id}"
+    ))
+    .auth(&owner)
+    .send()
+    .await
+    .expect(StatusCode::OK, "");
+
+    // "New Ops" comes without its secrets, so it cannot be imported.
+    let mut bundle = app.get("/api/v1/export").auth(&owner).send().await.body;
+    bundle["channels"] = json!([{"name": "New Ops", "kind": "webhook", "enabled": true}]);
+    bundle["monitors"][0]["channels"] = json!(["New Ops"]);
+    let res = app
+        .post("/api/v1/import?mode=overwrite")
+        .auth(&owner)
+        .json(bundle)
+        .send()
+        .await;
+    res.expect(StatusCode::OK, "");
+    assert_eq!(res.body["counts"]["monitors_updated"], 1);
+
+    let linked = app
+        .get(&format!("/api/v1/monitors/{monitor_id}/channels"))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(linked.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(linked.body["items"][0]["name"], "Ops");
+}
+
+#[tokio::test]
+async fn legacy_references_by_a_shared_name_are_left_out() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let start = app.clock_now().as_unix_millis() + 60_000;
+    let res = app
+        .post("/api/v1/import")
+        .auth(&owner)
+        .json(json!({
+            "monitors": [
+                {"id": 1, "name": "API", "type": "http", "url": "https://a.example/", "interval": 60, "active": true},
+                {"id": 2, "name": "API", "type": "http", "url": "https://b.example/", "interval": 60, "active": true}
+            ],
+            "maintenances": [{
+                "title": "Upgrade",
+                "strategy": "single",
+                "start_date": start,
+                "end_date": start + 3_600_000,
+                "monitors": ["API", 2]
+            }]
+        }))
+        .send()
+        .await;
+    res.expect(StatusCode::OK, "");
+    assert_eq!(res.body["counts"]["maintenance_created"], 1, "{}", res.body);
+    let item = res.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "maintenance")
+        .unwrap();
+    assert!(
+        item["warnings"]
+            .to_string()
+            .contains("more than one monitor is named"),
+        "{item}"
+    );
+
+    let windows = app.get("/api/v1/maintenance").auth(&owner).send().await;
+    let monitor_ids = windows.body["items"][0]["monitors"].as_array().unwrap();
+    assert_eq!(monitor_ids.len(), 1, "{}", windows.body);
+    let b = app
+        .get(&format!("/api/v1/monitors/{}", monitor_ids[0]))
+        .auth(&owner)
+        .send()
+        .await;
+    assert_eq!(b.body["name"], "API (2)");
+}
+
+#[tokio::test]
+async fn a_preview_does_not_let_a_failing_page_hold_its_slug() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let sections: Vec<_> = (0..51).map(|i| json!({"name": format!("S{i}")})).collect();
+    let bundle = json!({
+        "format": "uptimefish",
+        "version": 1,
+        "exported_at": 0,
+        "status_pages": [
+            {"slug": "twice", "title": "Too big", "sections": sections},
+            {"slug": "twice", "title": "Fine"}
+        ]
+    });
+    for query in ["dry_run=true", ""] {
+        let res = app
+            .post(&format!("/api/v1/import?{query}"))
+            .auth(&owner)
+            .json(bundle.clone())
+            .send()
+            .await;
+        res.expect(StatusCode::OK, "");
+        assert_eq!(
+            res.body["counts"]["status_pages_failed"], 1,
+            "{query}: {}",
+            res.body
+        );
+        assert_eq!(res.body["counts"]["status_pages_created"], 1, "{query}");
+        assert_eq!(res.body["counts"]["status_pages_skipped"], 0, "{query}");
+    }
+}

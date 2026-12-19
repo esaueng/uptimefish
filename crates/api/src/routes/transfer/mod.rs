@@ -44,7 +44,10 @@ use super::channels::{ChannelChange, create_channel, set_monitor_channels, updat
 use super::groups::create_monitor_group;
 use super::maintenance::{MIN_WINDOW_LENGTH, WindowInput, create_window};
 use super::monitors::{create_monitor, update_monitor};
-use super::pages::{PageInput, PageMonitor, PageSection, create_status_page, update_status_page};
+use super::pages::{
+    PageInput, PageMonitor, PageSection, check_shape as check_page_shape, create_status_page,
+    update_status_page,
+};
 use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
 use crate::extract::{Json, Query};
@@ -950,11 +953,13 @@ pub async fn import_account(
                     }
                 }
                 let mut resolved_channels = Vec::new();
+                let mut channels_missing = false;
                 for channel_name in &exported.channels {
                     let ckey = channel_name.trim().to_lowercase();
                     if let Some(cid) = channel_ids.get(&ckey) {
                         resolved_channels.push(*cid);
                     } else if !known_channels.contains(&ckey) {
+                        channels_missing = true;
                         warnings.push(format!(
                             "channel '{channel_name}' was not imported; link a channel manually"
                         ));
@@ -1034,7 +1039,22 @@ pub async fn import_account(
                                 ApiError::from(error).message()
                             ));
                         }
-                        if (!resolved_channels.is_empty() || was_update)
+                        // On an update the links become the imported set, but
+                        // only when every listed channel is here: otherwise
+                        // the monitor keeps the links it has, so it never
+                        // loses its alerts to a channel that failed.
+                        let replace_channels = if was_update {
+                            !channels_missing
+                        } else {
+                            !resolved_channels.is_empty()
+                        };
+                        if was_update && channels_missing {
+                            warnings.push(
+                                "kept the monitor's notification channels, as not every listed channel was imported"
+                                    .into(),
+                            );
+                        }
+                        if replace_channels
                             && let Err(error) = set_monitor_channels(
                                 state,
                                 current,
@@ -1224,7 +1244,37 @@ pub async fn import_account(
                     }
                 }
 
+                let input = PageInput {
+                    slug: slug.clone(),
+                    title,
+                    description: page.description,
+                    published: page.published,
+                    custom_hostname: page.custom_hostname,
+                    monitors: Vec::new(),
+                    sections: Some(sections),
+                    bar_window: Some(page.bar_window),
+                    look: Some(page.look),
+                    subscriptions_enabled: Some(page.subscriptions_enabled),
+                    use_theme: Some(page.use_theme),
+                };
+
                 if dry_run {
+                    // Refuse what the import would refuse, so a page that
+                    // would fail neither counts nor holds its slug.
+                    if let Err(error) = check_page_shape(state, &input) {
+                        counts.status_pages_failed += 1;
+                        items.push(ImportItem {
+                            kind: ImportItemKind::StatusPage,
+                            name: display_label,
+                            source_type: None,
+                            status: ImportItemStatus::Failed,
+                            reason: Some(error.message().to_owned()),
+                            warnings,
+                            id: None,
+                            ping_url: None,
+                        });
+                        continue;
+                    }
                     if existing_id.is_some() || !planned_pages.insert(slug.clone()) {
                         counts.status_pages_updated += 1;
                         items.push(ImportItem {
@@ -1252,20 +1302,6 @@ pub async fn import_account(
                     }
                     continue;
                 }
-
-                let input = PageInput {
-                    slug: slug.clone(),
-                    title,
-                    description: page.description,
-                    published: page.published,
-                    custom_hostname: page.custom_hostname,
-                    monitors: Vec::new(),
-                    sections: Some(sections),
-                    bar_window: Some(page.bar_window),
-                    look: Some(page.look),
-                    subscriptions_enabled: Some(page.subscriptions_enabled),
-                    use_theme: Some(page.use_theme),
-                };
 
                 let result = if let Some(id) = existing_id {
                     update_status_page(state, current, id, input)

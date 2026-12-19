@@ -2,7 +2,7 @@
 //! (`wgsglobalservices/uptimeworker`) and Uptime Kuma JSON payloads into a
 //! common import plan.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -368,6 +368,15 @@ fn parse_legacy_object(
             (!name.trim().is_empty()).then_some((index, name))
         })
         .collect();
+    // A reference by name alone cannot tell repeats apart.
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (_, name) in &named {
+        *name_counts.entry(name.trim().to_lowercase()).or_default() += 1;
+    }
+    let ambiguous_names: HashSet<String> = name_counts
+        .into_iter()
+        .filter_map(|(name, count)| (count > 1).then_some(name))
+        .collect();
     let unique_monitor_names: HashMap<usize, String> = named
         .iter()
         .map(|(index, _)| *index)
@@ -481,7 +490,7 @@ fn parse_legacy_object(
                 let Some(obj) = entry.as_object() else {
                     continue;
                 };
-                let parsed = parse_legacy_status_page(obj, &monitor_names_by_id);
+                let parsed = parse_legacy_status_page(obj, &monitor_names_by_id, &ambiguous_names);
                 let slug = match &parsed {
                     ParsedStatusPage::Ready { page, .. } => page.slug.to_lowercase(),
                     ParsedStatusPage::Failed { name, .. } => name.to_lowercase(),
@@ -501,7 +510,11 @@ fn parse_legacy_object(
                 let Some(obj) = entry.as_object() else {
                     continue;
                 };
-                maintenance.push(parse_legacy_maintenance(obj, &monitor_names_by_id));
+                maintenance.push(parse_legacy_maintenance(
+                    obj,
+                    &monitor_names_by_id,
+                    &ambiguous_names,
+                ));
             }
         }
     }
@@ -1550,6 +1563,7 @@ fn parse_dns_record_type(raw: &str) -> Option<DnsRecordType> {
 fn parse_legacy_status_page(
     obj: &Map<String, Value>,
     monitor_names_by_id: &HashMap<i64, String>,
+    ambiguous_names: &HashSet<String>,
 ) -> ParsedStatusPage {
     // Handle both `StatusPageData` (`{ config, publicGroupList }`) and flat `StatusPageConfig`.
     let cfg = obj.get("config").and_then(Value::as_object).unwrap_or(obj);
@@ -1607,7 +1621,10 @@ fn parse_legacy_status_page(
                     };
                     let resolved_name = int_field(m_obj, &["id"])
                         .and_then(|id| monitor_names_by_id.get(&id).cloned())
-                        .or_else(|| str_field(m_obj, &["name"]));
+                        .or_else(|| {
+                            str_field(m_obj, &["name"])
+                                .and_then(|n| by_name(n, ambiguous_names, &mut warnings))
+                        });
                     let Some(monitor_name) = resolved_name else {
                         continue;
                     };
@@ -1655,7 +1672,9 @@ fn parse_legacy_status_page(
 fn parse_legacy_maintenance(
     obj: &Map<String, Value>,
     monitor_names_by_id: &HashMap<i64, String>,
+    ambiguous_names: &HashSet<String>,
 ) -> ParsedMaintenance {
+    let mut warnings = Vec::new();
     let title = str_field(obj, &["title"]).unwrap_or_else(|| "(unnamed maintenance)".into());
     let strategy = str_field(obj, &["strategy"]).unwrap_or_else(|| "single".into());
     if !strategy.eq_ignore_ascii_case("single") {
@@ -1700,16 +1719,18 @@ fn parse_legacy_maintenance(
     for key in ["monitors", "monitorIds", "monitor_ids"] {
         if let Some(list) = obj.get(key).and_then(Value::as_array) {
             for item in list {
-                let resolved = item
+                let by_id = item
                     .as_i64()
-                    .and_then(|id| monitor_names_by_id.get(&id).cloned())
-                    .or_else(|| item.as_str().map(str::trim).map(str::to_owned))
-                    .or_else(|| {
-                        item.as_object()
-                            .and_then(|m| int_field(m, &["id"]))
-                            .and_then(|id| monitor_names_by_id.get(&id).cloned())
-                    })
-                    .or_else(|| item.as_object().and_then(|m| str_field(m, &["name"])));
+                    .or_else(|| item.as_object().and_then(|m| int_field(m, &["id"])))
+                    .and_then(|id| monitor_names_by_id.get(&id).cloned());
+                let resolved = match by_id {
+                    Some(name) => Some(name),
+                    None => item
+                        .as_str()
+                        .map(|n| n.trim().to_owned())
+                        .or_else(|| item.as_object().and_then(|m| str_field(m, &["name"])))
+                        .and_then(|n| by_name(n, ambiguous_names, &mut warnings)),
+                };
                 if let Some(name) = resolved
                     && !name.is_empty()
                     && seen.insert(name.to_lowercase())
@@ -1728,7 +1749,24 @@ fn parse_legacy_maintenance(
             ends_at,
             monitors,
         },
-        warnings: Vec::new(),
+        warnings,
+    }
+}
+
+/// A monitor referred to by name alone, unless more than one monitor has
+/// that name: then which one is meant is unknown, and it is left out.
+fn by_name(
+    name: String,
+    ambiguous: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    if ambiguous.contains(&name.trim().to_lowercase()) {
+        warnings.push(format!(
+            "more than one monitor is named '{name}', so it was left out; add the right one by hand"
+        ));
+        None
+    } else {
+        Some(name)
     }
 }
 

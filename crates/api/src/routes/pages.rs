@@ -173,6 +173,65 @@ async fn checked(
     current: &CurrentUser,
     input: PageInput,
 ) -> Result<(StatusPageInput, PageLayout), ApiError> {
+    check_shape(state, &input)?;
+    let listed: Vec<&PageMonitor> = match &input.sections {
+        Some(sections) => sections.iter().flat_map(|s| &s.monitors).collect(),
+        None => input.monitors.iter().collect(),
+    };
+    let owned: HashSet<MonitorId> = state
+        .storage()
+        .monitors(current.account())
+        .await?
+        .into_iter()
+        .map(|record| record.monitor.id)
+        .collect();
+    let mut seen = HashSet::new();
+    for entry in listed {
+        if !owned.contains(&entry.monitor) {
+            return Err(ApiError::invalid(format!(
+                "monitor {} does not exist",
+                entry.monitor
+            )));
+        }
+        if !seen.insert(entry.monitor) {
+            return Err(ApiError::invalid(format!(
+                "monitor {} is listed twice",
+                entry.monitor
+            )));
+        }
+    }
+    let page = StatusPageInput {
+        slug: input.slug,
+        title: input.title.trim().to_owned(),
+        description: input.description,
+        published: input.published,
+        custom_hostname: input.custom_hostname.filter(|host| !host.trim().is_empty()),
+        bar_window: input.bar_window,
+        look: input.look,
+        subscriptions_enabled: input.subscriptions_enabled,
+        use_theme: input.use_theme,
+    };
+    let layout = match input.sections {
+        Some(sections) => PageLayout::Sections(
+            sections
+                .into_iter()
+                .map(|s| SectionInput {
+                    name: s.name.trim().to_owned(),
+                    monitors: stored(s.monitors),
+                })
+                .collect(),
+        ),
+        None => PageLayout::Monitors(stored(input.monitors)),
+    };
+    // Before anything is stored, so a new page is never made with a layout
+    // that cannot be.
+    layout.check()?;
+    Ok((page, layout))
+}
+
+/// The checks on a page's input that need no stored data: an import's dry
+/// run makes them too, to predict what the import would refuse.
+pub(crate) fn check_shape(state: &ApiState, input: &PageInput) -> Result<(), ApiError> {
     if !is_valid_slug(&input.slug) {
         return Err(ApiError::invalid(
             "the slug must be 1-63 lowercase letters, digits or inner hyphens",
@@ -215,21 +274,7 @@ async fn checked(
             "a status page shows at most 500 monitors",
         ));
     }
-    let owned: HashSet<MonitorId> = state
-        .storage()
-        .monitors(current.account())
-        .await?
-        .into_iter()
-        .map(|record| record.monitor.id)
-        .collect();
-    let mut seen = HashSet::new();
     for entry in listed {
-        if !owned.contains(&entry.monitor) {
-            return Err(ApiError::invalid(format!(
-                "monitor {} does not exist",
-                entry.monitor
-            )));
-        }
         if entry
             .display_name
             .as_deref()
@@ -240,40 +285,8 @@ async fn checked(
                 entry.monitor
             )));
         }
-        if !seen.insert(entry.monitor) {
-            return Err(ApiError::invalid(format!(
-                "monitor {} is listed twice",
-                entry.monitor
-            )));
-        }
     }
-    let page = StatusPageInput {
-        slug: input.slug,
-        title: input.title.trim().to_owned(),
-        description: input.description,
-        published: input.published,
-        custom_hostname: input.custom_hostname.filter(|host| !host.trim().is_empty()),
-        bar_window: input.bar_window,
-        look: input.look,
-        subscriptions_enabled: input.subscriptions_enabled,
-        use_theme: input.use_theme,
-    };
-    let layout = match input.sections {
-        Some(sections) => PageLayout::Sections(
-            sections
-                .into_iter()
-                .map(|s| SectionInput {
-                    name: s.name.trim().to_owned(),
-                    monitors: stored(s.monitors),
-                })
-                .collect(),
-        ),
-        None => PageLayout::Monitors(stored(input.monitors)),
-    };
-    // Before anything is stored, so a new page is never made with a layout
-    // that cannot be.
-    layout.check()?;
-    Ok((page, layout))
+    Ok(())
 }
 
 async fn store_layout(
