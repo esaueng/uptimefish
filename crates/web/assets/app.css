@@ -1599,6 +1599,11 @@ body:has(> .aquarium) > main { flex: 1 0 auto; width: 100%; }
   .look-switch > * { padding-inline: 4px; }
 }
 
+.transfer-guide { margin-top: var(--s4); padding-top: var(--s3); border-top: 1px solid var(--border); }
+.transfer-guide > summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.transfer-guide-body { margin-top: var(--s3); }
+.transfer-guide-body pre.snippet { overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+
 @media print {
   .topbar, .toolbar, .bulkbar, .sp-top, .subscribe { display: none; }
 }

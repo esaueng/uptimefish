@@ -16,6 +16,7 @@ pub(crate) mod public;
 pub(crate) mod results;
 pub(crate) mod theme;
 pub(crate) mod tokens;
+pub(crate) mod transfer;
 pub(crate) mod users;
 
 use axum::Router;
@@ -139,6 +140,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/theme/schema", get(theme::schema))
         .route("/theme/fish", get(theme::fish))
         .route("/theme/guide", get(theme::guide))
+        .route("/export", get(transfer::export_handler))
+        .route(
+            "/import",
+            post(transfer::import_handler).layer(DefaultBodyLimit::max(transfer::MAX_IMPORT_BYTES)),
+        )
         .route("/status-pages", get(pages::list).post(pages::create))
         .route(
             "/status-pages/{id}",

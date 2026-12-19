@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% import "icons.html" as i %}
+{% import "macros.html" as m %}
+{% block content %}
+<section class="card form-grid" aria-labelledby="export-heading">
+  <header>
+    <h2 id="export-heading">Export</h2>
+    <p>Download this account's monitors, groups, tags, notification channels, status pages and upcoming maintenance windows as a portable JSON file.</p>
+  </header>
+  <div class="fields">
+    <dl class="pairs">
+      <dt>Monitors</dt><dd>{{ counts.monitors }}</dd>
+      <dt>Groups</dt><dd>{{ counts.groups }}</dd>
+      <dt>Tags</dt><dd>{{ counts.tags }}</dd>
+      <dt>Channels</dt><dd>{{ counts.channels }}</dd>
+      <dt>Status pages</dt><dd>{{ counts.status_pages }}</dd>
+      <dt>Maintenance</dt><dd>{{ counts.maintenance }}</dd>
+    </dl>
+    <form class="form" method="get" action="/settings/transfer/export" hx-boost="false">
+      <p class="hint">Notification channel secrets, such as webhook URLs, bot tokens and API keys, are left out: enter them again after importing. A server operator can include them with <code>uptimefish export --include-secrets</code>.</p>
+      <p class="hint">Heartbeat ping tokens are stored hashed only and are never exported; imported heartbeat monitors receive fresh ping URLs.</p>
+      <div class="form-actions">
+        <button type="submit" class="button primary">{% call i::icon("arrow-down") %}{% endcall %}Download JSON export</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<section class="card form-grid" aria-labelledby="import-heading">
+  <header>
+    <h2 id="import-heading">Import</h2>
+    <p>Import from an Uptime Fish export, a legacy Uptime Worker export or API response, or an Uptime Kuma JSON backup. The format is detected automatically.</p>
+  </header>
+  <div class="fields">
+    {% call m::form_error(errors) %}{% endcall %}
+
+    {% if let Some(report) = report %}
+    <div class="notice {{ report.summary_class }}" role="status" tabindex="-1">
+      <p><strong>{{ report.headline }}</strong></p>
+      {% if !report.details.is_empty() %}
+      <p>{{ report.details.join(" · ") }}</p>
+      {% endif %}
+      {% if report.dry_run %}
+      <p class="hint">Format: {{ report.source_format }} · Mode: {{ report.mode }}. Select <strong>Import</strong> below to apply these changes.</p>
+      {% endif %}
+    </div>
+
+    {% if !report.pings.is_empty() %}
+    <div class="notice success" role="status">
+      <p><strong>Copy these heartbeat ping URLs now.</strong> They are shown once; only hashes are stored.</p>
+      <dl class="pairs">
+        {% for ping in report.pings %}
+        <dt>{{ ping.name }}</dt><dd><code class="secret" tabindex="0">{{ ping.url }}</code></dd>
+        {% endfor %}
+      </dl>
+    </div>
+    {% endif %}
+    {% endif %}
+
+    <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" novalidate>
+      <div class="field{% if errors.has("file") %} has-error{% endif %}">
+        <label for="f-file">JSON file</label>
+        <p class="hint" id="h-file">Upload an Uptime Fish export, an Uptime Worker JSON export (<code>/api/monitors</code>, <code>/api/dashboard/bootstrap</code> or combined bundle), or an Uptime Kuma backup (up to 10 MiB).</p>
+        <input id="f-file" name="file" type="file" accept=".json,application/json" aria-describedby="h-file"{% if errors.has("file") %} aria-invalid="true"{% endif %}>
+        {% if let Some(message) = errors.get("file") %}<p class="error" id="e-file">{{ message }}</p>{% endif %}
+      </div>
+
+      <div class="field{% if errors.has("json") %} has-error{% endif %}">
+        <label for="f-json">Or paste JSON</label>
+        <p class="hint" id="h-json">Paste the JSON directly if you prefer not to upload a file. If both are provided, the uploaded file is used.</p>
+        <textarea id="f-json" name="json" rows="8" spellcheck="false" aria-describedby="h-json"{% if errors.has("json") %} aria-invalid="true"{% endif %}>
+{{ pasted_json }}</textarea>
+        {% if let Some(message) = errors.get("json") %}<p class="error" id="e-json">{{ message }}</p>{% endif %}
+      </div>
+
+      <div class="field">
+        <label for="f-mode">Existing items</label>
+        <p class="hint" id="h-mode">How to handle monitors, channels or status pages whose name or slug already exists in this account.</p>
+        <select id="f-mode" name="mode" aria-describedby="h-mode">
+          <option value="skip"{% if mode != "overwrite" %} selected{% endif %}>Skip existing</option>
+          <option value="overwrite"{% if mode == "overwrite" %} selected{% endif %}>Replace existing</option>
+        </select>
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="button" name="action" value="preview">Preview import</button>
+        <button type="submit" class="button primary" name="action" value="import">{% call i::icon("arrow-up") %}{% endcall %}Import</button>
+      </div>
+    </form>
+
+    <details class="transfer-guide">
+      <summary>How to export from legacy Uptime Worker</summary>
+      <div class="transfer-guide-body">
+        <p>Uptime Worker does not have a built-in export button, so you can export directly from your signed-in Uptime Worker browser tab:</p>
+        <ol class="steps">
+          <li><p><strong>Quickest (monitors, groups and tags):</strong> while signed in to your Uptime Worker site, open <code>/api/monitors</code> in your browser, save the page as <code>monitors.json</code>, and upload it above.</p></li>
+          <li><p><strong>Full export (monitors, groups, tags, status pages, maintenance and channel names):</strong> open your Uptime Worker dashboard, open the browser developer console, and run this snippet to download <code>uptimeworker-export.json</code>:</p>
+            <pre class="snippet" tabindex="0"><code>{{ uptimeworker_snippet }}</code></pre>
+            <p class="hint">Uptime Worker redacts notification webhook URLs and tokens in its API responses, so notification channels must be recreated in Uptime Fish after import. Legacy ICMP <code>ping</code> and <code>websocket-upgrade</code> monitors are listed as unsupported in the import report so nothing is lost silently.</p>
+          </li>
+          <li><p><strong>Uptime Kuma backup:</strong> if you have an Uptime Kuma JSON export, upload or paste it directly above.</p></li>
+        </ol>
+      </div>
+    </details>
+  </div>
+</section>
+
+{% if let Some(report) = report %}
+{% if !report.items.is_empty() %}
+<section class="card" aria-labelledby="report-heading">
+  <h2 id="report-heading">{% if report.dry_run %}Import preview{% else %}Import report{% endif %}</h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th scope="col">Kind</th>
+          <th scope="col">Name</th>
+          <th scope="col">Type</th>
+          <th scope="col">Status</th>
+          <th scope="col">Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in report.items %}
+        <tr>
+          <td>{{ item.kind }}</td>
+          <td>{{ item.name }}</td>
+          <td>{% if !item.source_type.is_empty() %}<code>{{ item.source_type }}</code>{% else %}—{% endif %}</td>
+          <td><span class="badge {{ item.badge_class }}">{{ item.status_label }}</span></td>
+          <td>{% if !item.notes.is_empty() %}{{ item.notes.join("; ") }}{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

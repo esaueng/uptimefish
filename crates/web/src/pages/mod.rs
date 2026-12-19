@@ -16,6 +16,7 @@ pub(crate) mod status_pages;
 pub(crate) mod subscriptions;
 pub(crate) mod theme_editor;
 pub(crate) mod tokens;
+pub(crate) mod transfer;
 pub(crate) mod users;
 
 use std::collections::HashMap;

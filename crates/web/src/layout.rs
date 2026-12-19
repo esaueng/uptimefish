@@ -79,12 +79,13 @@ impl NavUser {
 }
 
 /// The settings pages, shown as tabs under Settings.
-pub(crate) const SETTINGS: [(&str, &str, &str); 6] = [
+pub(crate) const SETTINGS: [(&str, &str, &str); 7] = [
     ("channels", "/channels", "Notification channels"),
     ("tokens", "/tokens", "API tokens"),
     ("users", "/users", "Users"),
     ("networks", "/settings/networks", "Private networks"),
     ("agents", "/settings/agents", "Agents"),
+    ("transfer", "/settings/transfer", "Import & export"),
     ("account", "/account", "Account"),
 ];
 

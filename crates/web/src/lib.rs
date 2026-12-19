@@ -102,7 +102,9 @@ pub fn router(state: WebState) -> Router {
         account, agents, auth as login, channels, dashboard, incidents, monitors, public,
         theme_editor,
     };
-    use pages::{maintenance, networks, shell, status_pages, subscriptions, tokens, users};
+    use pages::{
+        maintenance, networks, shell, status_pages, subscriptions, tokens, transfer, users,
+    };
 
     Router::new()
         .route("/", get(dashboard::home))
@@ -143,6 +145,14 @@ pub fn router(state: WebState) -> Router {
         .route(
             "/settings/agents/{id}/delete",
             get(agents::confirm_delete).post(agents::delete),
+        )
+        .route("/settings/transfer", get(transfer::show))
+        .route("/settings/transfer/export", get(transfer::export_download))
+        .route(
+            "/settings/transfer/import",
+            post(transfer::import_submit).layer(axum::extract::DefaultBodyLimit::max(
+                transfer::MAX_MULTIPART_BYTES,
+            )),
         )
         .route("/monitors/bulk", post(dashboard::bulk))
         .route("/setup", get(login::setup_form).post(login::setup))

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use uptimefish_api::actions::ImportMode;
 use uptimefish_server::config::env::CONFIG_VAR;
 use uptimefish_server::config::{LogConfig, LogFormat, Purpose};
 use uptimefish_server::demo::DemoOptions;
@@ -49,6 +50,31 @@ enum Command {
     /// check a pack, or compile it. No configuration or database is read.
     #[command(subcommand)]
     Theme(commands::ThemeCommand),
+    /// Export the default account's configuration as portable JSON.
+    Export {
+        /// Write to this file instead of standard output.
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Include notification channel secrets (webhook URLs, tokens, keys).
+        #[arg(long)]
+        include_secrets: bool,
+    },
+    /// Import monitors, groups, tags, channels, status pages and maintenance
+    /// from an Uptime Fish export, legacy Uptime Worker JSON, or Uptime Kuma
+    /// backup.
+    Import {
+        /// The JSON file to import, or - for standard input.
+        file: PathBuf,
+        /// How to handle existing items with matching names or slugs.
+        #[arg(long, value_enum, default_value_t = ImportModeArg::Skip)]
+        mode: ImportModeArg,
+        /// Validate and preview changes without writing to the database.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the full import report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve the public demo from a temporary SQLite file. Everyone who
     /// signs in with the login on its login page gets a copy of their own
     /// with made-up monitors, to change as they like for two hours.
@@ -70,6 +96,21 @@ enum Command {
     },
     /// Print the version.
     Version,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ImportModeArg {
+    Skip,
+    Overwrite,
+}
+
+impl From<ImportModeArg> for ImportMode {
+    fn from(mode: ImportModeArg) -> Self {
+        match mode {
+            ImportModeArg::Skip => Self::Skip,
+            ImportModeArg::Overwrite => Self::Overwrite,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -135,7 +176,11 @@ fn main() -> ExitCode {
     // Commands that only use the database skip `[witness]`, whose token is
     // often readable by the service alone.
     let purpose = match command {
-        Command::Spool(_) | Command::Migrate | Command::CreateUser { .. } => Purpose::Admin,
+        Command::Spool(_)
+        | Command::Migrate
+        | Command::CreateUser { .. }
+        | Command::Export { .. }
+        | Command::Import { .. } => Purpose::Admin,
         Command::Serve
         | Command::CheckConfig
         | Command::Version
@@ -190,6 +235,47 @@ fn main() -> ExitCode {
                     .await
                     .map_err(|e| report(&e))?;
                 println!("created {} user {}", user.role, user.email);
+                Ok(())
+            }
+            Command::Export {
+                output,
+                include_secrets,
+            } => {
+                let json = commands::export(&config, include_secrets)
+                    .await
+                    .map_err(|e| report(&e))?;
+                match output {
+                    Some(path) if path != std::path::Path::new("-") => {
+                        std::fs::write(&path, format!("{json}\n"))
+                            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                        eprintln!("exported to {}", path.display());
+                    }
+                    _ => println!("{json}"),
+                }
+                Ok(())
+            }
+            Command::Import {
+                file,
+                mode,
+                dry_run,
+                json,
+            } => {
+                let summary = commands::import(
+                    &config,
+                    &file,
+                    std::io::stdin().lock(),
+                    mode.into(),
+                    dry_run,
+                )
+                .await
+                .map_err(|e| report(&e))?;
+                if json {
+                    let rendered = serde_json::to_string_pretty(&summary)
+                        .map_err(|e| format!("could not format report JSON: {e}"))?;
+                    println!("{rendered}");
+                } else {
+                    println!("{}", commands::format_report(&summary));
+                }
                 Ok(())
             }
             Command::CheckConfig | Command::Version | Command::Demo { .. } | Command::Theme(_) => {

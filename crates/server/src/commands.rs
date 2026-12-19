@@ -2,8 +2,10 @@
 
 mod spool;
 mod theme;
+mod transfer;
 pub use spool::{SpoolCommand, spool, spool_status};
 pub use theme::{ThemeCommand, theme};
+pub use transfer::{export, format_report, import};
 
 use std::io::IsTerminal;
 

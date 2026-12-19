@@ -401,3 +401,73 @@ fn theme_commands_need_no_configuration() {
         stderr(&invalid)
     );
 }
+
+#[tokio::test]
+async fn cli_imports_uptimeworker_and_exports_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("uptimeworker.json");
+    std::fs::write(
+        &legacy,
+        r#"{
+            "monitors": [
+                {"id": 1, "name": "EXTERNAL SERVICES", "type": "group", "active": true},
+                {
+                    "id": 2,
+                    "name": "Microsoft Teams | Web",
+                    "type": "http",
+                    "url": "https://teams.microsoft.com/",
+                    "interval": 60,
+                    "timeout": 20,
+                    "active": true,
+                    "parent": 1
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // Dry run previews without writing to the database.
+    let preview =
+        run(uptimefish(dir.path()).args(["import", legacy.to_str().unwrap(), "--dry-run"]));
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let preview_out = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview_out.contains("Dry run (Uptime Worker format"));
+    assert!(preview_out.contains("monitors: 1 created"));
+
+    let store = open(dir.path()).await;
+    let account = store.default_account().await.unwrap().unwrap();
+    assert!(store.monitors(account.id).await.unwrap().is_empty());
+    store.close().await;
+
+    // Live import writes the group and monitor.
+    let imported = run(uptimefish(dir.path()).args(["import", legacy.to_str().unwrap()]));
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    let store = open(dir.path()).await;
+    assert_eq!(store.monitors(account.id).await.unwrap().len(), 1);
+    assert_eq!(store.groups(account.id).await.unwrap().len(), 1);
+    store.close().await;
+
+    // Export to a file and re-import into a brand-new database.
+    let exported_file = dir.path().join("uptimefish-export.json");
+    let exported =
+        run(uptimefish(dir.path()).args(["export", "--output", exported_file.to_str().unwrap()]));
+    assert!(exported.status.success(), "{}", stderr(&exported));
+    let exported_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&exported_file).unwrap()).unwrap();
+    assert_eq!(exported_json["format"], "uptimefish");
+    assert_eq!(exported_json["version"], 1);
+    assert_eq!(
+        exported_json["monitors"][0]["name"],
+        "Microsoft Teams | Web"
+    );
+    assert_eq!(exported_json["monitors"][0]["group"], "EXTERNAL SERVICES");
+
+    let fresh = tempfile::tempdir().unwrap();
+    let reimported =
+        run(uptimefish(fresh.path()).args(["import", exported_file.to_str().unwrap(), "--json"]));
+    assert!(reimported.status.success(), "{}", stderr(&reimported));
+    let report: serde_json::Value = serde_json::from_slice(&reimported.stdout).unwrap();
+    assert_eq!(report["source_format"], "uptimefish");
+    assert_eq!(report["counts"]["monitors_created"], 1);
+    assert_eq!(report["counts"]["groups_created"], 1);
+}
