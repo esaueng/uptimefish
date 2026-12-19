@@ -787,3 +787,42 @@ async fn a_preview_does_not_let_a_failing_page_hold_its_slug() {
         assert_eq!(res.body["counts"]["status_pages_skipped"], 0, "{query}");
     }
 }
+
+#[tokio::test]
+async fn a_preview_checks_pages_that_list_monitors_it_plans_to_create() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let bundle = json!({
+        "format": "uptimefish",
+        "version": 1,
+        "exported_at": 0,
+        "monitors": [{
+            "name": "New",
+            "check": {"type": "http", "url": "https://new.example/", "method": "GET", "headers": [], "accepted_status": [{"min": 200, "max": 299}], "follow_redirects": true},
+            "interval": 60,
+            "timeout": 10000,
+            "failure_threshold": 1
+        }],
+        "status_pages": [
+            {"slug": "twice", "title": "Bad", "sections": [
+                {"name": "S", "monitors": [{"monitor": "New", "display_name": "   "}]}
+            ]},
+            {"slug": "twice", "title": "Fine"}
+        ]
+    });
+    for query in ["dry_run=true", ""] {
+        let res = app
+            .post(&format!("/api/v1/import?{query}"))
+            .auth(&owner)
+            .json(bundle.clone())
+            .send()
+            .await;
+        res.expect(StatusCode::OK, "");
+        assert_eq!(
+            res.body["counts"]["status_pages_failed"], 1,
+            "{query}: {}",
+            res.body
+        );
+        assert_eq!(res.body["counts"]["status_pages_created"], 1, "{query}");
+    }
+}

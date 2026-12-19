@@ -1229,6 +1229,14 @@ pub async fn import_account(
                                 monitor: *mid,
                                 display_name: entry.display_name,
                             });
+                        } else if dry_run && known_monitors.contains(&mkey) {
+                            // A monitor the dry run plans to create has no id
+                            // yet; keep its entry so the page's checks see it
+                            // as the import will. Nothing is stored.
+                            monitors.push(PageMonitor {
+                                monitor: MonitorId(0),
+                                display_name: entry.display_name,
+                            });
                         } else if !known_monitors.contains(&mkey) {
                             warnings.push(format!(
                                 "monitor '{}' was not imported and was omitted from this status page",
