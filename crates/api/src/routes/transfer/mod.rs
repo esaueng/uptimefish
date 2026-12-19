@@ -1217,12 +1217,26 @@ pub async fn import_account(
 
                 let mut seen_on_page = HashSet::new();
                 let mut sections = Vec::new();
+                let mut bad_display_name = None;
                 for section in page.sections {
                     let mut monitors = Vec::new();
                     for entry in section.monitors {
                         let mkey = entry.monitor.trim().to_lowercase();
                         if !seen_on_page.insert(mkey.clone()) {
                             continue;
+                        }
+                        // Checked here as well as by the page itself, so the
+                        // reason names the monitor as the file does: a
+                        // monitor a dry run plans to create has no id yet.
+                        if bad_display_name.is_none()
+                            && entry.display_name.as_deref().is_some_and(|name| {
+                                name.trim().is_empty() || name.trim().len() > MAX_NAME_BYTES
+                            })
+                        {
+                            bad_display_name = Some(format!(
+                                "the display name of monitor '{}' is empty or too long",
+                                entry.monitor.trim()
+                            ));
                         }
                         if let Some(mid) = monitor_ids.get(&mkey) {
                             monitors.push(PageMonitor {
@@ -1250,6 +1264,21 @@ pub async fn import_account(
                             monitors,
                         });
                     }
+                }
+
+                if let Some(reason) = bad_display_name {
+                    counts.status_pages_failed += 1;
+                    items.push(ImportItem {
+                        kind: ImportItemKind::StatusPage,
+                        name: display_label,
+                        source_type: None,
+                        status: ImportItemStatus::Failed,
+                        reason: Some(reason),
+                        warnings,
+                        id: None,
+                        ping_url: None,
+                    });
+                    continue;
                 }
 
                 let input = PageInput {

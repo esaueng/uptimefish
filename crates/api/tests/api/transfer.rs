@@ -824,5 +824,15 @@ async fn a_preview_checks_pages_that_list_monitors_it_plans_to_create() {
             res.body
         );
         assert_eq!(res.body["counts"]["status_pages_created"], 1, "{query}");
+        let failed = res.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["status"] == "failed")
+            .unwrap();
+        assert_eq!(
+            failed["reason"], "the display name of monitor 'New' is empty or too long",
+            "{query}"
+        );
     }
 }
