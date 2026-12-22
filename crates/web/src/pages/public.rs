@@ -11,6 +11,7 @@
 //! Pages are cached by shared caches, so nothing here depends on the
 //! request's cookies: the theme is applied by `theme-init.js`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use askama::Template;
@@ -19,12 +20,12 @@ use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use uptimefish_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
 use uptimefish_core::{MonitorId, Timestamp};
-use uptimefish_storage::{BarWindow, Page, PageLook, StatusPage, Uptime};
+use uptimefish_storage::{BarWindow, IncidentRecord, PageLook, StatusPage, Uptime};
 
 use super::{StatusView, html};
 use crate::assets;
-use crate::error::{WebError, sentence};
-use crate::format;
+use crate::error::{WebError, headline};
+use crate::format::{self, Stamp};
 use crate::state::WebState;
 use crate::strip::{Square, square};
 use crate::theme_pack;
@@ -32,9 +33,9 @@ use crate::theme_pack;
 /// Status pages may be cached briefly, by browsers and shared caches.
 pub(crate) const CACHE_CONTROL: &str = "public, max-age=30";
 /// How far back resolved incidents are listed.
-const RECENT: Duration = Duration::from_secs(14 * 86_400);
+const RECENT_MS: i64 = 14 * 86_400_000;
 /// Most incidents listed.
-const MAX_INCIDENTS: usize = 20;
+const MAX_INCIDENTS: u32 = 20;
 const HOUR_MS: i64 = 3_600_000;
 
 /// One monitor's row.
@@ -43,8 +44,9 @@ pub(crate) struct PublicMonitor {
     pub status: StatusView,
     /// Uptime over the squares' window: `98.7%`.
     pub uptime: String,
-    /// How long it was up in the window: `23h 42m up`.
-    pub up_for: String,
+    /// How long it was up in the window, `23h 42m up`, when a check failed;
+    /// next to 100% it would only repeat the window's length.
+    pub up_for: Option<String>,
     pub squares: Vec<Square>,
 }
 
@@ -62,10 +64,10 @@ pub(crate) struct PublicIncident {
     pub monitor: String,
     pub cause: String,
     pub open: bool,
-    pub started: String,
-    pub resolved: Option<String>,
+    pub started: Stamp,
+    pub resolved: Option<Stamp>,
     pub duration: String,
-    pub notes: Vec<(String, String)>,
+    pub notes: Vec<(Stamp, String)>,
 }
 
 /// A maintenance window that affects the page, in progress or planned.
@@ -73,8 +75,8 @@ pub(crate) struct PublicMaintenance {
     pub title: String,
     pub description: String,
     pub active: bool,
-    pub starts: String,
-    pub ends: String,
+    pub starts: Stamp,
+    pub ends: Stamp,
     /// The page's monitors it covers, by display name.
     pub monitors: String,
 }
@@ -86,6 +88,8 @@ pub(crate) struct Overall {
     pub label: &'static str,
     /// The banner's icon.
     pub icon: &'static str,
+    /// How much of the page is down: `2 of 9 services are down`.
+    pub detail: Option<String>,
 }
 
 #[derive(Template)]
@@ -213,7 +217,7 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
     let view = actions::public_page(state.api(), page).await?;
     let by_hour = view.bar_window == BarWindow::Hours24;
 
-    let sections = view
+    let sections: Vec<Section> = view
         .sections
         .iter()
         .filter(|section| !section.monitors.is_empty())
@@ -228,7 +232,8 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
                         .uptime
                         .ratio
                         .map_or_else(|| "–".to_owned(), |ratio| format::short_percent(ratio, 1)),
-                    up_for: up_for(monitor.time_up_ms, monitor.observed_ms),
+                    up_for: (monitor.uptime.up < monitor.uptime.checks)
+                        .then(|| up_for(monitor.time_up_ms, monitor.observed_ms)),
                     squares: monitor
                         .bars
                         .iter()
@@ -251,69 +256,41 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
             title: window.title.clone(),
             description: window.description.clone(),
             active: window.state == WindowState::Active,
-            starts: format::time(window.starts_at),
-            ends: format::time(window.ends_at),
+            starts: Stamp(window.starts_at),
+            ends: Stamp(window.ends_at),
             monitors: window.monitors.join(", "),
         })
         .collect();
 
     // Incidents of the listed monitors, under their display names.
-    let records = storage.monitors(account).await?;
-    let names: Vec<(MonitorId, String)> = storage
-        .status_page_sections(account, page.id)
+    let names: HashMap<MonitorId, &str> = view
+        .sections
+        .iter()
+        .flat_map(|section| &section.monitors)
+        .map(|monitor| (monitor.id, monitor.name.as_str()))
+        .collect();
+    let listed: Vec<MonitorId> = names.keys().copied().collect();
+    let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(RECENT_MS));
+    let (open, past): (Vec<_>, Vec<_>) = storage
+        .recent_incidents(account, &listed, since, MAX_INCIDENTS)
         .await?
         .into_iter()
-        .flat_map(|section| section.monitors)
-        .filter_map(|entry| {
-            let record = records.iter().find(|r| r.monitor.id == entry.monitor)?;
-            Some((
-                entry.monitor,
-                entry
-                    .display_name
-                    .unwrap_or_else(|| record.monitor.name.clone()),
-            ))
-        })
-        .collect();
-    let mut incidents = Vec::new();
-    for (id, name) in &names {
-        let recent = storage
-            .monitor_incidents(account, *id, Page::first(MAX_INCIDENTS as u32))
-            .await?;
-        for record in recent {
-            let incident = record.incident;
-            let relevant = incident.is_open()
-                || now
-                    .duration_since(incident.started_at)
-                    .is_some_and(|age| age <= RECENT);
-            if !relevant {
-                continue;
-            }
-            let notes = storage
-                .incident_notes(account, record.id)
-                .await?
+        .map(|(IncidentRecord { incident, .. }, notes)| PublicIncident {
+            monitor: names
+                .get(&incident.monitor)
+                .copied()
+                .unwrap_or_default()
+                .to_owned(),
+            cause: headline(&incident.cause.to_string()),
+            open: incident.is_open(),
+            started: Stamp(incident.started_at),
+            resolved: incident.resolved_at.map(Stamp),
+            duration: format::duration(incident.duration(now)),
+            notes: notes
                 .into_iter()
-                .map(|note| (format::time(note.at), note.body))
-                .collect();
-            incidents.push((
-                incident.started_at,
-                PublicIncident {
-                    monitor: name.clone(),
-                    cause: sentence(&incident.cause.to_string()),
-                    open: incident.is_open(),
-                    started: format::time(incident.started_at),
-                    resolved: incident.resolved_at.map(format::time),
-                    duration: format::duration(incident.duration(now)),
-                    notes,
-                },
-            ));
-        }
-    }
-    // Open incidents first, then newest first.
-    incidents.sort_by_key(|(started, incident)| (!incident.open, std::cmp::Reverse(*started)));
-    incidents.truncate(MAX_INCIDENTS);
-    let (open, past): (Vec<_>, Vec<_>) = incidents
-        .into_iter()
-        .map(|(_, incident)| incident)
+                .map(|note| (Stamp(note.at), note.body))
+                .collect(),
+        })
         .partition(|incident| incident.open);
 
     let theme_css = if page.use_theme && page.look == PageLook::Fish {
@@ -326,7 +303,13 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
         theme_css,
         title: page.title.clone(),
         description: page.description.clone(),
-        overall: overall(view.status),
+        overall: Overall {
+            detail: down_detail(
+                sections.iter().map(|section| section.down).sum(),
+                sections.iter().map(|section| section.monitors.len()).sum(),
+            ),
+            ..overall(view.status)
+        },
         sections,
         squares: if by_hour { 24 } else { 90 },
         axis_start: if by_hour { "24h ago" } else { "90 days ago" },
@@ -359,6 +342,17 @@ fn up_for(time_up_ms: u64, observed_ms: u64) -> String {
     }
 }
 
+/// `1 of 9 services is down`, or `None` with all of them up.
+fn down_detail(down: usize, services: usize) -> Option<String> {
+    match (down, services) {
+        (0, _) => None,
+        (1, 1) => Some("The service is down".to_owned()),
+        (1, _) => Some(format!("1 of {services} services is down")),
+        (down, _) if down == services => Some(format!("All {services} services are down")),
+        _ => Some(format!("{down} of {services} services are down")),
+    }
+}
+
 /// The banner for the page's overall status.
 fn overall(status: OverallStatus) -> Overall {
     let (class, label, icon) = match status {
@@ -368,7 +362,12 @@ fn overall(status: OverallStatus) -> Overall {
         OverallStatus::Maintenance => ("maint", "Maintenance in progress", "wrench"),
         OverallStatus::Unknown => ("pending", "Checking services", "clock"),
     };
-    Overall { class, label, icon }
+    Overall {
+        class,
+        label,
+        icon,
+        detail: None,
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +379,15 @@ mod tests {
         assert_eq!(overall(OverallStatus::Operational).class, "up");
         assert_eq!(overall(OverallStatus::Maintenance).icon, "wrench");
         assert_eq!(overall(OverallStatus::Unknown).label, "Checking services");
+    }
+
+    #[test]
+    fn the_banner_counts_what_is_down() {
+        assert_eq!(down_detail(0, 9), None);
+        assert_eq!(down_detail(1, 1).unwrap(), "The service is down");
+        assert_eq!(down_detail(1, 9).unwrap(), "1 of 9 services is down");
+        assert_eq!(down_detail(2, 9).unwrap(), "2 of 9 services are down");
+        assert_eq!(down_detail(9, 9).unwrap(), "All 9 services are down");
     }
 
     #[test]

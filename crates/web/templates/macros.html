@@ -1,10 +1,12 @@
-{#- Form fields with a label, an optional hint and an inline error. `name`
-    is the field's form name; ids are derived from it. -#}
+{#- Form fields with a label, an optional hint and an inline error. The
+    hint comes under the control, so fields side by side line up however
+    long their hints are. `name` is the field's form name; ids are derived
+    from it. -#}
 {% macro input(name, label, value, kind, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}</label>
-  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   <input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
 {% endmacro %}
@@ -12,8 +14,8 @@
 {% macro secret(name, label, keep, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}</label>
-  {% if keep %}<p class="hint" id="h-{{ name }}">Stored and hidden. Leave blank to keep it.</p>{% else %}{% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}{% endif %}
   <input id="f-{{ name }}" name="{{ name }}" type="password" value="" autocomplete="off" spellcheck="false"{% if keep %} placeholder="••••••••"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}>
+  {% if keep %}<p class="hint" id="h-{{ name }}">Stored and hidden. Leave blank to keep it.</p>{% else %}{% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
 {% endmacro %}
@@ -23,9 +25,9 @@
 {% macro textarea(name, label, value, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}</label>
-  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   <textarea id="f-{{ name }}" name="{{ name }}" rows="3"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
 {{ value }}</textarea>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
 {% endmacro %}

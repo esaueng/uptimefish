@@ -14,15 +14,15 @@ use serde_json::json;
 use uptimefish_api::actions::{self, PingSecret};
 use uptimefish_core::{Check, LocationId, MonitorId, Timestamp};
 use uptimefish_storage::{
-    ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
+    Channel, ChannelId, MaintenanceFilter, MaintenanceWindow, MonitorRecord, Page, TimeRange,
 };
 
 use super::dashboard::When;
 use super::incidents::{IncidentRow, incident_rows};
 use super::{Confirm, StatusView, html, html_with, states, status_of};
 use crate::auth::{SignedIn, see_other};
-use crate::error::{WebError, sentence};
-use crate::format;
+use crate::error::{WebError, headline, sentence};
+use crate::format::{self, Stamp};
 use crate::forms::FieldErrors;
 use crate::forms::channel::kind_label as channel_kind_label;
 use crate::forms::labels::{self, Labels};
@@ -96,8 +96,11 @@ impl ChartRange {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RangeQuery {
     range: Option<String>,
-    /// `failed` after a save whose group or tags could not be applied.
+    /// `failed` after a save whose group, tags or channels could not be
+    /// applied.
     labels: Option<String>,
+    /// `saved` after choosing who to alert.
+    alerts: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -162,7 +165,7 @@ pub(crate) struct UptimeFigure {
 
 /// One check result.
 pub(crate) struct CheckRow {
-    pub at: String,
+    pub at: Stamp,
     pub up: bool,
     pub outcome: String,
     pub elapsed: String,
@@ -175,10 +178,12 @@ pub(crate) struct PingView {
     pub url: String,
     pub fresh: bool,
     pub has_token: bool,
-    pub last_ping: String,
+    /// `None` until the first ping.
+    pub last_ping: Option<Stamp>,
 }
 
 /// A channel that may alert for the monitor.
+#[derive(Clone)]
 pub(crate) struct ChannelLink {
     pub id: u64,
     pub name: String,
@@ -214,8 +219,36 @@ struct MonitorPage {
     tags: Vec<String>,
     /// The maintenance window it is in, or the next one planned.
     maintenance: Option<MaintenanceNote>,
-    /// The last save could not apply the requested group or tags.
+    /// The last save could not apply the requested group, tags or channels.
     labels_failed: bool,
+    /// The channels were just saved.
+    alerts_saved: bool,
+    /// Said in place of the results until there are any.
+    first_check: &'static str,
+    /// How soon the first check runs, when this server runs it.
+    first_check_within: Option<String>,
+}
+
+impl MonitorPage {
+    /// Whether no enabled channel alerts for it, so an outage goes unseen.
+    fn alerts_nobody(&self) -> bool {
+        !self.paused && !self.channels.iter().any(|c| c.linked && c.enabled)
+    }
+
+    /// The incident it is down for.
+    fn open_incident(&self) -> Option<&IncidentRow> {
+        self.incidents.first().filter(|incident| incident.open)
+    }
+
+    /// How often the page brings news by itself: sooner for a new monitor's
+    /// first result than for a recovery, never when it is up or paused.
+    fn refresh_seconds(&self) -> Option<u32> {
+        match self.status.class {
+            "pending" => Some(10),
+            "down" => Some(30),
+            _ => None,
+        }
+    }
 }
 
 /// A newly issued ping URL on its own, for when the monitor's page cannot
@@ -237,7 +270,7 @@ struct MaintenanceNote {
     /// In the window now; otherwise it is planned.
     active: bool,
     /// When it ends if active, otherwise when it starts.
-    at: String,
+    at: Stamp,
 }
 
 #[derive(Template)]
@@ -255,6 +288,9 @@ struct FormPage {
     /// The account's agents, by id and name, for "Runs from"; `None`
     /// hides the choice while agents are disabled.
     agents: Option<Vec<(u64, String)>>,
+    /// Channels to choose for a new monitor. An existing one's are on its
+    /// page, so `None` while editing.
+    channels: Option<Vec<ChannelLink>>,
 }
 
 impl FormPage {
@@ -262,6 +298,28 @@ impl FormPage {
     fn runs_from_is(&self, value: &str) -> bool {
         self.form.runs_from.as_deref().unwrap_or("server") == value
     }
+}
+
+/// The account's channels for a new monitor's form, ticked where `linked`.
+pub(crate) async fn channel_choices(
+    state: &WebState,
+    user: &SignedIn,
+    linked: impl Fn(&Channel) -> bool,
+) -> Result<Vec<ChannelLink>, WebError> {
+    Ok(state
+        .api()
+        .storage()
+        .channels(user.account())
+        .await?
+        .into_iter()
+        .map(|channel| ChannelLink {
+            id: channel.id.get(),
+            linked: linked(&channel),
+            kind: channel_kind_label(&channel.kind),
+            name: channel.name,
+            enabled: channel.enabled,
+        })
+        .collect())
 }
 
 /// The choices for "Runs from": `None` while agents are disabled.
@@ -322,6 +380,7 @@ pub(crate) async fn show(
     let record = state.api().storage().monitor(user.account(), id).await?;
     let mut page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
     page.labels_failed = query.labels.as_deref() == Some("failed");
+    page.alerts_saved = query.alerts.as_deref() == Some("saved");
     html(&page)
 }
 
@@ -400,10 +459,10 @@ async fn monitor_page(
         .into_iter()
         .take(RECENT_CHECKS)
         .map(|result| CheckRow {
-            at: format::time(result.started_at),
+            at: Stamp(result.started_at),
             up: result.outcome.is_up(),
             outcome: match (&result.outcome, result.outcome.failure()) {
-                (_, Some(failure)) => sentence(&failure.to_string()),
+                (_, Some(failure)) => headline(&failure.to_string()),
                 (uptimefish_core::Outcome::Up { status: Some(code) }, None) => {
                     format!("Up (HTTP {code})")
                 }
@@ -431,9 +490,7 @@ async fn monitor_page(
             },
             fresh: fresh_ping.is_some(),
             has_token: record.has_ping_token || fresh_ping.is_some(),
-            last_ping: record
-                .last_ping_at
-                .map_or_else(|| "never".to_owned(), format::time),
+            last_ping: record.last_ping_at.map(Stamp),
         }),
         _ => None,
     };
@@ -444,18 +501,7 @@ async fn monitor_page(
         .into_iter()
         .map(|channel| channel.id)
         .collect();
-    let channels = storage
-        .channels(account)
-        .await?
-        .into_iter()
-        .map(|channel| ChannelLink {
-            id: channel.id.get(),
-            linked: linked.contains(&channel.id),
-            kind: channel_kind_label(&channel.kind),
-            name: channel.name,
-            enabled: channel.enabled,
-        })
-        .collect();
+    let channels = channel_choices(state, user, |channel| linked.contains(&channel.id)).await?;
 
     let mut settings = vec![Figure {
         label: if monitor.check.is_active() {
@@ -495,7 +541,7 @@ async fn monitor_page(
             id: window.id.get(),
             title: window.title.clone(),
             active: window.is_active(now),
-            at: format::time(if window.is_active(now) {
+            at: Stamp(if window.is_active(now) {
                 window.ends_at
             } else {
                 window.starts_at
@@ -516,6 +562,19 @@ async fn monitor_page(
             .collect(),
         maintenance,
         labels_failed: false,
+        alerts_saved: false,
+        first_check: if monitor.paused {
+            "No checks yet."
+        } else if !monitor.check.is_active() {
+            "Waiting for the first ping. It will show up here by itself."
+        } else {
+            "Waiting for the first check. It will show up here by itself."
+        },
+        // An agent's checks start when it next asks for its work.
+        first_check_within: (!monitor.paused
+            && monitor.check.is_active()
+            && record.location.is_none())
+        .then(|| format::duration(monitor.interval.duration())),
         layout: Layout::signed_in(monitor.name.clone(), "monitors", user),
         id: id.get(),
         name: monitor.name.clone(),
@@ -594,6 +653,9 @@ pub(crate) async fn new_form(
         groups,
         tag_names,
         agents,
+        // A monitor no channel alerts for fails silently, so all are
+        // ticked to begin with.
+        channels: Some(channel_choices(&state, &user, |channel| channel.enabled).await?),
     })
 }
 
@@ -619,6 +681,8 @@ pub(crate) async fn create(
     user.require_admin()?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let agents = agent_choices(&state, &user).await?;
+    let ticked = form.channels();
+    let channels = channel_choices(&state, &user, |channel| ticked.contains(&channel.id)).await?;
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -632,6 +696,7 @@ pub(crate) async fn create(
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
                 agents: agents.clone(),
+                channels: Some(channels.clone()),
             },
         )
     };
@@ -652,8 +717,14 @@ pub(crate) async fn create(
             }
             Err(error) => return Err(error.into()),
         };
-    let labels_failed = !labels.apply(&state, &user, record.monitor.id).await;
     let id = record.monitor.id;
+    let mut labels_failed = !labels.apply(&state, &user, id).await;
+    if !ticked.is_empty()
+        && let Err(error) = actions::set_monitor_channels(state.api(), &user, id, ticked).await
+    {
+        tracing::warn!(%error, monitor = id.get(), "could not give a new monitor its channels");
+        labels_failed = true;
+    }
     match ping {
         // Shown once, so render it now rather than redirecting.
         Some(secret) => {
@@ -831,6 +902,7 @@ pub(crate) async fn edit_form(
         groups,
         tag_names,
         agents,
+        channels: None,
     })
 }
 
@@ -868,6 +940,7 @@ pub(crate) async fn update(
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
                 agents: agents.clone(),
+                channels: None,
             },
         )
     };
@@ -1014,7 +1087,7 @@ pub(crate) async fn set_channels(
         }
     }
     actions::set_monitor_channels(state.api(), &user, MonitorId(id), ids).await?;
-    Ok(see_other(&headers, &format!("/monitors/{id}#alerts")))
+    Ok(see_other(&headers, &format!("/monitors/{id}?alerts=saved")))
 }
 
 #[cfg(test)]

@@ -1,6 +1,12 @@
 // Relative times: <time datetime="ISO" data-relative> shows "5 minutes
 // ago" and keeps it current. The server renders the same words, so pages
 // read right before this runs.
+//
+// Absolute times: <time datetime="ISO" data-local> is written in UTC by the
+// server and rewritten here in the reader's time zone, in the same shape
+// and with the zone's name; the UTC time moves to its tooltip. Tooltips and
+// labels that mention a time (check strips, hourly squares, search hits)
+// are rewritten the same way, so a page never mixes two zones.
 
 const MINUTE = 60;
 const HOUR = 3600;
@@ -24,7 +30,78 @@ export function ago(seconds) {
   return unit(seconds, DAY, "a day ago", "days ago");
 }
 
+const pad = (n) => String(n).padStart(2, "0");
+
+const zones = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" });
+
+function zone(date) {
+  return zones.formatToParts(date).find((part) => part.type === "timeZoneName")?.value || "";
+}
+
+function clock(date) {
+  return pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+
+/** "2026-01-31 14:05 GMT+1", in the reader's time zone. */
+export function local(date) {
+  const day = date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate());
+  return day + " " + clock(date) + "\u00a0" + zone(date);
+}
+
+// Already right for a reader in UTC, and for anything that is no date.
+function isUtc(date) {
+  return Number.isNaN(date.getTime()) || date.getTimezoneOffset() === 0;
+}
+
+/** Text with "2026-01-31 14:05 UTC" or "14:00–15:00 UTC" in it, localized. */
+export function localText(text, now = new Date()) {
+  return text
+    .replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d)[ \u00a0]UTC/g, (found, day, time) => {
+      const date = new Date(day + "T" + time + "Z");
+      return isUtc(date) ? found : local(date);
+    })
+    .replace(/(\d\d):00–(\d\d:00|now) UTC/, (found, hour, end) => {
+      // An hour of the last 24: today's, or yesterday's if yet to come.
+      const start = new Date(now);
+      start.setUTCHours(Number(hour), 0, 0, 0);
+      if (start > now) {
+        start.setTime(start.getTime() - DAY * 1000);
+      }
+      const until = end === "now" ? end : clock(new Date(start.getTime() + HOUR * 1000));
+      return isUtc(start) ? found : clock(start) + "–" + until + " " + zone(start);
+    });
+}
+
+function localize(root) {
+  root.querySelectorAll("time[data-local], time[data-relative][title]").forEach((element) => {
+    const date = new Date(element.getAttribute("datetime"));
+    if (element.dataset.utc || isUtc(date)) {
+      return;
+    }
+    if (element.hasAttribute("data-local")) {
+      element.dataset.utc = element.textContent;
+      element.title = element.textContent;
+      element.textContent = local(date);
+    } else {
+      element.dataset.utc = element.title;
+      element.title = local(date) + " (" + element.title + ")";
+    }
+  });
+  if (new Date().getTimezoneOffset() === 0) {
+    return;
+  }
+  root.querySelectorAll(".strip title, .squares-24 li > span, .palette-list .meta").forEach((element) => {
+    if (element.textContent.includes("UTC")) {
+      element.textContent = localText(element.textContent);
+      if (element.parentElement.title) {
+        element.parentElement.title = element.textContent;
+      }
+    }
+  });
+}
+
 export function refresh(root = document) {
+  localize(root);
   const now = Date.now();
   root.querySelectorAll("time[data-relative]").forEach((element) => {
     const at = Date.parse(element.getAttribute("datetime"));

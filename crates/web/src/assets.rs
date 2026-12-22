@@ -110,6 +110,11 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/forms.js"),
     },
     Asset {
+        name: "fields.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/fields.js"),
+    },
+    Asset {
         name: "theme_editor.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/theme_editor.js"),

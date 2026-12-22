@@ -11,7 +11,7 @@ function color(name) {
 }
 
 function ms(value) {
-  return value == null ? "–" : Math.round(value) + " ms";
+  return value == null ? "" : Math.round(value) + " ms";
 }
 
 function options(width) {
@@ -31,9 +31,9 @@ function options(width) {
     legend: { live: true },
     scales: { x: { time: true }, y: { range: (u, min, max) => [0, Math.max(10, max * 1.15)] } },
     series: [
-      // uPlot's own time label, with the dash the other values use while
-      // the cursor is off the chart, in place of its "--".
-      { value: (u, v) => (v == null ? "–" : time(new Date(v * 1000))) },
+      // uPlot's own time label. With the cursor off the chart every value is
+      // blank, which leaves the legend as the key to the two lines.
+      { label: "Time", value: (u, v) => (v == null ? "" : time(new Date(v * 1000))) },
       { label: "Average", stroke: color("--chart-line"), fill: color("--chart-fill"), width: 1.5, value: (u, v) => ms(v), spanGaps: false, points: { show: false } },
       { label: "Slowest", stroke: color("--chart-line-2"), width: 1, dash: [3, 3], value: (u, v) => ms(v), spanGaps: false, points: { show: false } },
     ],

@@ -218,6 +218,54 @@ async fn bulk_actions_pause_resume_and_delete() {
 }
 
 #[tokio::test]
+async fn a_bulk_action_adds_an_alert_channel() {
+    let (app, owner, ids) = seeded().await;
+    let account = app.account_of(OWNER).await;
+    let ops = app.channel(account, "Ops", true).await;
+    let mail = app.channel(account, "Mail", true).await;
+    let off = app.channel(account, "Old pager", false).await;
+    let other = app.other_account("other@example.com").await;
+    let theirs = app.channel(other, "Theirs", true).await;
+    let (alpha, bravo, charlie) = (ids[0], ids[1], ids[2]);
+    app.store
+        .set_monitor_channels(account, alpha, &[mail])
+        .await
+        .unwrap();
+    let page = app.get("/").cookie(&owner).send().await;
+    for id in [ops, mail] {
+        assert!(page.text.contains(&format!("value=\"channel:{id}\"")));
+    }
+    for id in [off, theirs] {
+        assert!(!page.text.contains(&format!("value=\"channel:{id}\"")));
+    }
+
+    let add = async |channel: String| {
+        app.post("/monitors/bulk")
+            .cookie(&owner)
+            .form(&[
+                ("action", &format!("channel:{channel}")),
+                ("id", &alpha.to_string()),
+                ("id", &bravo.to_string()),
+            ])
+            .send()
+            .await
+    };
+    let foreign = add(theirs.to_string()).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+    let unknown = add("ops".into()).await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert_eq!(app.alerts(account, alpha).await, [mail]);
+    for _ in 0..2 {
+        assert_eq!(add(ops.to_string()).await.redirect(), Some("/"));
+        let mut alerts = app.alerts(account, alpha).await;
+        alerts.sort_unstable();
+        assert_eq!(alerts, [ops, mail], "added to the one it had");
+        assert_eq!(app.alerts(account, bravo).await, [ops]);
+        assert!(app.alerts(account, charlie).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn bulk_actions_are_guarded() {
     let (app, owner, ids) = seeded().await;
     let account = app.account_of(OWNER).await;

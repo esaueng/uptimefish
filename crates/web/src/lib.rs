@@ -171,6 +171,12 @@ pub fn router(state: WebState) -> Router {
         .route("/monitors", post(monitors::create))
         .route("/monitors/check-fields", get(monitors::check_fields))
         .route("/monitors/{id}", get(monitors::show).post(monitors::update))
+        // The same page, polled while a monitor is down or awaits its first
+        // check, so it must not keep an idle session signed in.
+        .route(
+            "/monitors/{id}/live",
+            get(monitors::show).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
         .route("/monitors/{id}/edit", get(monitors::edit_form))
         .route("/monitors/{id}/series.json", get(monitors::series))
         .route("/monitors/{id}/pause", post(monitors::pause))

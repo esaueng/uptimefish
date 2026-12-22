@@ -1,7 +1,7 @@
 // Bulk selection on the dashboard. Row checkboxes belong to the bulk form
-// (form="bulk"); this keeps the select-all box, the selected count and
-// the action bar in step, and keeps the selection across the table's
-// periodic refresh.
+// (form="bulk"). The action bar shows once a row is ticked; this keeps its
+// select-all box and count in step, and keeps the selection across the
+// table's periodic refresh.
 //
 // Filtering swaps the whole list, bulk form included, so elements are
 // looked up when used, never kept, and listeners are on the document.

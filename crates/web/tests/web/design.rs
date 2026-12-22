@@ -270,7 +270,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     // The incident shows as a banner over the table, and the row's pill
     // says Down in words.
     assert!(down.text.contains(&format!(
-        "<p class=\"notice error incident-note\"><a class=\"signal\" href=\"/incidents\" aria-label=\"View incidents, 1 down\">01</a> <a href=\"/monitors/{}\">Website</a> is down",
+        "<p class=\"notice error incident-note\"><a class=\"signal\" href=\"/incidents\" aria-label=\"View incidents, 1 down\">1 down</a> <a href=\"/monitors/{}\">Website</a> <time",
         id.get()
     )));
     assert!(
@@ -551,7 +551,7 @@ async fn the_frame_menus_load_their_fragments() {
         .send()
         .await;
     bell.ok();
-    assert!(bell.text.contains("Checkout: HTTP 503."));
+    assert!(bell.text.contains("Checkout: HTTP 503"));
     assert!(!bell.text.contains("elsewhere"));
     assert!(bell.text.contains("class=\"indicator\""));
     assert!(!bell.text.contains("<html"));
