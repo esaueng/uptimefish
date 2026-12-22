@@ -76,6 +76,15 @@ const PRUNE_ROLLUPS: &str = "WITH old AS (SELECT monitor_id, hour_start FROM che
      WHERE hour_start < $1 FOR UPDATE SKIP LOCKED) \
      DELETE FROM check_rollups r USING old \
      WHERE r.monitor_id = old.monitor_id AND r.hour_start = old.hour_start";
+// Uses check_results_time, which SQLite does without: monitor by monitor, as
+// there, the planner reads the whole table once its statistics are a few
+// prunes old.
+const PRUNE_RESULTS: &str = "DELETE FROM check_results WHERE started_at < $1";
+// In one go: after a few hundred slices of a backlog the planner's statistics
+// are stale, and it reads the whole table for each one after that.
+const PRUNE_IN_SLICES: bool = false;
+// Postgres locks rows, not the database, so a monitor's results go with it.
+const DELETE_SOME_RESULTS: Option<&str> = None;
 // Reads a monitor's saved state and keeps it from changing until the
 // transaction ends, so a change worked out from it cannot overwrite a
 // state the engine saved meanwhile, such as one that opened an incident.

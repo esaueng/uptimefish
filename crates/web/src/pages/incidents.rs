@@ -14,8 +14,8 @@ use uptimefish_storage::{IncidentId, IncidentRecord, Page};
 use super::monitors::path_id;
 use super::{PageQuery, html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::error::{WebError, sentence};
-use crate::format;
+use crate::error::{WebError, headline, sentence};
+use crate::format::{self, Stamp};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
 use crate::state::WebState;
@@ -30,8 +30,8 @@ pub(crate) struct IncidentRow {
     pub monitor: String,
     pub cause: String,
     pub open: bool,
-    pub started: String,
-    pub resolved: Option<String>,
+    pub started: Stamp,
+    pub resolved: Option<Stamp>,
     pub duration: String,
 }
 
@@ -52,10 +52,10 @@ pub(crate) fn incident_rows(
                     .get(&incident.monitor)
                     .cloned()
                     .unwrap_or_else(|| "Deleted monitor".to_owned()),
-                cause: sentence(&incident.cause.to_string()),
+                cause: headline(&incident.cause.to_string()),
                 open: incident.is_open(),
-                started: format::time(incident.started_at),
-                resolved: incident.resolved_at.map(format::time),
+                started: Stamp(incident.started_at),
+                resolved: incident.resolved_at.map(Stamp),
                 duration: format::duration(incident.duration(now)),
             }
         })
@@ -64,7 +64,7 @@ pub(crate) fn incident_rows(
 
 /// A note on an incident.
 pub(crate) struct NoteRow {
-    pub at: String,
+    pub at: Stamp,
     pub body: String,
 }
 
@@ -143,7 +143,7 @@ async fn incident_page(
         .await?
         .into_iter()
         .map(|note| NoteRow {
-            at: format::time(note.at),
+            at: Stamp(note.at),
             body: note.body,
         })
         .collect();
@@ -199,10 +199,7 @@ pub(crate) async fn add_note(
         }
     };
     match result {
-        Ok(()) => Ok(see_other(
-            &headers,
-            &format!("/incidents/{}#notes", id.get()),
-        )),
+        Ok(()) => Ok(see_other(&headers, &format!("/incidents/{}", id.get()))),
         Err(errors) => html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             &incident_page(&state, &user, id, form.body, errors).await?,

@@ -11,7 +11,7 @@
       {% for monitor in section.monitors %}
       <li class="sp-row">
         <span class="sp-name"><span class="dot dot-{{ monitor.status.class }}" role="img" aria-label="{{ monitor.status.label }}" title="{{ monitor.status.label }}"></span><span>{{ monitor.name }}</span></span>
-        <span class="sp-uptime"><strong>{{ monitor.uptime }}</strong><small>{{ monitor.up_for }}</small></span>
+        <span class="sp-uptime"><strong>{{ monitor.uptime }}</strong>{% if let Some(up_for) = monitor.up_for %}<small>{{ up_for }}</small>{% endif %}</span>
         <ul class="squares squares-{{ squares }}" aria-label="{{ monitor.name }}, {% if squares == 24 %}each hour of the last day{% else %}each day of the last 90 days{% endif %}">
           {% for square in monitor.squares %}<li class="{{ square.class }}" title="{{ square.label }}"><span class="visually-hidden">{{ square.label }}</span></li>{% endfor %}
         </ul>
@@ -54,7 +54,7 @@
 
   <section class="banner banner-{{ overall.class }}" role="status">
     <span class="banner-icon" aria-hidden="true">{% call i::icon(overall.icon) %}{% endcall %}</span>
-    <span>{{ overall.label }}</span>
+    <span>{{ overall.label }}{% if let Some(detail) = overall.detail %}<small>{{ detail }}</small>{% endif %}</span>
   </section>
 
   {% if !open.is_empty() %}

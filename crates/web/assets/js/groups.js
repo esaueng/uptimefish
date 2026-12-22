@@ -51,13 +51,22 @@ document.addEventListener("click", (event) => {
   }
 });
 
+// The refresh replaces every row, so the focused control is found again by
+// what names it, or keyboard users would start over from the page's top.
+function selectorOf(control) {
+  if (control.id) {
+    return "#" + CSS.escape(control.id);
+  }
+  const name = ["data-group-toggle", "href", "value"].find((attribute) => control.hasAttribute(attribute));
+  return name ? control.localName + "[" + name + '="' + CSS.escape(control.getAttribute(name)) + '"]' : null;
+}
+
 let expanded = new Set();
-let focusedCheck;
+let focused = null;
 document.addEventListener("htmx:beforeSwap", (event) => {
   if (event.detail.target?.id === "monitor-table") {
     const active = document.activeElement;
-    focusedCheck = event.detail.target.contains(active) && active.matches(".row-toggle, .check-summary a")
-      ? active.id : null;
+    focused = event.detail.target.contains(active) ? selectorOf(active) : null;
     const buttons = event.detail.target.querySelectorAll('.row-toggle[aria-expanded="true"]');
     expanded = new Set(Array.from(buttons, (button) => button.getAttribute("aria-controls")));
   }
@@ -71,10 +80,10 @@ document.addEventListener("htmx:afterSwap", (event) => {
       }
     });
     expanded.clear();
-    // htmx tries to restore focus before the summary link is visible.
-    if (focusedCheck && document.activeElement === document.body) {
-      document.getElementById(focusedCheck)?.focus({ preventScroll: true });
+    // Last, once a summary's link is visible again.
+    if (focused && document.activeElement === document.body) {
+      document.querySelector("#monitor-table " + focused)?.focus({ preventScroll: true });
     }
-    focusedCheck = null;
+    focused = null;
   }
 });

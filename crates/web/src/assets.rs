@@ -11,12 +11,15 @@
 //! records their versions, sources, SHA-256 hashes and licences, and a test
 //! checks the embedded bytes against those hashes.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
+
+use crate::gzip;
 
 /// One embedded file.
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +113,16 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/forms.js"),
     },
     Asset {
+        name: "fields.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/fields.js"),
+    },
+    Asset {
+        name: "strips.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/strips.js"),
+    },
+    Asset {
         name: "theme_editor.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/theme_editor.js"),
@@ -192,6 +205,9 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Each asset compressed, from the first request that takes it.
+static GZIPPED: [OnceLock<Bytes>; ASSETS.len()] = [const { OnceLock::new() }; ASSETS.len()];
+
 /// `GET /assets/{version}/{*name}`.
 pub(crate) async fn serve(
     Path((requested, name)): Path<(String, String)>,
@@ -218,19 +234,21 @@ pub(crate) async fn serve(
             HeaderValue::from_static(CACHE_CONTROL),
         ),
         (header::ETAG, etag),
+        (header::VARY, HeaderValue::from_static("accept-encoding")),
     ];
     if cached {
         return (StatusCode::NOT_MODIFIED, common).into_response();
     }
-    (
-        common,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(asset.content_type),
-        )],
-        asset.bytes,
-    )
-        .into_response()
+    let content_type = [(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    )];
+    if gzip::accepted(&headers) {
+        let packed = GZIPPED[index].get_or_init(|| gzip::compress(asset.bytes, gzip::BEST).into());
+        let encoding = [(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))];
+        return (common, content_type, encoding, packed.clone()).into_response();
+    }
+    (common, content_type, asset.bytes).into_response()
 }
 
 #[cfg(test)]

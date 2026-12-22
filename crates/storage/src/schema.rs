@@ -230,6 +230,10 @@ mod tests {
                     version: 9,
                     description: "status page theme".into(),
                 },
+                MigrationName {
+                    version: 10,
+                    description: "indexes".into(),
+                },
             ]
         };
         for full in [

@@ -1,8 +1,10 @@
 //! Times, durations, percentages and other values as pages show them.
 //!
-//! Times are shown in UTC, written out here rather than with a date
-//! library: the dashboard only needs dates, hours and minutes.
+//! Times are written in UTC, here rather than with a date library: the
+//! dashboard only needs dates, hours and minutes. `time.js` rewrites a
+//! [`Stamp`] in the reader's own time zone.
 
+use std::fmt;
 use std::time::Duration;
 
 use uptimefish_core::Timestamp;
@@ -13,6 +15,26 @@ pub(crate) fn time(at: Timestamp) -> String {
     let (date, hour, minute) = parts(at);
     format!("{date} {hour:02}:{minute:02} UTC")
 }
+
+/// A moment in a page's text: a `<time>` with the UTC text of [`time`],
+/// which `time.js` rewrites in the reader's time zone, zone name included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp(pub Timestamp);
+
+impl fmt::Display for Stamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (date, hour, minute) = parts(self.0);
+        // The clock and its zone stay on one line where a cell is narrow.
+        write!(
+            f,
+            "<time datetime=\"{}\" data-local>{date} {hour:02}:{minute:02}\u{a0}UTC</time>",
+            iso(self.0)
+        )
+    }
+}
+
+/// Only digits, punctuation and the markup above.
+impl askama::filters::HtmlSafe for Stamp {}
 
 /// An ISO 8601 time in UTC to the second, for `<time datetime>`:
 /// `2026-01-31T14:05:09Z`.

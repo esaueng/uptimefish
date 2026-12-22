@@ -33,6 +33,19 @@ const LOCK_TO_DELETE: &str = "";
 const LOCK_TO_UPDATE: &str = "";
 const LOCK_TO_SHARE: &str = "";
 const PRUNE_ROLLUPS: &str = "DELETE FROM check_rollups WHERE hour_start < $1";
+// Only this prune looks at results across monitors, so instead of an index on
+// started_at alone, which every check would have to write, it goes monitor by
+// monitor through check_results_monitor_time.
+const PRUNE_RESULTS: &str = "DELETE FROM check_results \
+     WHERE monitor_id IN (SELECT id FROM monitors) AND started_at < $1";
+const PRUNE_IN_SLICES: bool = true;
+// Deletes some of monitor $1's results, at most $2. SQLite has one writer at
+// a time, so a monitor's months of results go in many short transactions
+// rather than in one that keeps checks from being stored.
+const DELETE_SOME_RESULTS: Option<&str> = Some(
+    "DELETE FROM check_results WHERE id IN (SELECT id FROM check_results \
+     WHERE monitor_id = $1 ORDER BY started_at LIMIT $2)",
+);
 
 /// The database's clock in Unix milliseconds, for claims (see
 /// [`ClaimClock`](crate::ClaimClock)). Claims run in a `BEGIN IMMEDIATE`
@@ -77,6 +90,14 @@ impl SqliteStore {
             .journal_mode(SqliteJournalMode::Wal)
             // Safe with WAL: a crash can lose the last commits, never corrupt.
             .synchronous(SqliteSynchronous::Normal)
+            // Every check writes the same few pages again, and a checkpoint
+            // copies each once however often it changed: 4000 pages (16 MB)
+            // instead of 1000 write about a sixth less. It is also when the
+            // log is synced, so a power cut can lose up to that much, unless
+            // the system wrote it out first (Linux: within about 30 s).
+            .pragma("wal_autocheckpoint", "4000")
+            // Gives the disk back after a large write.
+            .pragma("journal_size_limit", "67108864")
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()

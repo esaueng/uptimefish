@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimefish_core::time::millis;
 use uptimefish_core::{Check, Interval, LocationId, Monitor, MonitorId, MonitorState, Timestamp};
-use uptimefish_storage::{MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
+use uptimefish_storage::{AccountId, MonitorGroupId, MonitorRecord, Role, TagId, TokenHash};
 
 use super::List;
 use super::dashboard::{
@@ -542,12 +542,27 @@ pub async fn delete_monitor(
     id: MonitorId,
 ) -> Result<(), ApiError> {
     current.require(Role::Admin)?;
-    state
-        .storage()
-        .delete_monitor(current.account(), id)
-        .await?;
-    state.events().monitor_removed(id);
-    Ok(())
+    delete_to_the_end(state, current.account(), vec![id]).await
+}
+
+/// Deletes monitors and tells the engine. SQLite deletes their results step
+/// by step first, so this runs on when the request is dropped (a closed tab,
+/// a timeout): stopping halfway would keep a monitor without its history.
+pub(super) async fn delete_to_the_end(
+    state: &ApiState,
+    account: AccountId,
+    ids: Vec<MonitorId>,
+) -> Result<(), ApiError> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        state.storage().delete_monitors(account, &ids).await?;
+        for id in ids {
+            state.events().monitor_removed(id);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| ApiError::log("deleting monitors failed", error))?
 }
 
 /// `POST /monitors/{id}/pause`.

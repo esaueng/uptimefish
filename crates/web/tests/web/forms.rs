@@ -1,7 +1,7 @@
 //! Forms change data, report errors inline and never echo secrets.
 
 use axum::http::StatusCode;
-use uptimefish_core::{Check, DnsCheck, DnsRecordType};
+use uptimefish_core::{Check, DnsCheck, DnsRecordType, MonitorState, Status};
 use uptimefish_storage::{ChannelId, Role};
 
 use crate::harness::{OWNER, PASSWORD, app};
@@ -317,7 +317,9 @@ async fn incident_notes_are_added() {
         .form(&[("body", "Rolled back the deploy.")])
         .send()
         .await;
-    assert!(added.redirect().is_some(), "{}", added.text);
+    // With a fragment the browser would only scroll, and never show it.
+    let back = format!("/incidents/{}", incident.id);
+    assert_eq!(added.redirect(), Some(back.as_str()), "{}", added.text);
     let page = app
         .get(&format!("/incidents/{}", incident.id))
         .cookie(&owner)
@@ -326,6 +328,173 @@ async fn incident_notes_are_added() {
     page.ok();
     assert!(page.text.contains("Rolled back the deploy."));
     assert!(page.text.contains(OWNER));
+}
+
+/// A new monitor alerts through the channels left ticked: every enabled one,
+/// unless someone changes that.
+#[tokio::test]
+async fn a_new_monitor_gets_its_alert_channels() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let form = app.get("/monitors/new").cookie(&owner).send().await;
+    assert!(form.ok().text.contains("No notification channels yet"));
+
+    let ops = app.channel(account, "Ops", true).await;
+    let off = app.channel(account, "Old pager", false).await;
+    let other = app.other_account("other@example.com").await;
+    let theirs = app.channel(other, "Theirs", true).await;
+    let form = app.get("/monitors/new").cookie(&owner).send().await;
+    let ticked = |id: ChannelId| format!("name=\"channel-{id}\" value=\"on\" checked");
+    assert!(form.ok().text.contains(&ticked(ops)), "{}", form.text);
+    assert!(form.text.contains(&format!("name=\"channel-{off}\"")));
+    assert!(!form.text.contains(&ticked(off)));
+    assert!(!form.text.contains("Theirs"));
+
+    let create = async |name: &str, channels: &[ChannelId]| {
+        let ticked: Vec<String> = channels.iter().map(|id| format!("channel-{id}")).collect();
+        let mut fields = vec![
+            ("name", name),
+            ("type", "http"),
+            ("interval", "60"),
+            ("timeout", "10"),
+            ("failure_threshold", "1"),
+            ("url", "example.com"),
+            ("accepted_status", "200-299"),
+        ];
+        fields.extend(ticked.iter().map(|field| (field.as_str(), "on")));
+        let created = app.post("/monitors").cookie(&owner).form(&fields);
+        let created = created.send().await;
+        assert!(created.redirect().is_some(), "{}", created.text);
+        let monitors = app.store.monitors(account).await.unwrap();
+        let made = monitors.into_iter().find(|m| m.monitor.name == name);
+        app.alerts(account, made.unwrap().monitor.id).await
+    };
+    assert_eq!(create("With", &[ops]).await, [ops]);
+    assert!(create("Without", &[]).await.is_empty());
+    assert!(create("Foreign", &[theirs]).await.is_empty());
+    // One deleted while the form was open does not cost it the others.
+    app.store.delete_channel(account, off).await.unwrap();
+    assert_eq!(create("Late", &[ops, off]).await, [ops]);
+}
+
+#[tokio::test]
+async fn a_monitor_that_alerts_nobody_says_so() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let ops = app.channel(account, "Ops", true).await;
+    let off = app.channel(account, "Old pager", false).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let save = async |channel: ChannelId| {
+        let saved = app
+            .post(&format!("/monitors/{id}/channels"))
+            .cookie(&owner)
+            .form(&[("channel", &channel.to_string())])
+            .send()
+            .await;
+        let to = saved.redirect().unwrap().to_owned();
+        assert!(!to.contains('#'), "{to}");
+        let page = app.get(&to).cookie(&owner).send().await;
+        assert!(page.ok().text.contains("Alerts saved."));
+        page.text
+    };
+    let nobody = "nobody is told when this monitor goes down";
+    let page = app
+        .get(&format!("/monitors/{id}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(page.ok().text.contains(nobody));
+    assert!(!page.text.contains("Alerts saved."));
+    assert!(save(off).await.contains(nobody), "it is disabled");
+    assert!(!save(ops).await.contains(nobody));
+}
+
+/// The page refreshes its figures while there is news to wait for, and is
+/// left alone otherwise.
+#[tokio::test]
+async fn a_monitor_page_waits_for_news() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let live = format!("hx-get=\"/monitors/{id}/live\"");
+    let get = async |path: &str| {
+        let page = app
+            .get(&format!("/monitors/{id}{path}"))
+            .cookie(&owner)
+            .send()
+            .await;
+        page.ok();
+        page.text
+    };
+    let pending = get("").await;
+    assert!(pending.contains(&live) && pending.contains("every 10s"));
+    assert!(pending.contains("The first check"), "{pending}");
+
+    app.results(id, 3, false).await;
+    app.incident(id).await;
+    let down = get("/live").await;
+    assert!(down.contains(&live) && down.contains("every 30s"));
+    // What the refresh swaps in is there to be found.
+    let list = down.split("hx-select-oob=\"").nth(1).unwrap();
+    let list = list.split('"').next().unwrap();
+    for part in list.split(',').filter(|part| *part != "#monitor-last-ping") {
+        let id = format!("id=\"{}\"", part.trim_start_matches('#'));
+        assert_eq!(down.matches(&id).count(), 1, "{part}");
+    }
+
+    let at = app.now();
+    let up = MonitorState {
+        status: Status::Up,
+        consecutive_failures: 0,
+        since: Some(at),
+        outage_since: None,
+        last_failure_at: None,
+    };
+    app.store.resolve_incident(id, at, &up, None).await.unwrap();
+    assert!(!get("").await.contains(&live));
+
+    // Deleted meanwhile: the page loads again, and says so.
+    app.store.delete_monitor(account, id).await.unwrap();
+    let gone = app
+        .get(&format!("/monitors/{id}/live"))
+        .cookie(&owner)
+        .header("hx-request", "true")
+        .send()
+        .await;
+    assert_eq!(gone.header("hx-refresh"), Some("true"));
+}
+
+/// Only a form the server filled in carries over all its values when the
+/// check type changes; a new one leaves the type's defaults behind.
+#[tokio::test]
+async fn filled_in_forms_say_so() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let filled = "id=\"check-fields\" aria-live=\"polite\" data-filled>";
+    let new = app.get("/monitors/new").cookie(&owner).send().await;
+    assert!(!new.ok().text.contains("data-filled"));
+    let edit = format!("/monitors/{id}/edit");
+    let edit = app.get(&edit).cookie(&owner).send().await;
+    assert!(edit.ok().text.contains(filled));
+    let refused = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&[("type", "http"), ("url", "example.com"), ("interval", "5")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains(filled));
 }
 
 /// The edit form, read back as a browser would, saves an unchanged check

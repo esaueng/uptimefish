@@ -5,41 +5,61 @@
 <div class="page-head"><h1>{{ layout.title }}</h1></div>
 {% call m::form_error(errors) %}{% endcall %}
 <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
-  {% call m::input("name", "Name", form.name, "text", "Shown on the dashboard and in alerts.", errors) %}{% endcall %}
-  <div class="field">
-    <label for="f-type">Check type</label>
-    <select id="f-type" name="type" hx-get="/monitors/check-fields" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
-      {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-    </select>
+  <div class="row lead">
+    <div class="field">
+      <label for="f-type">What to check</label>
+      <select id="f-type" name="type" hx-get="/monitors/check-fields" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
+        {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+      </select>
+    </div>
+    {% call m::input("name", "Name", form.name, "text", "Shown in alerts and on status pages. Blank uses the address; heartbeats need one.", errors) %}{% endcall %}
   </div>
-  <div id="check-fields" aria-live="polite">
+  <div id="check-fields" aria-live="polite"{% if editing || !errors.is_empty() %} data-filled{% endif %}>
     {% include "monitor_fields.html" %}
   </div>
   {% if let Some(agents) = agents %}
   <div class="field{% if errors.has("runs_from") %} has-error{% endif %}">
     <label for="f-runs-from">Runs from</label>
-    <p class="hint" id="h-runs-from">This server, or one of your agents inside another network. Heartbeat monitors are pinged, so they always use this server.</p>
     <select id="f-runs-from" name="runs_from"{% if errors.has("runs_from") %} aria-invalid="true" aria-describedby="e-runs-from"{% else %} aria-describedby="h-runs-from"{% endif %}>
       <option value="server"{% if self.runs_from_is("server") %} selected{% endif %}>This server</option>
       {% for (id, name) in agents %}<option value="{{ id }}"{% if self.runs_from_is(id.to_string().as_str()) %} selected{% endif %}>Agent: {{ name }}</option>{% endfor %}
     </select>
+    <p class="hint" id="h-runs-from">This server, or one of your agents inside another network. Heartbeat monitors are pinged, so they always use this server.</p>
     {% if let Some(message) = errors.get("runs_from") %}<p class="error" id="e-runs-from">{{ message }}</p>{% endif %}
   </div>
   {% endif %}
+  {% if let Some(channels) = channels %}
+  <fieldset class="group" id="alerts">
+    <legend>Alerts</legend>
+    {% if channels.is_empty() %}
+    <p class="hint">No notification channels yet, so nobody hears about it when this goes down. <a href="/channels/new">Add a channel</a>, then choose it on the monitor's page.</p>
+    {% else %}
+    <p class="hint">Tell these channels when it goes down and when it recovers.</p>
+    <div class="choices">
+      {% for channel in channels %}
+      <div class="field check">
+        <input type="checkbox" id="channel-{{ channel.id }}" name="channel-{{ channel.id }}" value="on"{% if channel.linked %} checked{% endif %}>
+        <label for="channel-{{ channel.id }}">{{ channel.name }} <span class="meta">{{ channel.kind }}{% if !channel.enabled %}, disabled{% endif %}</span></label>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </fieldset>
+  {% endif %}
   <fieldset class="group">
     <legend>Organise</legend>
-    <div class="form-grid">
+    <div class="row">
       <div class="field{% if errors.has("group") %} has-error{% endif %}">
         <label for="f-group">Group</label>
-        <p class="hint" id="h-group">Monitors are listed under their group. Type a new name to add one.</p>
         <input id="f-group" name="group" type="text" value="{{ form.group }}" list="group-names" autocomplete="off"{% if errors.has("group") %} aria-invalid="true" aria-describedby="e-group"{% else %} aria-describedby="h-group"{% endif %}>
         <datalist id="group-names">{% for name in groups %}<option value="{{ name }}"></option>{% endfor %}</datalist>
+        <p class="hint" id="h-group">Monitors are listed under their group. Type a new name to add one.</p>
         {% if let Some(message) = errors.get("group") %}<p class="error" id="e-group">{{ message }}</p>{% endif %}
       </div>
       <div class="field{% if errors.has("tags") %} has-error{% endif %}">
         <label for="f-tags">Tags</label>
-        <p class="hint" id="h-tags">Separate tags with commas{% if !tag_names.is_empty() %}, such as {% for name in tag_names.iter().take(3) %}{% if !loop.first %}, {% endif %}{{ name }}{% endfor %}{% endif %}.</p>
         <input id="f-tags" name="tags" type="text" value="{{ form.tags }}" autocomplete="off"{% if errors.has("tags") %} aria-invalid="true" aria-describedby="e-tags"{% else %} aria-describedby="h-tags"{% endif %}>
+        <p class="hint" id="h-tags">Separate tags with commas{% if !tag_names.is_empty() %}, such as {% for name in tag_names.iter().take(3) %}{% if !loop.first %}, {% endif %}{{ name }}{% endfor %}{% endif %}.</p>
         {% if let Some(message) = errors.get("tags") %}<p class="error" id="e-tags">{{ message }}</p>{% endif %}
       </div>
     </div>

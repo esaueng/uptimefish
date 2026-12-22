@@ -1,8 +1,9 @@
 //! Public status pages show only what their owner chose to publish.
 
 use axum::http::StatusCode;
+use uptimefish_storage::StatusPageInput;
 
-use crate::harness::{OWNER, app};
+use crate::harness::{OWNER, app, gunzip};
 
 #[tokio::test]
 async fn published_pages_show_listed_monitors_by_display_name() {
@@ -107,6 +108,83 @@ async fn published_pages_show_listed_monitors_by_display_name() {
     // Other hosts get the app.
     let app_host = app.get("/").header("host", "uptime.example").send().await;
     assert_eq!(app_host.status, StatusCode::SEE_OTHER);
+}
+
+/// A page is built once for everyone who visits within a few seconds, and
+/// sent compressed, but edits to the page itself show at once.
+#[tokio::test]
+async fn visitors_share_a_built_page() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Website", "https://example.com/")
+        .await;
+    let host = Some("status.acme.test");
+    app.page(account, "acme", true, host, &[(id, None)]).await;
+    let get = async |encoding: &str| {
+        let page = app.get("/status/acme").header("accept-encoding", encoding);
+        let page = page.send().await;
+        page.ok();
+        assert_eq!(page.header("vary"), Some("accept-encoding"));
+        page
+    };
+    let plain = get("identity").await;
+    assert_eq!(plain.header("content-encoding"), None);
+    let packed = get("gzip").await;
+    assert_eq!(packed.header("content-encoding"), Some("gzip"));
+    assert_eq!(
+        packed.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(packed.header("cache-control"), Some("public, max-age=30"));
+    assert_eq!(gunzip(&packed.bytes), plain.bytes);
+
+    // Nobody's session changes what everyone is sent.
+    let signed_in = app.get("/status/acme").cookie(&owner).send().await;
+    assert_eq!(signed_in.bytes, plain.bytes);
+
+    // An incident waits for the next build; the page's own settings don't.
+    app.incident(id).await;
+    assert_eq!(get("identity").await.bytes, plain.bytes);
+    let mut input = StatusPageInput {
+        slug: "acme".into(),
+        title: "Acme, live".into(),
+        description: String::new(),
+        published: true,
+        custom_hostname: host.map(str::to_owned),
+        bar_window: None,
+        look: Default::default(),
+        subscriptions_enabled: None,
+        use_theme: None,
+    };
+    let page = app.store.status_page_by_slug("acme").await.unwrap();
+    let page = page.unwrap().id;
+    let save = async |input: &StatusPageInput| {
+        let saved = app
+            .store
+            .update_status_page(account, page, input, app.now());
+        saved.await.unwrap();
+    };
+    save(&input).await;
+    let edited = get("identity").await;
+    assert!(edited.text.contains("Acme, live"));
+    assert!(edited.text.contains("503"), "built anew: {}", edited.text);
+
+    // At its own hostname its links start at the root.
+    let by_host = app.get("/").header("host", "status.acme.test");
+    let by_host = by_host.header("accept-encoding", "gzip").send().await;
+    assert_eq!(by_host.header("content-encoding"), Some("gzip"));
+    assert!(
+        !String::from_utf8(gunzip(&by_host.bytes))
+            .unwrap()
+            .contains("/status/acme")
+    );
+
+    input.published = false;
+    save(&input).await;
+    let gone = app.get("/status/acme").send().await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

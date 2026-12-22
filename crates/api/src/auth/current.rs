@@ -17,8 +17,18 @@ use crate::config::ApiConfig;
 use crate::error::ApiError;
 use crate::state::ApiState;
 
-/// Sessions are written back at most this often, so reads stay reads.
+/// Sessions and tokens are written back at most this often, so reads stay
+/// reads.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
+/// The most a session's write may wait. An open dashboard polls all day, and
+/// moving a deadline days away by a minute is not worth a write each time.
+const MAX_SESSION_TOUCH: Duration = Duration::from_secs(600);
+
+/// How often a used session is written back: a sixtieth of the idle limit,
+/// which is how much earlier than that limit it may then end.
+fn session_touch_every(idle: Duration) -> Duration {
+    (idle / 60).clamp(TOUCH_EVERY, MAX_SESSION_TOUCH)
+}
 
 /// The authenticated user of a request.
 ///
@@ -216,7 +226,7 @@ async fn by_session(
     }
     let stale = now
         .duration_since(session.last_seen_at)
-        .is_none_or(|since| since >= TOUCH_EVERY);
+        .is_none_or(|since| since >= session_touch_every(config.session_idle));
     if activity && stale {
         state
             .storage()
@@ -309,6 +319,14 @@ mod tests {
     use url::Url;
 
     use super::*;
+
+    #[test]
+    fn sessions_are_touched_in_step_with_their_idle_limit() {
+        let every = |secs| session_touch_every(Duration::from_secs(secs)).as_secs();
+        assert_eq!(every(600), 60, "never more often than tokens");
+        assert_eq!(every(2 * 3600), 120);
+        assert_eq!(every(7 * 24 * 3600), 600);
+    }
 
     #[test]
     fn roles_are_ordered() {

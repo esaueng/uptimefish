@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
+use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome};
 use uptimefish_storage::{
     BarStatus, ChannelConfig, ChannelInput, CheckStatus, MaintenanceInput, SearchKind, Storage,
 };
@@ -15,6 +15,7 @@ use crate::sections::page;
 
 suite!(
     summaries_match_hand_computed_values,
+    strips_follow_each_monitors_interval,
     buckets_are_dense_and_scoped,
     search_escapes_wildcards_and_stays_in_the_account
 );
@@ -164,6 +165,47 @@ async fn summaries_match_hand_computed_values(store: Arc<dyn Storage>) {
     let theirs_summary = store.monitor_summaries(other, 70, ts(now)).await.unwrap();
     assert_eq!(theirs_summary.len(), 1);
     assert_eq!(theirs_summary[0].uptime_24h.checks, 1);
+}
+
+/// Each strip covers the last checks' worth of its own monitor's interval.
+async fn strips_follow_each_monitors_interval(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let mut ids = Vec::new();
+    for (name, secs) in [("minute", 60), ("daily", 86_400), ("minute too", 60)] {
+        let mut monitor = monitor(name);
+        monitor.interval = Interval::from_secs(secs).unwrap();
+        let created = store.create_monitor(acme, &monitor, None, ts(0)).await;
+        ids.push(created.unwrap().monitor.id);
+    }
+    let now = BASE + 30 * DAY;
+    let mut results = Vec::new();
+    for &id in &ids {
+        for ago in [40 * DAY, 9 * DAY, DAY, 9 * MINUTE, MINUTE] {
+            results.push(result(id, now - ago, true, 10));
+        }
+    }
+    store.append_results(&results).await.unwrap();
+    let ago = |recent| {
+        let store = &store;
+        async move {
+            let summaries = store.monitor_summaries(acme, recent, ts(now)).await;
+            summaries
+                .unwrap()
+                .into_iter()
+                .map(|s| {
+                    s.recent
+                        .iter()
+                        .map(|c| now - c.at.as_unix_millis())
+                        .collect()
+                })
+                .collect::<Vec<Vec<i64>>>()
+        }
+    };
+    let minute = vec![9 * MINUTE, MINUTE];
+    let daily = vec![9 * DAY, DAY, 9 * MINUTE, MINUTE];
+    assert_eq!(ago(10).await, [minute.clone(), daily, minute]);
+    // The newest ones, when an interval's worth of time holds more.
+    assert_eq!(ago(3).await[1], [DAY, 9 * MINUTE, MINUTE]);
 }
 
 async fn buckets_are_dense_and_scoped(store: Arc<dyn Storage>) {

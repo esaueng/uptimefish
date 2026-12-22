@@ -751,13 +751,14 @@ async fn shutdown_stops_listening_and_closes_the_database() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
-    let app = Harness::start().await;
+    let mut app = Harness::start().await;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    let base = app.base.clone();
     let get = |path: String| {
-        http.get(format!("{}{path}", app.base))
+        http.get(format!("{base}{path}"))
             .header("accept-encoding", "gzip")
             .send()
     };
@@ -808,13 +809,35 @@ async fn the_dashboard_is_mounted_and_only_assets_are_compressed() {
         }
     }
 
+    // Public status pages are compressed, by the web crate; the dashboard,
+    // which a custom hostname's root shares its route with, is not.
+    app.set_up_owner().await;
+    app.call(
+        reqwest::Method::POST,
+        "/api/v1/status-pages",
+        json!({"slug": "acme", "title": "Acme", "published": true}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let status = get("/status/acme".into()).await.unwrap();
+    assert_eq!(status.status().as_u16(), 200);
+    assert_eq!(status.headers()["content-encoding"], "gzip");
+    assert_eq!(status.headers().get_all("vary").iter().count(), 1);
+    let plain = http.get(format!("{}/status/acme", app.base)).send().await;
+    assert!(!plain.unwrap().headers().contains_key("content-encoding"));
+    let home = http
+        .get(format!("{}/", app.base))
+        .header(COOKIE, app.cookie.as_deref().unwrap())
+        .header("accept-encoding", "gzip");
+    let home = home.send().await.unwrap();
+    assert_eq!(home.status().as_u16(), 200);
+    assert!(!home.headers().contains_key("content-encoding"));
+
     // Unknown paths outside the API get the dashboard's 404.
     let missing = get("/no-such-page".into()).await.unwrap();
     assert_eq!(missing.status().as_u16(), 404);
 
     // A delete that refuses every encoding reports the success it had.
-    let mut app = app;
-    app.set_up_owner().await;
     let created = app
         .call(
             reqwest::Method::POST,

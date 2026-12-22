@@ -15,34 +15,32 @@
     {% endfor %}
   </nav>
   {% if table.any %}
-  {% if layout.can_edit() %}<span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"><label for="select-all">Select all</label></span>{% endif %}
   <form id="filters" class="toolbar-form" method="get" action="/" role="search" aria-label="Filter monitors"
     hx-get="/" hx-push-url="true" hx-trigger="change, input changed delay:250ms from:#monitor-search, submit">
     <div class="toolbar-search">
       {% call i::icon("search") %}{% endcall %}
       <label for="monitor-search" class="visually-hidden">Search monitors</label>
-      <input id="monitor-search" type="search" name="q" value="{{ filters.q }}" placeholder="Filter monitors…" autocomplete="off" spellcheck="false">
+      <input id="monitor-search" type="search" name="q" value="{{ filters.q }}" placeholder="Search monitors…" autocomplete="off" spellcheck="false">
     </div>
-    <details class="dropdown">
-      <summary>Status{% if !filters.statuses.is_empty() %} <span class="n">{{ filters.statuses.len() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
-      <fieldset class="menu-panel left">
-        <legend class="visually-hidden">Show monitors that are</legend>
-        {% for (key, label, checked) in filters.status_options() %}
-        <label class="menu-item"><input type="checkbox" name="status" value="{{ key }}"{% if checked %} checked{% endif %}><span class="dot dot-sm dot-{{ key }}" aria-hidden="true"></span>{{ label }}</label>
-        {% endfor %}
-      </fieldset>
+    <details class="dropdown filter">
+      <summary>Filter{% if filters.menu_count() > 0 %} <span class="n">{{ filters.menu_count() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
+      <div class="menu-panel left">
+        <fieldset>
+          <legend class="menu-label micro">Status, any of</legend>
+          {% for (key, label, checked) in filters.status_options() %}
+          <label class="menu-item"><input type="checkbox" name="status" value="{{ key }}"{% if checked %} checked{% endif %}><span class="dot dot-sm dot-{{ key }}" aria-hidden="true"></span>{{ label }}</label>
+          {% endfor %}
+        </fieldset>
+        {% if !tags.is_empty() %}
+        <fieldset>
+          <legend class="menu-label micro">Tags, all of</legend>
+          {% for tag in tags %}
+          <label class="menu-item"><input type="checkbox" name="tag" value="{{ tag.name }}"{% if tag.checked %} checked{% endif %}>{{ tag.name }}</label>
+          {% endfor %}
+        </fieldset>
+        {% endif %}
+      </div>
     </details>
-    {% if !tags.is_empty() %}
-    <details class="dropdown">
-      <summary>Tags{% if !filters.tags.is_empty() %} <span class="n">{{ filters.tags.len() }}</span>{% endif %} {% call i::icon("chevron-down") %}{% endcall %}</summary>
-      <fieldset class="menu-panel left">
-        <legend class="visually-hidden">Show monitors with every tag ticked</legend>
-        {% for tag in tags %}
-        <label class="menu-item"><input type="checkbox" name="tag" value="{{ tag.name }}"{% if tag.checked %} checked{% endif %}>{{ tag.name }}</label>
-        {% endfor %}
-      </fieldset>
-    </details>
-    {% endif %}
     {% if filters.sort_key() != "status" %}<input type="hidden" name="sort" value="{{ filters.sort_key() }}">{% endif %}
     {% if filters.flat %}<input type="hidden" name="flat" value="1">{% endif %}
     <noscript><button type="submit" class="button small">Filter</button></noscript>
@@ -59,12 +57,18 @@
 </div>
 {% if table.any && layout.can_edit() %}
 <form id="bulk" class="bulkbar" method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hidden>
+  <span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"><label for="select-all">All</label></span>
   <span class="count" id="bulk-count" aria-live="polite">0 selected</span>
   <input type="hidden" name="return" value="/{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}">
   <label class="visually-hidden" for="bulk-action">Action for the selected monitors</label>
   <select id="bulk-action" name="action">
     <option value="pause">Pause</option>
     <option value="resume">Resume</option>
+    {% if !channels.is_empty() %}
+    <optgroup label="Alert with">
+      {% for (id, name) in channels %}<option value="channel:{{ id }}">{{ name }}</option>{% endfor %}
+    </optgroup>
+    {% endif %}
     {% if !table.group_names.is_empty() %}
     <optgroup label="Move to group">
       {% for (id, name) in table.group_names %}<option value="group:{{ id }}">{{ name }}</option>{% endfor %}

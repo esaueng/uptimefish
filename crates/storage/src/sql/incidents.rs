@@ -1,9 +1,12 @@
 //! Monitor state, incidents and incident notes.
 
+use std::collections::HashMap;
+
 use sqlx::types::Json;
-use sqlx::{Executor, FromRow};
+use sqlx::{Executor, FromRow, QueryBuilder};
 use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
 
+use super::groups::{distinct, push_ids};
 use super::{Conn, Db, LOCK_MONITOR, Pool, id_from, lock_row, ms, one, sql_id, time};
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, IncidentId, NoteId};
@@ -53,6 +56,22 @@ pub(super) async fn states(
         .into_iter()
         .map(|(id, state)| (MonitorId(id_from(id)), state.0))
         .collect())
+}
+
+pub(super) async fn state(
+    pool: &Pool,
+    account: AccountId,
+    monitor: MonitorId,
+) -> Result<Option<MonitorState>> {
+    let row: Option<(Json<MonitorState>,)> = sqlx::query_as(
+        "SELECT s.state FROM monitor_states s JOIN monitors m ON m.id = s.monitor_id \
+         WHERE s.monitor_id = $1 AND m.account_id = $2",
+    )
+    .bind(sql_id(monitor.get()))
+    .bind(sql_id(account.get()))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(state,)| state.0))
 }
 
 macro_rules! columns {
@@ -208,6 +227,54 @@ pub(super) async fn list_for_monitor(
     .fetch_all(conn)
     .await?;
     Ok(rows.into_iter().map(IncidentRecord::from).collect())
+}
+
+/// See [`Storage::recent_incidents`](crate::Storage::recent_incidents).
+pub(super) async fn recent(
+    conn: &mut Conn,
+    account: AccountId,
+    monitors: &[MonitorId],
+    since: Timestamp,
+    limit: u32,
+) -> Result<Vec<(IncidentRecord, Vec<IncidentNote>)>> {
+    let monitors = distinct(monitors)?;
+    if monitors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query =
+        QueryBuilder::<Db>::new(concat!("SELECT ", columns!(), " WHERE m.account_id = "));
+    query.push_bind(sql_id(account.get()));
+    query.push(" AND (i.resolved_at IS NULL OR i.started_at >= ");
+    query.push_bind(ms(since));
+    query.push(") AND i.monitor_id IN ");
+    push_ids(&mut query, &monitors);
+    query.push(
+        " ORDER BY CASE WHEN i.resolved_at IS NULL THEN 0 ELSE 1 END, \
+         i.started_at DESC, i.id DESC LIMIT ",
+    );
+    query.push_bind(i64::from(limit));
+    let rows: Vec<IncidentRow> = query.build_query_as().fetch_all(&mut *conn).await?;
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut query = QueryBuilder::<Db>::new(
+        "SELECT id, incident_id, at, body FROM incident_notes WHERE incident_id IN ",
+    );
+    push_ids(&mut query, &ids);
+    query.push(" ORDER BY at, id");
+    let mut notes: HashMap<i64, Vec<IncidentNote>> = HashMap::new();
+    for row in query.build_query_as::<NoteRow>().fetch_all(conn).await? {
+        notes.entry(row.incident_id).or_default().push(row.into());
+    }
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let notes = notes.remove(&row.id).unwrap_or_default();
+            (row.into(), notes)
+        })
+        .collect())
 }
 
 #[derive(FromRow)]

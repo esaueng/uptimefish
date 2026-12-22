@@ -3,11 +3,14 @@
 use axum::extract::FromRef;
 use uptimefish_api::ApiState;
 
+use crate::page_cache::PageCache;
+
 /// What the dashboard needs: the API's state, whose storage, configuration,
 /// clock, dispatcher and engine connection it shares. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct WebState {
     api: ApiState,
+    pages: PageCache,
 }
 
 impl WebState {
@@ -15,11 +18,18 @@ impl WebState {
     /// [`uptimefish_api::router`], so sessions, rate limits and the
     /// engine connection are shared.
     pub fn new(api: ApiState) -> Self {
-        Self { api }
+        Self {
+            api,
+            pages: PageCache::default(),
+        }
     }
 
     pub fn api(&self) -> &ApiState {
         &self.api
+    }
+
+    pub(crate) fn pages(&self) -> &PageCache {
+        &self.pages
     }
 }
 

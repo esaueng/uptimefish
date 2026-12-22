@@ -1,34 +1,18 @@
 {% import "macros.html" as m %}
-<fieldset class="group">
-  <legend>{% if form.is_active() %}Schedule{% else %}Expected pings{% endif %}</legend>
-  <div class="row">
-    {% if form.is_active() %}
-    {% call m::input("interval", "Check every (seconds)", form.interval, "number", "20 to 86400.", errors) %}{% endcall %}
-    {% call m::input("timeout", "Timeout (seconds)", form.timeout, "number", "1 to 60, shorter than the interval.", errors) %}{% endcall %}
-    {% else %}
-    {% call m::input("interval", "Ping expected every (seconds)", form.interval, "number", "How often your job runs.", errors) %}{% endcall %}
-    {% call m::input("grace", "Grace period (seconds)", form.grace, "number", "How late a ping may be before the monitor fails, up to a day.", errors) %}{% endcall %}
-    {% endif %}
-    {% call m::input("failure_threshold", "Failures before down", form.failure_threshold, "number", "Consecutive failed checks before alerting.", errors) %}{% endcall %}
-  </div>
-</fieldset>
+{% import "icons.html" as i %}
+{#- A whole number of seconds, with its unit beside it and common choices
+    offered as suggestions. -#}
+{% macro seconds(name, label, value, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}<span class="visually-hidden">, in seconds</span></label>
+  <span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" min="1" value="{{ value }}"{% if name == "interval" %} list="interval-choices"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><span class="unit" aria-hidden="true">seconds</span></span>
+  <p class="hint" id="h-{{ name }}">{{ hint }}</p>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+<datalist id="interval-choices"><option value="30">30 seconds</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="900">15 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option></datalist>
 {% if form.is_http() %}
-<fieldset class="group">
-  <legend>Request</legend>
-  {% call m::input("url", "URL", form.url, "url", "http or https, such as https://example.com/health.", errors) %}{% endcall %}
-  <div class="row">
-    <div class="field{% if errors.has("method") %} has-error{% endif %}">
-      <label for="f-method">Method</label>
-      <select id="f-method" name="method"{% if errors.has("method") %} aria-invalid="true" aria-describedby="e-method"{% endif %}>
-        {% for option in form.method_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-      </select>
-      {% if let Some(message) = errors.get("method") %}<p class="error" id="e-method">{{ message }}</p>{% endif %}
-    </div>
-    {% call m::input("accepted_status", "Accepted status codes", form.accepted_status, "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
-  </div>
-  {% call m::textarea("headers", "Request headers", form.headers, "One per line, as Name: value.", errors) %}{% endcall %}
-  {% call m::checkbox("follow_redirects", "Follow redirects", form.follows_redirects(), "") %}{% endcall %}
-</fieldset>
+{% call m::input("url", "URL", form.url, "url", "Such as example.com or https://example.com/health.", errors) %}{% endcall %}
 {% endif %}
 {% if form.kind == "keyword" %}
 <fieldset class="group">
@@ -80,6 +64,37 @@
   </div>
   {% call m::textarea("expected_values", "Expected values", form.expected_values, "Optional, one per line. Each must be in the answer.", errors) %}{% endcall %}
 </fieldset>
+{% endif %}
+<fieldset class="group">
+  <legend>{% if form.is_active() %}Schedule{% else %}Expected pings{% endif %}</legend>
+  <div class="row">
+    {% if form.is_active() %}
+    {% call seconds("interval", "Check every", form.interval, "20 seconds to a day.", errors) %}{% endcall %}
+    {% call seconds("timeout", "Give up after", form.timeout, "Up to 60, and less than the interval.", errors) %}{% endcall %}
+    {% else %}
+    {% call seconds("interval", "Ping expected every", form.interval, "How often your job runs.", errors) %}{% endcall %}
+    {% call seconds("grace", "Grace period", form.grace, "How late a ping may be, up to a day.", errors) %}{% endcall %}
+    {% endif %}
+    {% call m::input("failure_threshold", "Failures before down", form.failure_threshold, "number", "In a row. 2 ignores a single failed check.", errors) %}{% endcall %}
+  </div>
+</fieldset>
+{% if form.is_http() %}
+<details class="group more"{% if form.has_request_options() || errors.has("method") || errors.has("accepted_status") || errors.has("headers") %} open{% endif %}>
+  <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Request options</span><span class="hint">Method, status codes, headers and redirects</span></summary>
+  <div class="row">
+    <div class="field{% if errors.has("method") %} has-error{% endif %}">
+      <label for="f-method">Method</label>
+      <select id="f-method" name="method"{% if errors.has("method") %} aria-invalid="true" aria-describedby="e-method"{% endif %}>
+        {% for option in form.method_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+      </select>
+      <p class="hint">HEAD skips the response body.</p>
+      {% if let Some(message) = errors.get("method") %}<p class="error" id="e-method">{{ message }}</p>{% endif %}
+    </div>
+    {% call m::input("accepted_status", "Accepted status codes", form.accepted_status, "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
+  </div>
+  {% call m::textarea("headers", "Request headers", form.headers, "One per line, as Name: value.", errors) %}{% endcall %}
+  {% call m::checkbox("follow_redirects", "Follow redirects", form.follows_redirects(), "") %}{% endcall %}
+</details>
 {% endif %}
 {% if form.kind == "heartbeat" %}
 <p class="notice info">After saving, you get a ping URL for your job to call. It is shown once.</p>

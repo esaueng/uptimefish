@@ -5,10 +5,10 @@
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/incidents">Incidents</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ incident.monitor }}</span></nav>
 <div class="page-head">
   <div>
-    <h1 class="detail-title"><span class="dot {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>{{ incident.cause }}</h1>
+    <h1 class="detail-title"><span class="dot {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>{{ incident.monitor }} {% if incident.open %}is{% else %}was{% endif %} down</h1>
     <p class="subtitle">
       {% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge badge-up">Resolved</span>{% endif %}
-      <a href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a>
+      <span>{{ incident.cause }}</span><span aria-hidden="true">·</span><a href="/monitors/{{ incident.monitor_id }}">View monitor</a>
     </p>
   </div>
 </div>
@@ -30,9 +30,9 @@
   <form class="form" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false">
     <div class="field">
       <label for="f-body">Add an update</label>
-      <p class="hint" id="h-body">Updates appear on status pages that list this monitor.</p>
       <textarea id="f-body" name="body" rows="3" aria-describedby="h-body">
 {{ body }}</textarea>
+      <p class="hint" id="h-body">Updates appear on status pages that list this monitor.</p>
     </div>
     <div><button type="submit" class="button primary small">Post update</button></div>
   </form>

@@ -110,6 +110,9 @@ pub struct PublicBar {
 /// A monitor as a status page shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicMonitor {
+    /// For looking up more about it on the server; not shown to visitors.
+    #[serde(skip)]
+    pub id: MonitorId,
     /// The page's display name for it, or its own name.
     pub name: String,
     pub status: PublicStatus,
@@ -226,7 +229,14 @@ pub async fn public_page(state: &ApiState, page: &StatusPage) -> Result<PublicPa
             };
             statuses.push(status);
             let bars = buckets.remove(&entry.monitor).unwrap_or_default();
-            monitors.push(public_monitor(name, status, &bars, bucket_ms, now));
+            monitors.push(public_monitor(
+                entry.monitor,
+                name,
+                status,
+                &bars,
+                bucket_ms,
+                now,
+            ));
         }
         out_sections.push(PublicSection {
             name: section.name,
@@ -252,6 +262,7 @@ pub async fn public_page(state: &ApiState, page: &StatusPage) -> Result<PublicPa
 }
 
 fn public_monitor(
+    id: MonitorId,
     name: String,
     status: PublicStatus,
     bars: &[RollupBucket],
@@ -276,6 +287,7 @@ fn public_monitor(
         }
     }
     PublicMonitor {
+        id,
         name,
         status,
         uptime: UptimeView::from(total),
@@ -798,7 +810,14 @@ mod tests {
             },
         ];
         let now = Timestamp::from_unix_millis(2 * HOUR_MS + 600_000);
-        let monitor = public_monitor("a".into(), PublicStatus::Up, &bars, HOUR_MS, now);
+        let monitor = public_monitor(
+            MonitorId(1),
+            "a".into(),
+            PublicStatus::Up,
+            &bars,
+            HOUR_MS,
+            now,
+        );
         assert_eq!(monitor.observed_ms, (HOUR_MS + 600_000) as u64);
         assert_eq!(monitor.time_up_ms, (HOUR_MS * 3 / 4 + 600_000) as u64);
         assert_eq!(monitor.bars[1].status, BarStatus::Maintenance);

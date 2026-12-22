@@ -31,7 +31,7 @@ impl WebError {
         Self::Api(ApiError::not_found())
     }
 
-    pub(crate) fn bad_request(message: &'static str) -> Self {
+    pub(crate) fn bad_request(message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self::Api(ApiError::bad_request(message))
     }
 }
@@ -108,9 +108,26 @@ pub(crate) fn sentence(message: &str) -> String {
     out
 }
 
+/// A message as a heading or a table cell: capitalised like [`sentence`],
+/// without a full stop.
+pub(crate) fn headline(message: &str) -> String {
+    let mut text = sentence(message);
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headlines_have_no_full_stop() {
+        assert_eq!(headline("HTTP 503"), "HTTP 503");
+        assert_eq!(headline("timed out."), "Timed out");
+        assert_eq!(headline(""), "");
+    }
 
     #[test]
     fn sentences() {

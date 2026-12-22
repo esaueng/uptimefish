@@ -1,7 +1,7 @@
 // Bulk selection on the dashboard. Row checkboxes belong to the bulk form
-// (form="bulk"); this keeps the select-all box, the selected count and
-// the action bar in step, and keeps the selection across the table's
-// periodic refresh.
+// (form="bulk"). The action bar shows once a row is ticked; this keeps its
+// select-all box and count in step, and keeps the selection across the
+// table's periodic refresh.
 //
 // Filtering swaps the whole list, bulk form included, so elements are
 // looked up when used, never kept, and listeners are on the document.
@@ -21,6 +21,10 @@ function update() {
   }
   const all = boxes();
   const checked = all.filter((box) => box.checked);
+  if (checked.length === 0 && bar.contains(document.activeElement)) {
+    // The bar is about to hide what has the focus: "All", or "Clear".
+    all.find((box) => box.offsetParent)?.focus({ preventScroll: true });
+  }
   bar.hidden = checked.length === 0;
   const count = document.getElementById("bulk-count");
   if (count) {

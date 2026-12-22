@@ -14,6 +14,8 @@ suite!(
     results_are_listed_newest_first,
     aggregates_match_hand_computed_values,
     retention_prunes_raw_rows_and_keeps_rollups,
+    pruning_a_backlog_leaves_no_gap_behind,
+    a_deleted_monitors_results_go_with_it,
     uptime_ignores_latency_totals,
     rebuilt_rollup_does_not_hide_raw_rows,
     raw_retention_mark_picks_the_edge_source,
@@ -393,6 +395,85 @@ async fn retention_prunes_raw_rows_and_keeps_rollups(store: Arc<dyn Storage>) {
     );
 }
 
+/// A backlog goes in slices, past a row from a wrong clock and past gaps.
+async fn pruning_a_backlog_leaves_no_gap_behind(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    let other = store
+        .create_monitor(acme, &monitor("other"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let cutoff = BASE + 20 * DAY;
+    store
+        .append_results(&[
+            up(id, 5, 10),
+            up(id, BASE, 10),
+            up(other, BASE + 59 * MINUTE, 10),
+            up(other, BASE + 3 * HOUR, 10),
+            up(id, BASE + 19 * DAY, 10),
+            up(id, cutoff - 1, 10),
+            up(id, cutoff, 10),
+            up(other, cutoff + MINUTE, 10),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(store.prune_results(ts(cutoff)).await.unwrap(), 6);
+    for (monitor, left) in [(id, cutoff), (other, cutoff + MINUTE)] {
+        let results = store
+            .results(acme, monitor, range(0, cutoff + DAY), Page::first(10))
+            .await
+            .unwrap();
+        let starts: Vec<_> = results.iter().map(|r| r.started_at).collect();
+        assert_eq!(starts, [ts(left)]);
+    }
+    assert_eq!(store.prune_results(ts(cutoff)).await.unwrap(), 0);
+}
+
+/// However many there are: SQLite deletes 2,000 of them at a time.
+async fn a_deleted_monitors_results_go_with_it(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    let kept = store
+        .create_monitor(acme, &monitor("kept"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    let theirs = account(&*store, "Other").await.id;
+    let all = range(BASE, BASE + 30 * DAY);
+    let mut results: Vec<CheckResult> = (0..4_100).map(|n| up(id, BASE + n * MINUTE, 10)).collect();
+    results.push(up(kept, BASE, 10));
+    store.append_results(&results).await.unwrap();
+
+    // Refused deletes delete nothing.
+    let count = async || {
+        let uptime = store.uptime(acme, id, range(BASE, BASE + 30 * MINUTE));
+        uptime.await.unwrap().checks
+    };
+    for refused in [
+        store.delete_monitor(theirs, id).await,
+        store.delete_monitors(theirs, &[id]).await,
+        store.delete_monitors(acme, &[id, MonitorId(999_999)]).await,
+    ] {
+        assert!(matches!(refused, Err(StorageError::NotFound)));
+        assert_eq!(count().await, 30);
+    }
+
+    store.delete_monitors(acme, &[id]).await.unwrap();
+    assert!(matches!(
+        store.results(acme, id, all, Page::first(1)).await,
+        Err(StorageError::NotFound)
+    ));
+    let left = store.results(acme, kept, all, Page::first(10)).await;
+    assert_eq!(left.unwrap().len(), 1);
+    assert_eq!(
+        store.prune_results(ts(BASE + 30 * DAY)).await.unwrap(),
+        1,
+        "only the kept monitor had results left"
+    );
+    store.delete_monitor(acme, kept).await.unwrap();
+}
+
 /// A rollup pruned while its raw rows are kept, then rebuilt by a late result,
 /// counts fewer checks than the raw rows, which stay the source for the edge.
 async fn rebuilt_rollup_does_not_hide_raw_rows(store: Arc<dyn Storage>) {
@@ -487,6 +568,31 @@ async fn uptime_ignores_latency_totals(store: Arc<dyn Storage>) {
             .unwrap(),
         uptime(2, 2)
     );
+}
+
+/// SQLite deletes the results in many transactions, so a monitor of the
+/// selection can go meanwhile. The rest must not stay without their history.
+#[tokio::test]
+async fn a_bulk_delete_ends_what_it_began() {
+    let backend = crate::harness::Backend::sqlite().await;
+    let store = &backend.store;
+    let (acme, id) = setup(&**store).await;
+    let other = store
+        .create_monitor(acme, &monitor("other"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    store.append_results(&[up(id, BASE, 10)]).await.unwrap();
+    let steal = format!(
+        "CREATE TRIGGER steal AFTER DELETE ON check_results \
+         BEGIN DELETE FROM monitors WHERE id = {}; END",
+        other.get()
+    );
+    backend.execute(&steal).await.unwrap();
+    store.delete_monitors(acme, &[id, other]).await.unwrap();
+    assert_eq!(store.count_monitors(acme).await.unwrap(), 0);
+    backend.finish().await;
 }
 
 crate::harness::backend_suite!(

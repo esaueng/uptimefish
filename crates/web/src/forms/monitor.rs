@@ -1,5 +1,6 @@
 //! The monitor form, for every check type.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use uptimefish_core::{
     Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, Interval, JsonExpect,
     JsonMatch, KeywordMatch, Monitor, MonitorId, StatusRange, TcpCheck, TlsCheck, ValidationError,
 };
+use uptimefish_storage::ChannelId;
 use url::Url;
 
 use super::{
@@ -78,6 +80,10 @@ pub(crate) struct MonitorForm {
     /// Where it runs from: `server`, or an agent's id. Left out (while
     /// agents are disabled) keeps where it runs from.
     pub runs_from: Option<String>,
+    /// Every other posted field: the ticked `channel-{id}` boxes, read with
+    /// [`Self::channels`].
+    #[serde(flatten)]
+    pub ticked: BTreeMap<String, String>,
 }
 
 impl MonitorForm {
@@ -107,6 +113,15 @@ impl MonitorForm {
             grace: "300".into(),
             ..Self::default()
         }
+    }
+
+    /// The channels ticked to alert for a new monitor.
+    pub(crate) fn channels(&self) -> BTreeSet<ChannelId> {
+        self.ticked
+            .keys()
+            .filter_map(|name| name.strip_prefix("channel-")?.parse().ok())
+            .map(ChannelId)
+            .collect()
     }
 
     /// The form for an existing monitor.
@@ -234,6 +249,16 @@ impl MonitorForm {
         options(JSON_EXPECTS, &self.json_expect)
     }
 
+    /// Whether the request differs from a plain GET, so the form shows its
+    /// options unfolded.
+    pub(crate) fn has_request_options(&self) -> bool {
+        let plain = Self::new(&self.kind);
+        self.method != plain.method
+            || self.accepted_status.trim() != plain.accepted_status
+            || !self.headers.trim().is_empty()
+            || !self.follows_redirects()
+    }
+
     pub(crate) fn is_http(&self) -> bool {
         matches!(self.kind.as_str(), "http" | "keyword" | "json")
     }
@@ -307,9 +332,13 @@ impl MonitorForm {
         else {
             return Err(errors);
         };
+        let name = match self.name.trim() {
+            "" => name_for(&check),
+            name => name.to_owned(),
+        };
         let monitor = Monitor {
             id,
-            name: self.name.trim().to_owned(),
+            name,
             check,
             interval,
             timeout,
@@ -419,7 +448,7 @@ impl MonitorForm {
     }
 
     fn http(&self, errors: &mut FieldErrors) -> Option<HttpCheck> {
-        let url = match Url::parse(self.url.trim()) {
+        let url = match parse_url(self.url.trim()) {
             Ok(url) => Some(url),
             Err(_) => {
                 errors.add(
@@ -483,6 +512,53 @@ pub(crate) fn kind_label(check: &Check) -> &'static str {
         Check::Dns(_) => "DNS",
         Check::Tls(_) => "TLS",
         Check::Heartbeat(_) => "Heartbeat",
+    }
+}
+
+/// The URL as typed, or with `https://` when it names no scheme:
+/// "example.com" means the website there. `localhost:3000` would parse as a
+/// URL of the scheme `localhost`, so what counts is how a URL starts.
+fn parse_url(typed: &str) -> Result<Url, url::ParseError> {
+    // "http//example.com" lacks its colon: `http` is not the host.
+    if let Some((start, _)) = typed.split_once("//")
+        && ["http", "https"]
+            .iter()
+            .any(|s| start.trim_end_matches(';').eq_ignore_ascii_case(s))
+    {
+        return Err(url::ParseError::RelativeUrlWithoutBase);
+    }
+    let has_scheme = typed.split_once(':').is_some_and(|(scheme, rest)| {
+        rest.starts_with("//") && !scheme.contains(['/', '?', '#'])
+            || ["http", "https"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    if typed.is_empty() || has_scheme {
+        Url::parse(typed)
+    } else {
+        Url::parse(&format!("https://{typed}"))
+    }
+}
+
+/// The name of a monitor saved without one: the host it checks. Never a
+/// path or query, which may hold a secret, since status pages can show a
+/// monitor's name. Empty for a heartbeat, which has no address.
+fn name_for(check: &Check) -> String {
+    let name = match check {
+        Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => {
+            http.url.host_str().unwrap_or_default().to_owned()
+        }
+        Check::Tcp(tcp) => endpoint(&tcp.host, tcp.port),
+        Check::Dns(dns) => dns.name.clone(),
+        Check::Tls(tls) => tls.host.clone(),
+        Check::Heartbeat(_) => return String::new(),
+    };
+    // No address, which validation refuses. It must blame the address, not
+    // the optional name, which it looks at first.
+    if name.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        name
     }
 }
 
@@ -752,6 +828,11 @@ mod tests {
         form.name = " ".into();
         form.url = "ftp://example.com".into();
         let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
+        assert!(errors.has("url"), "{errors:?}");
+
+        // Only a heartbeat has no address to take its name from.
+        let form = MonitorForm::new("heartbeat");
+        let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
         assert!(errors.has("name"), "{errors:?}");
 
         let mut form = MonitorForm::new("json");
@@ -774,6 +855,90 @@ mod tests {
                 .unwrap_err()
                 .has("port")
         );
+    }
+
+    /// Status pages can show a monitor's name, so a URL's path and query,
+    /// which may hold a secret, never become one.
+    #[test]
+    fn a_blank_name_is_the_host() {
+        let named = |kind: &str, set: fn(&mut MonitorForm)| {
+            let mut form = MonitorForm::new(kind);
+            set(&mut form);
+            form.to_monitor(MonitorId(0), false, None).unwrap().name
+        };
+        assert_eq!(
+            named("http", |form| form.url =
+                "https://shop.example/a?key=s3cret".into()),
+            "shop.example"
+        );
+        assert_eq!(
+            named("tcp", |form| {
+                form.host = "db.example".into();
+                form.port = "5432".into();
+            }),
+            "db.example:5432"
+        );
+        assert_eq!(
+            named("tls", |form| form.host = "www.example".into()),
+            "www.example"
+        );
+    }
+
+    /// With both left blank, the address is what is missing.
+    #[test]
+    fn a_blank_name_is_only_blamed_without_an_address() {
+        for (kind, field) in [
+            ("http", "url"),
+            ("tls", "host"),
+            ("dns", "dns_name"),
+            ("heartbeat", "name"),
+        ] {
+            let form = MonitorForm::new(kind);
+            let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
+            assert!(errors.has(field), "{kind}");
+            assert_eq!(errors.has("name"), field == "name", "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_address_without_a_scheme_is_https() {
+        let url = |typed: &str| {
+            let mut form = MonitorForm::new("http");
+            form.url = typed.into();
+            form.to_monitor(MonitorId(0), false, None)
+                .map(|monitor| target(&monitor.check))
+        };
+        assert_eq!(url(" shop.example ").unwrap(), "https://shop.example/");
+        assert_eq!(
+            url("shop.example:8443/health?a=b").unwrap(),
+            "https://shop.example:8443/health?a=b"
+        );
+        assert_eq!(url("http://shop.example/").unwrap(), "http://shop.example/");
+        assert_eq!(url("localhost:3000").unwrap(), "https://localhost:3000/");
+        // The slashes a browser forgives, and a URL inside the query.
+        assert_eq!(
+            url("https:/shop.example/a").unwrap(),
+            "https://shop.example/a"
+        );
+        assert_eq!(url("HTTP:shop.example").unwrap(), "http://shop.example/");
+        assert_eq!(
+            url("shop.example/?to=http://a.example").unwrap(),
+            "https://shop.example/?to=http://a.example"
+        );
+        for typed in [
+            "",
+            "not a url",
+            "ftp://shop.example",
+            "javascript:alert(1)",
+            "http//shop.example",
+            "HTTPS//shop.example/a",
+            "https;//shop.example",
+        ] {
+            assert!(url(typed).unwrap_err().has("url"), "{typed}");
+        }
+        // Hosts and paths that only look like one of those.
+        assert_eq!(url("http/a").unwrap(), "https://http/a");
+        assert_eq!(url("https.example//a").unwrap(), "https://https.example//a");
     }
 
     #[test]

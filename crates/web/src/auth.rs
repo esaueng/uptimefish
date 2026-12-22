@@ -99,7 +99,11 @@ pub(crate) fn is_htmx(headers: &HeaderMap) -> bool {
 
 /// Where to go after a successful form post. htmx follows `HX-Redirect`
 /// with a full page load; other clients get a 303.
+///
+/// `to` has no fragment: on the page itself htmx would only scroll to it,
+/// leaving what was just saved out of sight.
 pub(crate) fn see_other(headers: &HeaderMap, to: &str) -> Response {
+    debug_assert!(!to.contains('#'), "{to} would not load");
     if is_htmx(headers)
         && let Ok(value) = HeaderValue::from_str(to)
     {

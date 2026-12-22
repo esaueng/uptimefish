@@ -74,7 +74,10 @@ location_name = "local"
 location_id = 1
 
 [retention]
-# Days to keep raw check results.
+# Days to keep raw check results, which make up most of the database: at one
+# check a minute, 90 days take about 6 MB per monitor in SQLite and 25 MB in
+# Postgres. Uptime figures and charts longer than a day come from the rollups
+# below, so 30 days cut the database by about two thirds and change neither.
 results_days = 90
 # Days to keep hourly and daily rollups.
 rollups_days = 400

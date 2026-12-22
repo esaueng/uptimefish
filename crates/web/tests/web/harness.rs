@@ -20,8 +20,8 @@ use uptimefish_core::{
 };
 use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimefish_storage::{
-    AccountId, IncidentRecord, NewUser, Role, SqliteStore, StatusPageInput, StatusPageMonitor,
-    Storage,
+    AccountId, ChannelConfig, ChannelId, ChannelInput, IncidentRecord, NewUser, Role, SqliteStore,
+    StatusPageInput, StatusPageMonitor, Storage,
 };
 use uptimefish_web::WebState;
 use uptimefish_web::demo::{Demo, DemoSettings};
@@ -83,6 +83,12 @@ impl Outbox {
         }
         panic!("no email {n}");
     }
+}
+
+pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytes), &mut plain).unwrap();
+    plain
 }
 
 /// The path of the first link to `{BASE}/{prefix}...` in an email.
@@ -440,6 +446,25 @@ impl App {
     pub async fn http_monitor(&self, account: AccountId, name: &str, url: &str) -> MonitorId {
         let check = Check::Http(HttpCheck::get(Url::parse(url).unwrap()));
         self.monitor(account, name, check).await
+    }
+
+    /// Stores a webhook channel directly.
+    pub async fn channel(&self, account: AccountId, name: &str, enabled: bool) -> ChannelId {
+        let config = serde_json::json!({"kind": "webhook", "url": "https://hook.example/"});
+        let input = ChannelInput {
+            name: name.into(),
+            kind: "webhook".into(),
+            config: ChannelConfig::new(config),
+            enabled,
+        };
+        let created = self.store.create_channel(account, &input, self.now()).await;
+        created.unwrap().id
+    }
+
+    /// The channels that alert for a monitor.
+    pub async fn alerts(&self, account: AccountId, monitor: MonitorId) -> Vec<ChannelId> {
+        let channels = self.store.monitor_channels(account, monitor).await;
+        channels.unwrap().into_iter().map(|c| c.id).collect()
     }
 
     /// Records `count` results a minute apart, ending now.

@@ -4,7 +4,7 @@
 //! parameters, so every view has a URL; the table refreshes itself by
 //! polling a fragment with the same parameters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use askama::Template;
 use axum::extract::{RawQuery, State};
@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_api::actions;
 use uptimefish_core::{MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
+    AccountId, ChannelId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
 };
 
 use super::{StatusView, html, public, states, status_of};
@@ -306,6 +306,11 @@ impl ListQuery {
             .map_or("Status", |(_, _, label)| *label)
     }
 
+    /// Choices ticked in the Filter menu.
+    pub(crate) fn menu_count(&self) -> usize {
+        self.statuses.len() + self.tags.len()
+    }
+
     pub(crate) fn is_filtered(&self) -> bool {
         !self.statuses.is_empty() || !self.q.is_empty() || !self.tags.is_empty()
     }
@@ -362,6 +367,8 @@ struct Dashboard {
     counts: Counts,
     filters: ListQuery,
     tags: Vec<TagOption>,
+    /// Enabled channels, for the bulk action that adds one.
+    channels: Vec<(u64, String)>,
     table: Table,
 }
 
@@ -372,7 +379,7 @@ pub(crate) async fn home(
     mut parts: Parts,
 ) -> Result<Response, WebError> {
     if let Some(host) = custom_host(&state, &parts.headers) {
-        return public::by_hostname(&state, &host).await;
+        return public::by_hostname(&state, &host, &parts.headers).await;
     }
     let user = match <SignedIn as axum::extract::FromRequestParts<WebState>>::from_request_parts(
         &mut parts, &state,
@@ -391,7 +398,13 @@ pub(crate) async fn home(
     let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
     let mut layout = Layout::signed_in("Monitors", "monitors", &user);
     layout.sea = table.sea;
+    let channels = state.api().storage().channels(user.account()).await?;
     html(&Dashboard {
+        channels: channels
+            .into_iter()
+            .filter(|channel| channel.enabled)
+            .map(|channel| (channel.id.get(), channel.name))
+            .collect(),
         layout,
         counts,
         filters,
@@ -412,10 +425,11 @@ pub(crate) async fn rows(
     html(&TableFragment { table, counts })
 }
 
-/// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group or
-/// tags the chosen monitors (`id`, repeated), then returns to the list as
-/// it was (`return`). `action` is `pause`, `resume`, `delete`,
-/// `group:{id}`, `group:none`, `tag:{id}` or `untag:{id}`.
+/// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group, tags
+/// or adds an alert channel to the chosen monitors (`id`, repeated), then
+/// returns to the list as it was (`return`). `action` is `pause`, `resume`,
+/// `delete`, `group:{id}`, `group:none`, `tag:{id}`, `untag:{id}` or
+/// `channel:{id}`.
 pub(crate) async fn bulk(
     State(state): State<WebState>,
     user: SignedIn,
@@ -445,7 +459,9 @@ pub(crate) async fn bulk(
         return Err(WebError::bad_request("choose at least one monitor"));
     }
     if ids.len() > MAX_BULK {
-        return Err(WebError::bad_request("too many monitors at once"));
+        return Err(WebError::bad_request(format!(
+            "choose at most {MAX_BULK} monitors at once"
+        )));
     }
     // Every id must be one of the account's monitors before anything
     // changes, so a stale or foreign id changes nothing.
@@ -500,6 +516,16 @@ pub(crate) async fn bulk(
                 storage
                     .untag_monitors(account, &monitors, TagId(tag))
                     .await?;
+            } else if let Some(channel) = label("channel:")? {
+                // The account's own, before any monitor changes.
+                let channel = storage.channel(account, ChannelId(channel)).await?.id;
+                for id in &monitors {
+                    let linked = storage.monitor_channels(account, *id).await?;
+                    let mut linked: BTreeSet<_> = linked.into_iter().map(|c| c.id).collect();
+                    if linked.insert(channel) {
+                        actions::set_monitor_channels(state.api(), &user, *id, linked).await?;
+                    }
+                }
             } else {
                 return Err(WebError::bad_request("unknown action"));
             }

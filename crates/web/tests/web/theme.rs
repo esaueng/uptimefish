@@ -336,6 +336,27 @@ async fn access_ends_with_the_session_and_the_last_page() {
     assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
 }
 
+/// Status pages are kept for a few seconds, but never past a change of
+/// theme: the stylesheet they link would no longer be served.
+#[tokio::test]
+async fn a_kept_status_page_follows_the_theme() {
+    let app = app().await;
+    app.setup().await;
+    let account = app.account_of(OWNER).await;
+    page(&app, account, "themed", PageLook::Fish, true).await;
+    let mut seen = Vec::new();
+    for radius in [4, 9] {
+        let mut pack = harbour();
+        pack["radius"] = json!(radius);
+        set_theme(&app, account, &pack).await;
+        let shown = app.get("/status/themed").send().await;
+        let href = theme_link(&shown.ok().text).unwrap();
+        app.get(&href).send().await.ok();
+        seen.push(href);
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
 /// The Fish palettes handed out as a starting pack are the Fish look's
 /// colours in app.css, except for the two light status colours the pack
 /// format needs darker (see `Palette::FISH_LIGHT`).

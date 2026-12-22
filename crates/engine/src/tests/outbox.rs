@@ -207,7 +207,8 @@ async fn the_row_is_marked_sent_after_the_last_channel_and_subscriber() {
 #[tokio::test(start_paused = true)]
 async fn a_row_stays_unsent_while_a_later_subscriber_still_retries_at_shutdown() {
     let mut h = Harness::new();
-    h.config.shutdown_grace = 5 * SEC;
+    // The first retry comes after 5 to 10 s.
+    h.config.shutdown_grace = 4 * SEC;
     h.add(http_monitor(1, 60, 1));
     h.link(1, 10, "webhook", "hook");
     h.subscriber(7, "one@example.com", &[1]);
@@ -539,7 +540,8 @@ async fn a_row_stays_unsent_when_its_channels_cannot_be_read() {
 #[tokio::test(start_paused = true)]
 async fn a_row_stays_unsent_when_the_shutdown_grace_cuts_its_delivery_short() {
     let mut h = Harness::new();
-    h.config.shutdown_grace = 5 * SEC;
+    // The first retry comes after 5 to 10 s.
+    h.config.shutdown_grace = 4 * SEC;
     down_with_a_hook(&h);
     h.notifier.script(
         "hook",
