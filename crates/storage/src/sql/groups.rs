@@ -475,23 +475,28 @@ pub(super) async fn set_monitors_paused(
     Ok(changed)
 }
 
-/// Run in a transaction.
+/// Run in a transaction. `begun` is whether the monitors' results are gone
+/// already: then one that somebody else deleted meanwhile must not keep the
+/// others, or they would stay without their history.
 pub(super) async fn delete_monitors(
     conn: &mut Conn,
     account: AccountId,
     monitors: &[MonitorId],
+    begun: bool,
 ) -> Result<()> {
     let ids = distinct(monitors)?;
     if ids.is_empty() {
         return Ok(());
     }
-    lock_monitors(&mut *conn, account, &ids, LOCK_TO_DELETE).await?;
+    if !begun {
+        lock_monitors(&mut *conn, account, &ids, LOCK_TO_DELETE).await?;
+    }
     let mut query = QueryBuilder::<Db>::new("DELETE FROM monitors WHERE account_id = ");
     query.push_bind(sql_id(account.get()));
     query.push(" AND id IN ");
     push_ids(&mut query, &ids);
     let done = query.build().execute(conn).await?;
-    if usize::try_from(done.rows_affected()).ok() == Some(ids.len()) {
+    if begun || usize::try_from(done.rows_affected()).ok() == Some(ids.len()) {
         Ok(())
     } else {
         Err(StorageError::NotFound)

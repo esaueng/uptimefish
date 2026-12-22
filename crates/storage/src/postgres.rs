@@ -80,6 +80,9 @@ const PRUNE_ROLLUPS: &str = "WITH old AS (SELECT monitor_id, hour_start FROM che
 // there, the planner reads the whole table once its statistics are a few
 // prunes old.
 const PRUNE_RESULTS: &str = "DELETE FROM check_results WHERE started_at < $1";
+// In one go: after a few hundred slices of a backlog the planner's statistics
+// are stale, and it reads the whole table for each one after that.
+const PRUNE_IN_SLICES: bool = false;
 // Postgres locks rows, not the database, so a monitor's results go with it.
 const DELETE_SOME_RESULTS: Option<&str> = None;
 // Reads a monitor's saved state and keeps it from changing until the

@@ -506,9 +506,8 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Vec<DayUptime>>;
 
-    /// Deletes raw results that started before `before`, about an hour of
-    /// them per transaction. Rollups are kept,
-    /// and [`uptime`](Self::uptime) and [`series`](Self::series) read hours
+    /// Deletes raw results that started before `before`, on SQLite about an
+    /// hour of them per transaction. Rollups are kept, and [`uptime`](Self::uptime) and [`series`](Self::series) read hours
     /// before the highest cutoff so far from them.
     async fn prune_results(&self, before: Timestamp) -> Result<u64>;
 

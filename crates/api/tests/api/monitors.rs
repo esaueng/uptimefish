@@ -496,3 +496,50 @@ async fn changing_to_or_from_a_heartbeat_starts_the_state_over() {
     assert_eq!(paused.body["state"]["outage_since"], down.as_unix_millis());
     assert_eq!(paused.body["last_ping_at"], json!(null));
 }
+
+/// SQLite deletes a monitor's results step by step. A browser that leaves
+/// meanwhile must not leave the monitor behind without its history.
+#[tokio::test]
+async fn a_delete_goes_on_without_its_request() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let id = app.monitor(&owner, "Site").await;
+    let results: Vec<_> = (1..=10_001)
+        .map(|n| result(id, START - n * 1_000, true, 50))
+        .collect();
+    app.store.append_results(&results).await.unwrap();
+    app.events.take();
+
+    let deleting = app
+        .delete(&format!("/api/v1/monitors/{id}"))
+        .auth(&owner)
+        .send();
+    let mut deleting = Box::pin(deleting);
+    let oldest = format!("/api/v1/monitors/{id}/results?limit=1&offset=10000");
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deleting => panic!("deleted before the request could be dropped"),
+            page = app.get(&oldest).auth(&owner).send() => {
+                if page.body["items"].as_array().unwrap().is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(deleting);
+
+    let gone = async {
+        while app.events.take() != [Recorded::Removed(MonitorId(id))] {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), gone)
+        .await
+        .expect("the delete ends by itself");
+    app.get(&format!("/api/v1/monitors/{id}"))
+        .auth(&owner)
+        .send()
+        .await
+        .expect(StatusCode::NOT_FOUND, "not_found");
+}

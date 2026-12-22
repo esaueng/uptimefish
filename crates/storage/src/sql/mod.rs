@@ -37,7 +37,8 @@ use uptimefish_core::{
 use super::{
     BEGIN_WRITE, DELETE_SOME_RESULTS, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE,
     LOCK_MONITOR, LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_STATE, LOCK_SUBSCRIBER, LOCK_TO_DELETE,
-    LOCK_TO_SHARE, LOCK_TO_UPDATE, LOCK_USERS, PRUNE_RESULTS, PRUNE_ROLLUPS, SHARE_MONITOR,
+    LOCK_TO_SHARE, LOCK_TO_UPDATE, LOCK_USERS, PRUNE_IN_SLICES, PRUNE_RESULTS, PRUNE_ROLLUPS,
+    SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
@@ -108,21 +109,28 @@ impl Store {
     /// time where that keeps the database writable (see
     /// `DELETE_SOME_RESULTS`). `NotFound`, with nothing deleted, unless all
     /// of them are the account's. Cut short, it leaves a monitor with its
-    /// newer results, to be deleted again.
-    async fn delete_results_first(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()> {
+    /// newer results, to be deleted again. Returns whether it deleted any
+    /// here, after which nothing may refuse to delete the monitors.
+    async fn delete_results_first(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+    ) -> Result<bool> {
         let Some(delete_some) = DELETE_SOME_RESULTS else {
-            return Ok(());
+            return Ok(false);
         };
         let ids = groups::distinct(monitors)?;
         if ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let mut conn = self.pool.acquire().await?;
-        groups::ensure_monitors(&mut conn, account, &ids).await?;
+        {
+            let mut conn = self.pool.acquire().await?;
+            groups::ensure_monitors(&mut conn, account, &ids).await?;
+        }
         for id in ids {
-            results::delete_in_slices(&mut conn, delete_some, id).await?;
+            results::delete_in_slices(&self.pool, delete_some, id).await?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1280,9 +1288,9 @@ impl Storage for Store {
     }
 
     async fn delete_monitors(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()> {
-        self.delete_results_first(account, monitors).await?;
+        let begun = self.delete_results_first(account, monitors).await?;
         let mut tx = self.begin_write().await?;
-        groups::delete_monitors(&mut tx, account, monitors).await?;
+        groups::delete_monitors(&mut tx, account, monitors, begun).await?;
         tx.commit().await?;
         Ok(())
     }

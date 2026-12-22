@@ -570,6 +570,31 @@ async fn uptime_ignores_latency_totals(store: Arc<dyn Storage>) {
     );
 }
 
+/// SQLite deletes the results in many transactions, so a monitor of the
+/// selection can go meanwhile. The rest must not stay without their history.
+#[tokio::test]
+async fn a_bulk_delete_ends_what_it_began() {
+    let backend = crate::harness::Backend::sqlite().await;
+    let store = &backend.store;
+    let (acme, id) = setup(&**store).await;
+    let other = store
+        .create_monitor(acme, &monitor("other"), None, now())
+        .await
+        .unwrap()
+        .monitor
+        .id;
+    store.append_results(&[up(id, BASE, 10)]).await.unwrap();
+    let steal = format!(
+        "CREATE TRIGGER steal AFTER DELETE ON check_results \
+         BEGIN DELETE FROM monitors WHERE id = {}; END",
+        other.get()
+    );
+    backend.execute(&steal).await.unwrap();
+    store.delete_monitors(acme, &[id, other]).await.unwrap();
+    assert_eq!(store.count_monitors(acme).await.unwrap(), 0);
+    backend.finish().await;
+}
+
 crate::harness::backend_suite!(
     replay_finish_is_idempotent_across_restart,
     replay_receipts_survive_restart_and_concurrent_retries,

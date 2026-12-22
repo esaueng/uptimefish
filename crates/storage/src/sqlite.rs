@@ -38,6 +38,7 @@ const PRUNE_ROLLUPS: &str = "DELETE FROM check_rollups WHERE hour_start < $1";
 // monitor through check_results_monitor_time.
 const PRUNE_RESULTS: &str = "DELETE FROM check_results \
      WHERE monitor_id IN (SELECT id FROM monitors) AND started_at < $1";
+const PRUNE_IN_SLICES: bool = true;
 // Deletes some of monitor $1's results, at most $2. SQLite has one writer at
 // a time, so a monitor's months of results go in many short transactions
 // rather than in one that keeps checks from being stored.

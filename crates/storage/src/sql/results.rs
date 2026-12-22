@@ -8,8 +8,8 @@ use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
 use super::{
-    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, PRUNE_RESULTS, PRUNE_ROLLUPS, Pool,
-    SHARE_MONITOR, id_from, ms, sql_id, time,
+    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, PRUNE_IN_SLICES, PRUNE_RESULTS, PRUNE_ROLLUPS,
+    Pool, SHARE_MONITOR, id_from, ms, sql_id, time,
 };
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{ConflictKind, Result, StorageError};
@@ -502,9 +502,9 @@ pub(super) async fn daily(
 /// deletes raw results before it.
 ///
 /// The mark commits first: from then on aggregates read those hours from
-/// their rollups, whether or not their raw rows are gone yet. The rows go
-/// about an hour of results at a time, so a large backlog, such as after
-/// retention is lowered, never holds SQLite's one write lock for long. Each
+/// their rollups, whether or not their raw rows are gone yet. On SQLite the
+/// rows go about an hour of results at a time, so a large backlog, such as
+/// after retention is lowered, never holds its one write lock for long. Each
 /// slice starts at the oldest row left, not where the last one ended, so a
 /// gap, or a row from a wrong clock, costs one slice and not many empty ones.
 pub(super) async fn prune_results(pool: &Pool, before: Timestamp) -> Result<u64> {
@@ -518,6 +518,10 @@ pub(super) async fn prune_results(pool: &Pool, before: Timestamp) -> Result<u64>
     .bind(before)
     .execute(pool)
     .await?;
+    if !PRUNE_IN_SLICES {
+        let done = sqlx::query(PRUNE_RESULTS).bind(before).execute(pool);
+        return Ok(done.await?.rows_affected());
+    }
     let mut deleted = 0;
     loop {
         // Each monitor's oldest comes from the start of its index range.
@@ -541,7 +545,7 @@ pub(super) async fn prune_results(pool: &Pool, before: Timestamp) -> Result<u64>
 /// Deletes all of a monitor's results with `delete_some`
 /// (`DELETE_SOME_RESULTS`), one short transaction after another.
 pub(super) async fn delete_in_slices(
-    conn: &mut Conn,
+    pool: &Pool,
     delete_some: &'static str,
     monitor: i64,
 ) -> Result<()> {
@@ -550,7 +554,7 @@ pub(super) async fn delete_in_slices(
         let done = sqlx::query(delete_some)
             .bind(monitor)
             .bind(i64::from(SLICE))
-            .execute(&mut *conn)
+            .execute(pool)
             .await?;
         if done.rows_affected() < u64::from(SLICE) {
             return Ok(());

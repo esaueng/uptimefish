@@ -21,6 +21,7 @@ use uptimefish_storage::{
 };
 
 use super::groups::{GroupView, TagView};
+use super::monitors::delete_to_the_end;
 use super::results::UptimeView;
 use crate::auth::{Admin, CurrentUser, RequireRole};
 use crate::error::ApiError;
@@ -488,10 +489,7 @@ pub async fn bulk_change(
             changed.len()
         }
         BulkAction::Delete => {
-            storage.delete_monitors(account, &ids).await?;
-            for id in &ids {
-                state.events().monitor_removed(*id);
-            }
+            delete_to_the_end(state, account, ids.clone()).await?;
             ids.len()
         }
         BulkAction::MoveToGroup { group } => {
