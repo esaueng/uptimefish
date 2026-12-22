@@ -1,9 +1,16 @@
 // On phones the filter chips and the settings tabs scroll sideways, with no
-// scrollbar. Whenever they are drawn, bring the current one into view, or
-// nothing would look selected.
+// scrollbar. When they are drawn, bring the current one into view, or
+// nothing would look selected. Not on other refreshes: someone may have
+// scrolled the strip since.
 
-function reveal() {
-  document.querySelectorAll(".chips, .subnav").forEach((strip) => {
+const STRIPS = ".chips, .subnav";
+
+function reveal(root) {
+  const strips = [...root.querySelectorAll(STRIPS)];
+  if (root instanceof Element && root.matches(STRIPS)) {
+    strips.push(root);
+  }
+  strips.forEach((strip) => {
     const current = strip.querySelector('[aria-current]:not([aria-current="false"])');
     if (current && strip.scrollWidth > strip.clientWidth) {
       const outer = strip.getBoundingClientRect();
@@ -13,5 +20,5 @@ function reveal() {
   });
 }
 
-reveal();
-document.addEventListener("htmx:load", reveal);
+reveal(document);
+document.addEventListener("htmx:load", (event) => reveal(event.detail.elt));

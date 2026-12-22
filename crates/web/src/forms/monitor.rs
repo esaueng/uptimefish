@@ -514,10 +514,19 @@ pub(crate) fn kind_label(check: &Check) -> &'static str {
         Check::Heartbeat(_) => "Heartbeat",
     }
 }
+
 /// The URL as typed, or with `https://` when it names no scheme:
 /// "example.com" means the website there. `localhost:3000` would parse as a
 /// URL of the scheme `localhost`, so what counts is how a URL starts.
 fn parse_url(typed: &str) -> Result<Url, url::ParseError> {
+    // "http//example.com" lacks its colon: `http` is not the host.
+    if let Some((start, _)) = typed.split_once("//")
+        && ["http", "https"]
+            .iter()
+            .any(|s| start.trim_end_matches(';').eq_ignore_ascii_case(s))
+    {
+        return Err(url::ParseError::RelativeUrlWithoutBase);
+    }
     let has_scheme = typed.split_once(':').is_some_and(|(scheme, rest)| {
         rest.starts_with("//") && !scheme.contains(['/', '?', '#'])
             || ["http", "https"]
@@ -916,9 +925,20 @@ mod tests {
             url("shop.example/?to=http://a.example").unwrap(),
             "https://shop.example/?to=http://a.example"
         );
-        for typed in ["", "not a url", "ftp://shop.example", "javascript:alert(1)"] {
+        for typed in [
+            "",
+            "not a url",
+            "ftp://shop.example",
+            "javascript:alert(1)",
+            "http//shop.example",
+            "HTTPS//shop.example/a",
+            "https;//shop.example",
+        ] {
             assert!(url(typed).unwrap_err().has("url"), "{typed}");
         }
+        // Hosts and paths that only look like one of those.
+        assert_eq!(url("http/a").unwrap(), "https://http/a");
+        assert_eq!(url("https.example//a").unwrap(), "https://https.example//a");
     }
 
     #[test]
