@@ -35,9 +35,9 @@ use uptimefish_core::{
 };
 
 use super::{
-    BEGIN_WRITE, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE, LOCK_MONITOR,
-    LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_STATE, LOCK_SUBSCRIBER, LOCK_TO_DELETE, LOCK_TO_SHARE,
-    LOCK_TO_UPDATE, LOCK_USERS, PRUNE_ROLLUPS, SHARE_MONITOR,
+    BEGIN_WRITE, DELETE_SOME_RESULTS, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE,
+    LOCK_MONITOR, LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_STATE, LOCK_SUBSCRIBER, LOCK_TO_DELETE,
+    LOCK_TO_SHARE, LOCK_TO_UPDATE, LOCK_USERS, PRUNE_RESULTS, PRUNE_ROLLUPS, SHARE_MONITOR,
 };
 use crate::error::{ConflictKind, Result, StorageError};
 use crate::id::{
@@ -102,6 +102,27 @@ impl Store {
 
     async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Db>> {
         Ok(self.pool.begin_with(BEGIN_WRITE).await?)
+    }
+
+    /// Before these monitors are deleted, deletes their results a few at a
+    /// time where that keeps the database writable (see
+    /// `DELETE_SOME_RESULTS`). `NotFound`, with nothing deleted, unless all
+    /// of them are the account's. Cut short, it leaves a monitor with its
+    /// newer results, to be deleted again.
+    async fn delete_results_first(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()> {
+        let Some(delete_some) = DELETE_SOME_RESULTS else {
+            return Ok(());
+        };
+        let ids = groups::distinct(monitors)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.pool.acquire().await?;
+        groups::ensure_monitors(&mut conn, account, &ids).await?;
+        for id in ids {
+            results::delete_in_slices(&mut conn, delete_some, id).await?;
+        }
+        Ok(())
     }
 }
 
@@ -459,6 +480,7 @@ impl Storage for Store {
     }
 
     async fn delete_monitor(&self, account: AccountId, id: MonitorId) -> Result<()> {
+        self.delete_results_first(account, &[id]).await?;
         monitors::delete(&self.pool, account, id).await
     }
 
@@ -482,6 +504,10 @@ impl Storage for Store {
 
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>> {
         monitors::active(&self.pool).await
+    }
+
+    async fn active_monitor(&self, id: MonitorId) -> Result<Option<MonitorRecord>> {
+        monitors::active_one(&self.pool, id).await
     }
 
     async fn active_monitors_with_states(
@@ -690,10 +716,7 @@ impl Storage for Store {
     }
 
     async fn prune_results(&self, before: Timestamp) -> Result<u64> {
-        let mut tx = self.begin_write().await?;
-        let pruned = results::prune_results(&mut tx, before).await?;
-        tx.commit().await?;
-        Ok(pruned)
+        results::prune_results(&self.pool, before).await
     }
 
     async fn prune_rollups(&self, before: Timestamp) -> Result<u64> {
@@ -727,6 +750,14 @@ impl Storage for Store {
 
     async fn account_states(&self, account: AccountId) -> Result<Vec<(MonitorId, MonitorState)>> {
         incidents::states(&self.pool, Some(account)).await
+    }
+
+    async fn monitor_state(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+    ) -> Result<Option<MonitorState>> {
+        incidents::state(&self.pool, account, monitor).await
     }
 
     async fn open_incident(
@@ -843,6 +874,17 @@ impl Storage for Store {
         let mut conn = self.pool.acquire().await?;
         ensure_monitor(&mut conn, account, monitor).await?;
         incidents::list_for_monitor(&mut conn, monitor, page).await
+    }
+
+    async fn recent_incidents(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        since: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<(IncidentRecord, Vec<IncidentNote>)>> {
+        let mut conn = self.pool.acquire().await?;
+        incidents::recent(&mut conn, account, monitors, since, limit).await
     }
 
     async fn add_incident_note(
@@ -1238,6 +1280,7 @@ impl Storage for Store {
     }
 
     async fn delete_monitors(&self, account: AccountId, monitors: &[MonitorId]) -> Result<()> {
+        self.delete_results_first(account, monitors).await?;
         let mut tx = self.begin_write().await?;
         groups::delete_monitors(&mut tx, account, monitors).await?;
         tx.commit().await?;

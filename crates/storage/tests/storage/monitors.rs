@@ -156,7 +156,7 @@ async fn active_monitors_span_accounts(store: Arc<dyn Storage>) {
         .unwrap();
     let mut paused = monitor("paused");
     paused.paused = true;
-    store
+    let paused = store
         .create_monitor(acme.id, &paused, None, now())
         .await
         .unwrap();
@@ -165,7 +165,11 @@ async fn active_monitors_span_accounts(store: Arc<dyn Storage>) {
         .await
         .unwrap();
     let active = store.active_monitors().await.unwrap();
-    assert_eq!(active, [a, b]);
+    assert_eq!(active, [a, b.clone()]);
+    let one = |id| store.active_monitor(id);
+    assert_eq!(one(b.monitor.id).await.unwrap(), Some(b));
+    assert_eq!(one(paused.monitor.id).await.unwrap(), None);
+    assert_eq!(one(MonitorId(u64::MAX >> 1)).await.unwrap(), None);
 }
 
 async fn state_is_saved_and_loaded(store: Arc<dyn Storage>) {
@@ -192,12 +196,15 @@ async fn state_is_saved_and_loaded(store: Arc<dyn Storage>) {
     };
     store.save_state(a, &MonitorState::new()).await.unwrap();
     store.save_state(a, &down).await.unwrap();
+    assert_eq!(store.monitor_state(other.id, b).await.unwrap(), None);
     store.save_state(b, &MonitorState::new()).await.unwrap();
     assert_eq!(
         store.states().await.unwrap(),
         [(a, down), (b, MonitorState::new())]
     );
     assert_eq!(store.account_states(acme.id).await.unwrap(), [(a, down)]);
+    assert_eq!(store.monitor_state(acme.id, a).await.unwrap(), Some(down));
+    assert_eq!(store.monitor_state(other.id, a).await.unwrap(), None);
     assert!(matches!(
         store.save_state(MonitorId(999_999), &down).await,
         Err(StorageError::NotFound)

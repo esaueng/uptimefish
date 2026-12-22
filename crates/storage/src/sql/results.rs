@@ -8,8 +8,8 @@ use uptimefish_core::schedule::slot_start;
 use uptimefish_core::{CheckResult, Failure, Interval, LocationId, MonitorId, Outcome, Timestamp};
 
 use super::{
-    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, PRUNE_ROLLUPS, Pool, SHARE_MONITOR, id_from,
-    ms, sql_id, time,
+    Conn, LOCK_AGENT_RESULTS, LOCK_MONITOR_LOCATION, PRUNE_RESULTS, PRUNE_ROLLUPS, Pool,
+    SHARE_MONITOR, id_from, ms, sql_id, time,
 };
 use crate::calendar::{DAY_MS, HOUR_MS, ceil_to, floor_to};
 use crate::error::{ConflictKind, Result, StorageError};
@@ -314,10 +314,11 @@ macro_rules! latency {
 /// are read from their rollup whole. The in-range part of an edge hour
 /// starts at `$6` (the range start) for the first hour and at the hour start
 /// otherwise, so it starts before the cutoff when both do. Before any prune,
-/// `raw_retention` is empty and no hour falls back.
+/// `raw_retention` is empty and no hour falls back. Materialized, or SQLite
+/// would read the monitor's rollups again for every raw row it checks.
 macro_rules! pruned {
     () => {
-        "WITH pruned AS (SELECT r.hour_start FROM check_rollups r \
+        "WITH pruned AS MATERIALIZED (SELECT r.hour_start FROM check_rollups r \
          JOIN raw_retention m ON r.hour_start < m.pruned_before AND $6 < m.pruned_before \
          WHERE r.monitor_id = $1 AND r.hour_start IN ($8, $9)) "
     };
@@ -497,23 +498,64 @@ pub(super) async fn daily(
     Ok(out)
 }
 
-/// Raises the raw retention mark to `before`, never lowering it, and deletes
-/// raw results before it. Run in one transaction.
-pub(super) async fn prune_results(conn: &mut Conn, before: Timestamp) -> Result<u64> {
+/// Raises the raw retention mark to `before`, never lowering it, then
+/// deletes raw results before it.
+///
+/// The mark commits first: from then on aggregates read those hours from
+/// their rollups, whether or not their raw rows are gone yet. The rows go
+/// about an hour of results at a time, so a large backlog, such as after
+/// retention is lowered, never holds SQLite's one write lock for long. Each
+/// slice starts at the oldest row left, not where the last one ended, so a
+/// gap, or a row from a wrong clock, costs one slice and not many empty ones.
+pub(super) async fn prune_results(pool: &Pool, before: Timestamp) -> Result<u64> {
+    let before = ms(before);
     sqlx::query(
         "INSERT INTO raw_retention (id, pruned_before) VALUES (1, $1) \
          ON CONFLICT (id) DO UPDATE SET pruned_before = CASE \
              WHEN excluded.pruned_before > raw_retention.pruned_before \
              THEN excluded.pruned_before ELSE raw_retention.pruned_before END",
     )
-    .bind(ms(before))
-    .execute(&mut *conn)
+    .bind(before)
+    .execute(pool)
     .await?;
-    let done = sqlx::query("DELETE FROM check_results WHERE started_at < $1")
-        .bind(ms(before))
-        .execute(conn)
+    let mut deleted = 0;
+    loop {
+        // Each monitor's oldest comes from the start of its index range.
+        let (oldest,): (Option<i64>,) = sqlx::query_as(
+            "SELECT MIN(t.oldest) FROM (SELECT (SELECT MIN(r.started_at) FROM check_results r \
+             WHERE r.monitor_id = m.id) AS oldest FROM monitors m) AS t",
+        )
+        .fetch_one(pool)
         .await?;
-    Ok(done.rows_affected())
+        let Some(oldest) = oldest.filter(|&oldest| oldest < before) else {
+            return Ok(deleted);
+        };
+        let done = sqlx::query(PRUNE_RESULTS)
+            .bind(oldest.saturating_add(HOUR_MS).min(before))
+            .execute(pool)
+            .await?;
+        deleted += done.rows_affected();
+    }
+}
+
+/// Deletes all of a monitor's results with `delete_some`
+/// (`DELETE_SOME_RESULTS`), one short transaction after another.
+pub(super) async fn delete_in_slices(
+    conn: &mut Conn,
+    delete_some: &'static str,
+    monitor: i64,
+) -> Result<()> {
+    const SLICE: u32 = 2_000;
+    loop {
+        let done = sqlx::query(delete_some)
+            .bind(monitor)
+            .bind(i64::from(SLICE))
+            .execute(&mut *conn)
+            .await?;
+        if done.rows_affected() < u64::from(SLICE) {
+            return Ok(());
+        }
+    }
 }
 
 /// Deletes hourly rollups before `before`. On Postgres it skips rows another

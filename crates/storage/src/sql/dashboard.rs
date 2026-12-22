@@ -1,12 +1,12 @@
 //! Batched dashboard figures, status-page buckets and search.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use sqlx::{FromRow, QueryBuilder};
 use uptimefish_core::{MonitorId, Timestamp};
 
-use super::groups::push_ids;
+use super::groups::{MAX_BULK, push_ids};
 use super::{Conn, Db, id_from, ms, sql_id, time};
 use crate::calendar::{DAY_MS, HOUR_MS, floor_to};
 use crate::dashboard::{
@@ -20,9 +20,18 @@ use crate::results::Uptime;
 /// Longest search query, in bytes.
 const MAX_QUERY_BYTES: usize = 200;
 
+/// A monitor's rollups summed over the last day, or over the 29 before it.
 #[derive(FromRow)]
-struct WindowTotals {
+struct WindowRow {
     monitor_id: i64,
+    last_day: bool,
+    checks: i64,
+    up_count: i64,
+    latency_sum: i64,
+}
+
+#[derive(Default)]
+struct WindowTotals {
     checks_24h: i64,
     up_24h: i64,
     latency_sum_24h: i64,
@@ -63,25 +72,29 @@ pub(super) async fn summaries(
     let now = ms(now);
     let hour = floor_to(now, HOUR_MS);
 
-    let ids: Vec<(i64,)> =
-        sqlx::query_as("SELECT id FROM monitors WHERE account_id = $1 ORDER BY id")
+    let monitors: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, interval_secs FROM monitors WHERE account_id = $1 ORDER BY id")
             .bind(account)
             .fetch_all(&mut *conn)
             .await?;
 
     // Whole-hour rollups: the current hour and the 23 (or 719) before it.
-    let totals: Vec<WindowTotals> = sqlx::query_as(
-        "SELECT r.monitor_id, \
-         COALESCE(CAST(SUM(CASE WHEN r.hour_start >= $3 THEN r.checks ELSE 0 END) AS BIGINT), 0) \
-             AS checks_24h, \
-         COALESCE(CAST(SUM(CASE WHEN r.hour_start >= $3 THEN r.up ELSE 0 END) AS BIGINT), 0) \
-             AS up_24h, \
-         COALESCE(CAST(SUM(CASE WHEN r.hour_start >= $3 THEN r.latency_sum_ms ELSE 0 END) \
-             AS BIGINT), 0) AS latency_sum_24h, \
-         COALESCE(CAST(SUM(r.checks) AS BIGINT), 0) AS checks_30d, \
-         COALESCE(CAST(SUM(r.up) AS BIGINT), 0) AS up_30d \
+    // The last day and the days before it are summed apart: testing each
+    // row for both windows in one pass takes half as long again.
+    let rows: Vec<WindowRow> = sqlx::query_as(
+        "SELECT r.monitor_id, TRUE AS last_day, \
+         COALESCE(CAST(SUM(r.checks) AS BIGINT), 0) AS checks, \
+         COALESCE(CAST(SUM(r.up) AS BIGINT), 0) AS up_count, \
+         COALESCE(CAST(SUM(r.latency_sum_ms) AS BIGINT), 0) AS latency_sum \
          FROM monitors m JOIN check_rollups r ON r.monitor_id = m.id \
-         WHERE m.account_id = $1 AND r.hour_start >= $2 AND r.hour_start <= $4 \
+         WHERE m.account_id = $1 AND r.hour_start >= $3 AND r.hour_start <= $4 \
+         GROUP BY r.monitor_id \
+         UNION ALL \
+         SELECT r.monitor_id, FALSE, \
+         COALESCE(CAST(SUM(r.checks) AS BIGINT), 0), \
+         COALESCE(CAST(SUM(r.up) AS BIGINT), 0), CAST(0 AS BIGINT) \
+         FROM monitors m JOIN check_rollups r ON r.monitor_id = m.id \
+         WHERE m.account_id = $1 AND r.hour_start >= $2 AND r.hour_start < $3 \
          GROUP BY r.monitor_id",
     )
     .bind(account)
@@ -90,40 +103,64 @@ pub(super) async fn summaries(
     .bind(hour)
     .fetch_all(&mut *conn)
     .await?;
-    let mut totals: HashMap<i64, WindowTotals> =
-        totals.into_iter().map(|t| (t.monitor_id, t)).collect();
+    let mut totals: HashMap<i64, WindowTotals> = HashMap::with_capacity(monitors.len());
+    for row in rows {
+        let total = totals.entry(row.monitor_id).or_default();
+        if row.last_day {
+            total.checks_24h = row.checks;
+            total.up_24h = row.up_count;
+            total.latency_sum_24h = row.latency_sum;
+        }
+        total.checks_30d += row.checks;
+        total.up_30d += row.up_count;
+    }
 
     // The latest checks, from the last `recent` intervals of each monitor,
-    // so the scan stays a short index range per monitor.
+    // so the scan stays a short index range per monitor. Monitors are read
+    // together with those of the same interval, by id and planned anew each
+    // time: with a range worked out per row, or a plan made without knowing
+    // the ids and times, Postgres may read every result there is.
     let mut strips: HashMap<i64, Vec<RecentCheck>> = HashMap::new();
+    let mut by_interval: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     if recent > 0 {
-        let rows: Vec<RecentRow> = sqlx::query_as(
-            "SELECT monitor_id, started_at, elapsed_ms, up, maintenance FROM (\
-             SELECT r.monitor_id, r.started_at, r.elapsed_ms, r.up, r.maintenance, r.id, \
-             ROW_NUMBER() OVER (PARTITION BY r.monitor_id ORDER BY r.started_at DESC, r.id DESC) \
-                 AS rn \
-             FROM monitors m JOIN check_results r ON r.monitor_id = m.id \
-             WHERE m.account_id = $1 AND r.started_at <= $2 \
-             AND r.started_at >= $2 - m.interval_secs * $3) AS t \
-             WHERE rn <= $4 ORDER BY monitor_id, started_at, id",
-        )
-        .bind(account)
-        .bind(now)
-        .bind(i64::from(recent) * 1000)
-        .bind(i64::from(recent))
-        .fetch_all(&mut *conn)
-        .await?;
-        for row in rows {
-            let status = match (row.maintenance, row.up) {
-                (true, _) => CheckStatus::Maintenance,
-                (false, true) => CheckStatus::Up,
-                (false, false) => CheckStatus::Down,
-            };
-            strips.entry(row.monitor_id).or_default().push(RecentCheck {
-                at: time(row.started_at),
-                status,
-                latency: millis(row.elapsed_ms),
-            });
+        for &(id, interval) in &monitors {
+            by_interval.entry(interval).or_default().push(id);
+        }
+    }
+    for (interval, ids) in &by_interval {
+        for ids in ids.chunks(MAX_BULK) {
+            let mut query = QueryBuilder::<Db>::new(
+                "SELECT monitor_id, started_at, elapsed_ms, up, maintenance FROM (\
+                 SELECT monitor_id, started_at, elapsed_ms, up, maintenance, id, \
+                 ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY started_at DESC, id DESC) \
+                     AS rn \
+                 FROM check_results WHERE started_at >= ",
+            );
+            query.push_bind(now.saturating_sub(interval * i64::from(recent) * 1000));
+            query.push(" AND started_at <= ");
+            query.push_bind(now);
+            query.push(" AND monitor_id IN ");
+            push_ids(&mut query, ids);
+            query.push(") AS t WHERE rn <= ");
+            query.push_bind(i64::from(recent));
+            query.push(" ORDER BY monitor_id, started_at, id");
+            let rows: Vec<RecentRow> = query
+                .build_query_as()
+                .persistent(false)
+                .fetch_all(&mut *conn)
+                .await?;
+            for row in rows {
+                let status = match (row.maintenance, row.up) {
+                    (true, _) => CheckStatus::Maintenance,
+                    (false, true) => CheckStatus::Up,
+                    (false, false) => CheckStatus::Down,
+                };
+                strips.entry(row.monitor_id).or_default().push(RecentCheck {
+                    at: time(row.started_at),
+                    status,
+                    latency: millis(row.elapsed_ms),
+                });
+            }
         }
     }
 
@@ -137,9 +174,9 @@ pub(super) async fn summaries(
     .await?;
     let alerting: HashSet<i64> = alerting.into_iter().map(|(id,)| id).collect();
 
-    Ok(ids
+    Ok(monitors
         .into_iter()
-        .map(|(id,)| {
+        .map(|(id, _)| {
             let t = totals.remove(&id);
             let (u24, u30, latency) = match t {
                 Some(t) => (

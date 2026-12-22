@@ -330,3 +330,15 @@ pub(super) async fn active(pool: &Pool) -> Result<Vec<MonitorRecord>> {
     .await?;
     rows.into_iter().map(MonitorRow::into_record).collect()
 }
+
+pub(super) async fn active_one(pool: &Pool, id: MonitorId) -> Result<Option<MonitorRecord>> {
+    let row: Option<MonitorRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM monitors WHERE id = $1 AND paused = FALSE"
+    ))
+    .bind(sql_id(id.get()))
+    .fetch_optional(pool)
+    .await?;
+    row.map(MonitorRow::into_record).transpose()
+}

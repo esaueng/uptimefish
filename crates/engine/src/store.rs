@@ -175,22 +175,12 @@ impl Store for StorageStore {
                 Err(StorageError::NotFound) => Ok(None),
                 Err(e) => Err(e),
             },
-            None => Ok(self
-                .0
-                .active_monitors()
-                .await?
-                .into_iter()
-                .find(|record| record.monitor.id == id)),
+            None => self.0.active_monitor(id).await,
         }
     }
 
     async fn state(&self, account: AccountId, id: MonitorId) -> Result<Option<MonitorState>> {
-        Ok(self
-            .0
-            .account_states(account)
-            .await?
-            .into_iter()
-            .find_map(|(monitor, state)| (monitor == id).then_some(state)))
+        self.0.monitor_state(account, id).await
     }
 
     async fn append_result(&self, result: &CheckResult) -> Result<()> {

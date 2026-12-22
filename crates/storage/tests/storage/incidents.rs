@@ -12,6 +12,7 @@ suite!(
     racing_opens_leave_one_incident,
     incidents_are_listed_newest_first,
     notes,
+    recent_incidents_come_with_their_notes,
 );
 
 fn incident(monitor: MonitorId, at: i64) -> Incident {
@@ -256,4 +257,72 @@ async fn notes(store: Arc<dyn Storage>) {
         store.incident_notes(acme.id, record.id).await.unwrap(),
         [second]
     );
+}
+
+/// What a status page shows: open ones first, however old, then the newest.
+async fn recent_incidents_come_with_their_notes(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let other = account(&*store, "Other").await.id;
+    let mut ids = Vec::new();
+    for (account, name) in [(acme, "a"), (acme, "b"), (acme, "c"), (other, "d")] {
+        let monitor = monitor(name);
+        let created = store.create_monitor(account, &monitor, None, now()).await;
+        ids.push(created.unwrap().monitor.id);
+    }
+    let [a, b, c, theirs] = ids[..] else {
+        unreachable!()
+    };
+    let open = async |monitor, at| {
+        let opened = store
+            .open_incident(&incident(monitor, at), &state(Status::Down, at), None)
+            .await;
+        opened.unwrap().0.id
+    };
+    let past = async |monitor, at| {
+        let id = open(monitor, at).await;
+        store
+            .resolve_incident(monitor, ts(at + 10), &state(Status::Up, at + 10), None)
+            .await
+            .unwrap();
+        id
+    };
+    past(a, 1_000).await;
+    let a_new = past(a, 6_000).await;
+    let b_edge = past(b, 5_000).await;
+    let b_new = past(b, 7_000).await;
+    let c_open = open(c, 2_000).await;
+    past(theirs, 8_000).await;
+    for (incident, at, body) in [
+        (c_open, 2_200, "second"),
+        (c_open, 2_100, "first"),
+        (b_new, 7_100, "fixed"),
+    ] {
+        store
+            .add_incident_note(acme, incident, ts(at), body)
+            .await
+            .unwrap();
+    }
+
+    let recent = async |monitors: &[MonitorId], limit| {
+        let recent = store.recent_incidents(acme, monitors, ts(5_000), limit);
+        recent
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(record, notes)| {
+                let notes: Vec<String> = notes.into_iter().map(|note| note.body).collect();
+                (record.id, notes.join(", "))
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = [
+        (c_open, "first, second".to_owned()),
+        (b_new, "fixed".to_owned()),
+        (a_new, String::new()),
+        (b_edge, String::new()),
+    ];
+    assert_eq!(recent(&[a, b, c, theirs], 20).await, shown);
+    assert_eq!(recent(&[a, b, c], 2).await, shown[..2]);
+    assert_eq!(recent(&[a], 20).await, shown[2..3]);
+    assert!(recent(&[], 20).await.is_empty());
 }

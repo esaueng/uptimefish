@@ -298,7 +298,9 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<MonitorRecord>;
 
     /// Also deletes its results, rollups, state, incidents, channel links,
-    /// tags, maintenance-window entries and status-page entries.
+    /// tags, maintenance-window entries and status-page entries. On SQLite
+    /// its results go first, a few at a time, so other writes get their
+    /// turn: cut short, that leaves the monitor without its older results.
     async fn delete_monitor(&self, account: AccountId, id: MonitorId) -> Result<()>;
 
     /// Sets or clears the hash of the monitor's heartbeat ping token.
@@ -318,6 +320,10 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Every monitor that is not paused, across all accounts, for the engine.
     async fn active_monitors(&self) -> Result<Vec<MonitorRecord>>;
+
+    /// One of [`Storage::active_monitors`], or `None` if it is paused or
+    /// gone.
+    async fn active_monitor(&self, id: MonitorId) -> Result<Option<MonitorRecord>>;
 
     /// [`Storage::active_monitors`], each with its saved state if it has
     /// one, read together so the settings and the state are from the same
@@ -500,7 +506,8 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
     ) -> Result<Vec<DayUptime>>;
 
-    /// Deletes raw results that started before `before`. Rollups are kept,
+    /// Deletes raw results that started before `before`, about an hour of
+    /// them per transaction. Rollups are kept,
     /// and [`uptime`](Self::uptime) and [`series`](Self::series) read hours
     /// before the highest cutoff so far from them.
     async fn prune_results(&self, before: Timestamp) -> Result<u64>;
@@ -528,6 +535,14 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Saved states of the account's monitors, for the dashboard.
     async fn account_states(&self, account: AccountId) -> Result<Vec<(MonitorId, MonitorState)>>;
+
+    /// One of [`Storage::account_states`], or `None` if nothing is saved for
+    /// the monitor or it is not the account's.
+    async fn monitor_state(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+    ) -> Result<Option<MonitorState>>;
 
     // Incidents.
 
@@ -623,6 +638,17 @@ pub trait Storage: Send + Sync + 'static {
         monitor: MonitorId,
         page: Page,
     ) -> Result<Vec<IncidentRecord>>;
+
+    /// Up to `limit` incidents of these monitors that are open or started at
+    /// or after `since`, open ones first, then newest first, each with its
+    /// notes, oldest first. Monitors of other accounts are ignored.
+    async fn recent_incidents(
+        &self,
+        account: AccountId,
+        monitors: &[MonitorId],
+        since: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<(IncidentRecord, Vec<IncidentNote>)>>;
 
     async fn add_incident_note(
         &self,
