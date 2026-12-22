@@ -16,16 +16,18 @@ use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, header};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
 use uptimefish_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
 use uptimefish_core::{MonitorId, Timestamp};
 use uptimefish_storage::{BarWindow, IncidentRecord, PageLook, StatusPage, Uptime};
 
-use super::{StatusView, html};
+use super::StatusView;
 use crate::assets;
 use crate::error::{WebError, headline};
 use crate::format::{self, Stamp};
+use crate::gzip;
+use crate::page_cache::Rendered;
 use crate::state::WebState;
 use crate::strip::{Square, square};
 use crate::theme_pack;
@@ -145,33 +147,63 @@ impl PublicPage {
 pub(crate) async fn by_slug(
     State(state): State<WebState>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, WebError> {
     let page = state.api().storage().status_page_by_slug(&slug).await?;
-    render(&state, page, &format!("/status/{slug}")).await
+    render(&state, page, false, &headers).await
 }
 
 /// `GET /` on a custom hostname.
-pub(crate) async fn by_hostname(state: &WebState, host: &str) -> Result<Response, WebError> {
+pub(crate) async fn by_hostname(
+    state: &WebState,
+    host: &str,
+    headers: &HeaderMap,
+) -> Result<Response, WebError> {
     let page = state.api().storage().status_page_by_hostname(host).await?;
-    render(state, page, "").await
+    render(state, page, true, headers).await
 }
 
-/// Renders a published page. `base` is the page's path: `/status/{slug}`,
-/// or empty at a custom hostname's root.
+/// Answers with a published page. `at_root` is whether it is served at its
+/// custom hostname's root rather than at `/status/{slug}`.
+///
+/// The body is shared between visitors, so nothing in it may come from the
+/// request.
 async fn render(
     state: &WebState,
     page: Option<StatusPage>,
-    base: &str,
+    at_root: bool,
+    headers: &HeaderMap,
 ) -> Result<Response, WebError> {
     let page = page
         .filter(|page| page.published)
         .ok_or_else(WebError::not_found)?;
-    let mut response = html(&build(state, &page, base).await?)?;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(CACHE_CONTROL),
-    );
-    Ok(response)
+    let body = state
+        .pages()
+        .get_or_build(&page, at_root, async {
+            let base = if at_root {
+                String::new()
+            } else {
+                format!("/status/{}", page.slug)
+            };
+            Ok(Rendered::new(build(state, &page, &base).await?.render()?))
+        })
+        .await?;
+    let common = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        ),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(CACHE_CONTROL),
+        ),
+        (header::VARY, HeaderValue::from_static("accept-encoding")),
+    ];
+    if gzip::accepted(headers) {
+        let encoding = [(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))];
+        return Ok((common, encoding, body.gzip).into_response());
+    }
+    Ok((common, body.html).into_response())
 }
 
 fn status_view(status: PublicStatus) -> StatusView {

@@ -4,12 +4,13 @@
 //! Every request gets an `x-request-id` (a client's own is kept), echoed in
 //! the response and recorded on its log span. Spans name the matched route,
 //! such as `/ping/{token}`, never the raw path, which can carry a ping
-//! token. Panics in handlers become 500s. Only static assets (scripts,
-//! styles, SVG) are compressed: API and page responses can hold secrets
-//! next to text an attacker controls, which compression would leak
-//! (BREACH). Compression negotiation only sees asset requests, so a request
-//! that refuses every encoding can't turn a handled API or page response into
-//! a 406.
+//! token. Panics in handlers become 500s. Only what holds no secrets is
+//! compressed: static assets (scripts, styles, SVG) here, and public status
+//! pages by the web crate, which compresses each built page once. API and
+//! signed-in page responses can hold secrets next to text an attacker
+//! controls, which compression would leak (BREACH). Compression negotiation
+//! only sees the routes of those two, so a request that refuses every
+//! encoding can't turn a handled write into a 406.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,7 +138,7 @@ fn until_primary_ready(
 /// `app`, as described above; `uptimefish demo` uses them too.
 pub(crate) fn with_middleware(app: Router) -> Router {
     app.layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(is_asset)))
-        .layer(axum::middleware::map_request(negotiate_assets_only))
+        .layer(axum::middleware::map_request(negotiate_public_only))
         .layer(CatchPanicLayer::new())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http().make_span_with(span_for))
@@ -285,19 +286,25 @@ fn is_asset(
 }
 
 /// Drops `Accept-Encoding` from every request that didn't match the asset
-/// route, so the compression layer negotiates only for assets. tower-http
-/// 0.7 answers 406 when a request refuses every encoding offered, and does
-/// so after the handler has run: without this, a delete sent with
-/// `Accept-Encoding: identity;q=0` would succeed but report failure. Paths
-/// under `/assets/` that fall through to the dashboard's 404 page have no
-/// matched route, so they keep their 404. For an asset, a 406 to a GET is
-/// harmless.
-async fn negotiate_assets_only<B>(mut request: Request<B>) -> Request<B> {
-    let asset = request
+/// route or one that serves public status pages (`/` does at a custom
+/// hostname; the dashboard there stays uncompressed, as [`is_asset`] sees
+/// to). tower-http 0.7 answers 406 when a request refuses every encoding
+/// offered, and does so after the handler has run: without this, a delete
+/// sent with `Accept-Encoding: identity;q=0` would succeed but report
+/// failure. Paths under `/assets/` that fall through to the dashboard's 404
+/// page have no matched route, so they keep their 404. The routes kept
+/// answer GET only, for which a 406 is harmless.
+async fn negotiate_public_only<B>(mut request: Request<B>) -> Request<B> {
+    let public = request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|path| path.as_str() == uptimefish_web::assets::ROUTE);
-    if !asset {
+        .is_some_and(|path| {
+            matches!(
+                path.as_str(),
+                uptimefish_web::assets::ROUTE | uptimefish_web::STATUS_PAGE_ROUTE | "/"
+            )
+        });
+    if !public {
         request.headers_mut().remove(header::ACCEPT_ENCODING);
     }
     request

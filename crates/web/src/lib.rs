@@ -72,8 +72,10 @@
 //! listed monitors by display name only, never their targets or settings,
 //! in the page's sections, with 24 hourly or 90 daily uptime bars, current
 //! and scheduled maintenance for listed monitors, and recent incidents. It
-//! may be cached for 30 seconds. When the page allows it and email is set
-//! up, visitors can subscribe by email. Unpublished pages answer 404.
+//! may be cached for 30 seconds, and the server itself builds it at most
+//! every 5 seconds, however many visitors it has. When the page allows it
+//! and email is set up, visitors can subscribe by email. Unpublished pages
+//! answer 404.
 
 pub mod assets;
 mod auth;
@@ -81,7 +83,9 @@ pub mod demo;
 mod error;
 mod format;
 mod forms;
+mod gzip;
 mod layout;
+mod page_cache;
 mod pages;
 mod security;
 mod state;
@@ -91,6 +95,10 @@ mod theme_pack;
 
 pub use security::CONTENT_SECURITY_POLICY;
 pub use state::WebState;
+
+/// The route public status pages are served on, as axum's `MatchedPath`
+/// reports it. At a custom hostname they are served on `/`.
+pub const STATUS_PAGE_ROUTE: &str = "/status/{slug}";
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -236,7 +244,7 @@ pub fn router(state: WebState) -> Router {
             "/users/{id}/delete",
             get(users::confirm_delete).post(users::delete),
         )
-        .route("/status/{slug}", get(public::by_slug))
+        .route(STATUS_PAGE_ROUTE, get(public::by_slug))
         .route(
             "/status/{slug}/subscribe",
             post(subscriptions::subscribe_by_slug),

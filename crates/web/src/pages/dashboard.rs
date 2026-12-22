@@ -379,7 +379,7 @@ pub(crate) async fn home(
     mut parts: Parts,
 ) -> Result<Response, WebError> {
     if let Some(host) = custom_host(&state, &parts.headers) {
-        return public::by_hostname(&state, &host).await;
+        return public::by_hostname(&state, &host, &parts.headers).await;
     }
     let user = match <SignedIn as axum::extract::FromRequestParts<WebState>>::from_request_parts(
         &mut parts, &state,

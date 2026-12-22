@@ -85,6 +85,12 @@ impl Outbox {
     }
 }
 
+pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytes), &mut plain).unwrap();
+    plain
+}
+
 /// The path of the first link to `{BASE}/{prefix}...` in an email.
 #[track_caller]
 pub fn link(mail: &str, prefix: &str) -> String {

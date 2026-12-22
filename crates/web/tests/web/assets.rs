@@ -3,7 +3,7 @@
 use axum::http::StatusCode;
 use uptimefish_web::assets::{self, ASSETS, CACHE_CONTROL};
 
-use crate::harness::app;
+use crate::harness::{app, gunzip};
 
 #[tokio::test]
 async fn served_with_types_and_long_caching() {
@@ -52,6 +52,19 @@ async fn served_with_types_and_long_caching() {
         assert!(etag.starts_with('"') && etag.len() == 34, "{etag}");
         let asset = ASSETS.iter().find(|a| a.name == name).unwrap();
         assert_eq!(response.bytes, asset.bytes, "{name}");
+        assert_eq!(response.header("content-encoding"), None);
+        assert_eq!(response.header("vary"), Some("accept-encoding"));
+
+        let packed = app
+            .get(&assets::url(name))
+            .header("accept-encoding", "gzip, br")
+            .send()
+            .await;
+        packed.ok();
+        assert_eq!(packed.header("content-encoding"), Some("gzip"));
+        assert_eq!(packed.header("content-type"), Some(content_type));
+        assert_eq!(packed.header("vary"), Some("accept-encoding"));
+        assert_eq!(gunzip(&packed.bytes), asset.bytes, "{name}");
 
         let cached = app
             .get(&assets::url(name))
@@ -61,6 +74,7 @@ async fn served_with_types_and_long_caching() {
         assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
         assert!(cached.text.is_empty());
         assert_eq!(cached.header("etag"), Some(etag.as_str()));
+        assert_eq!(cached.header("vary"), Some("accept-encoding"));
     }
 }
 
