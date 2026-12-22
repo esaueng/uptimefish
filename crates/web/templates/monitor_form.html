@@ -12,9 +12,9 @@
         {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
       </select>
     </div>
-    {% call m::input("name", "Name", form.name, "text", "Shown in alerts and on status pages. Blank uses the address.", errors) %}{% endcall %}
+    {% call m::input("name", "Name", form.name, "text", "Shown in alerts and on status pages. Blank uses the address; heartbeats need one.", errors) %}{% endcall %}
   </div>
-  <div id="check-fields" aria-live="polite">
+  <div id="check-fields" aria-live="polite"{% if editing || !errors.is_empty() %} data-filled{% endif %}>
     {% include "monitor_fields.html" %}
   </div>
   {% if let Some(agents) = agents %}

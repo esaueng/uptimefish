@@ -15,7 +15,7 @@ use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
-use crate::format;
+use crate::format::{self, Stamp};
 use crate::forms::{FieldErrors, checked};
 use crate::layout::Layout;
 use crate::state::WebState;
@@ -26,7 +26,7 @@ pub(crate) struct TokenRow {
     pub user: String,
     pub read_only: bool,
     pub created: String,
-    pub last_used: String,
+    pub last_used: Option<Stamp>,
     pub expires: String,
 }
 
@@ -76,9 +76,7 @@ async fn page(
             name: token.name,
             read_only: token.read_only,
             created: format::date(token.created_at),
-            last_used: token
-                .last_used_at
-                .map_or_else(|| "never".to_owned(), format::time),
+            last_used: token.last_used_at.map(Stamp),
             expires: token
                 .expires_at
                 .map_or_else(|| "never".to_owned(), format::date),

@@ -183,7 +183,7 @@ pub fn router(state: WebState) -> Router {
         // check, so it must not keep an idle session signed in.
         .route(
             "/monitors/{id}/live",
-            get(monitors::show).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+            get(monitors::live).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
         )
         .route("/monitors/{id}/edit", get(monitors::edit_form))
         .route("/monitors/{id}/series.json", get(monitors::series))

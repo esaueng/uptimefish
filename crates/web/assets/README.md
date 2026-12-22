@@ -26,6 +26,7 @@ There is no npm, Vite or other front-end build step.
 | `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
 | `js/theme_editor.js` | The theme editor's live preview: points the page's theme stylesheet at a preview of the draft as fields change. |
 | `js/fields.js` | Swaps the monitor form's fields when the kind of check changes, keeping what was typed. |
+| `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones. |
 | `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors. |
 | `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
 | `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs. |

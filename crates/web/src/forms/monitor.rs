@@ -333,7 +333,7 @@ impl MonitorForm {
             return Err(errors);
         };
         let name = match self.name.trim() {
-            "" => name_for(&check).unwrap_or_default(),
+            "" => name_for(&check),
             name => name.to_owned(),
         };
         let monitor = Monitor {
@@ -448,14 +448,7 @@ impl MonitorForm {
     }
 
     fn http(&self, errors: &mut FieldErrors) -> Option<HttpCheck> {
-        // "example.com" means the website there.
-        let typed = self.url.trim();
-        let url = if typed.is_empty() || typed.contains("://") {
-            Url::parse(typed)
-        } else {
-            Url::parse(&format!("https://{typed}"))
-        };
-        let url = match url {
+        let url = match parse_url(self.url.trim()) {
             Ok(url) => Some(url),
             Err(_) => {
                 errors.add(
@@ -521,19 +514,42 @@ pub(crate) fn kind_label(check: &Check) -> &'static str {
         Check::Heartbeat(_) => "Heartbeat",
     }
 }
+/// The URL as typed, or with `https://` when it names no scheme:
+/// "example.com" means the website there. `localhost:3000` would parse as a
+/// URL of the scheme `localhost`, so what counts is how a URL starts.
+fn parse_url(typed: &str) -> Result<Url, url::ParseError> {
+    let has_scheme = typed.split_once(':').is_some_and(|(scheme, rest)| {
+        rest.starts_with("//") && !scheme.contains(['/', '?', '#'])
+            || ["http", "https"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    if typed.is_empty() || has_scheme {
+        Url::parse(typed)
+    } else {
+        Url::parse(&format!("https://{typed}"))
+    }
+}
 
 /// The name of a monitor saved without one: the host it checks. Never a
 /// path or query, which may hold a secret, since status pages can show a
-/// monitor's name. `None` for a heartbeat, which has no address.
-fn name_for(check: &Check) -> Option<String> {
-    match check {
+/// monitor's name. Empty for a heartbeat, which has no address.
+fn name_for(check: &Check) -> String {
+    let name = match check {
         Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => {
-            http.url.host_str().map(str::to_owned)
+            http.url.host_str().unwrap_or_default().to_owned()
         }
-        Check::Tcp(tcp) => Some(endpoint(&tcp.host, tcp.port)),
-        Check::Dns(dns) => Some(dns.name.clone()),
-        Check::Tls(tls) => Some(tls.host.clone()),
-        Check::Heartbeat(_) => None,
+        Check::Tcp(tcp) => endpoint(&tcp.host, tcp.port),
+        Check::Dns(dns) => dns.name.clone(),
+        Check::Tls(tls) => tls.host.clone(),
+        Check::Heartbeat(_) => return String::new(),
+    };
+    // No address, which validation refuses. It must blame the address, not
+    // the optional name, which it looks at first.
+    if name.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        name
     }
 }
 
@@ -859,6 +875,22 @@ mod tests {
         );
     }
 
+    /// With both left blank, the address is what is missing.
+    #[test]
+    fn a_blank_name_is_only_blamed_without_an_address() {
+        for (kind, field) in [
+            ("http", "url"),
+            ("tls", "host"),
+            ("dns", "dns_name"),
+            ("heartbeat", "name"),
+        ] {
+            let form = MonitorForm::new(kind);
+            let errors = form.to_monitor(MonitorId(0), false, None).unwrap_err();
+            assert!(errors.has(field), "{kind}");
+            assert_eq!(errors.has("name"), field == "name", "{kind}");
+        }
+    }
+
     #[test]
     fn an_address_without_a_scheme_is_https() {
         let url = |typed: &str| {
@@ -873,6 +905,17 @@ mod tests {
             "https://shop.example:8443/health?a=b"
         );
         assert_eq!(url("http://shop.example/").unwrap(), "http://shop.example/");
+        assert_eq!(url("localhost:3000").unwrap(), "https://localhost:3000/");
+        // The slashes a browser forgives, and a URL inside the query.
+        assert_eq!(
+            url("https:/shop.example/a").unwrap(),
+            "https://shop.example/a"
+        );
+        assert_eq!(url("HTTP:shop.example").unwrap(), "http://shop.example/");
+        assert_eq!(
+            url("shop.example/?to=http://a.example").unwrap(),
+            "https://shop.example/?to=http://a.example"
+        );
         for typed in ["", "not a url", "ftp://shop.example", "javascript:alert(1)"] {
             assert!(url(typed).unwrap_err().has("url"), "{typed}");
         }

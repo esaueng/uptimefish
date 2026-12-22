@@ -13,4 +13,5 @@ import "./bulk.js";
 import "./chart.js";
 import "./forms.js";
 import "./fields.js";
+import "./strips.js";
 import "./theme_editor.js";

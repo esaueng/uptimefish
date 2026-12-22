@@ -27,7 +27,7 @@ use crate::assets;
 use crate::error::{WebError, headline};
 use crate::format::{self, Stamp};
 use crate::gzip;
-use crate::page_cache::Rendered;
+use crate::page_cache::{Rendered, Source};
 use crate::state::WebState;
 use crate::strip::{Square, square};
 use crate::theme_pack;
@@ -177,15 +177,21 @@ async fn render(
     let page = page
         .filter(|page| page.published)
         .ok_or_else(WebError::not_found)?;
+    let theme_css = if page.use_theme && page.look == PageLook::Fish {
+        theme_pack::link(state, page.account).await
+    } else {
+        None
+    };
+    let source = Source { page, theme_css };
     let body = state
         .pages()
-        .get_or_build(&page, at_root, async {
+        .get_or_build(&source, at_root, async {
             let base = if at_root {
                 String::new()
             } else {
-                format!("/status/{}", page.slug)
+                format!("/status/{}", source.page.slug)
             };
-            Ok(Rendered::new(build(state, &page, &base).await?.render()?))
+            Ok(Rendered::new(build(state, &source, &base).await?.render()?))
         })
         .await?;
     let common = [
@@ -242,7 +248,8 @@ fn bar_square(bar: &PublicBar, by_hour: bool, now: Timestamp) -> Square {
     square(&period, uptime, bar.maintenance_checks)
 }
 
-async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<PublicPage, WebError> {
+async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPage, WebError> {
+    let page = &source.page;
     let storage = state.api().storage();
     let account = page.account;
     let now = state.api().now();
@@ -325,14 +332,9 @@ async fn build(state: &WebState, page: &StatusPage, base: &str) -> Result<Public
         })
         .partition(|incident| incident.open);
 
-    let theme_css = if page.use_theme && page.look == PageLook::Fish {
-        theme_pack::link(state, page.account).await
-    } else {
-        None
-    };
     Ok(PublicPage {
         look: page.look.as_str(),
-        theme_css,
+        theme_css: source.theme_css.clone(),
         title: page.title.clone(),
         description: page.description.clone(),
         overall: Overall {

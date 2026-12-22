@@ -73,7 +73,7 @@ export function localText(text, now = new Date()) {
 }
 
 function localize(root) {
-  root.querySelectorAll("time[data-local], time[data-relative][title]").forEach((element) => {
+  root.querySelectorAll("time[data-local], time[title]").forEach((element) => {
     const date = new Date(element.getAttribute("datetime"));
     if (element.dataset.utc || isUtc(date)) {
       return;
@@ -82,16 +82,21 @@ function localize(root) {
       element.dataset.utc = element.textContent;
       element.title = element.textContent;
       element.textContent = local(date);
-    } else {
+    } else if (element.hasAttribute("data-relative")) {
       element.dataset.utc = element.title;
       element.title = local(date) + " (" + element.title + ")";
+    } else {
+      element.dataset.utc = element.title;
+      element.title = localText(element.title);
     }
   });
   if (new Date().getTimezoneOffset() === 0) {
     return;
   }
   root.querySelectorAll(".strip title, .squares-24 li > span, .palette-list .meta").forEach((element) => {
-    if (element.textContent.includes("UTC")) {
+    // Once only: some zones are named "UTC+1", which reads as UTC again.
+    if (!element.dataset.utc && element.textContent.includes("UTC")) {
+      element.dataset.utc = element.textContent;
       element.textContent = localText(element.textContent);
       if (element.parentElement.title) {
         element.parentElement.title = element.textContent;

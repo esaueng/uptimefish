@@ -384,6 +384,22 @@ pub(crate) async fn show(
     html(&page)
 }
 
+/// `GET /monitors/{id}/live`: the same page, for its own refresh. Once the
+/// monitor is gone the browser loads the page again, which says so.
+pub(crate) async fn live(
+    state: State<WebState>,
+    user: SignedIn,
+    id: Path<String>,
+    query: Query<RangeQuery>,
+) -> Result<Response, WebError> {
+    match show(state, user, id, query).await {
+        Err(WebError::Api(error)) if error.status() == StatusCode::NOT_FOUND => {
+            Ok((StatusCode::NOT_FOUND, [("hx-refresh", "true")]).into_response())
+        }
+        shown => shown,
+    }
+}
+
 async fn monitor_page(
     state: &WebState,
     user: &SignedIn,
@@ -681,8 +697,10 @@ pub(crate) async fn create(
     user.require_admin()?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let agents = agent_choices(&state, &user).await?;
-    let ticked = form.channels();
+    let mut ticked = form.channels();
     let channels = channel_choices(&state, &user, |channel| ticked.contains(&channel.id)).await?;
+    // One deleted while the form was open must not cost it the others.
+    ticked.retain(|id| channels.iter().any(|channel| channel.id == id.get()));
     let invalid = |form: MonitorForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,

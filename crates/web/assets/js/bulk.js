@@ -21,6 +21,10 @@ function update() {
   }
   const all = boxes();
   const checked = all.filter((box) => box.checked);
+  if (checked.length === 0 && bar.contains(document.activeElement)) {
+    // The bar is about to hide what has the focus: "All", or "Clear".
+    all.find((box) => box.offsetParent)?.focus({ preventScroll: true });
+  }
   bar.hidden = checked.length === 0;
   const count = document.getElementById("bulk-count");
   if (count) {

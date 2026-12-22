@@ -22,13 +22,13 @@ cut.
   shown and can add an alert channel to them. The table no longer jumps when
   a monitor is selected.
 
-- Times are shown in the browser's time zone, with the zone named.
-  Maintenance windows, and pages without scripts, stay in UTC.
+- Times are shown in the browser's time zone, with the zone named. The
+  Maintenance page, where windows are planned, and pages without scripts
+  stay in UTC.
 
 - A monitor's page updates itself while it waits for a first check or is
-  down. Status pages say how many services are down. Error pages say what
-  went wrong and what to do next. On phones, check results and the status
-  page editor no longer overflow or break mid-date.
+  down. Status pages say how many services are down. On phones, check
+  results and the status page editor no longer overflow or break mid-date.
 
 - A dashboard in a hidden tab only keeps its favicon current, and refreshes
   the table when shown again. Left hidden longer than
@@ -36,16 +36,15 @@ cut.
   its refreshes kept the session alive up to `auth.session_absolute_days`.
 
 - Status pages are built at most once every 5 seconds however many visitors
-  they have, and are sent compressed. A change can take 5 seconds to show.
-  If the database fails, visitors keep getting the last page for up to 30
-  seconds.
+  they have, and are sent compressed. A change of status can take 5 seconds
+  to show, on top of the 30 seconds browsers may already keep a page.
 
 - Less disk and CPU: SQLite no longer keeps an index on raw results that
   only pruning used, copies its log back less often, and reads the
-  24-hour and 30-day figures without scanning them twice. Pruning, and
-  deleting monitors, work in small steps, so checks and page loads no longer
-  wait for them. Importing monitors, and resuming ones that were paused
-  when the server started, no longer reads every monitor once for each.
+  24-hour and 30-day figures without scanning them twice. It also prunes a
+  backlog, and deletes monitors, in small steps, so checks no longer wait
+  for them. Importing monitors, and resuming ones that were paused when the
+  server started, no longer reads every monitor once for each.
 
 - Five built-in themes in the theme editor: Deep Sea, Kelp, Coral, Sonar
   and Newsprint, each with dark and light colours, fonts and corners. Under

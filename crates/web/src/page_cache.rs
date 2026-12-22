@@ -5,16 +5,18 @@
 //! [`FRESH`] share one build, compressed once, and only one request at a
 //! time builds a page: the storage pool stays free for the checks.
 //!
-//! The page's own row is read on every request and is part of what is
-//! compared, so publishing, unpublishing and editing a page show at once.
-//! Everything else (a status, an incident, a note) shows within [`FRESH`],
-//! on top of the 30 seconds browsers and shared caches may keep a page.
+//! The page's own row, and the URL of the theme it shows, are read on every
+//! request and are part of what is compared, so publishing, unpublishing,
+//! editing and theming a page show at once. Everything else (a status, an
+//! incident, a note) shows within [`FRESH`], on top of the 30 seconds
+//! browsers and shared caches may keep a page.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
+use uptimefish_api::ApiError;
 use uptimefish_storage::{StatusPage, StatusPageId};
 
 use crate::error::WebError;
@@ -22,8 +24,8 @@ use crate::gzip;
 
 /// How long a built page is served as it is.
 const FRESH: Duration = Duration::from_secs(5);
-/// How old a page may be while a newer one is being built, or when that
-/// fails.
+/// How old a page may be when building a newer one fails. Not for a database
+/// that is away: then reading the page's row fails first.
 const STALE: Duration = Duration::from_secs(30);
 /// Most bytes kept, over all pages. A page of 300 monitors is about 4 MB.
 const MAX_BYTES: usize = 32 << 20;
@@ -48,9 +50,17 @@ impl Rendered {
     }
 }
 
+/// What a page is built from that is read on every request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Source {
+    pub page: StatusPage,
+    /// The theme's stylesheet, whose URL answers only while it is current.
+    pub theme_css: Option<String>,
+}
+
 #[derive(Debug)]
 struct Entry {
-    page: StatusPage,
+    source: Source,
     built: Instant,
     body: Rendered,
 }
@@ -58,26 +68,41 @@ struct Entry {
 #[derive(Debug, Default)]
 struct Slot {
     entry: Mutex<Option<Entry>>,
+    /// The last build that failed, for the requests that waited for it.
+    failed: Mutex<Option<(Instant, ApiError)>>,
     /// Held by the request that builds the page.
     building: tokio::sync::Mutex<()>,
 }
 
 impl Slot {
-    /// The page as built at most `max_age` ago, for this same row.
-    fn get(&self, page: &StatusPage, max_age: Duration) -> Option<Rendered> {
+    /// The page as built at most `max_age` ago, from this same source.
+    fn get(&self, source: &Source, max_age: Duration) -> Option<Rendered> {
         let entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
         entry
             .as_ref()
-            .filter(|entry| entry.built.elapsed() < max_age && entry.page == *page)
+            .filter(|entry| entry.built.elapsed() < max_age && entry.source == *source)
             .map(|entry| entry.body.clone())
     }
 
-    fn put(&self, page: StatusPage, body: Rendered) {
+    fn put(&self, source: Source, body: Rendered) {
         *self.entry.lock().unwrap_or_else(PoisonError::into_inner) = Some(Entry {
-            page,
+            source,
             built: Instant::now(),
             body,
         });
+    }
+
+    /// Why a build failed, if one did since `asked`.
+    fn failed_since(&self, asked: Instant) -> Option<ApiError> {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed
+            .as_ref()
+            .filter(|(at, _)| *at >= asked)
+            .map(|(_, error)| error.clone())
+    }
+
+    fn fail(&self, error: ApiError) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), error));
     }
 
     /// When the page was built and its size, if there is one to serve.
@@ -104,42 +129,40 @@ impl PageCache {
     /// The page, from the last few seconds or from `build`.
     pub(crate) async fn get_or_build(
         &self,
-        page: &StatusPage,
+        source: &Source,
         at_root: bool,
         build: impl Future<Output = Result<Rendered, WebError>>,
     ) -> Result<Rendered, WebError> {
-        let slot = self.slot((page.id, at_root));
-        if let Some(body) = slot.get(page, FRESH) {
+        let asked = Instant::now();
+        let slot = self.slot((source.page.id, at_root));
+        if let Some(body) = slot.get(source, FRESH) {
             return Ok(body);
         }
-        let _building = match slot.building.try_lock() {
-            Ok(building) => building,
-            Err(_) => {
-                if let Some(body) = slot.get(page, STALE) {
-                    return Ok(body);
-                }
-                let building = slot.building.lock().await;
-                // Built while this request waited.
-                if let Some(body) = slot.get(page, FRESH) {
-                    return Ok(body);
-                }
-                building
-            }
-        };
-        match build.await {
-            Ok(body) => {
-                slot.put(page.clone(), body.clone());
-                self.tidy();
-                Ok(body)
-            }
-            Err(error) => match slot.get(page, STALE) {
-                Some(body) => {
-                    tracing::warn!(%error, page = page.id.get(), "served an older status page");
-                    Ok(body)
-                }
-                None => Err(error),
-            },
+        let _building = slot.building.lock().await;
+        // Built, or failed, while this request waited. Trying again after a
+        // failure would leave the last of many visitors waiting for each.
+        if let Some(body) = slot.get(source, FRESH) {
+            return Ok(body);
         }
+        let error = match slot.failed_since(asked) {
+            Some(error) => error.into(),
+            None => match build.await {
+                Ok(body) => {
+                    slot.put(source.clone(), body.clone());
+                    self.tidy();
+                    return Ok(body);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, page = source.page.id.get(), "could not build a status page");
+                    slot.fail(match &error {
+                        WebError::Api(error) => error.clone(),
+                        WebError::Render(_) => ApiError::internal(),
+                    });
+                    error
+                }
+            },
+        };
+        slot.get(source, STALE).ok_or(error)
     }
 
     fn slot(&self, key: Key) -> Arc<Slot> {
@@ -180,8 +203,8 @@ mod tests {
 
     use super::*;
 
-    fn page(id: u64, title: &str) -> StatusPage {
-        StatusPage {
+    fn page(id: u64, title: &str) -> Source {
+        let page = StatusPage {
             id: StatusPageId(id),
             account: AccountId(1),
             slug: "acme".into(),
@@ -195,12 +218,16 @@ mod tests {
             use_theme: false,
             created_at: Timestamp::from_unix_millis(0),
             updated_at: Timestamp::from_unix_millis(0),
+        };
+        Source {
+            page,
+            theme_css: None,
         }
     }
 
     /// Ages the page's entry by `by`.
-    fn age(cache: &PageCache, page: &StatusPage, by: Duration) {
-        let slot = cache.slot((page.id, false));
+    fn age(cache: &PageCache, source: &Source, by: Duration) {
+        let slot = cache.slot((source.page.id, false));
         let mut entry = slot.entry.lock().unwrap();
         let entry = entry.as_mut().unwrap();
         entry.built = entry.built.checked_sub(by).unwrap();
@@ -247,6 +274,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(edited.html, "new");
+        // So does another theme, as the old one's stylesheet is gone.
+        let mut themed = page(1, "Acme status");
+        themed.theme_css = Some("/theme/1/new.css".into());
+        let themed = cache
+            .get_or_build(&themed, false, build("themed"))
+            .await
+            .unwrap();
+        assert_eq!(themed.html, "themed");
+    }
+
+    /// Requests that waited for a build get its page, however recent the one
+    /// before it, or its failure: none starts another.
+    #[tokio::test]
+    async fn waiting_visitors_share_how_the_build_ended() {
+        let cache = PageCache::default();
+        let page = page(1, "Acme");
+        let builds = AtomicU32::new(0);
+        let build = async |fails: bool| {
+            let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+            tokio::task::yield_now().await;
+            if fails {
+                Err(WebError::from(ApiError::internal()))
+            } else {
+                Ok(Rendered::new(format!("build {n}")))
+            }
+        };
+        let (a, b, c) = tokio::join!(
+            cache.get_or_build(&page, false, build(true)),
+            cache.get_or_build(&page, false, build(true)),
+            cache.get_or_build(&page, false, build(true)),
+        );
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+        // The next visitor tries again.
+        let next = cache.get_or_build(&page, false, build(false)).await;
+        assert_eq!(next.unwrap().html, "build 2");
+
+        age(&cache, &page, FRESH);
+        let (a, b) = tokio::join!(
+            cache.get_or_build(&page, false, build(false)),
+            cache.get_or_build(&page, false, build(false)),
+        );
+        assert_eq!(a.unwrap().html, "build 3");
+        assert_eq!(b.unwrap().html, "build 3", "not the page before it");
     }
 
     #[tokio::test]

@@ -351,8 +351,8 @@ async fn a_new_monitor_gets_its_alert_channels() {
     assert!(!form.text.contains(&ticked(off)));
     assert!(!form.text.contains("Theirs"));
 
-    let create = async |name: &str, channel: Option<ChannelId>| {
-        let field = channel.map(|id| format!("channel-{id}"));
+    let create = async |name: &str, channels: &[ChannelId]| {
+        let ticked: Vec<String> = channels.iter().map(|id| format!("channel-{id}")).collect();
         let mut fields = vec![
             ("name", name),
             ("type", "http"),
@@ -362,7 +362,7 @@ async fn a_new_monitor_gets_its_alert_channels() {
             ("url", "example.com"),
             ("accepted_status", "200-299"),
         ];
-        fields.extend(field.as_deref().map(|field| (field, "on")));
+        fields.extend(ticked.iter().map(|field| (field.as_str(), "on")));
         let created = app.post("/monitors").cookie(&owner).form(&fields);
         let created = created.send().await;
         assert!(created.redirect().is_some(), "{}", created.text);
@@ -370,9 +370,12 @@ async fn a_new_monitor_gets_its_alert_channels() {
         let made = monitors.into_iter().find(|m| m.monitor.name == name);
         app.alerts(account, made.unwrap().monitor.id).await
     };
-    assert_eq!(create("With", Some(ops)).await, [ops]);
-    assert!(create("Without", None).await.is_empty());
-    assert!(create("Foreign", Some(theirs)).await.is_empty());
+    assert_eq!(create("With", &[ops]).await, [ops]);
+    assert!(create("Without", &[]).await.is_empty());
+    assert!(create("Foreign", &[theirs]).await.is_empty());
+    // One deleted while the form was open does not cost it the others.
+    app.store.delete_channel(account, off).await.unwrap();
+    assert_eq!(create("Late", &[ops, off]).await, [ops]);
 }
 
 #[tokio::test]
@@ -456,6 +459,42 @@ async fn a_monitor_page_waits_for_news() {
     };
     app.store.resolve_incident(id, at, &up, None).await.unwrap();
     assert!(!get("").await.contains(&live));
+
+    // Deleted meanwhile: the page loads again, and says so.
+    app.store.delete_monitor(account, id).await.unwrap();
+    let gone = app
+        .get(&format!("/monitors/{id}/live"))
+        .cookie(&owner)
+        .header("hx-request", "true")
+        .send()
+        .await;
+    assert_eq!(gone.header("hx-refresh"), Some("true"));
+}
+
+/// Only a form the server filled in carries over all its values when the
+/// check type changes; a new one leaves the type's defaults behind.
+#[tokio::test]
+async fn filled_in_forms_say_so() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app
+        .http_monitor(account, "Site", "https://example.com/")
+        .await;
+    let filled = "id=\"check-fields\" aria-live=\"polite\" data-filled>";
+    let new = app.get("/monitors/new").cookie(&owner).send().await;
+    assert!(!new.ok().text.contains("data-filled"));
+    let edit = format!("/monitors/{id}/edit");
+    let edit = app.get(&edit).cookie(&owner).send().await;
+    assert!(edit.ok().text.contains(filled));
+    let refused = app
+        .post("/monitors")
+        .cookie(&owner)
+        .form(&[("type", "http"), ("url", "example.com"), ("interval", "5")])
+        .send()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains(filled));
 }
 
 /// The edit form, read back as a browser would, saves an unchanged check

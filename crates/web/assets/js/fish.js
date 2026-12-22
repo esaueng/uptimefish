@@ -37,6 +37,12 @@ let stale = false;
 
 async function badge() {
   const response = await fetch("/fragments/mood", { headers: { "HX-Request": "true" } });
+  // Signed out: say so, or the tab would look calm through an outage.
+  const login = response.headers.get("HX-Redirect");
+  if (login) {
+    location.assign(login);
+    return;
+  }
   if (!response.ok) {
     return;
   }

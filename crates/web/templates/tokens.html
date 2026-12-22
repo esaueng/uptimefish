@@ -36,7 +36,7 @@
       <td data-label="User">{{ token.user }}</td>
       <td data-label="Access">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</td>
       <td data-label="Created" class="meta">{{ token.created }}</td>
-      <td data-label="Last used" class="meta">{{ token.last_used }}</td>
+      <td data-label="Last used" class="meta">{% if let Some(at) = token.last_used %}{{ at }}{% else %}never{% endif %}</td>
       <td data-label="Expires" class="meta">{{ token.expires }}</td>
       <td><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete">Delete</a></td>
     </tr>
