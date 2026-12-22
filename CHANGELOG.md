@@ -11,6 +11,42 @@ cut.
 
 ## Unreleased
 
+- Setting up a monitor takes less: the name is optional (the host is used),
+  `https://` is assumed when a URL has no scheme, options most checks do not
+  need are folded away, and the form lists the account's alert channels with
+  all of them ticked. A monitor that alerts nobody says so on its page.
+  Monitors created through the API still start with no channels.
+
+- The dashboard has one **Filter** menu, columns that line up with their
+  headings, and a bulk bar that stays in view, can select every monitor
+  shown and can add an alert channel to them. The table no longer jumps when
+  a monitor is selected.
+
+- Times are shown in the browser's time zone, with the zone named.
+  Maintenance windows, and pages without scripts, stay in UTC.
+
+- A monitor's page updates itself while it waits for a first check or is
+  down. Status pages say how many services are down. Error pages say what
+  went wrong and what to do next. On phones, check results and the status
+  page editor no longer overflow or break mid-date.
+
+- A dashboard in a hidden tab only keeps its favicon current, and refreshes
+  the table when shown again. Left hidden longer than
+  `auth.session_idle_hours` (7 days by default), it now signs out; before,
+  its refreshes kept the session alive up to `auth.session_absolute_days`.
+
+- Status pages are built at most once every 5 seconds however many visitors
+  they have, and are sent compressed. A change can take 5 seconds to show.
+  If the database fails, visitors keep getting the last page for up to 30
+  seconds.
+
+- Less disk and CPU: SQLite no longer keeps an index on raw results that
+  only pruning used, copies its log back less often, and reads the
+  24-hour and 30-day figures without scanning them twice. Pruning, and
+  deleting monitors, work in small steps, so checks and page loads no longer
+  wait for them. Importing monitors, and resuming ones that were paused
+  when the server started, no longer reads every monitor once for each.
+
 - Five built-in themes in the theme editor: Deep Sea, Kelp, Coral, Sonar
   and Newsprint, each with dark and light colours, fonts and corners. Under
   **Start from**, choosing one, or the Fish look, opens it as an unsaved
@@ -52,6 +88,19 @@ cut.
   while the host restarts. Confirmed deliveries drain. Interrupted
   outbox-backed attempts remain pending. Maintenance notices have no outbox
   and are not replayed. Existing clocks default to uninterrupted.
+
+### Breaking
+
+- Migration 0010 drops the SQLite index on raw results by time and, on
+  Postgres, adds an index on incidents. After migrating, an older build
+  refuses to start against the database: back up first, and upgrade both
+  nodes of a pair together.
+
+- Rust implementations of `Storage` must add `active_monitor`,
+  `monitor_state` and `recent_incidents`, and code that builds a
+  `PublicMonitor` must set its `id`, which is not serialized. Servers that
+  compress responses should skip `uptimefish_web::STATUS_PAGE_ROUTE`, whose
+  pages arrive compressed.
 
 ## 0.12.0 - 2026-12-15
 
