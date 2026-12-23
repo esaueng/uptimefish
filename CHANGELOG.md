@@ -15,8 +15,8 @@ cut.
   slab headline that says in a sentence what is wrong, a boat on the water
   that shows how things are, drawings where a list is empty, and one set of
   buttons, cards and forms on every page. On phones the main pages sit in a
-  tab bar at the bottom. Motion is small, and none of it runs for people who
-  ask for less.
+  tab bar at the bottom. Motion is small, none of it runs for people who ask
+  for less, and a switch keeps the scenery still.
 
 - Themes have a page of their own, **Settings → Appearance**, open to every
   role for light, dark or matching the device. Owners and admins choose the
@@ -27,8 +27,9 @@ cut.
 - The theme studio (`/account/theme`) makes a whole theme from one brand
   colour, dark and light, in three strengths, and can undo it. It has samples
   of the fonts, a switch for the scenery, colours one by one for those who
-  want them, problems in plain words and a button that fixes contrast. A
-  theme the account made is kept when another is chosen.
+  want them, problems in plain words and a button that fixes contrast. An
+  account can keep ten themes of its own; those stored through the API join
+  them, and are kept when another is chosen.
 
 - Theme packs can turn the scenery off (`"scenery": false`) and use the
   `slab` font, Besley, which is served by the app.
@@ -48,8 +49,26 @@ cut.
   A public page explains its colours, folds older incidents, and refreshes
   itself once a minute while it is open.
 
-- Maintenance is split into in progress, upcoming and past. A window can
-  start now and last 30 minutes to 4 hours with one click each.
+- Maintenance is split into in progress, upcoming and past, and is planned
+  in the browser's time zone. A window can start now and last 30 minutes to
+  4 hours with one click each. One that has already ended is refused.
+
+- The dashboard asks before it deletes several monitors at once. The Filter
+  menu stays open while you tick, pausing keeps your place, and the refresh
+  every 30 seconds is about a third smaller: a row's details load when it is
+  opened.
+
+- Every action says what it did, and a form the server does not answer says
+  so. Form errors say what to change, all at once.
+
+- The channel list shows how many monitors each channel alerts for and warns
+  when none does. A new channel can be used at once for the monitors that are
+  already there.
+
+- Keyboard and screen reader use is better throughout: focus stays where it
+  was, sticky bars do not cover the field you are in, the squares on status
+  pages can be read with the arrow keys, and states keep their shapes in
+  forced colours.
 
 - Channels explain where to find each service's URL or token, keep what was
   typed when the kind changes, and show the result of a test in the list.
@@ -69,9 +88,8 @@ cut.
   shown and can add an alert channel to them. The table no longer jumps when
   a monitor is selected.
 
-- Times are shown in the browser's time zone, with the zone named. The
-  Maintenance page, where windows are planned, and pages without scripts
-  stay in UTC.
+- Times are shown in the browser's time zone, with the zone named. Pages
+  without scripts stay in UTC.
 
 - A monitor's page updates itself while it waits for a first check or is
   down. Status pages say how many services are down. On phones, check
@@ -154,7 +172,7 @@ cut.
   nodes of a pair together.
 
 - Rust implementations of `Storage` must add `active_monitor`,
-  `monitor_state` and `recent_incidents`, and code that builds a
+  `monitor_state`, `recent_incidents` and `channel_monitor_counts`, and code that builds a
   `PublicMonitor` must set its `id`, which is not serialized. Servers that
   compress responses should skip `uptimefish_web::STATUS_PAGE_ROUTE`, whose
   pages arrive compressed.

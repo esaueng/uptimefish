@@ -22,6 +22,8 @@ use crate::state::WebState;
 /// and form fields.
 pub(crate) const MAX_MULTIPART_BYTES: usize = MAX_IMPORT_BYTES + 256 * 1024;
 
+const NOT_JSON: &str = "This is not a JSON file. Choose the .json file you exported.";
+
 /// Keep the uploaded/pasted JSON in the form after a dry-run preview up to
 /// this size so the user can review and click Import immediately.
 const MAX_PREVIEW_ECHO_BYTES: usize = 2 * 1024 * 1024;
@@ -398,12 +400,13 @@ pub(crate) async fn import_submit(
     };
     let dry_run = action.trim().eq_ignore_ascii_case("preview");
 
+    let from_file = file_bytes.is_some();
     let raw_text = if let Some(bytes) = file_bytes {
         match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => {
                 let mut errors = FieldErrors::default();
-                errors.add("file", "The file must be UTF-8 encoded JSON.");
+                errors.add("file", NOT_JSON);
                 let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
                 return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
             }
@@ -414,7 +417,10 @@ pub(crate) async fn import_submit(
 
     if raw_text.trim().is_empty() {
         let mut errors = FieldErrors::default();
-        errors.add("file", "Choose a JSON file or paste JSON below.");
+        errors.add(
+            "file",
+            "Choose the .json file you exported, or paste its JSON below.",
+        );
         let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
         return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
     }
@@ -423,8 +429,17 @@ pub(crate) async fn import_submit(
         Ok(value) => value,
         Err(error) => {
             let mut errors = FieldErrors::default();
-            errors.add("json", format!("Invalid JSON: {error}"));
-            let echo = if raw_text.len() <= MAX_PREVIEW_ECHO_BYTES {
+            let (field, message) = if from_file {
+                ("file", NOT_JSON)
+            } else {
+                (
+                    "json",
+                    "This is not JSON. Paste everything in the .json file you exported.",
+                )
+            };
+            errors.add(field, format!("{message} What went wrong: {error}."));
+            // What was pasted stays to be corrected; another file is chosen.
+            let echo = if !from_file && raw_text.len() <= MAX_PREVIEW_ECHO_BYTES {
                 raw_text
             } else {
                 String::new()

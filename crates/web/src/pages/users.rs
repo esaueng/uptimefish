@@ -9,11 +9,13 @@ use axum::response::Response;
 use serde::Deserialize;
 use uptimefish_api::ApiError;
 use uptimefish_api::actions::{self, UserChange};
-use uptimefish_storage::{Role, User, UserId};
+use uptimefish_api::auth::validate_password;
+use uptimefish_storage::{Role, User, UserId, check_email};
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, sentence};
 use crate::format;
 use crate::forms::FieldErrors;
@@ -178,6 +180,32 @@ fn refusal(error: ApiError) -> Result<FieldErrors, WebError> {
     }
 }
 
+/// What is wrong with the form, field by field: the API would name only the
+/// first. A blank password is one to keep where `keeps_password`.
+fn mistakes(form: &UserForm, keeps_password: bool) -> FieldErrors {
+    let mut errors = FieldErrors::default();
+    let email = form.email.trim();
+    if email.is_empty() {
+        errors.add("email", "Enter their email address.");
+    } else if check_email(email).is_err() {
+        errors.add(
+            "email",
+            "That is not an email address. Try something like ana@example.com.",
+        );
+    }
+    if form.password.is_empty() && !keeps_password {
+        errors.add("password", "Choose a password for them.");
+    } else if !form.password.is_empty()
+        && let Err(error) = validate_password(&form.password)
+    {
+        errors.add("password", sentence(error.message()));
+    }
+    if role_of(&form.role).is_none() {
+        errors.add("", "Choose a role.");
+    }
+    errors
+}
+
 /// `POST /users`.
 pub(crate) async fn create(
     State(state): State<WebState>,
@@ -186,16 +214,13 @@ pub(crate) async fn create(
     Form(form): Form<UserForm>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let result: Result<(), FieldErrors> = match role_of(&form.role) {
-        None => Err(FieldErrors::form("Choose a role.")),
-        Some(role) => {
-            match actions::create_user(state.api(), &user, &form.email, form.password, role).await {
-                Ok(_) => return Ok(see_other(&headers, "/users")),
-                Err(error) => Err(refusal(error)?),
-            }
+    let mut errors = mistakes(&form, false);
+    if let Some(role) = role_of(&form.role).filter(|_| errors.is_empty()) {
+        match actions::create_user(state.api(), &user, &form.email, form.password, role).await {
+            Ok(_) => return Ok(said(see_other(&headers, "/users"), "user-added")),
+            Err(error) => errors = refusal(error)?,
         }
-    };
-    let errors = result.err().unwrap_or_default();
+    }
     html_with(
         StatusCode::UNPROCESSABLE_ENTITY,
         &FormPage {
@@ -245,22 +270,20 @@ pub(crate) async fn update(
 ) -> Result<Response, WebError> {
     user.require_admin()?;
     let other = target(&state, &user, &id).await?;
-    let role = role_of(&form.role);
-    let errors = if role.is_none() {
-        FieldErrors::form("Choose a role.")
-    } else {
+    let mut errors = mistakes(&form, true);
+    if errors.is_empty() {
         let change = UserChange {
             email: Some(form.email.clone()),
             // Leave an unchanged role out, so admins can edit an owner's
             // email only if the API allows it.
-            role: role.filter(|role| *role != other.role),
+            role: role_of(&form.role).filter(|role| *role != other.role),
             password: Some(form.password.clone()).filter(|password| !password.is_empty()),
         };
         match actions::update_user(state.api(), &user, other.id, change).await {
-            Ok(_) => return Ok(see_other(&headers, "/users")),
-            Err(error) => refusal(error)?,
+            Ok(_) => return Ok(said(see_other(&headers, "/users"), "user-saved")),
+            Err(error) => errors = refusal(error)?,
         }
-    };
+    }
     html_with(
         StatusCode::UNPROCESSABLE_ENTITY,
         &FormPage {
@@ -304,5 +327,5 @@ pub(crate) async fn delete(
 ) -> Result<Response, WebError> {
     let id = UserId(path_id(&id)?);
     actions::delete_user(state.api(), &user, id).await?;
-    Ok(see_other(&headers, "/users"))
+    Ok(said(see_other(&headers, "/users"), "user-removed"))
 }

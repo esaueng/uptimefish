@@ -11,6 +11,7 @@ use uptimefish_api::actions;
 
 use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::{Layout, initial};
@@ -28,7 +29,6 @@ struct AccountPage {
     role_means: &'static str,
     account: String,
     errors: FieldErrors,
-    changed: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,16 +39,10 @@ pub(crate) struct PasswordForm {
     confirm_password: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct ChangedQuery {
-    changed: Option<String>,
-}
-
 async fn page(
     state: &WebState,
     user: &SignedIn,
     errors: FieldErrors,
-    changed: bool,
 ) -> Result<AccountPage, WebError> {
     let account = state.api().storage().account(user.account()).await?;
     Ok(AccountPage {
@@ -59,7 +53,6 @@ async fn page(
         role_means: super::users::role_means(user.role().as_str()),
         account: account.name,
         errors,
-        changed,
     })
 }
 
@@ -67,10 +60,8 @@ async fn page(
 pub(crate) async fn show(
     State(state): State<WebState>,
     user: SignedIn,
-    axum::extract::Query(query): axum::extract::Query<ChangedQuery>,
 ) -> Result<Response, WebError> {
-    let changed = query.changed.is_some();
-    html(&page(&state, &user, FieldErrors::default(), changed).await?)
+    html(&page(&state, &user, FieldErrors::default()).await?)
 }
 
 /// `POST /account/password`: checks the current password, sets the new
@@ -84,7 +75,7 @@ pub(crate) async fn change_password(
     if form.new_password != form.confirm_password {
         let mut errors = FieldErrors::default();
         errors.add("confirm_password", "The new passwords do not match.");
-        let page = page(&state, &user, errors, false).await?;
+        let page = page(&state, &user, errors).await?;
         return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
     }
     let result =
@@ -92,7 +83,7 @@ pub(crate) async fn change_password(
             .await;
     match result {
         Ok(cookie) => {
-            let mut response = see_other(&headers, "/account?changed=1");
+            let mut response = said(see_other(&headers, "/account"), "password-changed");
             if let Some(cookie) = cookie {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -107,7 +98,7 @@ pub(crate) async fn change_password(
             ) =>
         {
             let errors = FieldErrors::form(sentence(error.message()));
-            let page = page(&state, &user, errors, false).await?;
+            let page = page(&state, &user, errors).await?;
             html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
         }
         Err(error) => Err(error.into()),

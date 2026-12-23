@@ -1,15 +1,66 @@
 // Public status pages: the theme toggle, times in the reader's own zone,
-// and a page left open that keeps up. The page says everything without any
-// of it.
+// a page left open that keeps up, and the squares by keyboard. The page
+// says everything without any of it.
 import "./theme.js";
 import { refresh } from "./time.js";
 
-const EVERY = 60000;
+/* Keeping up: every minute the page is fetched again, and what differs is
+   changed in place. Nothing is swapped whole, so focus, folds and a text
+   selection stay, and the banner is read out only when its words change. */
 
-let shown = null; // The part last shown, as the server sent it.
+const EVERY = 60000;
+// Set by whoever is looking, so a newer copy leaves them.
+const THEIRS = ["open", "tabindex"];
+
 let asked = Date.now();
 
-const parse = (text) => new DOMParser().parseFromString(text, "text/html");
+/** Makes `now` say what `next` says, and returns what is there after it. */
+function sync(now, next) {
+  if (now.nodeType !== next.nodeType || now.nodeName !== next.nodeName) {
+    now.replaceWith(next);
+    return next;
+  }
+  if (now.nodeType !== Node.ELEMENT_NODE) {
+    if (now.data !== next.data) {
+      now.data = next.data;
+    }
+    return now;
+  }
+  const names = new Set([...now.getAttributeNames(), ...next.getAttributeNames()]);
+  THEIRS.forEach((name) => names.delete(name));
+  names.forEach((name) => {
+    const value = next.getAttribute(name);
+    if (value === null) {
+      now.removeAttribute(name);
+    } else if (value !== now.getAttribute(name)) {
+      now.setAttribute(name, value);
+    }
+  });
+  const had = [...now.childNodes];
+  const will = [...next.childNodes];
+  will.forEach((child, i) => (had[i] ? sync(had[i], child) : now.append(child)));
+  had.slice(will.length).forEach((child) => child.remove());
+  return now;
+}
+
+/** The same for #live. Its parts come and go, so each is found by name. */
+function syncParts(live, fresh) {
+  const had = new Map([...live.children].map((part) => [part.dataset.part, part]));
+  let last = null;
+  [...fresh.children].forEach((part) => {
+    const now = had.get(part.dataset.part);
+    had.delete(part.dataset.part);
+    if (now) {
+      last = sync(now, part);
+    } else {
+      live.insertBefore(part, last ? last.nextSibling : live.firstChild);
+      last = part;
+    }
+  });
+  had.forEach((part) => part.remove());
+}
+
+const builtAt = (root) => Date.parse(root.querySelector(".sp-updated time")?.getAttribute("datetime"));
 
 async function update() {
   asked = Date.now();
@@ -17,29 +68,16 @@ async function update() {
   if (!response.ok) {
     return;
   }
-  const next = parse(await response.text());
+  const next = new DOMParser().parseFromString(await response.text(), "text/html");
   const fresh = next.getElementById("live");
-  const live = document.getElementById("live");
-  if (!fresh || !live) {
+  // A slow answer or a cache can be older than what is shown already.
+  if (!fresh || !(builtAt(next) >= builtAt(document))) {
     return;
   }
-  const time = document.querySelector(".sp-updated");
-  time.replaceWith(document.importNode(next.querySelector(".sp-updated"), true));
-  const html = fresh.innerHTML;
-  // Nothing new, or someone is on something in it: leave it be.
-  if (html !== shown && !live.contains(document.activeElement)) {
-    const folds = [...live.querySelectorAll("details")].map((fold) => fold.open);
-    live.replaceChildren(...document.importNode(fresh, true).childNodes);
-    // What was folded or opened stays so, while the parts still match.
-    const now = [...live.querySelectorAll("details")];
-    if (now.length === folds.length) {
-      now.forEach((fold, i) => {
-        fold.open = folds[i];
-      });
-    }
-    shown = html;
-  }
-  refresh();
+  refresh(next); // Its times in the reader's zone too, or all would differ.
+  syncParts(document.getElementById("live"), fresh);
+  // Last, so the time never speaks for anything older than itself.
+  sync(document.querySelector(".sp-updated"), next.querySelector(".sp-updated"));
 }
 
 function due() {
@@ -48,5 +86,48 @@ function due() {
   }
 }
 
-setInterval(due, 5000);
-document.addEventListener("visibilitychange", due);
+// The pages a link in an email opens have nothing to keep up with.
+if (document.getElementById("live")) {
+  setInterval(due, 5000);
+  document.addEventListener("visibilitychange", due);
+}
+
+/* The squares: each row is one stop for Tab, at its newest, and the arrow
+   keys go along it. Escape puts the words over a square away. */
+
+const squareAt = (event) => (event.target instanceof Element ? event.target.closest(".squares > li") : null);
+const quiet = (on) => document.body.toggleAttribute("data-quiet", on);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    quiet(true);
+    return;
+  }
+  const square = squareAt(event);
+  if (!square || event.altKey || event.ctrlKey || event.metaKey) {
+    return;
+  }
+  const to = {
+    ArrowLeft: square.previousElementSibling,
+    ArrowRight: square.nextElementSibling,
+    Home: square.parentElement.firstElementChild,
+    End: square.parentElement.lastElementChild,
+  }[event.key];
+  if (to === undefined) {
+    return;
+  }
+  event.preventDefault();
+  if (to) {
+    square.tabIndex = -1;
+    to.tabIndex = 0;
+    to.focus();
+  }
+});
+
+["focusin", "pointerover"].forEach((type) => {
+  document.addEventListener(type, (event) => {
+    if (squareAt(event)) {
+      quiet(false);
+    }
+  });
+});

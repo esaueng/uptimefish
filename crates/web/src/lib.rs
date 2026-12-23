@@ -74,11 +74,13 @@
 pub mod assets;
 mod auth;
 pub mod demo;
+mod done;
 mod error;
 mod format;
 mod forms;
 mod gzip;
 mod layout;
+mod own_themes;
 mod page_cache;
 mod pages;
 mod security;
@@ -111,6 +113,7 @@ pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(dashboard::home))
         .route("/fragments/monitors", get(dashboard::rows))
+        .route("/fragments/monitors/{id}", get(dashboard::row_details))
         .route("/fragments/notifications", get(shell::notifications))
         // A background poll: it must not keep an idle session signed in.
         .route(
@@ -170,6 +173,10 @@ pub fn router(state: WebState) -> Router {
         .route(
             appearance::RESET_ROUTE,
             get(appearance::confirm_reset).post(appearance::reset),
+        )
+        .route(
+            appearance::DELETE_ROUTE,
+            get(appearance::confirm_delete).post(appearance::delete),
         )
         .route(
             theme_editor::ROUTE,
@@ -272,6 +279,10 @@ pub fn router(state: WebState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             security::csrf_layer,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            done::layer,
         ))
         .layer(axum::middleware::from_fn(theme::layer))
         .layer(axum::middleware::from_fn_with_state(

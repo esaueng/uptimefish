@@ -14,7 +14,7 @@
         <span class="sp-name"><span class="dot dot-{{ monitor.status.class }}" role="img" aria-label="{{ monitor.status.label }}" title="{{ monitor.status.label }}"></span><span>{{ monitor.name }}</span></span>
         <span class="sp-uptime"><strong>{{ monitor.uptime }}</strong>{% if let Some(up_for) = monitor.up_for %}<small>{{ up_for }}</small>{% endif %}</span>
         <ul class="squares squares-{{ squares }}" aria-label="{{ monitor.name }}, {% if squares == 24 %}each hour of the last day{% else %}each day of the last 90 days{% endif %}">
-          {% for square in monitor.squares %}<li class="{{ square.class }}"><span>{{ square.label }}</span></li>{% endfor %}
+          {% for square in monitor.squares %}<li class="{{ square.class }}"{% if loop.last %} tabindex="0"{% endif %}><span>{{ square.label }}</span></li>{% endfor %}
         </ul>
       </li>
       {% endfor %}
@@ -76,30 +76,31 @@
     </div>
   </header>
 
-  {#- public.js swaps this part for a newer one while the page is open. -#}
+  {#- public.js keeps this current while the page is open, a part at a time.
+      Only the banner's words are read out when they change. -#}
   <div id="live">
-  <section class="banner banner-{{ overall.class }}" role="status">
+  <section class="banner banner-{{ overall.class }}" data-part="banner">
     <span class="banner-icon" aria-hidden="true">{% call i::icon(overall.icon) %}{% endcall %}</span>
-    <div><h2>{{ overall.label }}</h2>{% if let Some(detail) = overall.detail %}<p>{{ detail }}</p>{% endif %}</div>
+    <div role="status"><h2>{{ overall.label }}</h2>{% if let Some(detail) = overall.detail %}<p>{{ detail }}</p>{% endif %}</div>
     {% if overall.detail.is_some() %}{% call art::bones("") %}{% endcall %}{% else %}{% call art::fish("") %}{% endcall %}{% endif %}
   </section>
 
   {% if !open.is_empty() %}
-  <section class="sp-block" aria-labelledby="open-heading">
+  <section class="sp-block" data-part="open" aria-labelledby="open-heading">
     <h2 id="open-heading" class="sp-h2">Ongoing incidents</h2>
     {% for incident in open %}{% include "public_incident.html" %}{% endfor %}
   </section>
   {% endif %}
 
   {% if has_active_maintenance() %}
-  <section class="sp-block" aria-labelledby="maint-heading">
+  <section class="sp-block" data-part="maint" aria-labelledby="maint-heading">
     <h2 id="maint-heading" class="sp-h2">Maintenance in progress</h2>
     {% for window in maintenance %}{% if window.active %}{% call notice(window) %}{% endcall %}{% endif %}{% endfor %}
   </section>
   {% endif %}
 
   {% if !sections.is_empty() %}
-  <div class="sp-services">
+  <div class="sp-services" data-part="key">
     <p>Uptime over the last {{ window() }}</p>
     <p class="sq-key">
       <span class="visually-hidden">One square for each {{ square_unit() }}:</span>
@@ -113,11 +114,11 @@
   {% endif %}
   {% for section in sections %}
   {% if section.name.is_empty() %}
-  <div class="sp-section">
+  <div class="sp-section" data-part="section-{{ loop.index }}">
     {% call rows(section) %}{% endcall %}
   </div>
   {% else %}
-  <details class="sp-section" open>
+  <details class="sp-section" data-part="section-{{ loop.index }}" open>
     <summary>{% call i::icon("chevron-down") %}{% endcall %}<h2><span>{{ section.name }}</span></h2><span class="sp-count">{% if section.down > 0 %}<span class="t-down">{{ section.down }} down</span> · {% endif %}{{ section.up }} up</span></summary>
     {% call rows(section) %}{% endcall %}
   </details>
@@ -125,13 +126,13 @@
   {% endfor %}
 
   {% if has_planned_maintenance() %}
-  <section class="sp-block" aria-labelledby="planned-heading">
+  <section class="sp-block" data-part="planned" aria-labelledby="planned-heading">
     <h2 id="planned-heading" class="sp-h2">Scheduled maintenance</h2>
     {% for window in maintenance %}{% if !window.active %}{% call notice(window) %}{% endcall %}{% endif %}{% endfor %}
   </section>
   {% endif %}
 
-  <section class="sp-block" aria-labelledby="past-heading">
+  <section class="sp-block" data-part="past" aria-labelledby="past-heading">
     <h2 id="past-heading" class="sp-h2">Past incidents</h2>
     {% if past.is_empty() %}
     <p class="sp-quiet">No incidents have ended in the last 14 days.</p>

@@ -172,6 +172,9 @@ pub(crate) struct MonitorForm {
     /// Where it runs from: `server`, or an agent's id. Left out (while
     /// agents are disabled) keeps where it runs from.
     pub runs_from: Option<String>,
+    /// The monitor being edited has a ping URL, which saving keeps.
+    #[serde(skip)]
+    pub has_ping_url: bool,
     /// Every other posted field: the ticked `channel-{id}` boxes, read with
     /// [`Self::channels`].
     #[serde(flatten)]
@@ -582,16 +585,12 @@ impl MonitorForm {
     }
 
     fn http(&self, errors: &mut FieldErrors) -> Option<HttpCheck> {
-        let url = match parse_url(self.url.trim()) {
-            Ok(url) => Some(url),
-            Err(_) => {
-                errors.add(
-                    "url",
-                    "Enter a full URL, such as https://example.com/health.",
-                );
-                None
-            }
+        let url = match self.url.trim() {
+            "" => Err("Enter the address, such as example.com."),
+            typed => parse_url(typed)
+                .map_err(|_| "That is not a web address. Try something like example.com."),
         };
+        let url = url.map_err(|message| errors.add("url", message)).ok();
         let method = match self.method.as_str() {
             "HEAD" => HttpMethod::Head,
             _ => HttpMethod::Get,

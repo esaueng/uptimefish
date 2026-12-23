@@ -1,8 +1,10 @@
-// Short messages in the corner: a monitor that went down or came back while
-// the dashboard was open, or a copy that worked. The region is a live one,
-// so a screen reader says them too.
+// Short messages in the corner: what the last form did, a monitor that went
+// down or came back while the dashboard was open, or a copy that worked. The
+// region is a live one, so a screen reader says them too.
 
 const LINGER = 6000;
+// Long enough to read what went wrong, or to follow a link.
+const LINGER_LONG = 12000;
 
 function region() {
   return document.getElementById("toasts");
@@ -14,7 +16,16 @@ function dismiss(toast) {
 }
 
 /** Shows `text`, with a status glyph and a link when given. */
-export function toast(text, { status = "", href = "" } = {}) {
+export function toast(text, { status = "", href = "", linger = LINGER } = {}) {
+  const words = document.createElement(href ? "a" : "span");
+  words.textContent = text;
+  if (href) {
+    words.href = href;
+  }
+  show(words, status, linger);
+}
+
+function show(words, status, linger) {
   const box = region();
   if (!box) {
     return;
@@ -26,11 +37,6 @@ export function toast(text, { status = "", href = "" } = {}) {
     dot.className = "dot dot-" + status;
     dot.setAttribute("aria-hidden", "true");
     item.append(dot);
-  }
-  const words = document.createElement(href ? "a" : "span");
-  words.textContent = text;
-  if (href) {
-    words.href = href;
   }
   item.append(words);
   while (box.children.length > 2) {
@@ -45,8 +51,43 @@ export function toast(text, { status = "", href = "" } = {}) {
       dismiss(item);
     }
   };
-  setTimeout(leave, LINGER);
+  setTimeout(leave, linger);
 }
+
+// The page a saved form leads to brings word of what it did (done.rs).
+// Moved into the live region a moment later, it is said as well as shown.
+function sayDone() {
+  const done = document.getElementById("done");
+  if (!done) {
+    return;
+  }
+  done.remove();
+  const words = document.createElement("span");
+  words.append(...done.childNodes);
+  setTimeout(() => show(words, "up", words.querySelector("a") ? LINGER_LONG : LINGER), 150);
+}
+
+sayDone();
+document.addEventListener("htmx:load", sayDone);
+
+// Coming back to a page the browser kept must not show old news.
+window.addEventListener("pagehide", () => region()?.replaceChildren());
+
+// A form or button that got no proper answer changes nothing on the page, so
+// say so: htmx leaves the page as it is. Whether it was stored is not known.
+// Background refreshes only try again.
+function failed(words) {
+  return (event) => {
+    if (event.detail.requestConfig?.verb !== "get") {
+      toast(words, { status: "down", linger: LINGER_LONG });
+    }
+  };
+}
+
+const unanswered = failed("No answer from the server. Check your connection, then try again.");
+document.addEventListener("htmx:sendError", unanswered);
+document.addEventListener("htmx:timeout", unanswered);
+document.addEventListener("htmx:responseError", failed("That did not work: the server had a problem. Try again in a moment."));
 
 function statuses() {
   return new Map(

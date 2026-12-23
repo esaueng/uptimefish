@@ -40,6 +40,16 @@ function move(step) {
   select(all[(at + step + all.length) % all.length]);
 }
 
+/** How many results a search has, for screen readers. */
+function say() {
+  const n = options().length;
+  const words = !input().value.trim() ? "" : n === 0 ? "Nothing matches" : n === 1 ? "1 result" : n + " results";
+  const status = document.getElementById("palette-status");
+  if (status.textContent !== words) {
+    status.textContent = words;
+  }
+}
+
 function open() {
   if (!dialog()) {
     return;
@@ -70,15 +80,14 @@ document.addEventListener("keydown", (event) => {
     open();
     return;
   }
-  if (event.target !== input()) {
+  // Anywhere in the dialog, as a click may have moved the focus.
+  if (!dialog()?.contains(event.target)) {
     return;
   }
-  if (event.key === "ArrowDown") {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
-    move(1);
-  } else if (event.key === "ArrowUp") {
-    event.preventDefault();
-    move(-1);
+    input().focus();
+    move(event.key === "ArrowDown" ? 1 : -1);
   } else if (event.key === "Enter") {
     event.preventDefault();
     results().querySelector('[aria-selected="true"]')?.click();
@@ -93,6 +102,9 @@ document.addEventListener("click", (event) => {
   } else if (event.target.closest("[data-palette-theme]")) {
     dialog().close();
     set(effective() === "dark" ? "light" : "dark");
+  } else if (event.target.closest("#palette-results a[href]") && !(event.ctrlKey || event.metaKey || event.shiftKey)) {
+    // A group's link stays on the dashboard, so no new page closes this.
+    dialog().close();
   }
 });
 
@@ -107,6 +119,7 @@ document.addEventListener("mousemove", (event) => {
 document.addEventListener("htmx:afterSwap", (event) => {
   if (event.detail.target?.id === "palette-results") {
     select(options()[0]);
+    say();
   }
 });
 

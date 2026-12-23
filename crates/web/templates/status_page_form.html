@@ -2,7 +2,7 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if view.is_some() || layout.title != "New status page" %}Edit{% else %}New{% endif %}</span></nav>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if is_new() %}New{% else %}Edit{% endif %}</span></nav>
 <div class="page-head">
   <h1>{{ layout.title }}</h1>
   {% if let Some(href) = view %}<a class="button" href="{{ href }}">{% call i::icon("external") %}{% endcall %}Open page</a>{% endif %}
@@ -18,7 +18,7 @@
   {% call m::input("title", "Title", form.title, "text", "What visitors see at the top, such as Acme status.", errors) %}{% endcall %}
   <div class="field{% if errors.has("slug") %} has-error{% endif %}">
     <label for="f-slug">Address</label>
-    <div class="with-prefix"><span id="slug-base">{{ base }}</span><input id="f-slug" name="slug" type="text" value="{{ form.slug }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if form.slug.is_empty() %} data-slug-of="#f-title"{% endif %}{% if errors.has("slug") %} aria-invalid="true" aria-describedby="slug-base e-slug"{% else %} aria-describedby="slug-base h-slug"{% endif %}></div>
+    <div class="with-prefix"><span id="slug-base">{{ base }}</span><input id="f-slug" name="slug" type="text" value="{{ form.slug }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if is_new() %} data-slug-from="#f-title"{% endif %}{% if errors.has("slug") %} aria-invalid="true" aria-describedby="slug-base e-slug"{% else %} aria-describedby="slug-base h-slug"{% endif %}></div>
     <p class="hint" id="h-slug">The end of the page's link. Lowercase letters, digits and hyphens.</p>
     {% if let Some(message) = errors.get("slug") %}<p class="error" id="e-slug">{{ message }}</p>{% endif %}
   </div>
@@ -33,7 +33,7 @@
   <fieldset class="group">
     <legend>Monitors</legend>
     <p class="hint">Tick what visitors should see. The name on the page can differ from yours.{% if form.sections.len() > 1 %} Lower numbers come first within a section.{% else %} Lower numbers come first.{% endif %}</p>
-    {% if let Some(message) = errors.get("monitors") %}<p class="error">{{ message }}</p>{% endif %}
+    {% if let Some(message) = errors.get("monitors") %}<p class="error" id="e-monitors">{{ message }}</p>{% endif %}
     {% if form.monitors.is_empty() %}
     <p class="muted">You have no monitors yet. <a href="/monitors/new">Add one</a>, then come back and list it here.</p>
     {% else %}
@@ -52,11 +52,11 @@
         <tr data-item>
           <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
           <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
-          <td data-label="Name"><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Name on the page for {{ choice.name }}"></td>
+          <td data-label="Name"><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Name on the page for {{ choice.name }}"{% if errors.has("monitors") && choice.name_too_long() %} aria-invalid="true" aria-describedby="e-monitors"{% endif %}></td>
           <td data-label="Section"><select name="section_{{ choice.id }}" aria-label="Section of {{ choice.name }}">
-            {% for section in form.sections %}<option value="{{ loop.index }}"{% if choice.section == loop.index %} selected{% endif %}>{% if section.name.trim().is_empty() %}Section {{ loop.index }} (no heading){% else %}{{ section.name }}{% endif %}</option>{% endfor %}
+            {% for section in form.sections %}<option value="{{ loop.index }}"{% if choice.section == loop.index %} selected{% endif %}>{% if section.name.trim().is_empty() %}Section {{ loop.index }}{% else %}{{ section.name }}{% endif %}</option>{% endfor %}
           </select></td>
-          <td data-label="Order"><input class="narrow-input" type="number" min="1" inputmode="numeric" name="position_{{ choice.id }}" value="{{ choice.position }}" aria-label="Order of {{ choice.name }}"></td>
+          <td data-label="Order"><input class="narrow-input" type="number" min="1" inputmode="numeric" name="position_{{ choice.id }}" value="{{ choice.position }}" aria-label="Order of {{ choice.name }}"{% if errors.has("monitors") && choice.wrong_order() %} aria-invalid="true" aria-describedby="e-monitors"{% endif %}></td>
         </tr>
         {% endfor %}
         </tbody>
@@ -70,13 +70,13 @@
   <fieldset class="group">
     <legend>Sections</legend>
     <p class="hint">Headings to group a longer list, such as Website and API. {% if form.sections.len() > 1 %}Choose each monitor's section above.{% else %}Add a second one to split the list.{% endif %} One with no name shows no heading.</p>
-    {% if let Some(message) = errors.get("sections") %}<p class="error">{{ message }}</p>{% endif %}
+    {% if let Some(message) = errors.get("sections") %}<p class="error" id="e-sections">{{ message }}</p>{% endif %}
     <ol class="section-list">
       {% for section in form.sections %}
       {% let n = loop.index %}
       <li>
         <label class="visually-hidden" for="section-name-{{ n }}">Section {{ n }} name</label>
-        <input id="section-name-{{ n }}" type="text" name="section_name_{{ n }}" value="{{ section.name }}" placeholder="No heading">
+        <input id="section-name-{{ n }}" type="text" name="section_name_{{ n }}" value="{{ section.name }}" placeholder="No heading"{% if errors.has("sections") && section.too_long() %} aria-invalid="true" aria-describedby="e-sections"{% endif %}>
         {% if form.sections.len() > 1 %}
         <span class="section-tools">
           <button type="submit" class="icon-button" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>

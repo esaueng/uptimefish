@@ -34,20 +34,52 @@ document.addEventListener("click", (event) => {
   save(keys);
 });
 
-// Keep row summaries open across the 30-second table refresh. A filter
-// replaces the entire list, so it starts with the summaries closed.
-function showChecks(button, open) {
-  const details = document.getElementById(button.getAttribute("aria-controls"));
-  if (details) {
-    button.setAttribute("aria-expanded", String(open));
-    details.hidden = !open;
+// A row's details are asked for when it is opened; the table carries them
+// only for the rows that were open when it refreshed.
+
+/** The monitors whose rows are open. */
+export function openRows() {
+  const open = document.querySelectorAll('#monitor-table .row-toggle[aria-expanded="true"]');
+  return Array.from(open, (button) => button.id.slice("toggle-".length));
+}
+
+/** Opens or closes a monitor's row; settles once its details are there. */
+export async function showRow(id, open) {
+  const button = document.querySelector("#toggle-" + id);
+  const row = document.querySelector("#checks-" + id);
+  if (!button || !row) {
+    return;
   }
+  button.setAttribute("aria-expanded", String(open));
+  row.hidden = !open;
+  const cell = row.cells[0];
+  if (!open || cell.querySelector(".check-summary")) {
+    return;
+  }
+  const note = document.createElement("p");
+  note.className = "row-note";
+  note.textContent = "Loading…";
+  cell.replaceChildren(note);
+  // The table's address with its filters, for the buttons to return to.
+  const [path, query] = document.getElementById("monitor-table").getAttribute("hx-get").split("?");
+  const url = path + "/" + id + (query ? "?" + query : "");
+  await window.htmx.ajax("GET", url, { source: cell, target: cell, swap: "innerHTML" }).catch(() => {});
+  note.textContent = "This did not load. Close it and try again.";
 }
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest(".row-toggle");
   if (button) {
-    showChecks(button, button.getAttribute("aria-expanded") !== "true");
+    showRow(button.id.slice("toggle-".length), button.getAttribute("aria-expanded") !== "true");
+  }
+});
+
+document.addEventListener("htmx:configRequest", (event) => {
+  if (event.detail.elt.id === "monitor-table") {
+    const open = openRows();
+    if (open.length) {
+      event.detail.parameters.open = open.join(".");
+    }
   }
 });
 
@@ -61,25 +93,27 @@ function selectorOf(control) {
   return name ? control.localName + "[" + name + '="' + CSS.escape(control.getAttribute(name)) + '"]' : null;
 }
 
-let expanded = new Set();
+let expanded = null;
 let focused = null;
 document.addEventListener("htmx:beforeSwap", (event) => {
-  if (event.detail.target?.id === "monitor-table") {
+  const { target, xhr } = event.detail;
+  if (target?.id === "monitor-table") {
     const active = document.activeElement;
-    focused = event.detail.target.contains(active) ? selectorOf(active) : null;
-    const buttons = event.detail.target.querySelectorAll('.row-toggle[aria-expanded="true"]');
-    expanded = new Set(Array.from(buttons, (button) => button.getAttribute("aria-controls")));
+    focused = target.contains(active) ? selectorOf(active) : null;
+    expanded = new Set(openRows());
+  } else if (target?.closest(".row-details") && xhr.status >= 400) {
+    event.detail.shouldSwap = false; // An error page does not fit in a row.
   }
 });
 
 document.addEventListener("htmx:afterSwap", (event) => {
-  if (event.detail.target?.id === "monitor-table") {
-    document.querySelectorAll("#monitor-table .row-toggle").forEach((button) => {
-      if (expanded.has(button.getAttribute("aria-controls"))) {
-        showChecks(button, true);
-      }
-    });
-    expanded.clear();
+  // Once: the event comes for every piece the answer replaced.
+  if (event.detail.target?.id === "monitor-table" && expanded) {
+    // Rows opened or closed while the refresh was on its way.
+    const sent = new Set(openRows());
+    expanded.forEach((id) => sent.has(id) || showRow(id, true));
+    sent.forEach((id) => expanded.has(id) || showRow(id, false));
+    expanded = null;
     // Last, once a summary's link is visible again.
     if (focused && document.activeElement === document.body) {
       document.querySelector("#monitor-table " + focused)?.focus({ preventScroll: true });

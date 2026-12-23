@@ -44,6 +44,11 @@ function clock(date) {
   return pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
+/** The reader's zone at `date`, as it is named beside every time: "GMT+1". */
+export function zoneName(date) {
+  return isUtc(date) ? "UTC" : zone(date);
+}
+
 /** "2026-01-31 14:05 GMT+1", in the reader's time zone. */
 export function local(date) {
   const day = date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate());

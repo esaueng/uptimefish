@@ -1,6 +1,9 @@
 {% import "icons.html" as i %}
 {% import "art.html" as art %}
 {% import "strip.html" as s %}
+{#- A closed row's details are empty here: groups.js asks for them
+    (dashboard_row.html) when it opens, and the refresh brings those of the
+    rows that are open. -#}
 <div id="monitor-table" class="monitors-card{% if table.grouped %} grouped{% endif %}" data-down="{{ !table.down.is_empty() }}" hx-get="/fragments/monitors{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}" hx-trigger="every 30s" hx-swap="outerHTML">
 {% if !table.any %}
 {% if table.can_edit %}
@@ -60,39 +63,20 @@
     {% for row in group.rows %}
     <tr class="mon-row{% if row.status.class == "paused" %} is-paused{% else if row.status.class == "down" %} is-down{% endif %}" data-monitor="{{ row.id }}" data-status="{{ row.status.class }}" data-row-link>
       <td class="name-cell"><div class="cell">
-        {% if table.can_edit %}<input type="checkbox" class="select-box" form="bulk" name="id" value="{{ row.id }}" aria-label="Select {{ row.name }}">{% endif %}
+        {% if table.can_edit %}<label class="select-hit"><input type="checkbox" class="select-box" form="bulk" name="id" value="{{ row.id }}" aria-label="Select {{ row.name }}"></label>{% endif %}
         <span class="dot dot-{{ row.status.class }}" role="img" aria-label="{{ row.status.label }}" title="{{ row.status.label }}"></span>
         <a class="row-link" href="/monitors/{{ row.id }}">{{ row.name }}</a>
         {% if row.alerts %}<span class="bell" role="img" aria-label="Alerts on" title="Alerts on">{% call i::icon("bell") %}{% endcall %}</span>{% endif %}
-        {% if !row.tags.is_empty() %}<span class="row-tags">{% for tag in row.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</span>{% endif %}
+        {% if !row.tags.is_empty() %}<span class="row-tags">{% for tag in row.tags %}<span class="tag" title="{{ tag }}">{{ tag }}</span>{% endfor %}</span>{% endif %}
       </div></td>
       <td class="strip-cell">{% call s::strip(row.strip, row.id) %}{% endcall %}</td>
       <td class="num col-24h"><span class="n-pct {{ row.day.class }}">{{ row.day.text }}</span></td>
       <td class="num col-30d">{{ row.month.text }}</td>
       <td class="num col-avg">{% if let Some(avg) = row.avg %}{{ avg }} <span class="unit">ms</span>{% else %}–{% endif %}</td>
-      <td class="changed">{% if let Some(when) = row.changed %}<time datetime="{{ when.iso }}" data-relative title="{{ when.exact }}">{{ when.words }}</time>{% else %}<span>–</span>{% endif %}<button type="button" class="row-toggle" id="toggle-{{ row.id }}" aria-expanded="false" aria-controls="checks-{{ row.id }}" aria-label="More about {{ row.name }}">{% call i::icon("chevron-down") %}{% endcall %}</button></td>
+      <td class="changed">{% if let Some(when) = row.changed %}<time datetime="{{ when.iso }}" data-relative title="{{ when.exact }}">{{ when.words }}</time>{% else %}<span>–</span>{% endif %}<button type="button" class="row-toggle" id="toggle-{{ row.id }}" aria-expanded="{{ row.open }}" aria-controls="checks-{{ row.id }}" aria-label="More about {{ row.name }}">{% call i::icon("chevron-down") %}{% endcall %}</button></td>
     </tr>
-    <tr class="row-details" id="checks-{{ row.id }}" hidden>
-      <td colspan="6"><div class="check-summary">
-        <span class="fact"><span class="micro">Status</span><b class="t-{{ row.status.class }}">{{ row.status.label }}</b></span>
-        {% if let Some(when) = row.changed %}<span class="fact"><span class="micro">Since</span><b><time datetime="{{ when.iso }}" data-relative title="{{ when.exact }}">{{ when.words }}</time></b></span>{% endif %}
-        <span class="fact"><span class="micro">24h uptime</span><b>{{ row.day.text }}</b></span>
-        <span class="fact"><span class="micro">30d uptime</span><b>{{ row.month.text }}</b></span>
-        {% if let Some(avg) = row.avg %}<span class="fact"><span class="micro">24h average</span><b>{{ avg }} ms</b></span>{% endif %}
-        <span class="fact"><span class="micro">Recent checks</span><b>{{ row.strip.label }}</b></span>
-        {% if !row.tags.is_empty() %}<span class="fact"><span class="micro">Tags</span><span>{% for tag in row.tags %}<span class="tag">{{ tag }}</span> {% endfor %}</span></span>{% endif %}
-        <div class="actions">
-          <a class="button small" id="view-{{ row.id }}" href="/monitors/{{ row.id }}">View monitor</a>
-          {% if table.can_edit %}
-          <a class="button small" id="edit-{{ row.id }}" href="/monitors/{{ row.id }}/edit">Edit</a>
-          <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false">
-            <input type="hidden" name="id" value="{{ row.id }}">
-            <input type="hidden" name="return" value="/{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}">
-            {% if row.status.class == "paused" %}<button class="button small" id="pause-{{ row.id }}" type="submit" name="action" value="resume">Resume</button>{% else %}<button class="button small" id="pause-{{ row.id }}" type="submit" name="action" value="pause">Pause</button>{% endif %}
-          </form>
-          {% endif %}
-        </div>
-      </div></td>
+    <tr class="row-details" id="checks-{{ row.id }}"{% if !row.open %} hidden{% endif %}>
+      <td colspan="6">{% if row.open %}{% let query = &table.query %}{% let can_edit = table.can_edit %}{% include "dashboard_row.html" %}{% endif %}</td>
     </tr>
     {% endfor %}
   </tbody>

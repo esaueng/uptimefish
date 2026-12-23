@@ -108,6 +108,8 @@ async fn a_channel_with_nothing_filled_in_marks_everything_missing() {
                 "{kind}: {field}"
             );
         }
+        assert!(refused.text.contains("Give it a name."));
+        assert!(!refused.text.contains("Required."), "{kind}");
         // The chosen kind is still the chosen one.
         assert!(refused.text.contains(&format!("value=\"{kind}\" checked")));
     }
@@ -391,4 +393,152 @@ async fn a_preview_too_large_to_keep_asks_for_the_file_again() {
     previewed.ok();
     assert!(previewed.text.contains("choose it again below"));
     assert!(!previewed.text.contains("Import now"));
+}
+
+/// The list says how many monitors use a channel, and warns where none does.
+#[tokio::test]
+async fn channels_say_how_many_monitors_use_them() {
+    const UNUSED: &str = "No monitor uses it, so it never alerts";
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let ops = app.channel(account, "Ops", true).await;
+    let list = async || {
+        let page = app.get("/channels").cookie(&owner).send().await;
+        page.ok();
+        page.text
+    };
+    assert!(!list().await.contains(UNUSED), "nothing to use it yet");
+    let mut ids = Vec::new();
+    for name in ["One", "Two"] {
+        let id = app.http_monitor(account, name, "https://example.com/");
+        ids.push(id.await);
+    }
+    assert!(list().await.contains(UNUSED));
+    for (id, words) in ids
+        .iter()
+        .zip(["Used by 1 monitor<", "Used by 2 monitors<"])
+    {
+        let set = app.store.set_monitor_channels(account, *id, &[ops]).await;
+        set.unwrap();
+        let page = list().await;
+        assert!(page.contains(words) && !page.contains(UNUSED), "{page}");
+    }
+}
+
+/// A new channel can be used for the monitors there are, beside the
+/// channels they have.
+#[tokio::test]
+async fn a_new_channel_can_alert_for_existing_monitors() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let form = async || app.get("/channels/new").cookie(&owner).send().await.text;
+    assert!(!form().await.contains("name=\"existing\""), "no monitors");
+    let ops = app.channel(account, "Ops", true).await;
+    let one = app.http_monitor(account, "One", "https://example.com/");
+    let one = one.await;
+    let two = app.http_monitor(account, "Two", "https://example.com/");
+    let two = two.await;
+    let set = app.store.set_monitor_channels(account, one, &[ops]).await;
+    set.unwrap();
+    let page = form().await;
+    assert!(tag(&page, "<input id=\"f-existing\"").contains(" checked"));
+    assert!(page.contains("the 2 monitors I already have"), "{page}");
+
+    let create = async |name: &str, extra: &[(&str, &str)]| {
+        let mut fields = vec![
+            ("kind", "webhook"),
+            ("name", name),
+            ("url", "https://hook.example/"),
+            ("enabled", "on"),
+        ];
+        fields.extend(extra);
+        app.post("/channels")
+            .cookie(&owner)
+            .form(&fields)
+            .send()
+            .await
+    };
+    let apart = create("Apart", &[]).await;
+    assert_eq!(apart.redirect(), Some("/channels"), "{}", apart.text);
+    assert_eq!(app.alerts(account, one).await, [ops]);
+    let both = create("Both", &[("existing", "on")]).await;
+    assert!(
+        both.header("set-cookie")
+            .unwrap()
+            .starts_with("uf_done=channel-added-for.2;")
+    );
+    let channels = app.store.channels(account).await.unwrap();
+    let new = channels.iter().find(|c| c.name == "Both").unwrap().id;
+    let mut alerts = app.alerts(account, one).await;
+    alerts.sort_unstable();
+    assert_eq!(alerts, [ops, new], "added to the one it had");
+    assert_eq!(app.alerts(account, two).await, [new]);
+
+    // The choice survives a mistake elsewhere on the form.
+    let refused = create("", &[]).await.text;
+    assert!(!tag(&refused, "<input id=\"f-existing\"").contains(" checked"));
+}
+
+#[tokio::test]
+async fn a_wrong_recipient_is_named() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let send = async |recipients: &str| {
+        let fields = [
+            ("kind", "email"),
+            ("name", "Us"),
+            ("recipients", recipients),
+        ];
+        let sent = app.post("/channels").cookie(&owner).form(&fields);
+        let sent = sent.send().await;
+        assert_eq!(sent.status, StatusCode::UNPROCESSABLE_ENTITY);
+        sent.text
+    };
+    let page = send("ana@example.com\nbob.example.com").await;
+    assert!(
+        page.contains("“bob.example.com” is not an email address."),
+        "{page}"
+    );
+    let many: Vec<String> = (0..21).map(|n| format!("a{n}@example.com")).collect();
+    let page = send(&many.join("\n")).await;
+    assert!(page.contains("There are 21 addresses here"), "{page}");
+}
+
+/// Picking another kind swaps fields in beside the picker: reading all of
+/// them out would talk over the choice.
+#[tokio::test]
+async fn swapped_fields_are_not_live_regions() {
+    let app = app().await;
+    let owner = app.setup().await;
+    for (path, id) in [
+        ("/monitors/new", "check-fields"),
+        ("/channels/new", "kind-fields"),
+    ] {
+        let page = app.get(path).cookie(&owner).send().await;
+        let fields = tag(&page.ok().text, &format!("<div id=\"{id}\""));
+        assert!(!fields.contains("aria-live"), "{fields}");
+    }
+}
+
+#[tokio::test]
+async fn an_import_that_is_not_json_says_so_where_it_came_from() {
+    let app = app().await;
+    let owner = app.setup().await;
+    for (field, file, words) in [
+        ("file", Some("a.json"), "This is not a JSON file."),
+        ("json", None, "This is not JSON."),
+    ] {
+        let (content_type, body) = multipart(&[
+            ("action", None, "preview"),
+            ("mode", None, "skip"),
+            (field, file, "PK nonsense"),
+        ]);
+        let sent = app.post("/settings/transfer/import").cookie(&owner);
+        let sent = sent.body(&content_type, body).send().await;
+        assert_eq!(sent.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(sent.text.contains(words), "{field}: {}", sent.text);
+        assert!(sent.text.contains(&format!("id=\"e-{field}\"")), "{field}");
+    }
 }

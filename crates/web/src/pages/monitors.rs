@@ -22,6 +22,7 @@ use super::dashboard::When;
 use super::incidents::{IncidentRow, incident_rows};
 use super::{Confirm, StatusView, html, html_with, states, status_of};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, headline, sentence};
 use crate::format::{self, Stamp};
 use crate::forms::FieldErrors;
@@ -100,14 +101,14 @@ pub(crate) struct RangeQuery {
     /// `failed` after a save whose group, tags or channels could not be
     /// applied.
     labels: Option<String>,
-    /// `saved` after choosing who to alert.
-    alerts: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct TypeQuery {
     #[serde(rename = "type")]
     kind: Option<String>,
+    /// Set while editing a monitor that has a ping URL.
+    ping: Option<String>,
 }
 
 /// `GET /monitors/new`'s query: the check type, and starting values for a
@@ -343,8 +344,6 @@ struct MonitorPage {
     maintenance: Option<MaintenanceNote>,
     /// The last save could not apply the requested group, tags or channels.
     labels_failed: bool,
-    /// The channels were just saved.
-    alerts_saved: bool,
     /// Said in place of the results until there are any.
     first_check: &'static str,
     /// How soon the first check runs, when this server runs it.
@@ -407,8 +406,9 @@ struct PingIssued {
 struct MaintenanceNote {
     id: u64,
     title: String,
-    /// In the window now; otherwise it is planned.
+    /// In the window now, since then; otherwise it is planned.
     active: bool,
+    starts: Timestamp,
     /// When it ends if active, otherwise when it starts.
     at: Stamp,
 }
@@ -522,7 +522,6 @@ pub(crate) async fn show(
     let record = state.api().storage().monitor(user.account(), id).await?;
     let mut page = monitor_page(&state, &user, &record, query.range.as_deref(), None).await?;
     page.labels_failed = query.labels.as_deref() == Some("failed");
-    page.alerts_saved = query.alerts.as_deref() == Some("saved");
     html(&page)
 }
 
@@ -702,16 +701,18 @@ async fn monitor_page(
             id: window.id.get(),
             title: window.title.clone(),
             active: window.is_active(now),
+            starts: window.starts_at,
             at: Stamp(if window.is_active(now) {
                 window.ends_at
             } else {
                 window.starts_at
             }),
         });
-    let status = if !monitor.paused && maintenance.as_ref().is_some_and(|note| note.active) {
-        StatusView::MAINTENANCE
-    } else {
-        StatusView::of(status_of(record, monitor_state))
+    let changed = monitor_state.and_then(|state| state.since);
+    let (status, since) = match &maintenance {
+        _ if monitor.paused => (StatusView::of(status_of(record, monitor_state)), None),
+        Some(note) if note.active => (StatusView::MAINTENANCE, Some(note.starts)),
+        _ => (StatusView::of(status_of(record, monitor_state)), changed),
     };
     let (group, tags) = Labels::of(state, account, id, record.group).await?;
     Ok(MonitorPage {
@@ -723,7 +724,6 @@ async fn monitor_page(
             .collect(),
         maintenance,
         labels_failed: false,
-        alerts_saved: false,
         first_check: if monitor.paused {
             "No checks yet."
         } else if !monitor.check.is_active() {
@@ -743,10 +743,7 @@ async fn monitor_page(
         target: target(&monitor.check),
         target_url: monitor.check.http().map(|http| http.url.to_string()),
         status,
-        since: monitor_state
-            .and_then(|state| state.since)
-            .filter(|_| !monitor.paused)
-            .map(|at| When::of(now, at)),
+        since: since.map(|at| When::of(now, at)),
         paused: monitor.paused,
         strip: strip::strip(&strip_checks),
         strip_span,
@@ -830,8 +827,10 @@ pub(crate) async fn check_fields(
     Query(query): Query<TypeQuery>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let mut form = MonitorForm::new(query.kind.as_deref().unwrap_or("http"));
+    form.has_ping_url = query.ping.is_some();
     html(&CheckFields {
-        form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
+        form,
         errors: FieldErrors::default(),
     })
 }
@@ -897,7 +896,7 @@ pub(crate) async fn create(
         Some(secret) => {
             Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
         }
-        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
+        None => Ok(saved(&headers, id, labels_failed, "monitor-created")),
     }
 }
 
@@ -938,13 +937,14 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// Where a saved monitor's page is, flagging a group or tags that could
-/// not be applied so the page can say so.
-fn saved_location(id: MonitorId, labels_failed: bool) -> String {
+/// To a saved monitor's page, which says so, or warns of a group, tags or
+/// channels that could not be applied.
+fn saved(headers: &HeaderMap, id: MonitorId, labels_failed: bool, code: &'static str) -> Response {
+    let page = format!("/monitors/{}", id.get());
     if labels_failed {
-        format!("/monitors/{}?labels=failed", id.get())
+        see_other(headers, &format!("{page}?labels=failed"))
     } else {
-        format!("/monitors/{}", id.get())
+        said(see_other(headers, &page), code)
     }
 }
 
@@ -1050,6 +1050,7 @@ pub(crate) async fn edit_form(
         .monitor(user.account(), MonitorId(id))
         .await?;
     let mut form = MonitorForm::from_monitor(&record.monitor);
+    form.has_ping_url = record.has_ping_token;
     (form.group, form.tags) =
         Labels::of(&state, user.account(), record.monitor.id, record.group).await?;
     form.runs_from = Some(
@@ -1090,7 +1091,8 @@ pub(crate) async fn update(
         .await?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let agents = agent_choices(&state, &user).await?;
-    let invalid = |form: MonitorForm, errors: FieldErrors| {
+    let invalid = |mut form: MonitorForm, errors: FieldErrors| {
+        form.has_ping_url = existing.has_ping_token;
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             &FormPage {
@@ -1141,7 +1143,7 @@ pub(crate) async fn update(
         Some(secret) => {
             Ok(with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await)
         }
-        None => Ok(see_other(&headers, &saved_location(id, labels_failed))),
+        None => Ok(saved(&headers, id, labels_failed, "monitor-saved")),
     }
 }
 
@@ -1174,7 +1176,12 @@ async fn set_paused(
 ) -> Result<Response, WebError> {
     let id = path_id(id)?;
     actions::set_paused(state.api(), user, MonitorId(id), paused).await?;
-    Ok(see_other(headers, &format!("/monitors/{id}")))
+    let code = if paused {
+        "monitor-paused"
+    } else {
+        "monitor-resumed"
+    };
+    Ok(said(see_other(headers, &format!("/monitors/{id}")), code))
 }
 
 /// `GET /monitors/{id}/delete`: asks first.
@@ -1220,7 +1227,7 @@ pub(crate) async fn delete(
 ) -> Result<Response, WebError> {
     let id = path_id(&id)?;
     actions::delete_monitor(state.api(), &user, MonitorId(id)).await?;
-    Ok(see_other(&headers, "/"))
+    Ok(said(see_other(&headers, "/"), "monitor-deleted"))
 }
 
 /// `POST /monitors/{id}/ping-token`: issues a new ping URL and shows it
@@ -1259,7 +1266,10 @@ pub(crate) async fn set_channels(
         }
     }
     actions::set_monitor_channels(state.api(), &user, MonitorId(id), ids).await?;
-    Ok(see_other(&headers, &format!("/monitors/{id}?alerts=saved")))
+    Ok(said(
+        see_other(&headers, &format!("/monitors/{id}")),
+        "alerts-saved",
+    ))
 }
 
 #[cfg(test)]
@@ -1377,10 +1387,11 @@ mod tests {
 
     #[test]
     fn a_failed_label_save_is_flagged_in_the_redirect() {
-        assert_eq!(saved_location(MonitorId(3), false), "/monitors/3");
-        assert_eq!(
-            saved_location(MonitorId(3), true),
-            "/monitors/3?labels=failed"
-        );
+        let to = |failed| {
+            let response = saved(&HeaderMap::new(), MonitorId(3), failed, "monitor-saved");
+            response.headers()["location"].to_str().unwrap().to_owned()
+        };
+        assert_eq!(to(false), "/monitors/3");
+        assert_eq!(to(true), "/monitors/3?labels=failed");
     }
 }

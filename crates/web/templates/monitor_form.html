@@ -9,7 +9,7 @@
 <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form monitor-form" novalidate>
   {#- The kind of check. Changing it asks for that kind's fields, for here
       and for the two places further down that depend on it. -#}
-  <fieldset class="group first" id="f-type" hx-get="/monitors/check-fields" hx-include="#f-type input:checked" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change" hx-sync="this:replace">
+  <fieldset class="group first" id="f-type" hx-get="/monitors/check-fields{% if form.has_ping_url %}?ping=1{% endif %}" hx-include="#f-type input:checked" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change" hx-sync="this:replace">
     <legend>What to check</legend>
     {% if editing.is_some() %}
     <details class="kind-now">
@@ -21,7 +21,7 @@
     {% endif %}
   </fieldset>
   <div class="fields">
-    <div id="check-fields" aria-live="polite"{% if editing.is_some() || !errors.is_empty() %} data-filled{% endif %}>
+    <div id="check-fields"{% if editing.is_some() || !errors.is_empty() %} data-filled{% endif %}>
       {% include "monitor_fields.html" %}
     </div>
     {% call m::input("name", "Name", form.name, "text", form.name_hint(), errors) %}{% endcall %}

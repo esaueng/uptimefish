@@ -14,6 +14,7 @@ use uptimefish_storage::ApiTokenId;
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, sentence};
 use crate::format::{self, Stamp};
 use crate::forms::{FieldErrors, checked};
@@ -213,5 +214,5 @@ pub(crate) async fn delete(
         .storage()
         .delete_api_token(user.account(), ApiTokenId(id))
         .await?;
-    Ok(see_other(&headers, "/tokens"))
+    Ok(said(see_other(&headers, "/tokens"), "token-deleted"))
 }

@@ -22,12 +22,12 @@
       <label for="f-body">Post an update</label>
       <div class="starters" role="group" aria-label="Start with">
         {% if incident.open %}
-        <button type="button" class="chip" data-fill="#f-body" data-fill-with="We are looking into this.">Looking into it</button>
-        <button type="button" class="chip" data-fill="#f-body" data-fill-with="We have found the cause and are working on a fix.">Found the cause</button>
-        <button type="button" class="chip" data-fill="#f-body" data-fill-with="A fix is in place and we are watching it.">Fix in place</button>
+        <button type="button" class="chip" data-starter="#f-body" data-words="We are looking into this.">Looking into it</button>
+        <button type="button" class="chip" data-starter="#f-body" data-words="We have found the cause and are working on a fix.">Found the cause</button>
+        <button type="button" class="chip" data-starter="#f-body" data-words="A fix is in place and we are watching it.">Fix in place</button>
         {% else %}
-        <button type="button" class="chip" data-fill="#f-body" data-fill-with="This is fixed. Sorry for the trouble.">It is fixed</button>
-        <button type="button" class="chip" data-fill="#f-body" data-fill-with="What happened: ">What happened</button>
+        <button type="button" class="chip" data-starter="#f-body" data-words="This is fixed. Sorry for the trouble.">It is fixed</button>
+        <button type="button" class="chip" data-starter="#f-body" data-words="What happened: ">What happened</button>
         {% endif %}
       </div>
       <textarea id="f-body" class="prose" name="body" rows="3" placeholder="What people should know"{% if errors.has("body") %} aria-invalid="true" aria-describedby="e-body h-body"{% else %} aria-describedby="h-body"{% endif %}>

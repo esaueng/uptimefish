@@ -15,7 +15,9 @@
 //! makes, and what is wrong with a draft. None of them stores anything.
 //!
 //! The themes that come with Uptime Fish can be opened here as an unsaved
-//! draft, previewed like any other.
+//! draft, previewed like any other. Saving one of the account's own themes
+//! changes that theme; saving anything else makes a new one
+//! ([`own_themes`](crate::own_themes)).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,14 +34,14 @@ use uptimefish_core::theme::{
 };
 use url::form_urlencoded;
 
-use super::appearance::{CUSTOM, Picture};
+use super::appearance::Picture;
 use super::{html, html_with};
-use crate::auth::{SignedIn, see_other};
+use crate::auth::{SignedIn, is_htmx, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::{FieldErrors, SelectOption, options};
 use crate::layout::Layout;
+use crate::own_themes::{self, FISH, MAX_OWN, OwnTheme, Themes};
 use crate::state::WebState;
-use crate::theme_pack;
 
 /// Where the studio lives, and where its preview stylesheet is served.
 pub(crate) const ROUTE: &str = "/account/theme";
@@ -201,6 +203,8 @@ pub(crate) struct ColourField {
     pub name: String,
     /// Its name with the scheme, for people who cannot see the columns.
     pub label: String,
+    /// `Dark` or `Light`.
+    pub scheme: &'static str,
     pub value: String,
     /// What the checks found wrong with it.
     pub problems: Vec<String>,
@@ -230,15 +234,17 @@ pub(crate) struct FontField {
 
 /// A theme to start from, as a link with its main colours.
 pub(crate) struct StartFrom {
-    pub slug: &'static str,
+    pub slug: String,
     pub name: String,
     pub picture: Picture,
     /// The draft on the page was opened from it.
     pub current: bool,
+    pub in_use: bool,
 }
 
-/// The slug that starts from the Fish theme's colours.
-pub(crate) const FISH: &str = "fish";
+/// Where a draft came from when it was not a theme: a brand colour, or JSON.
+const BRAND: &str = "brand";
+const PASTED: &str = "pasted";
 
 /// The studio with the theme called `slug` open.
 pub(crate) fn start_url(slug: &str) -> String {
@@ -266,19 +272,20 @@ pub(crate) fn brand_of(pack: &ThemePack) -> String {
         .to_string()
 }
 
-/// The themes to start from, with `current` marked: the Fish theme, those
-/// that come with Uptime Fish and the account's own, `custom`, if it is not
-/// the one the studio opens by itself.
-fn start_from(current: Option<&str>, custom: Option<&ThemePack>) -> Vec<StartFrom> {
-    let entry = |slug: &'static str, name: &str, pack: &ThemePack| StartFrom {
-        slug,
+/// The themes to start from: the account's own, the Fish theme and those
+/// that come with Uptime Fish. `current` is the one the draft came from.
+fn start_from(current: &str, themes: &Themes) -> Vec<StartFrom> {
+    let entry = |slug: &str, name: &str, pack: &ThemePack| StartFrom {
+        slug: slug.to_owned(),
         name: name.to_owned(),
         picture: Picture::of(pack),
-        current: current == Some(slug),
+        current: current == slug,
+        in_use: themes.in_use == slug,
     };
-    custom
-        .map(|pack| entry(CUSTOM, &pack.name, pack))
-        .into_iter()
+    themes
+        .own
+        .iter()
+        .map(|own| entry(&own.id, &own.pack.name, &own.pack))
         .chain([entry(FISH, "Fish", &ThemePack::fish())])
         .chain(
             PRESETS
@@ -356,12 +363,20 @@ struct EditorPage {
     check_route: &'static str,
     moods_route: &'static str,
     import_route: &'static str,
-    /// The name of the theme the studio opens by itself, when the draft was
-    /// opened from another.
-    saved_name: Option<String>,
-    /// The account's own theme, when saving this draft replaces it.
-    replaces: Option<String>,
     start_from: Vec<StartFrom>,
+    /// Where the draft came from, for the form to send back.
+    started_from: String,
+    /// The name of the account's own theme that saving changes.
+    changes: Option<String>,
+    /// The account's own theme with the name of a pasted one, which saving
+    /// writes over.
+    replaces: Option<OwnTheme>,
+    /// The ready-made theme the draft came from, and the name to give it
+    /// once it is changed.
+    ready_made: Option<(&'static str, String)>,
+    /// How many themes the account has, when that leaves no room for this
+    /// draft.
+    full: Option<usize>,
     theme_name: String,
     brand: String,
     moods: Vec<MoodCard>,
@@ -388,8 +403,12 @@ struct EditorPage {
     /// The colours "Fix contrast for me" just changed.
     fixed: Vec<String>,
     saved: bool,
-    /// The stored pack as JSON, for copying into a file or an agent.
-    stored_json: Option<String>,
+    /// A saved pack's name and JSON, for copying into a file or an agent:
+    /// the account's own theme the draft came from or replaces, otherwise
+    /// the one in use.
+    saved_json: Option<(String, String)>,
+    /// A theme is in use to reset.
+    can_reset: bool,
     /// A pasted pack that could not be read, and why.
     pasted: String,
     paste_error: Option<String>,
@@ -418,8 +437,11 @@ struct Draft {
     preview: bool,
     /// The draft holds changes somebody made by hand.
     unsaved: bool,
-    /// The theme to start from that the draft was opened from.
-    started_from: Option<&'static str>,
+    /// Where the draft came from: a theme's slug, [`BRAND`] or [`PASTED`].
+    started_from: String,
+    /// The slug of the account's own theme that a pasted one has the name
+    /// of, once the page has said that saving writes over it.
+    replaces: String,
     saved: bool,
 }
 
@@ -440,6 +462,8 @@ impl Draft {
                 "fix" => draft.fix = !value.is_empty(),
                 "dark" => draft.dark = !value.is_empty(),
                 "light" => draft.light = !value.is_empty(),
+                "started_from" => draft.started_from = value,
+                "replaces" => draft.replaces = value,
                 "saved" => draft.saved = true,
                 _ if key.starts_with("dark.") || key.starts_with("light.") => {
                     draft.colours.insert(key, value);
@@ -450,20 +474,32 @@ impl Draft {
         draft
     }
 
-    /// The unsaved draft of a theme to start from, by its slug. `custom` is
-    /// the account's own.
-    fn start_from(slug: &str, custom: Option<&ThemePack>) -> Option<Self> {
-        let (mut draft, slug) = match slug {
-            FISH => (Self::from_pack(None), FISH),
-            CUSTOM => (Self::from_pack(Some(custom?)), CUSTOM),
-            _ => {
-                let preset = Preset::find(slug)?;
-                (Self::from_pack(Some(&preset.pack())), preset.slug)
-            }
+    /// The unsaved draft of a theme to start from, by its slug.
+    fn start_from(slug: &str, themes: &Themes) -> Option<Self> {
+        let mut draft = match slug {
+            FISH => Self::from_pack(None),
+            _ => Self::from_pack(Some(&themes.pack(slug)?)),
         };
         draft.preview = true;
-        draft.started_from = Some(slug);
+        slug.clone_into(&mut draft.started_from);
         Some(draft)
+    }
+
+    /// The theme in use, unchanged.
+    fn in_use(themes: &Themes) -> Self {
+        let mut draft = Self::from_pack(themes.stored.as_ref());
+        draft.started_from.clone_from(&themes.in_use);
+        draft
+    }
+
+    /// The account's own theme that saving the draft changes or replaces;
+    /// `None` when it makes a new one.
+    fn target<'a>(&self, themes: &'a Themes) -> Option<&'a OwnTheme> {
+        themes.own(&self.started_from).or_else(|| {
+            themes
+                .named(&self.name)
+                .filter(|own| self.started_from == PASTED && own.id == self.replaces)
+        })
     }
 
     /// The unsaved draft of a theme made from a brand colour, or `None` when
@@ -475,6 +511,7 @@ impl Draft {
         draft.brand = colour.to_string();
         draft.mood = mood.as_str().to_owned();
         draft.preview = true;
+        BRAND.clone_into(&mut draft.started_from);
         Some(draft)
     }
 
@@ -639,31 +676,6 @@ fn fish_colour(scheme: &str, key: &str) -> String {
         .map_or_else(String::new, |(_, c)| c.to_string())
 }
 
-/// What is known about the account's themes when the studio opens.
-struct Themes {
-    /// The theme in use.
-    stored: Option<ThemePack>,
-    /// The account's own theme: the one in use or the one it put aside.
-    custom: Option<ThemePack>,
-}
-
-impl Themes {
-    async fn load(state: &WebState, user: &SignedIn) -> Result<Self, WebError> {
-        let stored = actions::account_theme(state.api(), user.account()).await?;
-        let custom = if theme_pack::slug_of(stored.as_ref()) == CUSTOM {
-            stored.clone()
-        } else {
-            theme_pack::kept(state, user.account()).await?
-        };
-        Ok(Self { stored, custom })
-    }
-
-    /// Whether the account's own theme is the one in use.
-    fn custom_in_use(&self) -> bool {
-        theme_pack::slug_of(self.stored.as_ref()) == CUSTOM
-    }
-}
-
 /// The studio for `draft`, with `problems` shown by their fields.
 fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes) -> EditorPage {
     let mut errors = FieldErrors::default();
@@ -690,12 +702,13 @@ fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes)
                 .map(|colour| ColourRow {
                     label: colour.label,
                     hint: colour.hint,
-                    fields: ["dark", "light"]
+                    fields: [("dark", "Dark"), ("light", "Light")]
                         .into_iter()
-                        .map(|scheme| {
+                        .map(|(scheme, title)| {
                             let name = format!("{scheme}.{}", colour.key);
                             ColourField {
                                 label: format!("{}, {scheme}", colour.label),
+                                scheme: title,
                                 value: draft.colour(scheme, colour.key),
                                 problems: by_colour.remove(&name).unwrap_or_default(),
                                 name,
@@ -713,19 +726,11 @@ fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes)
         layout.theme_css = Some(format!("{PREVIEW_ROUTE}?{}", draft.query()));
     }
     let brand = draft.brand.parse::<Color>().unwrap_or(EYE);
-    let saved_name = draft
-        .started_from
-        .or_else(|| (draft.preview && !draft.mood.is_empty()).then_some("brand"))
-        .and(themes.stored.as_ref())
-        .map(|pack| pack.name.clone());
-    // Only a theme in use is written over: one put aside stays there.
-    let replaces = themes
-        .stored
-        .as_ref()
-        .filter(|_| themes.custom_in_use() && saved_name.is_some())
-        .filter(|_| draft.started_from != Some(CUSTOM))
-        .map(|pack| pack.name.clone());
-    let custom = themes.custom.as_ref().filter(|_| !themes.custom_in_use());
+    let replaces = (draft.started_from == PASTED)
+        .then(|| themes.own(&draft.replaces))
+        .flatten();
+    let target = draft.target(themes);
+    let copied = themes.own(&draft.started_from).or(replaces);
     EditorPage {
         layout,
         route: ROUTE,
@@ -733,9 +738,15 @@ fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes)
         check_route: CHECK_ROUTE,
         moods_route: MOODS_ROUTE,
         import_route: IMPORT_ROUTE,
-        saved_name,
-        replaces,
-        start_from: start_from(draft.started_from, custom),
+        start_from: start_from(&draft.started_from, themes),
+        started_from: draft.started_from.clone(),
+        changes: themes
+            .own(&draft.started_from)
+            .map(|own| own.pack.name.clone()),
+        replaces: replaces.cloned(),
+        ready_made: Preset::find(&draft.started_from)
+            .map(|preset| (preset.name, themes.name_for_version_of(preset.name))),
+        full: (target.is_none() && themes.is_full()).then_some(themes.own.len()),
         theme_name: draft.name.clone(),
         brand: brand.to_string(),
         moods: mood_cards(brand, mood(&draft.mood)),
@@ -772,10 +783,11 @@ fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes)
         colour_problems,
         fixed: Vec::new(),
         saved: draft.saved,
-        stored_json: themes
-            .stored
-            .as_ref()
-            .and_then(|p| serde_json::to_string_pretty(p).ok()),
+        saved_json: copied
+            .map(|own| &own.pack)
+            .or(themes.stored.as_ref())
+            .and_then(|pack| Some((pack.name.clone(), serde_json::to_string_pretty(pack).ok()?))),
+        can_reset: themes.stored.is_some(),
         pasted: String::new(),
         paste_error: None,
     }
@@ -910,24 +922,27 @@ pub(crate) async fn show(
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let themes = Themes::load(&state, &user).await?;
+    let themes = Themes::load(&state, user.account()).await?;
     let start = pairs
         .iter()
-        .find_map(|(key, value)| (key == "start").then_some(value.as_str()));
+        .find_map(|(key, value)| (key == "start").then_some(value.as_str()))
+        .filter(|slug| *slug != themes.in_use);
     let asked = Draft::from_pairs(pairs.clone());
     let mut draft = start
-        .and_then(|slug| Draft::start_from(slug, themes.custom.as_ref()))
+        .and_then(|slug| Draft::start_from(slug, &themes))
         .or_else(|| Draft::from_brand(&asked.brand, &asked.mood))
-        .unwrap_or_else(|| Draft::from_pack(themes.stored.as_ref()));
+        .unwrap_or_else(|| Draft::in_use(&themes));
     // Only the saved theme was saved: a theme just opened to start from
     // is not, whatever the link says.
     draft.saved = !draft.preview && asked.saved;
     html(&editor(&user, &draft, &[], &themes))
 }
 
-/// `POST /account/theme`: checks the draft and stores it, or shows every
-/// problem by its field. With `fix`, puts its colours right and shows it
-/// again instead of storing it. Owners and admins only.
+/// `POST /account/theme`: checks the draft, stores it and puts it in use, or
+/// shows every problem by its field. A theme that is not ready-made changes
+/// the account's own one it was opened from, or joins them. With `fix`,
+/// puts the draft's colours right and shows it again instead of storing it.
+/// Owners and admins only.
 pub(crate) async fn save(
     State(state): State<WebState>,
     user: SignedIn,
@@ -938,10 +953,11 @@ pub(crate) async fn save(
     let mut draft = Draft::from_pairs(pairs);
     draft.preview = true;
     draft.unsaved = true;
+    let _writing = own_themes::writing().await;
+    let mut themes = Themes::load(&state, user.account()).await?;
     if draft.fix
         && let Some((repaired, changed)) = draft.repaired()
     {
-        let themes = Themes::load(&state, &user).await?;
         let mut page = editor(&user, &repaired, &[], &themes);
         page.fixed = changed
             .iter()
@@ -949,19 +965,47 @@ pub(crate) async fn save(
             .collect();
         return html(&page);
     }
-    match ThemePack::parse(draft.pack()) {
-        Ok(_) => {
-            actions::set_account_theme(state.api(), &user, draft.pack()).await?;
+    let target = draft.target(&themes).map(|own| own.id.clone());
+    let parsed = ThemePack::parse(draft.pack());
+    let own = !parsed
+        .as_ref()
+        .is_ok_and(|pack| own_themes::ready_made(pack).is_some());
+    let refused = own
+        .then(|| {
+            themes
+                .name_taken(&draft.name, target.as_deref())
+                .or_else(|| (target.is_none() && themes.is_full()).then(no_room))
+        })
+        .flatten();
+    let mut problems = parsed.as_ref().err().cloned().unwrap_or_default();
+    problems.extend(refused.map(|message| Problem {
+        path: "name".into(),
+        message,
+    }));
+    match parsed {
+        Ok(pack) if problems.is_empty() => {
+            let value = json!(pack);
+            if own {
+                themes.put(target.as_deref(), pack);
+            }
+            // The list first: if the second write fails, nothing is lost.
+            themes.keep(&state, &user).await?;
+            actions::set_account_theme(state.api(), &user, value).await?;
             Ok(see_other(&headers, &format!("{ROUTE}?saved=1")))
         }
-        Err(problems) => {
-            let themes = Themes::load(&state, &user).await?;
-            html_with(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &editor(&user, &draft, &problems, &themes),
-            )
-        }
+        _ => html_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &editor(&user, &draft, &problems, &themes),
+        ),
     }
+}
+
+/// Why one more theme is refused.
+fn no_room() -> String {
+    format!(
+        "An account can have {MAX_OWN} themes of its own, and yours has that many. Delete one in \
+         Appearance, then save this one."
+    )
 }
 
 /// A pasted theme pack.
@@ -972,15 +1016,17 @@ pub(crate) struct Pasted {
 }
 
 /// `POST /account/theme/import`: opens a pasted pack as an unsaved draft,
-/// with whatever is wrong with its colours shown by their fields. Stores
+/// with whatever is wrong with its colours shown by their fields. What
+/// cannot be read is said beside it, and the draft on the page stays. Stores
 /// nothing. Owners and admins only.
 pub(crate) async fn import(
     State(state): State<WebState>,
     user: SignedIn,
+    headers: HeaderMap,
     Form(pasted): Form<Pasted>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let themes = Themes::load(&state, &user).await?;
+    let themes = Themes::load(&state, user.account()).await?;
     let read = serde_json::from_str::<Value>(&pasted.json)
         .map_err(|_| "That is not JSON. Copy the whole theme, from { to }.".to_owned())
         .and_then(|value| {
@@ -992,6 +1038,10 @@ pub(crate) async fn import(
             let mut draft = Draft::from_pack(Some(&pack));
             draft.preview = true;
             draft.unsaved = true;
+            PASTED.clone_into(&mut draft.started_from);
+            if let Some(own) = themes.named(&pack.name) {
+                draft.replaces.clone_from(&own.id);
+            }
             let problems = pack.validate();
             let status = if problems.is_empty() {
                 StatusCode::OK
@@ -1001,11 +1051,23 @@ pub(crate) async fn import(
             html_with(status, &editor(&user, &draft, &problems, &themes))
         }
         Err(message) => {
-            let draft = Draft::from_pack(themes.stored.as_ref());
-            let mut page = editor(&user, &draft, &[], &themes);
+            let mut page = editor(&user, &Draft::in_use(&themes), &[], &themes);
             page.pasted = pasted.json;
             page.paste_error = Some(message);
-            html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
+            let mut response = html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)?;
+            if is_htmx(&headers) {
+                // Only this part of the page, so the draft above it stays.
+                for (name, value) in [
+                    ("hx-retarget", "#studio-files"),
+                    ("hx-reselect", "#studio-files"),
+                    ("hx-reswap", "outerHTML"),
+                ] {
+                    response
+                        .headers_mut()
+                        .insert(name, HeaderValue::from_static(value));
+                }
+            }
+            Ok(response)
         }
     }
 }
@@ -1164,28 +1226,55 @@ mod tests {
 
     #[test]
     fn a_theme_to_start_from_opens_as_an_unsaved_draft() {
+        let mut themes = Themes::read(None, None);
         for preset in &PRESETS {
-            let draft = Draft::start_from(preset.slug, None).unwrap();
+            let draft = Draft::start_from(preset.slug, &themes).unwrap();
             assert!(draft.preview && draft.dark && draft.light);
-            assert_eq!(draft.started_from, Some(preset.slug));
+            assert_eq!(draft.started_from, preset.slug);
             assert_eq!(draft.pack(), serde_json::to_value(preset.pack()).unwrap());
             assert!(draft.preview_pack().is_ok(), "{}", preset.name);
+            assert!(draft.target(&themes).is_none());
         }
-        let fish = Draft::start_from(FISH, None).unwrap();
+        let fish = Draft::start_from(FISH, &themes).unwrap();
         assert_eq!(fish.pack(), Draft::from_pack(None).pack());
         assert!(fish.preview);
-        assert!(Draft::start_from("nope", None).is_none());
-        assert!(Draft::start_from(CUSTOM, None).is_none());
-        let list = start_from(Some("kelp"), None);
-        assert_eq!(list.len(), PRESETS.len() + 1);
-        assert_eq!(list[0].slug, FISH);
+        assert!(Draft::start_from("nope", &themes).is_none());
+
+        let acme = themes.put(None, ThemePack::from_brand("Acme", EYE, Mood::Bold));
+        let draft = Draft::start_from(&acme, &themes).unwrap();
+        assert_eq!(draft.name, "Acme");
+        assert_eq!(draft.target(&themes).map(|own| &own.id), Some(&acme));
+
+        let list = start_from("kelp", &themes);
+        assert_eq!(list.len(), PRESETS.len() + 2);
         assert_eq!(
-            list.iter()
-                .filter(|t| t.current)
-                .map(|t| t.slug)
-                .collect::<Vec<_>>(),
-            ["kelp"]
+            (list[0].slug.as_str(), list[1].slug.as_str()),
+            (acme.as_str(), FISH)
         );
+        let current: Vec<_> = list.iter().filter(|t| t.current).map(|t| &t.slug).collect();
+        assert_eq!(current, ["kelp"]);
+        let in_use: Vec<_> = list.iter().filter(|t| t.in_use).map(|t| &t.slug).collect();
+        assert_eq!(in_use, [FISH]);
+    }
+
+    /// A pasted theme replaces the one with its name only while it has that
+    /// name, and only once the page has said so.
+    #[test]
+    fn a_pasted_theme_replaces_only_what_the_page_named() {
+        let mut themes = Themes::read(None, None);
+        let acme = themes.put(None, ThemePack::from_brand("Acme", EYE, Mood::Bold));
+        let target = |name: &str, from: &str, replaces: &str| {
+            let draft = Draft::from_pairs(pairs(&[
+                ("name", name),
+                ("started_from", from),
+                ("replaces", replaces),
+            ]));
+            draft.target(&themes).is_some()
+        };
+        assert!(target("Acme", PASTED, &acme));
+        assert!(!target("Acme", PASTED, ""));
+        assert!(!target("Acme 2", PASTED, &acme));
+        assert!(!target("Acme", BRAND, &acme));
     }
 
     /// The name is stored as typed, as the API stores it.

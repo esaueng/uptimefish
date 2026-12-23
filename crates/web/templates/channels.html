@@ -4,7 +4,7 @@
 {% block content %}
 <section class="card flush" aria-labelledby="channels-heading">
   <div class="card-head">
-    <div><h2 id="channels-heading">Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers. Choose which monitors use each channel on the monitor’s own page.</p></div>
+    <div><h2 id="channels-heading">Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers.{% if layout.can_edit() && any_monitors && !channels.is_empty() %} To use a channel for more monitors, tick them on the <a class="link" href="/">Monitors</a> page and pick it under “Alert with”.{% endif %}</p></div>
     {% if layout.can_edit() && !channels.is_empty() %}<a class="button primary" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
   </div>
 {% if channels.is_empty() %}
@@ -26,6 +26,9 @@
         <span>{{ channel.kind }}</span>
         {% if channel.enabled %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>On</span>
         {% else %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Off</span><span>Sends no alerts</span>{% endif %}
+        {% if channel.monitors > 0 %}<span>Used by {{ channel.monitors }} monitor{% if channel.monitors != 1 %}s{% endif %}</span>
+        {% else if any_monitors %}<span class="badge badge-warn">No monitor uses it, so it never alerts</span>
+        {% else %}<span>No monitors to use it yet</span>{% endif %}
       </div>
     </div>
     {% if layout.can_edit() %}

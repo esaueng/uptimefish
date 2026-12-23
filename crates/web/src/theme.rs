@@ -7,6 +7,10 @@
 //! pages are cached by shared caches, so they never vary by cookie: their
 //! `theme-init.js` applies the cookie before first paint instead.
 //!
+//! `uf_still` is `1` for somebody who wants the scenery to keep still, which
+//! signed-in pages render as `data-still`. On public status pages it never
+//! moves.
+//!
 //! The cookies are read once per request by [`layer`], which makes them
 //! available to [`Layout`](crate::layout::Layout) through a task-local, so
 //! handlers do not pass them around.
@@ -18,6 +22,8 @@ use axum::response::Response;
 
 /// The theme cookie's name.
 pub const THEME_COOKIE: &str = "uf_theme";
+/// The cookie of somebody who wants the scenery to keep still.
+pub const STILL_COOKIE: &str = "uf_still";
 /// The cookie listing collapsed dashboard groups.
 pub const COLLAPSED_COOKIE: &str = "uf_collapsed";
 
@@ -26,6 +32,8 @@ pub const COLLAPSED_COOKIE: &str = "uf_collapsed";
 pub(crate) struct Prefs {
     /// `Some("light")`, `Some("dark")`, or `None` to follow the system.
     pub theme: Option<&'static str>,
+    /// The scenery keeps still.
+    pub still: bool,
 }
 
 tokio::task_local! {
@@ -52,7 +60,8 @@ pub(crate) fn from_headers(headers: &HeaderMap) -> Prefs {
         Some("dark") => Some("dark"),
         _ => None,
     };
-    Prefs { theme }
+    let still = cookie(headers, STILL_COOKIE) == Some("1");
+    Prefs { theme, still }
 }
 
 /// The value of the first cookie called `name`.
@@ -90,6 +99,8 @@ mod tests {
         assert_eq!(theme("uf_theme=\"><script>"), None);
         assert_eq!(theme("xuf_theme=light"), None);
         assert_eq!(theme("uw_theme=light"), None, "the old name is gone");
+        assert!(from_headers(&headers("uf_theme=dark; uf_still=1")).still);
+        assert!(!from_headers(&headers("uf_still=0")).still);
         assert_eq!(from_headers(&HeaderMap::new()), Prefs::default());
         assert_eq!(current(), Prefs::default(), "outside a request");
     }

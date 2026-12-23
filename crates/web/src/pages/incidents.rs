@@ -17,6 +17,7 @@ use uptimefish_storage::{AccountId, IncidentId, IncidentNote, IncidentRecord, Pa
 use super::monitors::path_id;
 use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, headline, sentence};
 use crate::format::{self, Day, Stamp};
 use crate::forms::FieldErrors;
@@ -378,7 +379,10 @@ pub(crate) async fn add_note(
         }
     };
     match result {
-        Ok(()) => Ok(see_other(&headers, &format!("/incidents/{}", id.get()))),
+        Ok(()) => Ok(said(
+            see_other(&headers, &format!("/incidents/{}", id.get())),
+            "update-posted",
+        )),
         Err(errors) => html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             &incident_page(&state, &user, id, form.body, errors).await?,

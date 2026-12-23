@@ -12,13 +12,14 @@ use uptimefish_api::ApiError;
 use uptimefish_api::actions::{self, PageInput, PageMonitor, PageSection};
 use uptimefish_core::{MonitorId, Status};
 use uptimefish_storage::{
-    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage, StatusPageId,
-    StatusPageSection, is_valid_slug,
+    BarWindow, MAX_DESCRIPTION_BYTES, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage,
+    StatusPageId, StatusPageSection, is_valid_slug, normalize_hostname,
 };
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::{PAGE_LIVE, said, said_of};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
@@ -64,10 +65,45 @@ pub(crate) struct MonitorChoice {
     pub display_name: String,
 }
 
+impl MonitorChoice {
+    /// Its place on the page, last when none is given. `None` if that is
+    /// not a whole number.
+    fn order(&self) -> Option<u32> {
+        if self.position.is_empty() {
+            Some(u32::MAX)
+        } else {
+            self.position.parse().ok()
+        }
+    }
+
+    fn wrong_order(&self) -> bool {
+        self.listed && self.order().is_none()
+    }
+
+    fn name_too_long(&self) -> bool {
+        self.listed && self.display_name.trim().len() > MAX_NAME_BYTES
+    }
+}
+
 /// A section in the form. An empty name shows no heading.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SectionChoice {
     pub name: String,
+}
+
+impl SectionChoice {
+    fn too_long(&self) -> bool {
+        self.name.trim().len() > MAX_NAME_BYTES
+    }
+}
+
+/// `API`, `API and Web`, `API, Web and Mail`.
+fn and(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => name.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
 }
 
 /// The error for posted uptime bars that are neither `24h` nor `90d`.
@@ -118,6 +154,12 @@ struct FormPage {
 }
 
 impl FormPage {
+    /// Whether the page is still to be made. Until then its address can
+    /// follow its title.
+    fn is_new(&self) -> bool {
+        self.action == NEW
+    }
+
     /// The look and extras in brief, shown while they are folded away.
     fn options_brief(&self) -> String {
         let bars = if self.form.bar_window == "24h" {
@@ -143,6 +185,9 @@ impl FormPage {
         self.errors.has("bar_window") || self.errors.has("custom_hostname")
     }
 }
+
+/// Where a new page's form goes.
+const NEW: &str = "/status-pages";
 
 /// Where status pages are: `https://uptime.example/status/`.
 fn base(state: &WebState) -> String {
@@ -407,46 +452,48 @@ impl PageForm {
         if self.bad_bar_window {
             errors.add("bar_window", BAD_BAR_WINDOW);
         }
+        // Every one that needs a change, so none turns up on the next try.
+        let which = |wrong: fn(&MonitorChoice) -> bool| -> Vec<String> {
+            let wrong = self.monitors.iter().filter(|choice| wrong(choice));
+            wrong.map(|choice| choice.name.clone()).collect()
+        };
+        let mut fixes = Vec::new();
         if self.unknown {
-            errors.add(
-                "monitors",
-                "A listed monitor no longer exists. Check the list and save again.",
+            fixes.push(
+                "A listed monitor no longer exists. Check the list and save again.".to_owned(),
             );
         }
-        if self
-            .sections
-            .iter()
-            .any(|section| section.name.trim().len() > MAX_NAME_BYTES)
-        {
-            errors.add("sections", "A section name is too long.");
+        let unordered = which(MonitorChoice::wrong_order);
+        if !unordered.is_empty() {
+            fixes.push(format!(
+                "Order is a whole number, such as 1. Change it for {}.",
+                and(&unordered)
+            ));
+        }
+        let long = which(MonitorChoice::name_too_long);
+        if !long.is_empty() {
+            fixes.push(format!("Shorten the name on the page of {}.", and(&long)));
+        }
+        if !fixes.is_empty() {
+            errors.add("monitors", fixes.join(" "));
+        }
+        let long: Vec<String> = (1..)
+            .zip(&self.sections)
+            .filter(|(_, section)| section.too_long())
+            .map(|(n, _)| format!("section {n}"))
+            .collect();
+        if !long.is_empty() {
+            errors.add("sections", format!("Shorten the name of {}.", and(&long)));
         }
         let mut listed: Vec<(usize, u32, usize, PageMonitor)> = Vec::new();
         for (i, choice) in self.monitors.iter().enumerate() {
             if !choice.listed {
                 continue;
             }
-            let position = if choice.position.is_empty() {
-                u32::MAX
-            } else if let Ok(position) = choice.position.parse() {
-                position
-            } else {
-                errors.add(
-                    "monitors",
-                    format!("The position of {} must be a whole number.", choice.name),
-                );
-                continue;
-            };
             let display_name = choice.display_name.trim();
-            if display_name.len() > MAX_NAME_BYTES {
-                errors.add(
-                    "monitors",
-                    format!("The display name of {} is too long.", choice.name),
-                );
-                continue;
-            }
             listed.push((
                 choice.section.clamp(1, self.sections.len().max(1)),
-                position,
+                choice.order().unwrap_or(u32::MAX),
                 i,
                 PageMonitor {
                     monitor: MonitorId(choice.id),
@@ -456,6 +503,17 @@ impl PageForm {
         }
         if self.title.trim().is_empty() {
             errors.add("title", "Give the page a title.");
+        } else if self.title.trim().len() > MAX_NAME_BYTES {
+            errors.add("title", "Shorten the title.");
+        }
+        if self.description.len() > MAX_DESCRIPTION_BYTES {
+            errors.add("description", "Shorten the description.");
+        }
+        if !self.custom_hostname.is_empty() && normalize_hostname(&self.custom_hostname).is_err() {
+            errors.add(
+                "custom_hostname",
+                "Enter only the domain, such as status.example.com.",
+            );
         }
         if self.slug.is_empty() {
             errors.add("slug", "Give the page an address.");
@@ -541,10 +599,24 @@ pub(crate) async fn list(
             subscriptions: page.subscriptions_enabled,
         });
     }
-    html(&ListPage {
-        layout: Layout::signed_in("Status pages", "status-pages", &user),
-        pages,
-    })
+    let mut layout = Layout::signed_in("Status pages", "status-pages", &user);
+    if let Some(done) = &mut layout.done {
+        done.link = pages
+            .iter()
+            .find(|page| page.published && done.page == Some(page.id))
+            .map(|page| (format!("/status/{}", page.slug), "Open the page"));
+    }
+    html(&ListPage { layout, pages })
+}
+
+/// Back to the list, which says who can see the page just saved.
+fn saved_page(headers: &HeaderMap, page: &StatusPage) -> Response {
+    let list = see_other(headers, "/status-pages");
+    if page.published {
+        said_of(list, PAGE_LIVE, page.id.get())
+    } else {
+        said(list, "page-draft")
+    }
 }
 
 /// `GET /status-pages/new`.
@@ -558,7 +630,7 @@ pub(crate) async fn new_form(
         layout: Layout::signed_in("New status page", "status-pages", &user),
         form: PageForm::new(None, &[], &monitors),
         errors: FieldErrors::default(),
-        action: "/status-pages".to_owned(),
+        action: NEW.to_owned(),
         email: state.api().dispatcher().email_configured(),
         base: base(&state),
         view: None,
@@ -579,7 +651,7 @@ pub(crate) async fn create(
         layout: Layout::signed_in("New status page", "status-pages", &user),
         form,
         errors,
-        action: "/status-pages".to_owned(),
+        action: NEW.to_owned(),
         email: state.api().dispatcher().email_configured(),
         base: base(&state),
         view: None,
@@ -594,16 +666,18 @@ pub(crate) async fn create(
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(see_other(&headers, "/status-pages")),
+        Ok(page) => Ok(saved_page(&headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &page(form, errors)),
     }
 }
 
 /// Whether a save worked, with the API's refusal beside the field it is
 /// about, or over the form when it is about none.
-fn outcome(result: Result<StatusPage, ApiError>) -> Result<Result<(), FieldErrors>, WebError> {
+fn outcome(
+    result: Result<StatusPage, ApiError>,
+) -> Result<Result<StatusPage, FieldErrors>, WebError> {
     match result {
-        Ok(_) => Ok(Ok(())),
+        Ok(page) => Ok(Ok(page)),
         Err(error)
             if matches!(
                 error.status(),
@@ -620,9 +694,13 @@ fn outcome(result: Result<StatusPage, ApiError>) -> Result<Result<(), FieldError
                     "custom_hostname",
                     "Another status page already uses this domain.".to_owned(),
                 ),
+                _ if message.contains("own hostname") => (
+                    "custom_hostname",
+                    "Uptime Fish itself is at this domain. Use another, such as \
+                     status.example.com."
+                        .to_owned(),
+                ),
                 _ if message.contains("hostname") => ("custom_hostname", message),
-                _ if message.contains("description") => ("description", message),
-                _ if message.starts_with("The name") => ("title", message),
                 _ => ("", message),
             };
             let mut errors = FieldErrors::default();
@@ -689,7 +767,7 @@ pub(crate) async fn update(
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(see_other(&headers, "/status-pages")),
+        Ok(page) => Ok(saved_page(&headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &shown(form, errors)),
     }
 }
@@ -733,7 +811,7 @@ pub(crate) async fn delete(
         .storage()
         .delete_status_page(user.account(), StatusPageId(id))
         .await?;
-    Ok(see_other(&headers, "/status-pages"))
+    Ok(said(see_other(&headers, "/status-pages"), "page-deleted"))
 }
 
 #[cfg(test)]
@@ -808,7 +886,15 @@ mod tests {
         assert_eq!(order, vec![(3, Some("API".to_owned())), (1, None)]);
 
         form.monitors[0].position = "first".into();
-        assert!(form.input().unwrap_err().has("monitors"));
+        form.monitors[2].position = "-1".into();
+        assert_eq!(
+            form.input().unwrap_err().get("monitors"),
+            Some("Order is a whole number, such as 1. Change it for m1 and m3.")
+        );
+        // One that is not on the page needs no place on it.
+        form.monitors[0].listed = false;
+        form.monitors[2].listed = false;
+        assert!(form.input().is_ok());
     }
 
     #[test]
@@ -825,13 +911,28 @@ mod tests {
         form.read(fields(&[
             ("slug", "acme"),
             ("title", "Acme"),
-            ("section_name_1", &long),
+            ("description", &"x".repeat(5_001)),
+            ("custom_hostname", "https://status.example.com/"),
+            ("section_name_1", "Fine"),
+            ("section_name_2", &long),
             ("listed_1", "on"),
             ("display_name_1", &long),
+            ("position_1", "x"),
         ]));
+        // All at once, each saying which one it is about.
         let errors = form.input().unwrap_err();
-        assert!(errors.get("sections").is_some());
-        assert!(errors.get("monitors").is_some());
+        assert_eq!(
+            errors.get("sections"),
+            Some("Shorten the name of section 2.")
+        );
+        assert_eq!(
+            errors.get("monitors"),
+            Some(
+                "Order is a whole number, such as 1. Change it for m1. \
+                 Shorten the name on the page of m1."
+            )
+        );
+        assert!(errors.has("description") && errors.has("custom_hostname"));
     }
 
     #[test]

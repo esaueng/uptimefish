@@ -83,6 +83,9 @@ function previewTicked(form) {
   name.textContent = radio.dataset.name;
   words.replaceChildren("Previewing ", name);
   document.getElementById("theme-preview-studio").setAttribute("href", radio.dataset.studio);
+  const remove = document.getElementById("theme-preview-delete");
+  remove.setAttribute("href", radio.dataset.delete);
+  remove.hidden = !radio.dataset.delete;
 }
 
 /** Back to the theme in use, with focus on its card. */

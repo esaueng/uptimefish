@@ -24,6 +24,8 @@ async fn served_with_types_and_long_caching() {
         ("actions.js", "text/javascript; charset=utf-8"),
         ("palette.js", "text/javascript; charset=utf-8"),
         ("groups.js", "text/javascript; charset=utf-8"),
+        ("filters.js", "text/javascript; charset=utf-8"),
+        ("place.js", "text/javascript; charset=utf-8"),
         ("bulk.js", "text/javascript; charset=utf-8"),
         ("forms.js", "text/javascript; charset=utf-8"),
         ("fields.js", "text/javascript; charset=utf-8"),

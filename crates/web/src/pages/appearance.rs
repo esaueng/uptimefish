@@ -1,40 +1,38 @@
 //! Settings → Appearance: how Uptime Fish looks, for this browser and for
 //! everyone in the account.
 //!
-//! Light or dark is each person's own and stays in their browser (see
-//! `js/theme.js`). The theme belongs to the account: owners and admins pick
+//! Light or dark, and whether the scenery moves, is each person's own and
+//! stays in their browser (see `js/theme.js`). The theme belongs to the account: owners and admins pick
 //! one from a gallery of small pictures, which previews on the page before
 //! it is saved, and viewers see which one is in use.
 //!
-//! An account stores one theme pack. So that trying a ready-made theme never
-//! costs anybody the one they made, choosing from the gallery first puts
-//! aside a pack that is not ready-made ([`theme_pack::keep`]), and the
-//! gallery goes on offering it.
+//! The gallery offers the ready-made themes and those the account made
+//! ([`own_themes`](crate::own_themes)). One of its own that is not in use
+//! can be deleted here.
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 use uptimefish_api::actions;
-use uptimefish_core::theme::{Color, FontStack, PRESETS, Palette, Preset, ThemePack};
+use uptimefish_core::theme::{Color, FontStack, PRESETS, Palette, ThemePack};
 
-use super::theme_editor::{self, FISH, PREVIEW_ROUTE};
+use super::theme_editor::{self, PREVIEW_ROUTE};
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::WebError;
 use crate::layout::Layout;
+use crate::own_themes::{self, FISH, Themes};
 use crate::state::WebState;
-use crate::theme_pack;
 
 pub(crate) const ROUTE: &str = "/settings/appearance";
 /// Back to the Fish theme.
 pub(crate) const RESET_ROUTE: &str = "/account/theme/reset";
-
-/// The gallery's name for the account's own theme.
-pub(crate) const CUSTOM: &str = "custom";
+/// Deletes one of the account's own themes.
+pub(crate) const DELETE_ROUTE: &str = "/account/theme/{id}/delete";
 
 /// The colours, corners and type of a small picture of the dashboard, in
 /// one scheme. They are written as SVG attributes, which the page's style
@@ -205,9 +203,9 @@ impl Picture {
 
 /// A theme in the gallery.
 struct Card {
-    /// Its value in the form: `fish`, a ready-made theme's slug or
-    /// [`CUSTOM`].
-    slug: &'static str,
+    /// Its value in the form: `fish`, a ready-made theme's slug or an own
+    /// theme's.
+    slug: String,
     name: String,
     description: &'static str,
     picture: Picture,
@@ -216,6 +214,8 @@ struct Card {
     css: String,
     /// Where the studio opens it.
     studio: String,
+    /// Where it is deleted; empty for one that cannot be.
+    delete: String,
     in_use: bool,
     /// Ticked: the theme in use, or the one being previewed.
     checked: bool,
@@ -232,8 +232,10 @@ struct AppearancePage {
     cards: Vec<Card>,
     /// The name of the theme that was just saved.
     saved: Option<String>,
-    /// A theme was asked for that is not offered.
-    unknown: bool,
+    /// A theme was just deleted.
+    deleted: bool,
+    /// Why what was asked for was not done.
+    refused: Option<&'static str>,
     /// The brand colour the studio's shortcut starts at.
     brand: String,
 }
@@ -249,58 +251,64 @@ impl AppearancePage {
         self.cards.iter().find(|card| card.checked && !card.in_use)
     }
 
-    /// Whether the account has a theme of its own.
-    fn has_custom(&self) -> bool {
-        self.cards.iter().any(|card| card.slug == CUSTOM)
+    /// Whether "Make your own" completes the last row of three cards. It has
+    /// a row to itself otherwise.
+    fn fills_the_row(&self) -> bool {
+        (self.cards.len() + 1).is_multiple_of(3)
+    }
+
+    /// Whether the card being previewed can be deleted.
+    fn can_delete(&self) -> bool {
+        self.previewed().is_some_and(|card| !card.delete.is_empty())
     }
 }
 
-/// Every theme on offer. `stored` is the account's pack and `kept` the one
-/// it put aside; the one in use is marked and `preview` ticked instead of
-/// it, when it is offered.
-fn gallery(
-    stored: Option<&ThemePack>,
-    kept: Option<&ThemePack>,
-    stored_css: Option<&str>,
-    preview: Option<&str>,
-) -> Vec<Card> {
-    let in_use = theme_pack::slug_of(stored);
-    let custom = if in_use == CUSTOM { stored } else { kept };
-    let mut cards = Vec::with_capacity(PRESETS.len() + 2);
-    if let Some(pack) = custom {
-        cards.push(Card {
-            slug: CUSTOM,
-            name: pack.name.clone(),
-            description: "Your own theme.",
-            picture: Picture::of(pack),
-            css: match stored_css {
-                Some(href) if in_use == CUSTOM => href.to_owned(),
-                _ => theme_editor::preview_url(pack),
-            },
-            studio: theme_editor::start_url(CUSTOM),
-            in_use: in_use == CUSTOM,
-            checked: false,
-        });
-    }
-    cards.push(Card {
-        slug: FISH,
-        name: "Fish".to_owned(),
-        description: "The Uptime Fish look: a harbour at night, cream paper by day.",
-        picture: Picture::of(&ThemePack::fish()),
-        css: String::new(),
-        studio: theme_editor::start_url(FISH),
-        in_use: in_use == FISH,
+/// Every theme on offer, the account's own first. The one in use is marked,
+/// and `preview` ticked instead of it when it is offered.
+fn gallery(themes: &Themes, stored_css: Option<&str>, preview: Option<&str>) -> Vec<Card> {
+    let card = |slug: &str, name: &str, description, picture, css: String| Card {
+        slug: slug.to_owned(),
+        name: name.to_owned(),
+        description,
+        picture,
+        css,
+        studio: theme_editor::start_url(slug),
+        delete: String::new(),
+        in_use: themes.in_use == slug,
         checked: false,
-    });
-    cards.extend(PRESETS.iter().map(|preset| Card {
-        slug: preset.slug,
-        name: preset.name.to_owned(),
-        description: preset.description,
-        picture: Picture::of(&preset.pack()),
-        css: format!("{PREVIEW_ROUTE}?start={}", preset.slug),
-        studio: theme_editor::start_url(preset.slug),
-        in_use: in_use == preset.slug,
-        checked: false,
+    };
+    let mut cards = Vec::with_capacity(themes.own.len() + PRESETS.len() + 1);
+    cards.extend(themes.own.iter().map(|own| {
+        let mut card = card(
+            &own.id,
+            &own.pack.name,
+            "Your own theme.",
+            Picture::of(&own.pack),
+            String::new(),
+        );
+        if card.in_use {
+            card.css = stored_css.unwrap_or_default().to_owned();
+        } else {
+            card.css = theme_editor::preview_url(&own.pack);
+            card.delete = DELETE_ROUTE.replace("{id}", &own.id);
+        }
+        card
+    }));
+    cards.push(card(
+        FISH,
+        "Fish",
+        "The Uptime Fish look: a harbour at night, cream paper by day.",
+        Picture::of(&ThemePack::fish()),
+        String::new(),
+    ));
+    cards.extend(PRESETS.iter().map(|preset| {
+        card(
+            preset.slug,
+            preset.name,
+            preset.description,
+            Picture::of(&preset.pack()),
+            format!("{PREVIEW_ROUTE}?start={}", preset.slug),
+        )
     }));
     let ticked = preview
         .and_then(|slug| cards.iter().position(|card| card.slug == slug))
@@ -318,20 +326,14 @@ async fn page(
     preview: Option<&str>,
 ) -> Result<AppearancePage, WebError> {
     let mut layout = Layout::signed_in("Appearance", "appearance", user);
-    let stored = actions::account_theme(state.api(), user.account()).await?;
-    let kept = theme_pack::kept(state, user.account()).await?;
+    let themes = Themes::load(state, user.account()).await?;
     // Only those who may change the theme may load a preview of it.
     let preview = preview.filter(|_| layout.can_edit());
-    let cards = gallery(
-        stored.as_ref(),
-        kept.as_ref(),
-        layout.theme_css.as_deref(),
-        preview,
-    );
+    let cards = gallery(&themes, layout.theme_css.as_deref(), preview);
     if let Some(card) = cards.iter().find(|card| card.checked && !card.in_use) {
         layout.theme_css = (!card.css.is_empty()).then(|| card.css.clone());
     }
-    let pack = stored.unwrap_or_else(|| ThemePack {
+    let pack = themes.stored.unwrap_or_else(|| ThemePack {
         dark: None,
         light: None,
         ..ThemePack::fish()
@@ -342,7 +344,8 @@ async fn page(
         view: Picture::live(&pack),
         cards,
         saved: None,
-        unknown: false,
+        deleted: false,
+        refused: None,
         brand: theme_editor::brand_of(&pack),
     })
 }
@@ -354,6 +357,8 @@ pub(crate) struct AppearanceQuery {
     theme: Option<String>,
     /// Set after saving.
     saved: Option<String>,
+    /// Set after deleting one.
+    deleted: Option<String>,
 }
 
 /// `GET /settings/appearance`: light or dark for this browser, and the
@@ -368,6 +373,7 @@ pub(crate) async fn show(
     if query.saved.is_some() && page.previewed().is_none() {
         page.saved = page.current().map(|card| card.name.clone());
     }
+    page.deleted = query.deleted.is_some();
     html(&page)
 }
 
@@ -379,8 +385,8 @@ pub(crate) struct Choice {
 }
 
 /// `POST /settings/appearance`: makes a theme from the gallery the
-/// account's, and puts aside the one it made itself. Owners and admins
-/// only.
+/// account's. Its own themes stay in the gallery, one stored through the API
+/// too. Owners and admins only.
 pub(crate) async fn choose(
     State(state): State<WebState>,
     user: SignedIn,
@@ -388,26 +394,14 @@ pub(crate) async fn choose(
     Form(choice): Form<Choice>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let stored = actions::account_theme(state.api(), user.account()).await?;
-    let pack = match choice.theme.as_str() {
-        FISH => None,
-        CUSTOM => {
-            let custom = if theme_pack::slug_of(stored.as_ref()) == CUSTOM {
-                stored.clone()
-            } else {
-                theme_pack::kept(&state, user.account()).await?
-            };
-            match custom {
-                Some(pack) => Some(pack),
-                None => return not_offered(&state, &user).await,
-            }
-        }
-        slug => match Preset::find(slug) {
-            Some(preset) => Some(preset.pack()),
-            None => return not_offered(&state, &user).await,
-        },
-    };
-    theme_pack::keep(&state, &user, stored.as_ref()).await?;
+    let writing = own_themes::writing().await;
+    let themes = Themes::load(&state, user.account()).await?;
+    let pack = themes.pack(&choice.theme);
+    if pack.is_none() && choice.theme != FISH {
+        drop(writing);
+        return refuse(&state, &user, NOT_OFFERED).await;
+    }
+    themes.keep(&state, &user).await?;
     match pack {
         Some(pack) => {
             actions::set_account_theme(state.api(), &user, json!(pack)).await?;
@@ -419,11 +413,69 @@ pub(crate) async fn choose(
     Ok(see_other(&headers, &format!("{ROUTE}?saved=1")))
 }
 
-/// The page again, saying that the theme asked for is not on offer.
-async fn not_offered(state: &WebState, user: &SignedIn) -> Result<Response, WebError> {
+const NOT_OFFERED: &str =
+    "That theme is not here any more, so nothing changed. Pick another below.";
+const IN_USE: &str =
+    "That theme is in use, so it was not deleted. Pick another for everyone first.";
+
+/// The page again, saying why nothing was done.
+async fn refuse(
+    state: &WebState,
+    user: &SignedIn,
+    why: &'static str,
+) -> Result<Response, WebError> {
     let mut page = page(state, user, None).await?;
-    page.unknown = true;
+    page.refused = Some(why);
     html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
+}
+
+/// `GET /account/theme/{id}/delete`: asks before deleting one of the
+/// account's own themes. Owners and admins only.
+pub(crate) async fn confirm_delete(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let themes = Themes::load(&state, user.account()).await?;
+    let Some(own) = themes.own(&id) else {
+        return refuse(&state, &user, NOT_OFFERED).await;
+    };
+    if themes.in_use == id {
+        return refuse(&state, &user, IN_USE).await;
+    }
+    html(&Confirm {
+        layout: Layout::signed_in(format!("Delete {}?", own.pack.name), "appearance", &user),
+        message: "It is not in use, so nobody's pages change. This cannot be undone.".to_owned(),
+        action: DELETE_ROUTE.replace("{id}", &id),
+        button: "Delete theme",
+        cancel: ROUTE.to_owned(),
+    })
+}
+
+/// `POST /account/theme/{id}/delete`: deletes one of the account's own
+/// themes, unless it is in use. Owners and admins only.
+pub(crate) async fn delete(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let writing = own_themes::writing().await;
+    let mut themes = Themes::load(&state, user.account()).await?;
+    let refused = if themes.own(&id).is_none() {
+        Some(NOT_OFFERED)
+    } else {
+        (themes.in_use == id).then_some(IN_USE)
+    };
+    if let Some(why) = refused {
+        drop(writing);
+        return refuse(&state, &user, why).await;
+    }
+    themes.remove(&id);
+    themes.keep(&state, &user).await?;
+    Ok(see_other(&headers, &format!("{ROUTE}?deleted=1")))
 }
 
 /// `GET /account/theme/reset`: asks before going back to the Fish theme.
@@ -441,8 +493,7 @@ pub(crate) async fn confirm_reset(user: SignedIn) -> Result<Response, WebError> 
     })
 }
 
-/// `POST /account/theme/reset`: back to the Fish theme, putting aside a
-/// theme the account made. Owners and admins only.
+/// `POST /account/theme/reset`: back to the Fish theme. Owners and admins only.
 pub(crate) async fn reset(
     State(state): State<WebState>,
     user: SignedIn,
@@ -456,6 +507,8 @@ pub(crate) async fn reset(
 
 #[cfg(test)]
 mod tests {
+    use uptimefish_core::theme::Preset;
+
     use super::*;
 
     fn acme() -> ThemePack {
@@ -467,27 +520,39 @@ mod tests {
     }
 
     fn in_use(cards: &[Card]) -> Vec<&str> {
-        cards.iter().filter(|c| c.in_use).map(|c| c.slug).collect()
+        cards
+            .iter()
+            .filter(|c| c.in_use)
+            .map(|c| c.name.as_str())
+            .collect()
     }
 
     #[test]
     fn exactly_one_theme_is_in_use_and_one_is_ticked() {
         let harbour = Preset::find("harbour").unwrap().pack();
-        for (stored, kept, cards, slug) in [
-            (None, None, 8, "fish"),
-            (Some(harbour.clone()), None, 8, "harbour"),
-            (Some(harbour), Some(acme()), 9, "harbour"),
-            (Some(acme()), None, 9, "custom"),
+        let mut beta = acme();
+        beta.name = "Beta".into();
+        for (stored, own, cards, name) in [
+            (None, None, 8, "Fish"),
+            (Some(harbour.clone()), None, 8, "Harbour"),
+            (Some(harbour), Some(acme()), 9, "Harbour"),
+            (Some(acme()), None, 9, "Acme"),
+            (Some(beta), Some(acme()), 10, "Beta"),
         ] {
-            let gallery = gallery(stored.as_ref(), kept.as_ref(), None, None);
+            let themes = Themes::read(stored, own.map(|pack| json!(pack)));
+            let gallery = gallery(&themes, None, None);
             assert_eq!(gallery.len(), cards);
-            assert_eq!(in_use(&gallery), [slug]);
+            assert_eq!(in_use(&gallery), [name]);
             assert_eq!(gallery.iter().filter(|c| c.checked).count(), 1);
+            // Only a theme of its own that nobody uses can be deleted.
+            let deletable = gallery.iter().filter(|c| !c.delete.is_empty());
+            let idle = themes.own.iter().filter(|own| own.id != themes.in_use);
+            assert_eq!(deletable.count(), idle.count());
         }
-        let gallery = gallery(None, None, None, Some("kelp"));
-        assert_eq!(in_use(&gallery), ["fish"]);
+        let gallery = gallery(&Themes::read(None, None), None, Some("kelp"));
+        assert_eq!(in_use(&gallery), ["Fish"]);
         let ticked: Vec<_> = gallery.iter().filter(|c| c.checked).collect();
-        assert_eq!((ticked.len(), ticked[0].slug), (1, "kelp"));
+        assert_eq!((ticked.len(), ticked[0].slug.as_str()), (1, "kelp"));
     }
 
     /// The pictures are truthful: each has its own theme's colours, corners,

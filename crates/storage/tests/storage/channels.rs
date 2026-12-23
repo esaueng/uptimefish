@@ -14,6 +14,7 @@ use crate::harness::{BASE, Backend, account, backend_suite, monitor, now, suite,
 suite!(
     channels_round_trip,
     monitor_links_replace_atomically,
+    monitors_are_counted_per_channel,
     deliveries_are_logged,
     a_delivery_key_is_logged_once,
     concurrent_writes_of_one_key_store_one_entry,
@@ -144,6 +145,61 @@ async fn monitor_links_replace_atomically(store: Arc<dyn Storage>) {
             .unwrap()
             .is_empty()
     );
+}
+
+async fn monitors_are_counted_per_channel(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let other = account(&*store, "Other").await;
+    assert!(
+        store
+            .channel_monitor_counts(acme.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut channels = Vec::new();
+    for (account, name) in [
+        (acme.id, "Mail"),
+        (acme.id, "Unused"),
+        (acme.id, "Chat"),
+        (other.id, "Theirs"),
+    ] {
+        let channel = store
+            .create_channel(account, &email(name), now())
+            .await
+            .unwrap();
+        channels.push(channel.id);
+    }
+    let [mail, _, chat, theirs] = channels[..] else {
+        unreachable!("four channels");
+    };
+    let mut monitors = Vec::new();
+    for (account, name, linked) in [
+        (acme.id, "api", vec![mail, chat]),
+        (acme.id, "web", vec![mail]),
+        (acme.id, "job", vec![]),
+        (other.id, "theirs", vec![theirs]),
+    ] {
+        let id = store
+            .create_monitor(account, &monitor(name), None, now())
+            .await
+            .unwrap()
+            .monitor
+            .id;
+        store
+            .set_monitor_channels(account, id, &linked)
+            .await
+            .unwrap();
+        monitors.push(id);
+    }
+    let counts = store.channel_monitor_counts(acme.id).await.unwrap();
+    assert_eq!(counts, [(mail, 2), (chat, 1)]);
+    let counts = store.channel_monitor_counts(other.id).await.unwrap();
+    assert_eq!(counts, [(theirs, 1)]);
+
+    store.delete_monitor(acme.id, monitors[0]).await.unwrap();
+    let counts = store.channel_monitor_counts(acme.id).await.unwrap();
+    assert_eq!(counts, [(mail, 1)]);
 }
 
 fn delivery(account: uptimefish_storage::AccountId, kind: &str, at: i64, ok: bool) -> NewDelivery {

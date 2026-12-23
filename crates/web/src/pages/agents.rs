@@ -25,6 +25,7 @@ use super::agent_install::{Install, parse_ranges};
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::{WebError, sentence};
 use crate::format;
 use crate::forms::FieldErrors;
@@ -374,7 +375,10 @@ pub(crate) async fn revoke(
 ) -> Result<Response, WebError> {
     let (id, token) = (path_id(&id)?, path_id(&token)?);
     actions::revoke_agent_token(state.api(), &user, LocationId(id), AgentTokenId(token)).await?;
-    Ok(see_other(&headers, &format!("/settings/agents/{id}")))
+    Ok(said(
+        see_other(&headers, &format!("/settings/agents/{id}")),
+        "token-revoked",
+    ))
 }
 
 /// `GET /settings/agents/{id}/delete`.
@@ -419,7 +423,10 @@ pub(crate) async fn delete(
 ) -> Result<Response, WebError> {
     let id = LocationId(path_id(&id)?);
     match actions::delete_agent(state.api(), &user, id).await {
-        Ok(()) => Ok(see_other(&headers, "/settings/agents")),
+        Ok(()) => Ok(said(
+            see_other(&headers, "/settings/agents"),
+            "agent-deleted",
+        )),
         Err(error) if error.status() == StatusCode::CONFLICT => {
             let errors = FieldErrors::form(sentence(error.message()));
             let page = agent_page(&state, &user, id, errors, None).await?;

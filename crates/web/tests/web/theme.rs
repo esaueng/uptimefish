@@ -435,7 +435,7 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
     let mut form = fish_dark_fields();
     form.extend(
         [
-            ("name", "Harbour"),
+            ("name", "Quayside"),
             ("dark", "on"),
             ("radius", "0"),
             ("body", ""),
@@ -462,7 +462,9 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
         .setting(account, "appearance.theme")
         .await
         .unwrap();
-    assert_eq!(stored, Some(harbour()));
+    let mut expected = harbour();
+    expected["name"] = json!("Quayside");
+    assert_eq!(stored, Some(expected));
 
     let page = app
         .get("/account/theme?saved=1")
@@ -471,7 +473,7 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
         .await;
     let html = &page.ok().text;
     assert!(html.contains("The theme is saved."));
-    assert!(html.contains(r#"value="Harbour""#));
+    assert!(html.contains(r#"value="Quayside""#));
     assert!(html.contains("The saved theme as JSON"));
 }
 
@@ -623,7 +625,7 @@ async fn saving_keeps_the_name_as_typed() {
     let saved = app
         .post("/account/theme")
         .cookie(&owner)
-        .form(&[("name", " Harbour "), ("radius", "0")])
+        .form(&[("name", " Quayside "), ("radius", "0")])
         .send()
         .await;
     assert!(saved.redirect().is_some(), "{}", saved.text);
@@ -634,7 +636,7 @@ async fn saving_keeps_the_name_as_typed() {
         .unwrap();
     assert_eq!(
         stored,
-        Some(json!({"schema": 1, "name": " Harbour ", "radius": 0}))
+        Some(json!({"schema": 1, "name": " Quayside ", "radius": 0}))
     );
 }
 
@@ -687,7 +689,9 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         );
         assert!(html.contains(preset.name), "{}", preset.name);
     }
-    assert!(!html.contains(r#"aria-current="true""#));
+    // It opens the theme in use, which is the one marked.
+    assert_eq!(html.matches(r#"aria-current="true""#).count(), 1);
+    assert!(html.contains(r#"href="/account/theme?start=fish" aria-current="true""#));
 
     // Opening one fills the form and previews it, but saves nothing.
     let sonar = Preset::find("sonar").unwrap();
@@ -760,7 +764,8 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         .await;
     let html = &page.ok().text;
     assert!(html.contains(r#"value="Sonar""#));
-    assert!(!html.contains(r#"aria-current="true""#));
+    assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
+    assert!(html.contains("No changes yet."));
     // A link that says "saved" does not mark a theme just opened as saved.
     let page = app
         .get("/account/theme?start=coral&saved=1")

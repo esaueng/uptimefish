@@ -98,6 +98,8 @@ pub(crate) struct ChannelForm {
     pub clear_headers: Option<String>,
     pub signing_secret: String,
     pub clear_signing_secret: Option<String>,
+    /// For a new channel: whether the monitors there are already use it too.
+    pub existing: Option<String>,
 }
 
 /// What an existing channel has stored, as far as the form may say: its
@@ -121,6 +123,7 @@ impl ChannelForm {
         Self {
             kind: kind.to_owned(),
             enabled: Some("on".into()),
+            existing: Some("on".into()),
             server_url: DEFAULT_NTFY_SERVER.into(),
             ..Self::default()
         }
@@ -209,11 +212,26 @@ impl ChannelForm {
         checked(self.enabled.as_ref())
     }
 
+    pub(crate) fn is_for_existing(&self) -> bool {
+        checked(self.existing.as_ref())
+    }
+
     /// The settings as notify's tagged JSON. When `stored` is of the same
     /// kind, blank secrets are left out so the stored ones are kept;
     /// otherwise every required setting must be given.
     pub(crate) fn to_config(&self, stored: Option<&Stored>) -> Result<Value, FieldErrors> {
         let keep = stored.is_some_and(|stored| stored.kind == self.kind);
+        let missing = |field: &str| match field {
+            "name" => "Give it a name.",
+            "recipients" => "Enter at least one email address.",
+            "chat_id" => "Enter the chat id.",
+            "bot_token" => "Paste the bot token.",
+            "user_key" => "Paste your user key.",
+            "app_token" => "Paste the application token.",
+            "topic" => "Enter the topic.",
+            _ if self.kind == "webhook" => "Enter the address to send to.",
+            _ => "Paste the webhook URL.",
+        };
         let mut errors = FieldErrors::default();
         let mut config = Map::new();
         config.insert("kind".into(), json!(self.kind));
@@ -225,14 +243,14 @@ impl ChannelForm {
             if !value.is_empty() {
                 config.insert(field.into(), json!(value));
             } else if !keep {
-                errors.add(field, "Required.");
+                errors.add(field, missing(field));
             }
         };
         // The API checks these too, but one at a time: this marks all of
         // them at once.
         let mut required = |field: &'static str, value: &str| {
             if value.trim().is_empty() {
-                errors.add(field, "Required.");
+                errors.add(field, missing(field));
             }
         };
         required("name", &self.name);
@@ -248,6 +266,7 @@ impl ChannelForm {
                     .split([',', ';', '\n', ' ', '\t', '\r'])
                     .filter(|address| !address.is_empty())
                     .collect();
+                check_recipients(&recipients, &mut errors);
                 config.insert("recipients".into(), json!(recipients));
             }
             "slack" | "discord" | "teams" => {
@@ -344,12 +363,41 @@ fn priority<T: std::str::FromStr + serde::Serialize>(
     }
 }
 
+/// Every recipient must be an email address, by the API's own check, which
+/// does not say which one is wrong.
+fn check_recipients(recipients: &[&str], errors: &mut FieldErrors) {
+    if recipients.len() > 20 {
+        errors.add(
+            "recipients",
+            format!(
+                "There are {} addresses here, and one channel takes up to 20.",
+                recipients.len()
+            ),
+        );
+    }
+    let bad = recipients.iter().find(|address| {
+        let alone = ChannelConfig::Email {
+            recipients: vec![(**address).to_owned()],
+        };
+        alone.validate().is_err()
+    });
+    if let Some(bad) = bad {
+        errors.add(
+            "recipients",
+            format!("“{bad}” is not an email address. Fix it or take it out."),
+        );
+    }
+}
+
 /// A URL field that is filled in must be a full URL. A blank one is left
 /// to the required-field check.
 fn check_url(text: &str, field: &'static str, errors: &mut FieldErrors) {
     let text = text.trim();
     if !text.is_empty() && Url::parse(text).is_err() {
-        errors.add(field, "Enter a full URL, starting with https://.");
+        errors.add(
+            field,
+            "That is not a full address. It starts with https://.",
+        );
     }
 }
 

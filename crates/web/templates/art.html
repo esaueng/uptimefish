@@ -55,7 +55,8 @@
 <svg class="gulls" viewBox="0 0 90 40" focusable="false"><path d="M4 22q9 -2 14 6q5 -11 14 -11M42 9q8 0 12 5q5 -9 13 -9M62 31q6 0 9 3q3 -6 11 -8"/></svg>
 {% call boat("ship") %}{% endcall %}
 <div class="water"><div class="swell"></div><div class="swell shore"></div></div>
-<svg class="pings" focusable="false"><path d="M-40 0a40 40 0 0 0 80 0"/><path d="M-40 0a40 40 0 0 0 80 0"/></svg>
+{#- One ring each: a whole drawing moves without being painted again. -#}
+<svg class="pings" focusable="false"><path d="M-40 0a40 9 0 0 0 80 0"/></svg><svg class="pings late" focusable="false"><path d="M-40 0a40 9 0 0 0 80 0"/></svg>
 </div>{% endmacro %}
 
 {#- The sea bed at the foot of the page. -#}

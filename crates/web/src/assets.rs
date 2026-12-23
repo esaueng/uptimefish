@@ -104,6 +104,16 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/groups.js"),
     },
     Asset {
+        name: "filters.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/filters.js"),
+    },
+    Asset {
+        name: "place.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/place.js"),
+    },
+    Asset {
         name: "bulk.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/bulk.js"),

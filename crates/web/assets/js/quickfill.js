@@ -3,30 +3,60 @@
 // and an address made from a title. Each only types into fields that can be
 // filled in without it. Behaviour hangs off data attributes, so a form that
 // comes back with errors needs setting up only where it shows something.
+import { zoneName } from "./time.js";
 
-/* Updates: [data-fill="#id"] puts its words into that field. */
+/* Updates: [data-starter="#id"] puts its data-words into that field. */
 
 function fill(button) {
-  const field = document.querySelector(button.dataset.fill);
+  const field = document.querySelector(button.dataset.starter);
   if (!field) {
     return;
   }
-  const starters = [...document.querySelectorAll("[data-fill]")].map((other) => other.dataset.fillWith.trim());
+  const starters = [...document.querySelectorAll("[data-starter]")].map((other) => other.dataset.words.trim());
   const typed = field.value.trim();
   // Trying another start replaces the last one; words of one's own stay.
-  field.value = !typed || starters.includes(typed) ? button.dataset.fillWith : typed + "\n" + button.dataset.fillWith;
+  field.value = !typed || starters.includes(typed) ? button.dataset.words : typed + "\n" + button.dataset.words;
   field.focus();
   field.setSelectionRange(field.value.length, field.value.length);
 }
 
-/* Maintenance: [data-window] holds a start and an end, both in UTC. */
+/* Maintenance: [data-window] holds a start and an end. The server writes and
+   reads them in UTC. Here people see and type them in their own time, as
+   everywhere else, and a hidden field of the same name carries the UTC. */
 
 const MINUTE = 60000;
 
-const read = (field) => Date.parse(field.value + "Z");
-const write = (field, at) => {
-  field.value = new Date(at).toISOString().slice(0, 16);
-};
+const pad = (n, digits = 2) => String(n).padStart(digits, "0");
+
+// Each date is converted by itself: clocks change between some of them.
+const asTyped = (date) =>
+  pad(date.getFullYear(), 4) + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+  "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
+
+const utcOf = (field) => field.parentElement.querySelector('input[type="hidden"]');
+const read = (field) => Date.parse(utcOf(field).value + "Z");
+
+function carry(field, at) {
+  utcOf(field).value = Number.isNaN(at) ? "" : new Date(at).toISOString().slice(0, 16);
+}
+
+function write(field, at) {
+  carry(field, at);
+  field.value = Number.isNaN(at) ? "" : asTyped(new Date(at));
+}
+
+function localFields(box) {
+  const { starts, ends } = windowParts(box);
+  [starts, ends].forEach((field) => {
+    const utc = document.createElement("input");
+    utc.type = "hidden";
+    utc.name = field.name;
+    utc.value = field.value;
+    field.after(utc);
+    field.removeAttribute("name");
+    write(field, read(field));
+  });
+}
 
 function inWords(minutes) {
   const parts = [
@@ -40,29 +70,25 @@ function inWords(minutes) {
     .join(" ");
 }
 
-// The same hours on the reader's own clock, for anyone not in UTC.
-function here(starts, ends) {
-  const from = new Date(starts);
-  const to = new Date(ends);
-  if (!from.getTimezoneOffset() && !to.getTimezoneOffset()) {
-    return "";
-  }
-  const day = { weekday: "short", day: "numeric", month: "short" };
-  const clock = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-  const show = (date, options) => new Intl.DateTimeFormat("en-GB", options).format(date);
-  const sameDay = show(from, day) === show(to, day);
-  return (
-    " For you that is " + show(from, { ...day, ...clock }) + " to " +
-    show(to, sameDay ? { ...clock, timeZoneName: "short" } : { ...day, ...clock, timeZoneName: "short" }) + "."
-  );
+function windowParts(box) {
+  const [starts, ends] = box.querySelectorAll('input[type="datetime-local"]');
+  return { starts, ends, lengths: [...box.querySelectorAll("[data-minutes]")] };
 }
 
-function windowParts(box) {
-  return {
-    starts: box.querySelector('[name="starts_at"]'),
-    ends: box.querySelector('[name="ends_at"]'),
-    lengths: [...box.querySelectorAll("[data-minutes]")],
-  };
+// The zone at that date, as the lists name it.
+function nameZone(field) {
+  const at = read(field);
+  const name = zoneName(new Date(Number.isNaN(at) ? Date.now() : at));
+  const label = field.labels[0];
+  label.textContent = label.textContent.replace(/\(.*\)/, name === "UTC" ? "(UTC)" : "(your time, " + name + ")");
+}
+
+// An hour that is skipped when the clocks go forward cannot be meant.
+function skipped(field) {
+  const meant = asTyped(new Date(field.value));
+  return !field.value || meant === field.value
+    ? ""
+    : " The clocks go forward then, so " + field.value.slice(11) + " becomes " + meant.slice(11) + ".";
 }
 
 function describe(box) {
@@ -71,13 +97,19 @@ function describe(box) {
   lengths.forEach((button) => {
     button.setAttribute("aria-pressed", String(Number(button.dataset.minutes) === minutes));
   });
+  nameZone(starts);
+  nameZone(ends);
   let words = "";
-  if (minutes > 0) {
-    words = "Lasts " + inWords(minutes) + "." + here(read(starts), read(ends));
-  } else if (minutes <= 0 && !box.querySelector(".error")) {
-    words = "The end needs to be after the start."; // Unless an error says so.
+  if (box.querySelector(".error")) {
+    words = minutes > 0 ? "Lasts " + inWords(minutes) + "." : ""; // The error says what is wrong.
+  } else if (minutes <= 0) {
+    words = "The end needs to be after the start.";
+  } else if (read(ends) <= Date.now()) {
+    words = "This has already ended.";
+  } else if (minutes > 0) {
+    words = "Lasts " + inWords(minutes) + ".";
   }
-  box.querySelector("[data-window-words]").textContent = words;
+  box.querySelector("[data-window-words]").textContent = words + skipped(starts) + skipped(ends);
 }
 
 function windowChanged(field) {
@@ -137,7 +169,9 @@ function tickAll(button) {
   count(list);
 }
 
-/* Addresses: [data-slug-of="#id"] follows that field until it is edited. */
+/* Addresses: [data-slug-from="#id"] follows that field until it is edited.
+   While it does it has data-slug-of, which a form shown again finds out from
+   the address: one that is not what the title makes was typed. */
 
 function slug(text) {
   return text
@@ -149,12 +183,19 @@ function slug(text) {
     .replace(/^-+|-+$/g, "");
 }
 
+function followTitle(address) {
+  const title = document.querySelector(address.dataset.slugFrom);
+  if (!address.value || address.value === slug(title.value)) {
+    address.dataset.slugOf = address.dataset.slugFrom;
+  }
+}
+
 document.addEventListener("click", (event) => {
   const button = event.target instanceof Element ? event.target.closest("button") : null;
   if (!button) {
     return;
   }
-  if (button.matches("[data-fill]")) {
+  if (button.matches("[data-starter]")) {
     fill(button);
   } else if (button.matches("[data-minutes]")) {
     setLength(button);
@@ -172,6 +213,7 @@ document.addEventListener("input", (event) => {
   } else if (field.closest("[data-ticks]") && field.type === "checkbox") {
     count(field.closest("[data-ticks]"));
   } else if (field.closest("[data-window]")) {
+    carry(field, new Date(field.value).getTime());
     windowChanged(field);
   } else if (field.matches("[data-slug-of]")) {
     field.removeAttribute("data-slug-of");
@@ -191,7 +233,13 @@ document.addEventListener("keydown", (event) => {
 });
 
 function setUp() {
-  document.querySelectorAll("[data-window]").forEach(describe);
+  document.querySelectorAll("[data-window]").forEach((box) => {
+    if (windowParts(box).starts.name) {
+      localFields(box); // Just sent, so still in UTC.
+    }
+    describe(box);
+  });
+  document.querySelectorAll("[data-slug-from]").forEach(followTitle);
   document.querySelectorAll("[data-ticks]").forEach(count);
 }
 

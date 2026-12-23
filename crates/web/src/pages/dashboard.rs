@@ -4,10 +4,10 @@
 //! parameters, so every view has a URL; the table refreshes itself by
 //! polling a fragment with the same parameters.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -17,8 +17,10 @@ use uptimefish_storage::{
     AccountId, ChannelId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
 };
 
+use super::monitors::path_id;
 use super::{StatusView, html, public, states, status_of};
 use crate::auth::{SignedIn, safe_next, see_other};
+use crate::done::said_of;
 use crate::error::WebError;
 use crate::format;
 use crate::forms::monitor::target;
@@ -91,12 +93,24 @@ pub(crate) struct Row {
     pub month: Pct,
     pub avg: Option<String>,
     pub changed: Option<When>,
+    /// Whether its details show.
+    pub open: bool,
     /// For sorting.
     day_ratio: Option<f64>,
     changed_at: Option<Timestamp>,
     day_uptime: Uptime,
     group: Option<u64>,
     search: String,
+}
+
+impl Row {
+    /// Since when it has the status shown. Unknown during maintenance:
+    /// `changed` is when the monitor last went up or down.
+    fn since(&self) -> Option<&When> {
+        self.changed
+            .as_ref()
+            .filter(|_| self.status != StatusView::MAINTENANCE)
+    }
 }
 
 /// A group of rows under a collapsible header.
@@ -311,8 +325,13 @@ impl ListQuery {
         self.statuses.len() + self.tags.len()
     }
 
-    pub(crate) fn is_filtered(&self) -> bool {
-        !self.statuses.is_empty() || !self.q.is_empty() || !self.tags.is_empty()
+    /// The list without the Filter menu's choices. The search field has a
+    /// clear button of its own.
+    pub(crate) fn clear_href(&self) -> String {
+        let mut next = self.clone();
+        next.statuses.clear();
+        next.tags.clear();
+        next.href()
     }
 }
 
@@ -404,6 +423,31 @@ struct TableFragment {
     table: Table,
 }
 
+/// What an opened row shows, on its own.
+#[derive(Template)]
+#[template(path = "dashboard_row.html")]
+struct RowFragment {
+    row: Row,
+    query: String,
+    can_edit: bool,
+}
+
+/// The page that asks before monitors are deleted in bulk.
+#[derive(Template)]
+#[template(path = "dashboard_delete.html")]
+struct ConfirmDelete {
+    layout: Layout,
+    /// Ids and names.
+    monitors: Vec<(u64, String)>,
+    /// The list to return to.
+    back: String,
+}
+
+impl ConfirmDelete {
+    /// How many monitors it lists by name.
+    const NAMED: usize = 10;
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct Dashboard {
@@ -457,7 +501,9 @@ pub(crate) async fn home(
     })
 }
 
-/// `GET /fragments/monitors`: the table and live status indicators.
+/// `GET /fragments/monitors`: the table and live status indicators. `open`
+/// names the monitors whose details are showing, separated by dots, so that
+/// only theirs are sent.
 pub(crate) async fn rows(
     State(state): State<WebState>,
     user: SignedIn,
@@ -465,15 +511,55 @@ pub(crate) async fn rows(
     RawQuery(query): RawQuery,
 ) -> Result<Response, WebError> {
     let filters = ListQuery::parse(query.as_deref());
-    let (table, counts, _) = table(&state, &user, &filters, &headers).await?;
+    let (mut table, counts, _) = table(&state, &user, &filters, &headers).await?;
+    let open = opened(query.as_deref());
+    for row in table.groups.iter_mut().flat_map(|group| &mut group.rows) {
+        row.open = open.contains(&row.id);
+    }
     html(&TableFragment { table, counts })
+}
+
+/// The monitors in the refresh's `open` parameter.
+fn opened(query: Option<&str>) -> HashSet<u64> {
+    let mut open = HashSet::new();
+    for (key, ids) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        if key == "open" {
+            open.extend(ids.split('.').filter_map(|id| id.parse::<u64>().ok()));
+        }
+    }
+    open
+}
+
+/// `GET /fragments/monitors/{id}`: what one row shows when it is opened. The
+/// query is the list's, for its buttons to return to.
+pub(crate) async fn row_details(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Result<Response, WebError> {
+    let id = path_id(&id)?;
+    let (table, _, _) = table(&state, &user, &ListQuery::default(), &headers).await?;
+    let row = table
+        .groups
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .find(|row| row.id == id)
+        .ok_or_else(WebError::not_found)?;
+    html(&RowFragment {
+        row,
+        query: ListQuery::parse(query.as_deref()).encode(),
+        can_edit: table.can_edit,
+    })
 }
 
 /// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group, tags
 /// or adds an alert channel to the chosen monitors (`id`, repeated), then
 /// returns to the list as it was (`return`). `action` is `pause`, `resume`,
 /// `delete`, `group:{id}`, `group:none`, `tag:{id}`, `untag:{id}` or
-/// `channel:{id}`.
+/// `channel:{id}`. `delete` without `confirmed` deletes nothing and answers
+/// with the page that asks.
 pub(crate) async fn bulk(
     State(state): State<WebState>,
     user: SignedIn,
@@ -484,6 +570,7 @@ pub(crate) async fn bulk(
     let mut ids = Vec::new();
     let mut action = String::new();
     let mut back = String::new();
+    let mut confirmed = false;
     for (key, value) in url::form_urlencoded::parse(&body) {
         match &*key {
             "id" => {
@@ -496,6 +583,7 @@ pub(crate) async fn bulk(
             }
             "action" => action = value.into_owned(),
             "return" => back = value.into_owned(),
+            "confirmed" => confirmed = value == "1",
             _ => {}
         }
     }
@@ -509,16 +597,37 @@ pub(crate) async fn bulk(
     }
     // Every id must be one of the account's monitors before anything
     // changes, so a stale or foreign id changes nothing.
-    let owned: HashSet<u64> = state
+    let mut owned: HashMap<u64, String> = state
         .api()
         .storage()
         .monitors(user.account())
         .await?
-        .iter()
-        .map(|record| record.monitor.id.get())
+        .into_iter()
+        .map(|record| (record.monitor.id.get(), record.monitor.name))
         .collect();
-    if ids.iter().any(|id| !owned.contains(id)) {
+    if ids.iter().any(|id| !owned.contains_key(id)) {
         return Err(WebError::not_found());
+    }
+    let back = safe_next(Some(&back));
+    let back = if back == "/" || back.starts_with("/?") {
+        back
+    } else {
+        "/"
+    };
+    if action == "delete" && !confirmed {
+        let monitors: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| Some((id, owned.remove(&id)?)))
+            .collect();
+        let title = match monitors.len() {
+            1 => "Delete this monitor?".to_owned(),
+            count => format!("Delete {count} monitors?"),
+        };
+        return html(&ConfirmDelete {
+            layout: Layout::signed_in(title, "monitors", &user),
+            monitors,
+            back: back.to_owned(),
+        });
     }
     let storage = state.api().storage();
     let account = user.account();
@@ -533,55 +642,59 @@ pub(crate) async fn bulk(
                 .map_err(|_| WebError::bad_request("unknown action")),
         }
     };
-    match action.as_str() {
+    let done = match action.as_str() {
         "pause" | "resume" => {
+            let pause = action == "pause";
             for id in &monitors {
-                actions::set_paused(state.api(), &user, *id, action == "pause").await?;
+                actions::set_paused(state.api(), &user, *id, pause).await?;
+            }
+            if pause {
+                "monitors-paused"
+            } else {
+                "monitors-resumed"
             }
         }
         "delete" => {
             for id in &monitors {
                 actions::delete_monitor(state.api(), &user, *id).await?;
             }
+            "monitors-deleted"
         }
         "group:none" => {
             storage
                 .set_monitors_group(account, &monitors, None, now)
-                .await?
+                .await?;
+            "monitors-ungrouped"
         }
         _ => {
             if let Some(group) = label("group:")? {
                 storage
                     .set_monitors_group(account, &monitors, Some(MonitorGroupId(group)), now)
                     .await?;
+                "monitors-grouped"
             } else if let Some(tag) = label("tag:")? {
                 storage.tag_monitors(account, &monitors, TagId(tag)).await?;
+                "monitors-tagged"
             } else if let Some(tag) = label("untag:")? {
                 storage
                     .untag_monitors(account, &monitors, TagId(tag))
                     .await?;
+                "monitors-untagged"
             } else if let Some(channel) = label("channel:")? {
                 // The account's own, before any monitor changes.
                 let channel = storage.channel(account, ChannelId(channel)).await?.id;
-                for id in &monitors {
-                    let linked = storage.monitor_channels(account, *id).await?;
-                    let mut linked: BTreeSet<_> = linked.into_iter().map(|c| c.id).collect();
-                    if linked.insert(channel) {
-                        actions::set_monitor_channels(state.api(), &user, *id, linked).await?;
-                    }
-                }
+                super::channels::alert_for(&state, &user, channel, &monitors).await?;
+                "monitors-alerting"
             } else {
                 return Err(WebError::bad_request("unknown action"));
             }
         }
-    }
-    let back = safe_next(Some(&back));
-    let back = if back == "/" || back.starts_with("/?") {
-        back
-    } else {
-        "/"
     };
-    Ok(see_other(&headers, back))
+    Ok(said_of(
+        see_other(&headers, back),
+        done,
+        monitors.len() as u64,
+    ))
 }
 
 /// The request's host, lowercased and without a port, when it is not the
@@ -822,6 +935,7 @@ fn row(
             .filter(|_| monitor.check.is_active())
             .map(format::ms_number),
         changed: changed_at.map(|at| When::of(now, at)),
+        open: false,
         day_ratio: day.ratio(),
         changed_at,
         day_uptime: day,

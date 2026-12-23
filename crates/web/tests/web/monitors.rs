@@ -1,9 +1,10 @@
 //! The monitor form, a monitor's page, deleting one and its ping URL.
 
 use axum::http::StatusCode;
-use uptimefish_core::{Check, HeartbeatCheck, KeywordMatch, TcpCheck};
+use uptimefish_core::{Check, HeartbeatCheck, KeywordMatch, TcpCheck, Timestamp};
+use uptimefish_storage::MaintenanceInput;
 
-use crate::harness::{App, OWNER, app};
+use crate::harness::{App, OWNER, START, app};
 
 const KINDS: [&str; 7] = ["http", "keyword", "heartbeat", "tcp", "tls", "dns", "json"];
 
@@ -334,4 +335,66 @@ async fn deleting_asks_and_offers_a_way_out() {
         .send()
         .await;
     assert!(!get(&app, &owner, &path).await.contains("pause it instead"));
+}
+
+/// During maintenance the page says since when, which is not when the
+/// monitor last changed, and links viewers to what they may open.
+#[tokio::test]
+async fn maintenance_counts_from_its_start() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let id = app.http_monitor(account, "Site", "https://example.com/");
+    let id = id.await;
+    app.incident(id).await; // Down for 10 minutes.
+    let at = |minutes: i64| Timestamp::from_unix_millis(START + minutes * 60_000);
+    let window = MaintenanceInput {
+        title: "Upgrade".into(),
+        description: String::new(),
+        starts_at: at(-180),
+        ends_at: at(60),
+        monitors: vec![id],
+    };
+    let window = app.store.create_maintenance(account, &window, app.now());
+    let window = window.await.unwrap().id;
+    let path = format!("/monitors/{id}");
+    let page = get(&app, &owner, &path).await;
+    assert!(page.contains("since 2025-12-31 21:00"), "{page}");
+    let edit = format!("href=\"/maintenance/{window}/edit\"");
+    assert!(page.contains(&edit));
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let page = get(&app, &viewer, &path).await;
+    assert!(!page.contains(&edit) && page.contains("<a href=\"/maintenance\">Upgrade</a>"));
+}
+
+/// Editing a job that pings us does not promise it a new URL.
+#[tokio::test]
+async fn an_edited_heartbeat_keeps_its_ping_url() {
+    const KEEPS: &str = "Your job keeps its ping URL";
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let fields = [
+        ("type", "heartbeat"),
+        ("name", "Backup"),
+        ("interval", "300"),
+        ("timeout", "10"),
+        ("failure_threshold", "1"),
+        ("grace", "60"),
+    ];
+    let made = app.post("/monitors").cookie(&owner).form(&fields);
+    assert!(made.send().await.text.contains("Copy this URL now"));
+    let id = app.store.monitors(account).await.unwrap()[0].monitor.id;
+    let edit = get(&app, &owner, &format!("/monitors/{id}/edit")).await;
+    assert!(edit.contains(KEEPS));
+    // Also after a mistake, and on trying another kind and coming back.
+    let refused = app.post(&format!("/monitors/{id}")).cookie(&owner);
+    let refused = refused.form(&[("type", "heartbeat"), ("interval", "x")]);
+    assert!(refused.send().await.text.contains(KEEPS));
+    let fragment = "/monitors/check-fields?ping=1";
+    assert!(edit.contains(&format!("hx-get=\"{fragment}\"")));
+    let back = format!("{fragment}&type=heartbeat");
+    assert!(get(&app, &owner, &back).await.contains(KEEPS));
+    let new = get(&app, &owner, "/monitors/new?type=heartbeat").await;
+    assert!(!new.contains(KEEPS));
 }

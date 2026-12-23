@@ -18,10 +18,16 @@
     {% if let Some(message) = errors.get("kind") %}<p class="error" id="e-kind">{{ message }}</p>{% endif %}
   </fieldset>
   {% call m::input("name", "Name", form.name, "text", "How you will recognise it, such as On-call or #alerts.", errors) %}{% endcall %}
-  <div id="kind-fields" aria-live="polite">
+  <div id="kind-fields">
     {% include "channel_fields.html" %}
   </div>
   {% call m::checkbox("enabled", "Send alerts through this channel", form.is_enabled(), "Turn it off to keep its settings but send nothing.") %}{% endcall %}
+  {% if monitors > 0 %}
+  <div class="field check">
+    <input id="f-existing" name="existing" type="checkbox" value="on"{% if form.is_for_existing() %} checked{% endif %}>
+    <label for="f-existing">Also use it for the {% if monitors == 1 %}monitor{% else %}{{ monitors }} monitors{% endif %} I already have <span class="hint">Their other channels stay as they are.</span></label>
+  </div>
+  {% endif %}
   <div class="form-actions">
     <button type="submit" class="button primary">{% if channel.is_some() %}Save changes{% else %}Add channel{% endif %}</button>
     <a class="button subtle" href="/channels">Cancel</a>

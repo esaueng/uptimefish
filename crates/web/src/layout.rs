@@ -9,7 +9,7 @@ use uptimefish_storage::Role;
 
 use crate::auth::SignedIn;
 use crate::state::WebState;
-use crate::{assets, theme};
+use crate::{assets, done, theme};
 
 tokio::task_local! {
     /// Whether push agents are enabled, for the request being handled.
@@ -45,6 +45,8 @@ pub(crate) struct Layout {
     /// `light` or `dark` when the person chose one; `None` follows the
     /// system.
     pub theme: Option<&'static str>,
+    /// The person wants the scenery to keep still.
+    pub still: bool,
     /// The state of the monitors, for the favicon: `down` while any is
     /// down, `maint` while one is in maintenance,
     /// otherwise `calm`. The dashboard counts them as it renders; other
@@ -54,6 +56,8 @@ pub(crate) struct Layout {
     /// The account's theme stylesheet, loaded after `app.css`, when it has
     /// a theme pack.
     pub theme_css: Option<String>,
+    /// What the form that led here did, said once.
+    pub done: Option<done::Note>,
 }
 
 /// The signed-in user, as the frame shows them.
@@ -102,8 +106,10 @@ impl Layout {
             section: "",
             user: None,
             theme: prefs.theme,
+            still: prefs.still,
             sea: "calm",
             theme_css: None,
+            done: None,
         }
     }
 
@@ -123,8 +129,10 @@ impl Layout {
                 can_edit: can_edit(current),
             }),
             theme: prefs.theme,
+            still: prefs.still,
             sea: "unknown",
             theme_css: current.theme_css().map(str::to_owned),
+            done: done::note(),
         }
     }
 

@@ -3,7 +3,7 @@
 
 use axum::http::StatusCode;
 use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Status, Timestamp};
-use uptimefish_storage::{AccountId, MaintenanceInput};
+use uptimefish_storage::{AccountId, MaintenanceFilter, MaintenanceInput, Page};
 
 use crate::harness::{App, BASE, OWNER, app};
 
@@ -161,7 +161,9 @@ async fn an_incident_says_where_its_updates_are_shown() {
     let path = format!("/incidents/{}", incident.id);
     let page = app.get(&path).cookie(&owner).send().await;
     assert!(page.text.contains("Went down:"));
-    assert!(page.text.contains("data-fill=\"#f-body\""));
+    // Another name than the monitor form's own buttons have.
+    assert!(page.text.contains("data-starter=\"#f-body\""));
+    assert!(!page.text.contains("data-fill"));
     assert!(!page.text.contains("Public: anyone can read it"));
 
     app.page(account, "draft", false, None, &[(api, None)])
@@ -223,6 +225,99 @@ async fn maintenance_is_split_into_now_next_and_over() {
 }
 
 #[tokio::test]
+async fn maintenance_that_is_over_is_refused_unless_it_was_already() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let api = app.http_monitor(account, "API", "https://a.example/").await;
+    let form = app.get("/maintenance/new").cookie(&owner).send().await;
+    // Without a script the fields are in UTC, and say so.
+    for part in ["Starts (UTC)", "Ends (UTC)", r#"name="starts_at" type="d"#] {
+        assert!(form.text.contains(part), "{part}");
+    }
+    let send = async |path: &str, title: &str, times: [&str; 2]| {
+        let monitor = api.get().to_string();
+        app.post(path)
+            .cookie(&owner)
+            .form(&[
+                ("title", title),
+                ("starts_at", times[0]),
+                ("ends_at", times[1]),
+                ("monitor", &monitor),
+            ])
+            .send()
+            .await
+    };
+    let long = "x".repeat(201);
+    let year_out = ["2025-01-01T02:00", "2025-01-01T03:00"];
+    let refused = send("/maintenance", &long, year_out).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    in_order(
+        &refused.text,
+        &["Shorten the title.", "This has already ended."],
+    );
+
+    // One that is over can still be renamed, but not moved to another past.
+    let times = ["2026-01-01T00:00", "2026-01-01T01:00"];
+    let saved = send("/maintenance", "Upgrade", times).await;
+    assert_eq!(saved.redirect(), Some("/maintenance"), "{}", saved.text);
+    app.clock.set(Timestamp::from_unix_millis(
+        app.now().as_unix_millis() + 2 * HOUR,
+    ));
+    let past = MaintenanceFilter::Past(app.now());
+    let windows = app
+        .store
+        .maintenance_windows(account, past, Page::first(1))
+        .await
+        .unwrap();
+    let edit = &format!("/maintenance/{}", windows[0].id);
+    let renamed = send(edit, "Upgraded", times).await;
+    assert_eq!(renamed.redirect(), Some("/maintenance"), "{}", renamed.text);
+    let moved = send(edit, "Upgraded", [times[0], "2026-01-01T01:30"]).await;
+    assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(moved.text.contains("This has already ended."));
+}
+
+/// quickfill.js makes the address from the title until it is edited. The
+/// form can be sent and shown again before that.
+#[tokio::test]
+async fn only_a_new_pages_address_follows_its_title() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    app.http_monitor(account, "API", "https://a.example/").await;
+    app.page(account, "acme", true, None, &[]).await;
+    let page = app.store.status_page_by_slug("acme").await.unwrap();
+    let page = page.unwrap().id;
+    let follows = r##"data-slug-from="#f-title""##;
+    let new = app.get("/status-pages/new").cookie(&owner).send().await;
+    assert!(new.text.contains(follows));
+    let fields = |op: &'static str| {
+        [
+            ("title", "My page"),
+            ("slug", "my-page"),
+            ("section_name_1", ""),
+            ("custom_hostname", "https://status.example.com"),
+            ("op", op),
+        ]
+    };
+    let send = async |path: &str, op| app.post(path).cookie(&owner).form(&fields(op)).send().await;
+    let added = send("/status-pages", "add").await;
+    added.ok();
+    assert!(added.text.contains(r#"value="my-page""#) && added.text.contains(follows));
+    let refused = send("/status-pages", "").await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("Enter only the domain"));
+    assert!(refused.text.contains(follows));
+
+    // Links to a page that is there already must keep working.
+    let path = format!("/status-pages/{page}");
+    let edit = app.get(&format!("{path}/edit")).cookie(&owner);
+    assert!(!edit.send().await.ok().text.contains("data-slug"));
+    assert!(!send(&path, "add").await.ok().text.contains("data-slug"));
+}
+
+#[tokio::test]
 async fn status_page_cards_say_how_each_page_is() {
     let app = app().await;
     let owner = app.setup().await;
@@ -276,6 +371,22 @@ async fn public_pages_explain_their_squares_and_fold_old_incidents() {
     assert!(page.text.contains("No incidents have ended"));
     // Every day says what happened in words, without a pointer.
     assert_eq!(page.text.matches(r#"<li class="q-"#).count(), 90);
+    // Tab stops once in each row, at its newest square.
+    let squares = page.text.split(r#"<li class="q-"#).skip(1);
+    let stops: Vec<bool> = squares
+        .map(|square| square.split('>').next().unwrap().contains("tabindex=\"0\""))
+        .collect();
+    assert_eq!(stops.iter().filter(|stop| **stop).count(), 1);
+    assert_eq!(stops.last(), Some(&true));
+    // What public.js keeps current is named, and the banner's words are read
+    // out when they change.
+    for part in ["banner", "key", "section-1", "past"] {
+        assert!(
+            page.text.contains(&format!("data-part=\"{part}\"")),
+            "{part}"
+        );
+    }
+    assert!(page.text.contains(r#"<div role="status"><h2>"#));
 
     for n in (1..=10).rev() {
         over(&app, api, n * DAY).await;
@@ -330,6 +441,15 @@ async fn the_palette_offers_what_a_person_may_do() {
         "{}",
         found.text
     );
+    // Each group is named by its heading, and only the field is a tab stop.
+    assert!(found.text.contains(
+        r#"<li role="group" aria-labelledby="palette-found-1"><div class="palette-group micro" id="palette-found-1">Monitors</div>"#
+    ));
+    for page in [&found.text, &home.text] {
+        for option in page.split(r#"role="option""#).skip(1) {
+            assert!(option.starts_with(r#" tabindex="-1""#));
+        }
+    }
     let none = search(owner, "zzz").await;
     assert!(none.text.contains("Nothing matches"));
 }

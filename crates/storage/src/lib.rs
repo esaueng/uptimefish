@@ -79,7 +79,7 @@ mod subscriber;
 
 pub use account::{
     Account, ApiToken, DEFAULT_ACCOUNT_NAME, MAX_NAME_BYTES, NewApiToken, NewUser, Role, Session,
-    User, UserUpdate,
+    User, UserUpdate, check_email,
 };
 pub use agent::{Agent, AgentLiveness, AgentMark, AgentToken, MAX_ACTIVE_AGENT_TOKENS};
 pub use calendar::month_bounds;

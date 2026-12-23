@@ -44,6 +44,45 @@ fn radio<'a>(html: &'a str, slug: &str) -> Option<&'a str> {
     Some(&html[at..at + html[at..].find('>').unwrap()])
 }
 
+/// The names of the account's own themes in the gallery, in order.
+fn own_themes(html: &str) -> Vec<String> {
+    html.split(r#"name="theme" value="own-"#)
+        .skip(1)
+        .map(|rest| attribute(rest, "data-name"))
+        .collect()
+}
+
+/// The slug of the account's own theme called `name`.
+fn slug(html: &str, name: &str) -> String {
+    let start = r#"name="theme" value=""#;
+    html.split(start)
+        .skip(1)
+        .find(|rest| attribute(rest, "data-name") == name)
+        .map(|rest| rest[..rest.find('"').unwrap()].to_owned())
+        .unwrap_or_else(|| panic!("{name} is not in the gallery"))
+}
+
+/// The value of the first `name` attribute in `html`.
+fn attribute(html: &str, name: &str) -> String {
+    let start = format!(r#"{name}=""#);
+    let value = &html[html.find(&start).unwrap() + start.len()..];
+    value[..value.find('"').unwrap()].to_owned()
+}
+
+async fn gallery(app: &App, session: &str) -> String {
+    let page = app.get(PAGE).cookie(session).send().await;
+    page.ok().text.clone()
+}
+
+/// Saves a theme from the studio as its form does.
+async fn save(app: &App, session: &str, name: &str, radius: &str, from: &str) -> Response {
+    app.post(STUDIO)
+        .cookie(session)
+        .form(&[("name", name), ("radius", radius), ("started_from", from)])
+        .send()
+        .await
+}
+
 fn is_in_use(html: &str, slug: &str) -> bool {
     radio(html, slug).is_some_and(|tag| tag.contains("data-in-use"))
 }
@@ -137,7 +176,7 @@ async fn owners_and_admins_see_every_theme_and_the_one_in_use() {
         }
         assert_eq!(html.matches("data-in-use").count(), 1);
         // The account has made no theme of its own.
-        assert!(radio(html, "custom").is_none());
+        assert_eq!(own_themes(html), Vec::<String>::new());
         // Nothing is being previewed, so there is nothing to save.
         assert!(html.contains(r#"id="theme-preview-bar" hidden"#));
         assert!(!html.contains(r#"id="theme-pack""#));
@@ -285,8 +324,7 @@ async fn a_theme_that_is_not_on_offer_is_refused() {
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
     set_theme(&app, account, &Preset::find("kelp").unwrap().pack()).await;
-    // The account made no theme of its own, so `custom` is none either.
-    for theme in ["nope", "", "custom", "../kelp"] {
+    for theme in ["nope", "", "own-0123456789ab", "../kelp"] {
         let refused = choose(&app, &owner, theme).await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{theme}");
         assert!(refused.text.contains("nothing changed"), "{theme}");
@@ -298,53 +336,206 @@ async fn a_theme_that_is_not_on_offer_is_refused() {
     );
 }
 
-/// An account has one theme at a time, so trying a ready-made one must not
-/// cost it the theme it made.
+/// Trying a ready-made theme must not cost an account the one it made,
+/// even one the dashboard never saved: this one came through the API.
 #[tokio::test]
-async fn the_accounts_own_theme_survives_choosing_another() {
+async fn a_theme_from_the_api_survives_choosing_another() {
     let app = app().await;
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
     set_theme(&app, account, &acme()).await;
-    let page = app.get(PAGE).cookie(&owner).send().await;
-    assert!(is_in_use(&page.ok().text, "custom"));
-    assert!(page.text.contains("Acme"));
+    let html = gallery(&app, &owner).await;
+    let own = slug(&html, "Acme");
+    assert!(is_in_use(&html, &own));
 
     for other in ["harbour", "fish", "coral"] {
         assert!(choose(&app, &owner, other).await.redirect().is_some());
-        let page = app.get(PAGE).cookie(&owner).send().await;
-        let html = &page.ok().text;
-        assert!(is_in_use(html, other), "{other}");
-        assert!(
-            radio(html, "custom")
-                .unwrap()
-                .contains(r#"data-name="Acme""#)
-        );
+        let html = gallery(&app, &owner).await;
+        assert!(is_in_use(&html, other), "{other}");
+        assert_eq!(own_themes(&html), ["Acme"]);
+        assert_eq!(slug(&html, "Acme"), own, "its slug stays");
     }
     // The studio opens it too, though it is not in use.
     let page = app
-        .get("/account/theme?start=custom")
+        .get(&format!("{STUDIO}?start={own}"))
         .cookie(&owner)
         .send()
         .await;
     assert!(page.ok().text.contains(r#"value="Acme""#));
 
-    assert!(choose(&app, &owner, "custom").await.redirect().is_some());
+    assert!(choose(&app, &owner, &own).await.redirect().is_some());
     assert_eq!(stored(&app, account).await, Some(json!(acme())));
 
-    // Resetting puts it aside as well.
+    // Resetting keeps it as well.
     let reset = app.post("/account/theme/reset").cookie(&owner).send().await;
     assert_eq!(reset.redirect(), Some("/settings/appearance?saved=1"));
     assert_eq!(stored(&app, account).await, None);
-    let page = app.get(PAGE).cookie(&owner).send().await;
-    assert!(radio(&page.ok().text, "custom").is_some());
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme"]);
 
     // And it is this account's alone.
     app.other_account("other@example.com").await;
     let stranger = app.login("other@example.com").await;
-    let page = app.get(PAGE).cookie(&stranger).send().await;
-    assert!(radio(&page.ok().text, "custom").is_none());
-    assert!(!page.text.contains("Acme"));
+    let html = gallery(&app, &stranger).await;
+    assert!(own_themes(&html).is_empty() && !html.contains("Acme"));
+    let refused = choose(&app, &stranger, &own).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Making a second theme leaves the first where it was, whatever is chosen
+/// in between.
+#[tokio::test]
+async fn an_account_keeps_every_theme_it_makes() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let saved = save(&app, &owner, "Acme A", "4", "fish").await;
+    assert_eq!(saved.redirect(), Some("/account/theme?saved=1"));
+    assert!(choose(&app, &owner, "harbour").await.redirect().is_some());
+    let saved = save(&app, &owner, "Acme B", "9", "harbour").await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    let html = gallery(&app, &owner).await;
+    assert_eq!(own_themes(&html), ["Acme A", "Acme B"]);
+    let second = slug(&html, "Acme B");
+    assert!(is_in_use(&html, &second));
+
+    assert!(choose(&app, &owner, "kelp").await.redirect().is_some());
+    let html = gallery(&app, &owner).await;
+    assert_eq!(own_themes(&html), ["Acme A", "Acme B"]);
+
+    // Opened from one of its own, saving changes that one, name and all.
+    let studio = app
+        .get(&format!("{STUDIO}?start={second}"))
+        .cookie(&owner)
+        .send()
+        .await;
+    let html = &studio.ok().text;
+    assert_eq!(attribute(html, r#"name="started_from" value"#), second);
+    assert!(html.contains("Saving changes Acme B."), "{html}");
+    let saved = save(&app, &owner, "Acme C", "12", &second).await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    let html = gallery(&app, &owner).await;
+    assert_eq!(own_themes(&html), ["Acme A", "Acme C"]);
+    assert_eq!(slug(&html, "Acme C"), second);
+    assert_eq!(stored(&app, account).await.unwrap()["radius"], 12);
+}
+
+/// Two cards with one name could not be told apart.
+#[tokio::test]
+async fn a_theme_needs_a_name_no_other_has() {
+    let app = app().await;
+    let owner = app.setup().await;
+    save(&app, &owner, "Acme", "4", "fish").await;
+    let own = slug(&gallery(&app, &owner).await, "Acme");
+    for (name, from, said) in [
+        ("acme", "fish", "You already have a theme called Acme."),
+        ("Acme", "kelp", "You already have a theme called Acme."),
+        (
+            "Kelp",
+            "kelp",
+            "Give your version a name of its own, such as Our Kelp.",
+        ),
+        ("deep sea", &own, "Deep Sea comes with Uptime Fish."),
+        ("Fish", "fish", "Fish comes with Uptime Fish."),
+    ] {
+        let refused = save(&app, &owner, name, "9", from).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        assert!(refused.text.contains(said), "{name}: {}", refused.text);
+        assert!(refused.text.contains(r#"id="e-name""#), "{name}");
+        // Where it came from is not forgotten, so saving again does the same.
+        assert_eq!(
+            attribute(&refused.text, r#"name="started_from" value"#),
+            from
+        );
+    }
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme"]);
+    // The studio's script gives a changed ready-made theme this name.
+    let page = app
+        .get(&format!("{STUDIO}?start=kelp"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(
+        page.ok()
+            .text
+            .contains(r#"data-ready-made="Kelp" data-own-name="Our Kelp""#)
+    );
+}
+
+#[tokio::test]
+async fn a_theme_that_is_not_in_use_can_be_deleted() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let account = app.account_of(OWNER).await;
+    save(&app, &owner, "Acme A", "4", "fish").await;
+    save(&app, &owner, "Acme B", "9", "fish").await;
+    let html = gallery(&app, &owner).await;
+    let delete = |name: &str| format!("/account/theme/{}/delete", slug(&html, name));
+    let (first, second) = (delete("Acme A"), delete("Acme B"));
+    assert!(html.contains(&format!(r#"data-delete="{first}""#)));
+    assert!(!html.contains(&second), "the one in use stays");
+    // Without scripts, a link previews it and offers to delete it.
+    let page = app
+        .get(&format!("{PAGE}?theme={}", slug(&html, "Acme A")))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(page.ok().text.contains(&format!(r#"href="{first}">"#)));
+
+    // It asks first.
+    let asks = app.get(&first).cookie(&owner).send().await;
+    assert!(asks.ok().text.contains("Delete Acme A?"));
+    assert!(asks.text.contains(&format!(r#"action="{first}""#)));
+
+    for (path, session, status) in [
+        (&first, &viewer, StatusCode::FORBIDDEN),
+        (&second, &owner, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let refused = app.get(path).cookie(session).send().await;
+        assert_eq!(refused.status, status, "{path}");
+        let refused = app.post(path).cookie(session).send().await;
+        assert_eq!(refused.status, status, "{path}");
+    }
+    assert_eq!(own_themes(&gallery(&app, &owner).await).len(), 2);
+
+    let deleted = app.post(&first).cookie(&owner).send().await;
+    assert_eq!(deleted.redirect(), Some("/settings/appearance?deleted=1"));
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme B"]);
+    assert_eq!(stored(&app, account).await.unwrap()["name"], "Acme B");
+    // Once more, from another tab: there is nothing to delete.
+    let again = app.post(&first).cookie(&owner).send().await;
+    assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(again.text.contains("not here any more"));
+}
+
+#[tokio::test]
+async fn an_account_with_ten_themes_is_asked_to_make_room() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    for n in 1..=10 {
+        let saved = save(&app, &owner, &format!("Acme {n}"), "4", "fish").await;
+        assert!(saved.redirect().is_some(), "{n}: {}", saved.text);
+    }
+    // Said before the work is done, and again when it is saved anyway.
+    let page = app
+        .get(&format!("{STUDIO}?start=kelp"))
+        .cookie(&owner)
+        .send()
+        .await;
+    assert!(page.ok().text.contains("You have 10 themes of your own"));
+    let refused = save(&app, &owner, "Acme 11", "4", "fish").await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text.contains("Delete one in"), "{}", refused.text);
+    // One it has can still be changed, and a ready-made one used.
+    let tenth = slug(&gallery(&app, &owner).await, "Acme 10");
+    let saved = save(&app, &owner, "Acme 10", "9", &tenth).await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    // One from the API is never lost to the limit.
+    set_theme(&app, account, &acme()).await;
+    assert!(choose(&app, &owner, "kelp").await.redirect().is_some());
+    let own = own_themes(&gallery(&app, &owner).await);
+    assert_eq!((own.len(), own.last().unwrap().as_str()), (11, "Acme"));
 }
 
 #[tokio::test]
@@ -506,7 +697,9 @@ async fn scenery_can_be_turned_off() {
         (vec!["off", "true"], json!(true)),
         (vec![], Value::Null),
     ] {
-        let mut form = vec![("name", "Acme"), ("radius", "4")];
+        let page = app.get(STUDIO).cookie(&owner).send().await;
+        let from = attribute(&page.ok().text, r#"name="started_from" value"#);
+        let mut form = vec![("name", "Acme"), ("radius", "4"), ("started_from", &from)];
         form.extend(sent.iter().map(|value| ("scenery", *value)));
         let saved = app.post(STUDIO).cookie(&owner).form(&form).send().await;
         assert!(saved.redirect().is_some(), "{}", saved.text);
@@ -556,6 +749,104 @@ async fn a_theme_opens_from_json_without_being_saved() {
         assert!(!refused.text.contains("not json <b>"), "{bad}");
     }
     assert_eq!(stored(&app, account).await, None);
+}
+
+/// A pasted theme with the name of one of the account's own is taken as its
+/// new version, and the page says so before it is saved.
+#[tokio::test]
+async fn a_pasted_theme_replaces_one_only_after_saying_so() {
+    let app = app().await;
+    let owner = app.setup().await;
+    save(&app, &owner, "Acme", "4", "fish").await;
+    let own = slug(&gallery(&app, &owner).await, "Acme");
+    let pasted = json!({ "schema": 1, "name": "Acme", "radius": 9 }).to_string();
+    let opened = app
+        .post("/account/theme/import")
+        .cookie(&owner)
+        .form(&[("json", &pasted)])
+        .send()
+        .await;
+    let html = &opened.ok().text;
+    assert!(html.contains("Saving writes over Acme,"), "{html}");
+    let replaces = attribute(html, r#"name="replaces" value"#);
+    assert_eq!(replaces, own);
+    let send = async |name: &str, replaces: &str| {
+        app.post(STUDIO)
+            .cookie(&owner)
+            .form(&[
+                ("name", name),
+                ("radius", "9"),
+                ("started_from", "pasted"),
+                ("replaces", replaces),
+            ])
+            .send()
+            .await
+    };
+    // Unsaid, it is refused; under another name both are kept.
+    let refused = send("Acme", "").await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(send("Acme 2", &replaces).await.redirect().is_some());
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme", "Acme 2"]);
+    assert!(send("Acme", &replaces).await.redirect().is_some());
+    let html = gallery(&app, &owner).await;
+    assert_eq!(own_themes(&html), ["Acme", "Acme 2"]);
+    assert!(is_in_use(&html, &own));
+}
+
+/// What cannot be read is said where it was pasted: the answer replaces that
+/// part of the page alone, and leaves the draft above it.
+#[tokio::test]
+async fn unreadable_json_leaves_the_draft_on_the_page() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let paste = async |json: &str| {
+        app.post("/account/theme/import")
+            .cookie(&owner)
+            .header("hx-request", "true")
+            .form(&[("json", json)])
+            .send()
+            .await
+    };
+    let refused = paste("{oops").await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.header("hx-retarget"), Some("#studio-files"));
+    assert_eq!(refused.header("hx-reselect"), Some("#studio-files"));
+    assert_eq!(refused.header("hx-reswap"), Some("outerHTML"));
+    assert!(refused.text.contains(r#"id="studio-files""#));
+    // A theme that opens replaces the page.
+    let opened = paste(&json!(acme()).to_string()).await;
+    assert_eq!(opened.ok().header("hx-retarget"), None);
+}
+
+/// Whether the scenery moves is each person's own, like light and dark.
+#[tokio::test]
+async fn anyone_can_keep_the_scenery_still() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let switch = |html: &str| {
+        let at = html.find(r#"<input id="f-still""#).unwrap();
+        html[at..at + html[at..].find('>').unwrap()].contains(" checked")
+    };
+    let page = app.get(PAGE).cookie(&viewer).send().await;
+    assert!(!page.ok().text.contains(" data-still>") && !switch(&page.text));
+    let page = app
+        .get(PAGE)
+        .cookie(&viewer)
+        .with_cookie("uf_theme=dark; uf_still=1")
+        .send()
+        .await;
+    assert!(switch(&page.ok().text));
+    assert!(
+        page.text
+            .contains(r#"<html lang="en" data-theme="dark" data-still>"#)
+    );
+    // The login page has scenery too.
+    let page = app.get("/login").with_cookie("uf_still=1").send().await;
+    assert!(page.ok().text.contains(r#"<html lang="en" data-still>"#));
+    // Only its own value counts.
+    let page = app.get("/login").with_cookie("uf_still=yes").send().await;
+    assert!(page.ok().text.contains(r#"<html lang="en">"#));
 }
 
 #[tokio::test]

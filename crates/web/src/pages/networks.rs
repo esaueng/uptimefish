@@ -18,6 +18,7 @@ use uptimefish_notify::Network;
 
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::WebError;
 use crate::format;
 use crate::forms::FieldErrors;
@@ -286,7 +287,10 @@ pub(crate) async fn remove_key(
         user = user.user.id.get(),
         "twingate: an owner removed the service key"
     );
-    Ok(see_other(&headers, "/settings/networks"))
+    Ok(said(
+        see_other(&headers, "/settings/networks"),
+        "key-removed",
+    ))
 }
 
 /// A key error as a sentence for the form.

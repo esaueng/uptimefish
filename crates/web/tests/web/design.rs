@@ -542,14 +542,13 @@ async fn dashboard_scripts_find_their_elements() {
         let id = controls.split_once('"').unwrap().0;
         assert!(html.contains(&format!(r#"id="checks-{id}" hidden"#)));
         assert!(html.contains(&format!(r#"id="toggle-{id}""#)));
-        assert!(html.contains(&format!(r#"id="view-{id}""#)));
         assert!(html.contains(r#"aria-label="More about API""#));
-        assert!(html.contains(r#"class="check-summary""#));
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
     for script in [
         "bulk.js",
         "groups.js",
+        "filters.js",
         "palette.js",
         "menus.js",
         "theme.js",
@@ -560,6 +559,9 @@ async fn dashboard_scripts_find_their_elements() {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for part in source.split("getElementById(\"").skip(1) {
             let id = &part[..part.find('"').unwrap()];
+            if id == "done" {
+                continue; // Only on the page a form leads to: done.rs.
+            }
             assert!(
                 page.text.contains(&format!("id=\"{id}\"")),
                 "{script} looks up #{id}, which the dashboard lacks"
@@ -573,7 +575,13 @@ async fn dashboard_scripts_find_their_elements() {
 #[test]
 fn list_scripts_keep_no_elements() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
-    for script in ["bulk.js", "groups.js", "toasts.js", "actions.js"] {
+    for script in [
+        "bulk.js",
+        "groups.js",
+        "filters.js",
+        "toasts.js",
+        "actions.js",
+    ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for line in source.lines() {
             assert!(

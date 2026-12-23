@@ -17,8 +17,15 @@ let timer = 0;
 let generation = 0;
 // What "Fix contrast for me" would set, by field.
 let fixes = {};
-// The colours before a brand colour filled them in.
-let before = null;
+// What each brand colour or mood changed, newest last, to undo one by one.
+let steps = [];
+// The brand colour, its mood and its three pictures as last filled in.
+let applied = null;
+// Bumped when a brand colour is settled on, so that all the colours passed
+// while dragging through a picker, or typing a code, are one step.
+let picking = 0;
+// The value of `picking` when the brand colour last moved.
+let moved = 0;
 // What the last fix did, said until the next edit.
 let done = "";
 let unsaved = false;
@@ -65,7 +72,7 @@ function mark(form, problems) {
     box.replaceChildren(
       ...words.map((text) => {
         const line = document.createElement("p");
-        line.textContent = text;
+        line.textContent = field.matches(".colour") ? `${input.name.startsWith("dark.") ? "Dark" : "Light"}: ${text}` : text;
         return line;
       }),
     );
@@ -97,7 +104,7 @@ async function explain(form, query, mine) {
 async function preview(form, mine, fade) {
   const query = new URLSearchParams(new FormData(form));
   // Not part of the theme.
-  ["name", "brand", "mood"].forEach((name) => query.delete(name));
+  ["name", "brand", "mood", "started_from", "replaces"].forEach((name) => query.delete(name));
   const shown = await showTheme(`${form.dataset.preview}?${query}`, { fade });
   if (mine !== generation || shown === null) {
     return;
@@ -117,9 +124,20 @@ function schedule(form, { fade = false, wait = 150, said = "" } = {}) {
   const mine = generation;
   unsaved = true;
   done = said;
+  nameIt(form);
   clearTimeout(timer);
   // Colour pickers fire many input events while dragging: wait for a pause.
   timer = setTimeout(() => preview(form, mine, fade), wait);
+}
+
+/** A ready-made theme that is changed is not that theme any more, and gets a
+ *  name of its own unless it has one. */
+function nameIt(form) {
+  const { readyMade, ownName } = form.dataset;
+  const name = form.elements.name;
+  if (readyMade && name.value.trim() === readyMade) {
+    name.value = ownName;
+  }
 }
 
 /** Sets colour fields by name, with the codes beside them. */
@@ -162,34 +180,64 @@ function readCode(text) {
   return /^[0-9a-f]{3}$/.test(hex) ? "#" + [...hex].map((digit) => digit + digit).join("") : null;
 }
 
-/** Fills in both palettes from the chosen mood of the brand colour. */
-function applyMood(form) {
+function moodCards() {
+  return document.getElementById("theme-moods");
+}
+
+/** The brand colour on the page, its mood and its three pictures. */
+function brand(form) {
+  return {
+    colour: form.elements.brand.value,
+    mood: form.querySelector('input[name="mood"]:checked')?.value,
+    cards: moodCards().innerHTML,
+  };
+}
+
+/** Fills in both palettes from the chosen mood of the brand colour. Changes
+ *  with the same `pick` are undone together. */
+function applyMood(form, pick) {
   const mood = form.querySelector('input[name="mood"]:checked');
   if (!mood) {
     return;
   }
-  before ??= colours(form);
-  fill(form, JSON.parse(mood.dataset.palettes));
+  const filled = JSON.parse(mood.dataset.palettes);
+  const last = steps.at(-1);
+  if (last && last.pick === pick) {
+    last.filled = filled;
+  } else {
+    steps.push({ pick, filled, before: colours(form), brand: applied });
+  }
+  fill(form, filled);
   form.elements.dark.checked = true;
   form.elements.light.checked = true;
+  applied = brand(form);
   document.getElementById("undo-colours").hidden = false;
   schedule(form, { fade: true, wait: 0 });
 }
 
+/** Takes back the last brand colour or mood. A colour changed by hand since
+ *  then stays. */
 function undoColours(form) {
-  if (!before) {
+  const step = steps.pop();
+  if (!step) {
     return;
   }
-  fill(form, before.all);
-  form.elements.dark.checked = before.dark;
-  form.elements.light.checked = before.light;
-  before = null;
-  document.getElementById("undo-colours").hidden = true;
+  const now = colours(form).all;
+  fill(form, Object.fromEntries(Object.entries(step.before.all).filter(([name]) => now[name] === step.filled[name])));
+  form.elements.dark.checked = step.before.dark;
+  form.elements.light.checked = step.before.light;
+  applied = step.brand;
+  form.elements.brand.value = applied.colour;
+  showCode(form.elements.brand);
+  moodCards().innerHTML = applied.cards;
   form.querySelectorAll('input[name="mood"]').forEach((radio) => {
-    radio.checked = false;
+    radio.checked = radio.value === applied.mood;
   });
-  document.getElementById("f-brand").focus();
-  schedule(form, { fade: true, wait: 0 });
+  if (steps.length === 0) {
+    document.getElementById("undo-colours").hidden = true;
+    form.elements.brand.focus();
+  }
+  schedule(form, { fade: true, wait: 0, said: "The colours are back as they were. " });
 }
 
 function markCorners(form) {
@@ -205,6 +253,9 @@ function changed(event) {
   if (!form) {
     return;
   }
+  if (event.type === "change" && (target.id === "f-brand" || target.dataset.hexFor === "f-brand")) {
+    picking += 1;
+  }
   if (target.matches("[data-hex-for]")) {
     const colour = readCode(target.value);
     const input = document.getElementById(target.dataset.hexFor);
@@ -219,7 +270,9 @@ function changed(event) {
   }
   if (target.name === "mood") {
     if (event.type === "change") {
-      applyMood(form);
+      picking += 1;
+      applyMood(form, picking);
+      picking += 1;
     }
     return;
   }
@@ -231,6 +284,9 @@ function changed(event) {
   }
   if (target.id === "f-brand") {
     // htmx fetches its moods; applyMood follows.
+    if (event.type === "input") {
+      moved = picking;
+    }
     return;
   }
   if (target.closest(".colour")) {
@@ -281,16 +337,33 @@ document.addEventListener("click", (event) => {
   }
 });
 
+// Moods for a colour the picker has left, or that was undone meanwhile, come
+// too late to be used.
+document.addEventListener("htmx:beforeSwap", (event) => {
+  const form = studio();
+  if (event.detail.target?.id === "theme-moods" && form) {
+    const colour = form.elements.brand.value;
+    event.detail.shouldSwap &&= colour !== applied.colour && event.detail.requestConfig.parameters.brand === colour;
+  }
+});
 document.addEventListener("htmx:afterSwap", (event) => {
   if (event.detail.target?.id === "theme-moods" && studio()) {
-    applyMood(studio());
+    applyMood(studio(), moved);
   }
 });
 
-// Leaving with changes asks first; saving or opening pasted JSON does not.
-document.addEventListener("submit", (event) => {
-  if (studio() && (event.target === studio() || event.target.querySelector("#f-json"))) {
+// Leaving with changes asks first. A saved theme is left without asking, but
+// only once the server says it is saved: until then, if it never answers, or
+// if it asks for a login instead, the changes are still only here.
+document.addEventListener("htmx:beforeOnLoad", (event) => {
+  if (event.detail.elt === studio() && event.detail.xhr.getResponseHeader("HX-Redirect")?.endsWith("?saved=1")) {
     unsaved = false;
+  }
+});
+// Opening JSON puts another draft in the place of this one.
+document.addEventListener("htmx:confirm", (event) => {
+  if (unsaved && event.target.querySelector?.("#f-json") && !window.confirm("Open this theme in place of the one you are making? Your changes to it are not saved.")) {
+    event.preventDefault();
   }
 });
 window.addEventListener("beforeunload", (event) => {
@@ -306,7 +379,8 @@ let shownForm = document.getElementById("theme-editor");
 /** A form that comes from the server with its problems already marked. */
 function open(form) {
   unsaved = "unsaved" in form.dataset;
-  before = null;
+  steps = [];
+  applied = brand(form);
   fixes = {};
   // The sample starts in the scheme the page is in.
   const light = document.documentElement.dataset.theme !== "dark" && (document.documentElement.dataset.theme === "light" || matchMedia("(prefers-color-scheme: light)").matches);

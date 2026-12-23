@@ -37,10 +37,12 @@ JavaScript build step and nothing else to run.
 
 The sun and moon button switches between light and dark, on the dashboard
 and on public status pages. Choose **Match my device** under **Settings →
-Appearance** to follow the device again. The choice stays in the browser.
+Appearance** to follow the device again. **Keep the scenery still**, on the
+same page, stops the boat, the waves and the fish from moving. Both choices
+stay in the browser.
 
 Owners and admins pick a theme for the whole account on the same page: one
-of eight ready-made ones, or one of their own. The theme studio makes one
+of eight ready-made ones, or one of up to ten of their own. The theme studio makes one
 from a single brand colour, for dark and light, checks that everything can
 be read, and lets you change the fonts, corners, scenery and any colour. A
 theme is checked data, not CSS, so you can also write one through the API or

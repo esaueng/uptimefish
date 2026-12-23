@@ -10,6 +10,7 @@ mod auth;
 mod content;
 mod demo;
 mod design;
+mod done;
 mod features;
 mod forms;
 mod lists;

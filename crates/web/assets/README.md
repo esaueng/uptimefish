@@ -17,25 +17,27 @@ There is no npm, Vite or other front-end build step.
 | `favicon-down.svg` | Shown while a monitor is down: the mackerel's bones on a red tile. |
 | `theme-init.js` | A classic script that applies the `uf_theme` cookie before the first paint, for cached pages. |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
-| `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
+| `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie, and the switch that keeps the scenery still (`uf_still`). |
 | `fonts/besley-700.woff2` | The headings' font; see [Fonts](#fonts). |
 | `js/fish.js` | Keeps the favicon's down badge current, and rests the monitor table's refresh and the scenery in a hidden tab. |
-| `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
+| `js/menus.js` | One open `<details>` menu at a time; Escape, outside clicks and tabbing on close it. |
 | `js/time.js` | Shows `<time data-local>` in the browser's time zone and keeps `<time data-relative>` text such as "5 minutes ago" current. |
-| `js/toasts.js` | Short messages in the corner, such as a monitor that went down while the dashboard was open. |
+| `js/toasts.js` | Short messages in the corner: what the last form did, a form the server did not answer, or a monitor that went down while the dashboard was open. |
 | `js/actions.js` | Copy buttons (`data-copy`), show-password buttons (`data-reveal`) and table rows that open where they are clicked (`data-row-link`). |
 | `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
-| `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
+| `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie, and the monitor rows that open to show more. |
+| `js/filters.js` | Keeps the open Filter menu, the focus and what is being typed when a filter replaces the monitor list. |
+| `js/place.js` | Puts back the scroll, the open rows and the focus after an action that reloads the page it was made from, such as Pause. |
 | `js/appearance.js` | Previews a theme from the gallery in Settings, Appearance on the page itself, by swapping its theme stylesheet. |
-| `js/theme_editor.js` | The theme studio's live side: previews the draft as fields change, shows each contrast problem at its field, fills in the colours a brand colour makes and asks before leaving unsaved changes. |
+| `js/theme_editor.js` | The theme studio's live side: previews the draft as fields change, shows each contrast problem at its field, fills in the colours a brand colour makes and undoes that step by step, and asks before leaving unsaved changes. |
 | `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, and fills in the usual lengths of time and the tags in use. |
-| `js/quickfill.js` | Shortcuts on forms: a length that fills in a maintenance window's end, words to start an incident update with, a filter over long lists of monitors and a status page's address from its title. |
+| `js/quickfill.js` | Shortcuts on forms: a maintenance window's times in the reader's own zone, a length that fills in its end, words to start an incident update with, a filter over long lists of monitors and a status page's address from its title. |
 | `js/kinds.js` | Keeps what was typed for each kind of notification channel while another is looked at. |
-| `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones. |
-| `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors. |
+| `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones, and what the keyboard reaches fully in view. |
+| `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors, or to the question when it comes back asking for one. |
 | `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
 | `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs, and changes their period in place. |
-| `js/public.js` | The public status pages' entry module: theme toggle, times in the reader's zone, and a quiet refresh every minute while the page is open. |
+| `js/public.js` | The public status pages' entry module: theme toggle, times in the reader's zone, the squares by keyboard, and a refresh in place every minute while the page is open. |
 
 Every script is a static file because the CSP allows no inline scripts.
 Modules import each other by relative path, which resolves inside the same

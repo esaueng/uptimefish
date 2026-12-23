@@ -37,9 +37,9 @@
   <div class="actions">
     <a class="button" href="/monitors/{{ id }}/edit">{% call i::icon("edit") %}{% endcall %}Edit</a>
     {% if paused %}
-    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button primary">{% call i::icon("play") %}{% endcall %}Resume</button></form>
+    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button primary" id="pause">{% call i::icon("play") %}{% endcall %}Resume</button></form>
     {% else %}
-    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button" title="Stop checking and alerting until you resume it">{% call i::icon("pause") %}{% endcall %}Pause</button></form>
+    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button" id="pause" title="Stop checking and alerting until you resume it">{% call i::icon("pause") %}{% endcall %}Pause</button></form>
     {% endif %}
     <a class="button subtle" href="/monitors/{{ id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete</a>
   </div>
@@ -47,15 +47,11 @@
 </div>
 
 {% if let Some(note) = maintenance %}
-<div class="notice maint" role="status">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} <a href="/maintenance/{{ note.id }}/edit">{{ note.title }}</a></p></div>
+<div class="notice maint" role="status">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} <a href="/maintenance{% if layout.can_edit() %}/{{ note.id }}/edit{% endif %}">{{ note.title }}</a></p></div>
 {% endif %}
 
 {% if labels_failed %}
 <div class="notice warn" role="alert"><p><strong>Saved, but its group, tags or alerts could not be applied.</strong> Edit the monitor to set its group and tags. Its alerts are on this page.</p></div>
-{% endif %}
-
-{% if alerts_saved %}
-<div class="notice success" role="status">Alerts saved.</div>
 {% endif %}
 
 {% if alerts_nobody() %}
@@ -163,7 +159,7 @@
       </div>
       {% endfor %}
     </fieldset>
-    <button type="submit" class="button small">Save alerts</button>
+    <button type="submit" class="button small" id="save-alerts">Save alerts</button>
   </form>
   {% else if self.linked().is_empty() %}
   <p>Nobody is told when this goes down.</p>

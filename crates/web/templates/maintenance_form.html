@@ -9,7 +9,8 @@
   {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade. Visitors see it on status pages.", errors) %}{% endcall %}
   <fieldset class="group" data-window>
     <legend>When</legend>
-    <p class="hint">These times are in UTC.</p>
+    {#- In UTC without a script; quickfill.js turns the fields and what their
+        labels say into the reader's own time. -#}
     <div class="row">
       {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
       {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
@@ -52,8 +53,9 @@
     <legend>Note for visitors</legend>
     <div class="field{% if errors.has("description") %} has-error{% endif %}">
       <label for="f-description">Description <span class="optional">optional</span></label>
-      <textarea id="f-description" class="prose" name="description" rows="3" placeholder="What is happening, and what people may notice" aria-describedby="h-description">
+      <textarea id="f-description" class="prose" name="description" rows="3" placeholder="What is happening, and what people may notice"{% if errors.has("description") %} aria-invalid="true" aria-describedby="e-description h-description"{% else %} aria-describedby="h-description"{% endif %}>
 {{ form.description }}</textarea>
+      {% if let Some(message) = errors.get("description") %}<p class="error" id="e-description">{{ message }}</p>{% endif %}
       <p class="hint" id="h-description">Shown on status pages that list these monitors.</p>
     </div>
   </fieldset>

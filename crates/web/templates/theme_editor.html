@@ -7,9 +7,12 @@
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/appearance">Appearance</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ layout.title }}</span></nav>
 <div class="page-head"><div><h2 class="studio-title">{{ layout.title }}</h2><p class="subtitle">Make a theme for everyone in the account. This page wears it as you go.</p></div></div>
 {% if saved %}<div class="notice success" role="status">The theme is saved. Every signed-in page uses it, and status pages that use the account's theme. <a href="/settings/appearance">Back to Appearance</a></div>{% endif %}
+{% if let Some(count) = full %}<div class="notice warn">You have {{ count }} themes of your own, which is as many as an account keeps. Delete one in <a href="/settings/appearance">Appearance</a> before you make another.</div>{% endif %}
 {% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>{% endif %}
 {% if !fixed.is_empty() %}<div class="notice success" role="status" tabindex="-1">Everything reads well now. {{ fixed.join(", ") }}. Save the theme to keep it.</div>{% endif %}
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %} autocomplete="off" novalidate>
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
+  <input type="hidden" name="started_from" value="{{ started_from }}">
+  {% if let Some(own) = replaces %}<input type="hidden" name="replaces" value="{{ own.id }}">{% endif %}
   {#- Links in here say hx-boost="false": they are pages to go to, and would
       take after the form otherwise.
       Enter in a text field presses the first submit button: make that Save. -#}
@@ -19,9 +22,8 @@
       <h3 class="studio-step" id="start-heading">Start from</h3>
       <p class="hint">Opens a theme here to change. Nothing is saved yet.</p>
       <ul class="start-list" hx-boost="false">
-        {% if let Some(name) = saved_name %}<li><a class="start-chip" href="{{ route }}">{% call i::icon("arrow-left") %}{% endcall %}Back to {{ name }}, in use</a></li>{% endif %}
         {% for theme in start_from %}
-        <li><a class="start-chip" href="{{ route }}?start={{ theme.slug }}"{% if theme.current %} aria-current="true"{% endif %}>{% call mini::token(theme.picture) %}{% endcall %}{{ theme.name }}</a></li>
+        <li><a class="start-chip" href="{{ route }}?start={{ theme.slug }}"{% if theme.current %} aria-current="true"{% endif %}>{% call mini::token(theme.picture) %}{% endcall %}<span>{{ theme.name }}</span>{% if theme.in_use %} <span class="hint">in use</span>{% endif %}</a></li>
         {% endfor %}
       </ul>
     </section>
@@ -102,7 +104,7 @@
               <input id="f-{{ colour.name }}" name="{{ colour.name }}" type="color" value="{{ colour.value }}"{% if !colour.problems.is_empty() %} aria-invalid="true" aria-describedby="e-{{ colour.name }}"{% endif %} aria-label="{{ colour.label }}">
               <input type="text" class="hex" value="{{ colour.value }}" data-hex-for="f-{{ colour.name }}" aria-label="{{ colour.label }}, as a code" maxlength="7" spellcheck="false" autocapitalize="off">
             </div>
-            {% if !colour.problems.is_empty() %}<div class="error" id="e-{{ colour.name }}">{% for problem in colour.problems %}<p>{{ problem }}</p>{% endfor %}</div>{% endif %}
+            {% if !colour.problems.is_empty() %}<div class="error" id="e-{{ colour.name }}">{% for problem in colour.problems %}<p>{{ colour.scheme }}: {{ problem }}</p>{% endfor %}</div>{% endif %}
           </div>
           {% endfor %}
         </div>
@@ -113,7 +115,8 @@
     <fieldset class="group">
       <legend class="studio-step">Name it</legend>
       {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
-      {% if let Some(name) = replaces %}<p class="hint">Saving writes over {{ name }}, the theme you made before. Copy it as JSON first, below, if you may want it back.</p>{% endif %}
+      {% if let Some(name) = changes %}<p class="hint">Saving changes {{ name }}. To make another theme, start from a different one above.</p>{% endif %}
+      {% if let Some(own) = replaces %}<p class="hint">Saving writes over {{ own.pack.name }}, the theme you have with this name. Give this one another name to keep both.</p>{% endif %}
     </fieldset>
   </div>
   <div class="theme-bar">
@@ -126,12 +129,12 @@
     </div>
   </div>
 </form>
-<section class="card studio-files" aria-labelledby="files-heading">
+<section class="card studio-files" id="studio-files" aria-labelledby="files-heading">
   <h3 class="studio-step" id="files-heading">As a file</h3>
   <p class="hint">A theme is a small piece of JSON, so you can keep it, share it or have a tool write it. The API reads and writes the same one; its guide is at <code class="nowrap">/api/v1/theme/guide</code>.</p>
-  {% if let Some(json) = stored_json %}
+  {% if let Some((name, json)) = saved_json %}
   <details class="more">
-    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Copy the theme in use</span><span class="hint">The saved theme as JSON</span></summary>
+    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Copy {{ name }}</span><span class="hint">The saved theme as JSON</span></summary>
     <div class="snippet-box"><pre class="snippet" id="theme-json" tabindex="0"><code>{{ json }}</code></pre><button type="button" class="button small" data-copy="#theme-json">{% call i::icon("copy") %}{% endcall %}<span data-copy-label>Copy</span></button></div>
   </details>
   {% endif %}
@@ -148,7 +151,7 @@
     </form>
   </details>
 </section>
-{% if stored_json.is_some() %}
+{% if can_reset %}
 <p class="studio-reset"><a class="button small danger-outline" href="/account/theme/reset">Reset to the Fish theme</a></p>
 {% endif %}
 {% endblock %}

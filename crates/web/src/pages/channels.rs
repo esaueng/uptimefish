@@ -1,5 +1,7 @@
 //! Notification channels: list, create, edit, delete and send a test.
 
+use std::collections::{BTreeSet, HashMap};
+
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
@@ -7,11 +9,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 use uptimefish_api::actions::{self, ChannelChange};
-use uptimefish_storage::ChannelId;
+use uptimefish_core::MonitorId;
+use uptimefish_storage::{ChannelId, StorageError};
 
 use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::{said, said_of};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::forms::channel::{ChannelForm, Stored, kind_icon, kind_label};
@@ -25,6 +29,8 @@ pub(crate) struct ChannelRow {
     pub kind: &'static str,
     pub icon: &'static str,
     pub enabled: bool,
+    /// How many monitors alert through it.
+    pub monitors: u64,
 }
 
 #[derive(Template)]
@@ -32,6 +38,8 @@ pub(crate) struct ChannelRow {
 struct ListPage {
     layout: Layout,
     channels: Vec<ChannelRow>,
+    /// Whether there are monitors that could use one.
+    any_monitors: bool,
 }
 
 #[derive(Template)]
@@ -44,6 +52,8 @@ struct FormPage {
     action: String,
     /// The channel being edited, for the kind-specific fields' request.
     channel: Option<u64>,
+    /// How many monitors a new channel may be used for straight away.
+    monitors: u32,
 }
 
 #[derive(Template)]
@@ -94,9 +104,13 @@ pub(crate) async fn list(
     State(state): State<WebState>,
     user: SignedIn,
 ) -> Result<Response, WebError> {
-    let channels = state
-        .api()
-        .storage()
+    let storage = state.api().storage();
+    let used: HashMap<ChannelId, u64> = storage
+        .channel_monitor_counts(user.account())
+        .await?
+        .into_iter()
+        .collect();
+    let channels = storage
         .channels(user.account())
         .await?
         .into_iter()
@@ -106,9 +120,11 @@ pub(crate) async fn list(
             icon: kind_icon(&channel.kind),
             name: channel.name,
             enabled: channel.enabled,
+            monitors: used.get(&channel.id).copied().unwrap_or(0),
         })
         .collect();
     html(&ListPage {
+        any_monitors: storage.count_monitors(user.account()).await? > 0,
         layout: Layout::signed_in("Notification channels", "channels", &user),
         channels,
     })
@@ -116,6 +132,7 @@ pub(crate) async fn list(
 
 /// `GET /channels/new?kind=`.
 pub(crate) async fn new_form(
+    State(state): State<WebState>,
     user: SignedIn,
     Query(query): Query<KindQuery>,
 ) -> Result<Response, WebError> {
@@ -127,6 +144,7 @@ pub(crate) async fn new_form(
         errors: FieldErrors::default(),
         action: "/channels".to_owned(),
         channel: None,
+        monitors: state.api().storage().count_monitors(user.account()).await?,
     })
 }
 
@@ -173,6 +191,7 @@ pub(crate) async fn create(
     Form(form): Form<ChannelForm>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let monitors = state.api().storage().monitors(user.account()).await?;
     let invalid = |form: ChannelForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -183,6 +202,7 @@ pub(crate) async fn create(
                 errors,
                 action: "/channels".to_owned(),
                 channel: None,
+                monitors: u32::try_from(monitors.len()).unwrap_or(u32::MAX),
             },
         )
     };
@@ -192,14 +212,52 @@ pub(crate) async fn create(
     };
     let created =
         actions::create_channel(state.api(), &user, &form.name, form.is_enabled(), config).await;
-    match created {
-        Ok(_) => Ok(see_other(&headers, "/channels")),
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => invalid(
-            form,
-            FieldErrors::beside(sentence(error.message()), &["name"]),
-        ),
-        Err(error) => Err(error.into()),
+    let channel = match created {
+        Ok(channel) => channel.id,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid(
+                form,
+                FieldErrors::beside(sentence(error.message()), &["name"]),
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let list = see_other(&headers, "/channels");
+    if monitors.is_empty() || !form.is_for_existing() {
+        return Ok(said(list, "channel-added"));
     }
+    let monitors: Vec<MonitorId> = monitors.iter().map(|record| record.monitor.id).collect();
+    match alert_for(&state, &user, channel, &monitors).await {
+        Ok(()) => Ok(said_of(list, "channel-added-for", monitors.len() as u64)),
+        // The channel is there, and the list says how many use it.
+        Err(error) => {
+            tracing::warn!(%error, channel = channel.get(), "could not give monitors a new channel");
+            Ok(said(list, "channel-added"))
+        }
+    }
+}
+
+/// Adds a channel to those that alert for each of `monitors`, keeping the
+/// others.
+pub(crate) async fn alert_for(
+    state: &WebState,
+    user: &SignedIn,
+    channel: ChannelId,
+    monitors: &[MonitorId],
+) -> Result<(), WebError> {
+    let storage = state.api().storage();
+    for &monitor in monitors {
+        let linked = match storage.monitor_channels(user.account(), monitor).await {
+            // Deleted meanwhile, which must not cost the others theirs.
+            Err(StorageError::NotFound) => continue,
+            linked => linked?,
+        };
+        let mut linked: BTreeSet<_> = linked.into_iter().map(|channel| channel.id).collect();
+        if linked.insert(channel) {
+            actions::set_monitor_channels(state.api(), user, monitor, linked).await?;
+        }
+    }
+    Ok(())
 }
 
 /// `GET /channels/{id}/edit`.
@@ -223,6 +281,7 @@ pub(crate) async fn edit_form(
         errors: FieldErrors::default(),
         action: format!("/channels/{id}"),
         channel: Some(id),
+        monitors: 0,
     })
 }
 
@@ -252,6 +311,7 @@ pub(crate) async fn update(
                 errors,
                 action: format!("/channels/{id}"),
                 channel: Some(id),
+                monitors: 0,
             },
         )
     };
@@ -265,7 +325,7 @@ pub(crate) async fn update(
         config: Some(config),
     };
     match actions::update_channel(state.api(), &user, ChannelId(id), change).await {
-        Ok(_) => Ok(see_other(&headers, "/channels")),
+        Ok(_) => Ok(said(see_other(&headers, "/channels"), "channel-saved")),
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => invalid(
             form,
             FieldErrors::beside(sentence(error.message()), &["name"]),
@@ -314,7 +374,7 @@ pub(crate) async fn delete(
         .storage()
         .delete_channel(user.account(), ChannelId(id))
         .await?;
-    Ok(see_other(&headers, "/channels"))
+    Ok(said(see_other(&headers, "/channels"), "channel-deleted"))
 }
 
 /// `POST /channels/{id}/test`: sends a test notification and shows how it

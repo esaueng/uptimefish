@@ -1022,6 +1022,10 @@ impl Storage for Store {
         channels::for_monitor(&mut conn, account, monitor).await
     }
 
+    async fn channel_monitor_counts(&self, account: AccountId) -> Result<Vec<(ChannelId, u64)>> {
+        channels::monitor_counts(&self.pool, account).await
+    }
+
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<Delivery> {
         let mut tx = self.begin_write().await?;
         let record = channels::record_delivery(&mut tx, delivery).await?;

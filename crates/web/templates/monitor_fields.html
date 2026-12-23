@@ -60,7 +60,11 @@
 {% else if form.kind == "heartbeat" %}
 <fieldset class="group">
   <legend>Your job</legend>
+  {% if form.has_ping_url %}
+  <p class="notice info">Your job keeps its ping URL: saving does not change it. If the URL was lost, issue a new one on the monitor’s page.</p>
+  {% else %}
   <p class="notice info">Save this monitor to get its ping URL, a private address your job calls each time it runs. We tell you when a call is late.</p>
+  {% endif %}
 </fieldset>
 {% else %}
 <fieldset class="group">

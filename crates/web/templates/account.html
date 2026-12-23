@@ -22,7 +22,6 @@
 <section class="card form-grid" aria-labelledby="password-heading">
   <header><h2 id="password-heading">Change password</h2><p>Every other browser and phone logged in as you is logged out. This one stays.</p></header>
   <div class="fields narrow-card">
-  {% if changed %}<div class="notice success" role="status">Your password is changed. Everywhere else you were logged in is now logged out.</div>{% endif %}
   {% call m::form_error(errors) %}{% endcall %}
   <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" novalidate>
     {% call m::password("current_password", "Current password", "current-password", "", errors) %}{% endcall %}

@@ -242,6 +242,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
     not_found(store.delete_channel(b.id, a_channel.id).await);
     not_found(store.set_monitor_channels(b.id, m, &[]).await);
     not_found(store.monitor_channels(b.id, m).await);
+    assert!(store.channel_monitor_counts(b.id).await.unwrap().is_empty());
     assert!(
         store
             .deliveries(b.id, Page::first(10))

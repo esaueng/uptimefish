@@ -803,6 +803,10 @@ pub trait Storage: Send + Sync + 'static {
         monitor: MonitorId,
     ) -> Result<Vec<Channel>>;
 
+    /// How many monitors each of the account's channels alerts for, by
+    /// channel id. A channel no monitor uses is left out.
+    async fn channel_monitor_counts(&self, account: AccountId) -> Result<Vec<(ChannelId, u64)>>;
+
     /// Logs a delivery. `NotFound` if its channel or incident is not in its
     /// account. Idempotent on [`NewDelivery::key`]: when an entry with the
     /// key is already logged, stores nothing and returns that entry, or

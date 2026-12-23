@@ -39,7 +39,9 @@ and `Content-Type: application/json` with every body. Every path is under
    has a `path`, such as `dark.muted`, and a message that names the colours
    it compared and the contrast it reached. Fix every problem and check again.
 4. **Store.** `PUT /theme` with the valid pack as the body. It takes
-   effect on the next page load.
+   effect on the next page load. **Settings → Appearance** shows it as one
+   of the account's own themes; with the name of one that is there already,
+   it counts as that theme's new version.
 5. **Undo.** `DELETE /theme` goes back to the Fish theme. The
    dashboard's theme studio has the same reset. `PUT` and `DELETE` do not
    keep the theme they replace, so save what `GET /theme` answers first.

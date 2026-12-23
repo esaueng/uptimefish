@@ -23,66 +23,14 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use uptimefish_api::actions;
 use uptimefish_api::auth::CurrentUser;
-use uptimefish_core::theme::{PRESETS, ThemePack};
+use uptimefish_core::theme::ThemePack;
 use uptimefish_storage::AccountId;
 
 use crate::assets::hex;
-use crate::auth::SignedIn;
-use crate::error::WebError;
-use crate::pages::appearance::CUSTOM;
-use crate::pages::theme_editor::FISH;
 use crate::state::WebState;
-
-/// The account setting that holds a theme the account made and is not using
-/// at the moment. The theme in use has a setting of its own, which the API
-/// reads and writes.
-const KEPT_SETTING: &str = "appearance.custom_theme";
-
-/// What the gallery calls the theme in use: the Fish theme for none, a
-/// ready-made one when `stored` is exactly that, and otherwise the
-/// account's own.
-pub(crate) fn slug_of(stored: Option<&ThemePack>) -> &'static str {
-    match stored {
-        None => FISH,
-        Some(pack) => PRESETS
-            .iter()
-            .find(|preset| preset.pack() == *pack)
-            .map_or(CUSTOM, |preset| preset.slug),
-    }
-}
-
-/// The theme the account made and put aside, if it has one. One this build
-/// cannot read counts as none, as for the theme in use.
-pub(crate) async fn kept(
-    state: &WebState,
-    account: AccountId,
-) -> Result<Option<ThemePack>, WebError> {
-    let value = state.api().storage().setting(account, KEPT_SETTING).await?;
-    Ok(value.and_then(|value| ThemePack::from_json(value).ok()))
-}
-
-/// Puts `stored` aside before another theme replaces it, when the account
-/// made it: a ready-made theme can always be chosen again. Owners and
-/// admins only.
-pub(crate) async fn keep(
-    state: &WebState,
-    user: &SignedIn,
-    stored: Option<&ThemePack>,
-) -> Result<(), WebError> {
-    user.require_admin()?;
-    if let Some(pack) = stored.filter(|pack| slug_of(Some(pack)) == CUSTOM) {
-        state
-            .api()
-            .storage()
-            .set_setting(user.account(), KEPT_SETTING, &json!(pack))
-            .await?;
-    }
-    Ok(())
-}
 
 /// The stylesheet route.
 pub(crate) const ROUTE: &str = "/theme/{account}/{file}";
@@ -202,6 +150,8 @@ fn cache(member: bool, shown: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use uptimefish_core::theme::PRESETS;
+
     use super::*;
 
     #[test]
@@ -210,17 +160,6 @@ mod tests {
         assert_eq!(cache(true, true), Some(PRIVATE_CACHE));
         assert_eq!(cache(false, true), Some(PUBLIC_CACHE));
         assert_eq!(cache(false, false), None);
-    }
-
-    #[test]
-    fn a_theme_is_ready_made_only_when_it_is_exactly_that() {
-        assert_eq!(slug_of(None), FISH);
-        for preset in &PRESETS {
-            let mut pack = preset.pack();
-            assert_eq!(slug_of(Some(&pack)), preset.slug);
-            pack.radius = Some(13);
-            assert_eq!(slug_of(Some(&pack)), CUSTOM);
-        }
     }
 
     /// The URL names the text of the stylesheet, not the pack: a release
