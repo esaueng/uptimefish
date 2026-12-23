@@ -88,6 +88,10 @@ cut.
   outbox-backed attempts remain pending. Maintenance notices have no outbox
   and are not replayed. Existing clocks default to uninterrupted.
 
+- A server on `sqlite::memory:` could lose all its data while running, when
+  a request was cancelled at the wrong moment. Databases in a file and on
+  Postgres were not affected.
+
 ### Breaking
 
 - Migration 0010 drops the SQLite index on raw results by time and, on

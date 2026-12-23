@@ -146,23 +146,61 @@ impl SqliteStore {
     /// lives on one connection that is never closed, and is gone when the
     /// store is dropped.
     pub async fn open_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::new()
-            .in_memory(true)
-            .foreign_keys(true)
-            .busy_timeout(BUSY_TIMEOUT);
-        let pool = SqlitePoolOptions::new()
-            .acquire_timeout(crate::ACQUIRE_TIMEOUT)
-            .min_connections(1)
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(options)
-            .await?;
-        Self::migrated(pool).await
+        Self::migrated(in_memory_pool().await?).await
     }
 
     async fn migrated(pool: sqlx::SqlitePool) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
         Ok(Self::new(pool))
+    }
+}
+
+async fn in_memory_pool() -> Result<sqlx::SqlitePool> {
+    let options = SqliteConnectOptions::new()
+        .in_memory(true)
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT);
+    let pool = SqlitePoolOptions::new()
+        .acquire_timeout(crate::ACQUIRE_TIMEOUT)
+        .min_connections(1)
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        // The pool closes a connection whose caller gives up during this
+        // test, and all the data would go with it.
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await?;
+    Ok(pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_in_memory_database_outlives_a_cancelled_call() {
+        let pool = in_memory_pool().await.unwrap();
+        sqlx::query("CREATE TABLE kept (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            // Returning the connection takes a moment. Until then a call only
+            // waits for it, and giving up does no harm.
+            while pool.num_idle() == 0 {
+                tokio::task::yield_now().await;
+            }
+            // Polled once and given up, while the pool may be testing it.
+            tokio::select! {
+                biased;
+                _ = pool.acquire() => {}
+                () = std::future::ready(()) => {}
+            }
+            sqlx::query("SELECT id FROM kept")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        }
     }
 }
