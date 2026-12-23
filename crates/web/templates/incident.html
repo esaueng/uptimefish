@@ -17,7 +17,7 @@
 <section class="card" id="notes" aria-labelledby="notes-heading">
   <h2 id="notes-heading">What happened</h2>
   {% if layout.can_edit() %}
-  <form class="form update-form" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false">
+  <form class="form update-form" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost">
     <div class="field{% if errors.has("body") %} has-error{% endif %}">
       <label for="f-body">Post an update</label>
       <div class="starters" role="group" aria-label="Start with">

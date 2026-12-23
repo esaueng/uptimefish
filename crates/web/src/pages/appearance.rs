@@ -23,6 +23,7 @@ use uptimefish_core::theme::{Color, FontStack, PRESETS, Palette, ThemePack};
 use super::theme_editor::{self, PREVIEW_ROUTE};
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
+use crate::done::said;
 use crate::error::WebError;
 use crate::layout::Layout;
 use crate::own_themes::{self, FISH, Themes};
@@ -230,10 +231,6 @@ struct AppearancePage {
     /// choices.
     view: Picture,
     cards: Vec<Card>,
-    /// The name of the theme that was just saved.
-    saved: Option<String>,
-    /// A theme was just deleted.
-    deleted: bool,
     /// Why what was asked for was not done.
     refused: Option<&'static str>,
     /// The brand colour the studio's shortcut starts at.
@@ -343,8 +340,6 @@ async fn page(
         route: ROUTE,
         view: Picture::live(&pack),
         cards,
-        saved: None,
-        deleted: false,
         refused: None,
         brand: theme_editor::brand_of(&pack),
     })
@@ -355,10 +350,6 @@ async fn page(
 pub(crate) struct AppearanceQuery {
     /// A theme to preview.
     theme: Option<String>,
-    /// Set after saving.
-    saved: Option<String>,
-    /// Set after deleting one.
-    deleted: Option<String>,
 }
 
 /// `GET /settings/appearance`: light or dark for this browser, and the
@@ -369,12 +360,7 @@ pub(crate) async fn show(
     user: SignedIn,
     Query(query): Query<AppearanceQuery>,
 ) -> Result<Response, WebError> {
-    let mut page = page(&state, &user, query.theme.as_deref()).await?;
-    if query.saved.is_some() && page.previewed().is_none() {
-        page.saved = page.current().map(|card| card.name.clone());
-    }
-    page.deleted = query.deleted.is_some();
-    html(&page)
+    html(&page(&state, &user, query.theme.as_deref()).await?)
 }
 
 /// The gallery's form.
@@ -410,7 +396,7 @@ pub(crate) async fn choose(
             actions::clear_account_theme(state.api(), &user).await?;
         }
     }
-    Ok(see_other(&headers, &format!("{ROUTE}?saved=1")))
+    Ok(said(see_other(&headers, ROUTE), "theme-chosen"))
 }
 
 const NOT_OFFERED: &str =
@@ -475,7 +461,7 @@ pub(crate) async fn delete(
     }
     themes.remove(&id);
     themes.keep(&state, &user).await?;
-    Ok(see_other(&headers, &format!("{ROUTE}?deleted=1")))
+    Ok(said(see_other(&headers, ROUTE), "theme-deleted"))
 }
 
 /// `GET /account/theme/reset`: asks before going back to the Fish theme.

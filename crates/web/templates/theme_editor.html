@@ -6,11 +6,10 @@
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/appearance">Appearance</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ layout.title }}</span></nav>
 <div class="page-head"><div><h2 class="studio-title">{{ layout.title }}</h2><p class="subtitle">Make a theme for everyone in the account. This page wears it as you go.</p></div></div>
-{% if saved %}<div class="notice success" role="status">The theme is saved. Every signed-in page uses it, and status pages that use the account's theme. <a href="/settings/appearance">Back to Appearance</a></div>{% endif %}
 {% if let Some(count) = full %}<div class="notice warn">You have {{ count }} themes of your own, which is as many as an account keeps. Delete one in <a href="/settings/appearance">Appearance</a> before you make another.</div>{% endif %}
 {% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>{% endif %}
 {% if !fixed.is_empty() %}<div class="notice success" role="status" tabindex="-1">Everything reads well now. {{ fixed.join(", ") }}. Save the theme to keep it.</div>{% endif %}
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
   <input type="hidden" name="started_from" value="{{ started_from }}">
   {% if let Some(own) = replaces %}<input type="hidden" name="replaces" value="{{ own.id }}">{% endif %}
   {#- Links in here say hx-boost="false": they are pages to go to, and would
@@ -36,7 +35,7 @@
         <input type="text" class="hex" value="{{ brand }}" data-hex-for="f-brand" aria-label="Brand colour as a code" maxlength="7" spellcheck="false" autocapitalize="off">
         <button type="button" class="button small subtle" id="undo-colours" hidden>{% call i::icon("undo") %}{% endcall %}Undo</button>
       </div>
-      <div class="moods" id="theme-moods" role="radiogroup" aria-label="How much of it" hx-get="{{ moods_route }}" hx-trigger="input delay:200ms from:#f-brand" hx-include="#f-brand, #theme-moods input:checked" hx-sync="this:replace" hx-swap="innerHTML">
+      <div class="moods" id="theme-moods" role="radiogroup" aria-label="How much of it" hx-get="{{ moods_route }}" hx-trigger="input delay:200ms from:#f-brand, moods" hx-include="#f-brand, #theme-moods input:checked" hx-sync="this:replace" hx-swap="innerHTML">
         {% include "theme_moods.html" %}
       </div>
     </fieldset>
@@ -121,7 +120,7 @@
   </div>
   <div class="theme-bar">
     {#- Always present, so screen readers announce what is put in it. -#}
-    <div id="theme-preview-status" role="status">{% if colour_problems %}Some colours are hard to read.{% else if previewing %}Not saved yet.{% else if saved %}Saved.{% else %}No changes yet.{% endif %}</div>
+    <div id="theme-preview-status" role="status">{% if colour_problems %}Some colours are hard to read.{% else if previewing %}Not saved yet.{% else %}No changes yet.{% endif %}</div>
     <div class="actions">
       <button type="submit" class="button" name="fix" value="on" id="fix-contrast"{% if !colour_problems %} hidden{% endif %}>{% call i::icon("contrast") %}{% endcall %}Fix contrast for me</button>
       <a class="button subtle" href="/settings/appearance" hx-boost="false">Discard</a>
@@ -140,7 +139,7 @@
   {% endif %}
   <details class="more"{% if paste_error.is_some() %} open{% endif %}>
     <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Open a theme from JSON</span><span class="hint">Shows it here first; nothing is saved</span></summary>
-    <form class="form" method="post" action="{{ import_route }}" hx-boost="true" hx-push-url="false" novalidate>
+    <form class="form" method="post" action="{{ import_route }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
       <div class="field{% if paste_error.is_some() %} has-error{% endif %}">
         <label for="f-json">Theme JSON</label>
         <textarea id="f-json" name="json" rows="6" spellcheck="false"{% if paste_error.is_some() %} aria-invalid="true" aria-describedby="e-json"{% endif %}>

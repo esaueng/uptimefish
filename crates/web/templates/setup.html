@@ -8,7 +8,7 @@
   <h1>Welcome</h1>
   <p class="meta">Create the owner account to get started. You can add more users later.</p>
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/setup" hx-boost="true" hx-push-url="false">
+  <form class="form" method="post" action="/setup" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost">
     {% call m::input("email", "Email", email, "email", "", errors) %}{% endcall %}
     {% call m::input("password", "Password", "", "password", "At least 8 characters.", errors) %}{% endcall %}
     <button type="submit" class="button primary">Create owner</button>

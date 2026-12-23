@@ -63,7 +63,7 @@
 </div>
 {% endif %}
 {% if table.any && layout.can_edit() %}
-<form id="bulk" class="bulkbar" method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hidden>
+<form id="bulk" class="bulkbar" method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" hidden>
   <span class="check-all"><input type="checkbox" id="select-all" aria-label="Select all shown monitors" aria-controls="monitor-table"><label for="select-all">All</label></span>
   <span class="count" id="bulk-count" aria-live="polite">0 selected</span>
   <input type="hidden" name="return" value="/{% if !table.query.is_empty() %}?{{ table.query }}{% endif %}">

@@ -269,7 +269,12 @@ function changed(event) {
     return;
   }
   if (target.name === "mood") {
-    if (event.type === "change") {
+    if (event.type === "change" && form.elements.brand.value !== applied.colour) {
+      // The cards still show the last brand colour: ask for the new one's,
+      // with this mood ticked. Used when they come, as below.
+      moved = picking;
+      moodCards().dispatchEvent(new Event("moods"));
+    } else if (event.type === "change") {
       picking += 1;
       applyMood(form, picking);
       picking += 1;
@@ -356,7 +361,9 @@ document.addEventListener("htmx:afterSwap", (event) => {
 // only once the server says it is saved: until then, if it never answers, or
 // if it asks for a login instead, the changes are still only here.
 document.addEventListener("htmx:beforeOnLoad", (event) => {
-  if (event.detail.elt === studio() && event.detail.xhr.getResponseHeader("HX-Redirect")?.endsWith("?saved=1")) {
+  const form = studio();
+  const next = event.detail.xhr.getResponseHeader("HX-Redirect");
+  if (form && event.detail.elt === form && next && new URL(next, location.href).pathname === new URL(form.getAttribute("action"), location.href).pathname) {
     unsaved = false;
   }
 });

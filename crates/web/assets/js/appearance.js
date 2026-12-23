@@ -119,3 +119,14 @@ document.addEventListener("keydown", (event) => {
     cancel(form);
   }
 });
+
+// A choice that is refused brings the page again, but htmx keeps its head,
+// and with it the preview: back to the theme in use.
+let shownGallery = gallery();
+document.addEventListener("htmx:afterSettle", () => {
+  const form = gallery();
+  if (form && form !== shownGallery) {
+    shownGallery = form;
+    showTheme(form.dataset.themeCss || "");
+  }
+});

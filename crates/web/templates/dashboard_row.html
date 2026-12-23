@@ -12,7 +12,7 @@
     <a class="button small" id="view-{{ row.id }}" href="/monitors/{{ row.id }}">View monitor</a>
     {% if can_edit %}
     <a class="button small" id="edit-{{ row.id }}" href="/monitors/{{ row.id }}/edit">Edit</a>
-    <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false">
+    <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost">
       <input type="hidden" name="id" value="{{ row.id }}">
       <input type="hidden" name="return" value="/{% if !query.is_empty() %}?{{ query }}{% endif %}">
       {% if row.status.class == "paused" %}<button class="button small" id="pause-{{ row.id }}" type="submit" name="action" value="resume">Resume</button>{% else %}<button class="button small" id="pause-{{ row.id }}" type="submit" name="action" value="pause">Pause</button>{% endif %}

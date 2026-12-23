@@ -8,7 +8,7 @@
     <p>Bring your monitors over from another Uptime Fish, Uptime Kuma or Uptime Worker. You see everything that would change before any of it is saved.</p>
   </header>
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" novalidate>
+  <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
     {#- The form's default button, for the Enter key: only ever a preview. -#}
     <button type="submit" name="action" value="preview" tabindex="-1" hidden>Preview import</button>
     {% if let Some(report) = report %}

@@ -37,6 +37,7 @@ use url::form_urlencoded;
 use super::appearance::Picture;
 use super::{html, html_with};
 use crate::auth::{SignedIn, is_htmx, see_other};
+use crate::done::{THEME_MADE, said};
 use crate::error::{WebError, sentence};
 use crate::forms::{FieldErrors, SelectOption, options};
 use crate::layout::Layout;
@@ -402,7 +403,6 @@ struct EditorPage {
     colour_problems: bool,
     /// The colours "Fix contrast for me" just changed.
     fixed: Vec<String>,
-    saved: bool,
     /// A saved pack's name and JSON, for copying into a file or an agent:
     /// the account's own theme the draft came from or replaces, otherwise
     /// the one in use.
@@ -442,7 +442,6 @@ struct Draft {
     /// The slug of the account's own theme that a pasted one has the name
     /// of, once the page has said that saving writes over it.
     replaces: String,
-    saved: bool,
 }
 
 impl Draft {
@@ -464,7 +463,6 @@ impl Draft {
                 "light" => draft.light = !value.is_empty(),
                 "started_from" => draft.started_from = value,
                 "replaces" => draft.replaces = value,
-                "saved" => draft.saved = true,
                 _ if key.starts_with("dark.") || key.starts_with("light.") => {
                     draft.colours.insert(key, value);
                 }
@@ -782,7 +780,6 @@ fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes)
         has_problems,
         colour_problems,
         fixed: Vec::new(),
-        saved: draft.saved,
         saved_json: copied
             .map(|own| &own.pack)
             .or(themes.stored.as_ref())
@@ -928,13 +925,10 @@ pub(crate) async fn show(
         .find_map(|(key, value)| (key == "start").then_some(value.as_str()))
         .filter(|slug| *slug != themes.in_use);
     let asked = Draft::from_pairs(pairs.clone());
-    let mut draft = start
+    let draft = start
         .and_then(|slug| Draft::start_from(slug, &themes))
         .or_else(|| Draft::from_brand(&asked.brand, &asked.mood))
         .unwrap_or_else(|| Draft::in_use(&themes));
-    // Only the saved theme was saved: a theme just opened to start from
-    // is not, whatever the link says.
-    draft.saved = !draft.preview && asked.saved;
     html(&editor(&user, &draft, &[], &themes))
 }
 
@@ -991,7 +985,7 @@ pub(crate) async fn save(
             // The list first: if the second write fails, nothing is lost.
             themes.keep(&state, &user).await?;
             actions::set_account_theme(state.api(), &user, value).await?;
-            Ok(see_other(&headers, &format!("{ROUTE}?saved=1")))
+            Ok(said(see_other(&headers, ROUTE), THEME_MADE))
         }
         _ => html_with(
             StatusCode::UNPROCESSABLE_ENTITY,

@@ -75,7 +75,7 @@
           </div>
           <a class="menu-item" href="/settings/appearance">{% call i::icon("palette") %}{% endcall %}Appearance</a>
           <hr>
-          <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
+          <form method="post" action="/logout" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost">
             <button type="submit" class="menu-item">{% call i::icon("logout") %}{% endcall %}Log out</button>
           </form>
         </div>

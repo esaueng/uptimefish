@@ -11,7 +11,7 @@
 {#- show:none: a section's buttons send the form and show it again, and the
     page should stay where it was. A form with errors moves to the first
     (forms.js). -#}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-swap="innerHTML show:none" class="card form" id="page-form" novalidate>
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" hx-swap="innerHTML show:none" class="card form" id="page-form" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save,
       not a section's move button. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save page</button>

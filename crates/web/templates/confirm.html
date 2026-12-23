@@ -6,7 +6,7 @@
   {# Settings pages have their h1 already. #}
   {% if layout.in_settings() %}<h2>{{ layout.title }}</h2>{% else %}<h1>{{ layout.title }}</h1>{% endif %}
   <p>{{ message }}</p>
-  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="form-actions">
+  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="form-actions">
     <button type="submit" class="button danger">{{ button }}</button>
     <a class="button" href="{{ cancel }}">Cancel</a>
   </form>

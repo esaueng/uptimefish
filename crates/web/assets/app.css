@@ -1088,7 +1088,7 @@ body.public .wrap { max-width: calc(880px + 2 * var(--gutter)); padding-top: var
 .sp-section > summary::-webkit-details-marker { display: none; }
 .sp-section > summary svg.i { color: var(--muted); transition: transform .15s var(--ease); }
 .sp-section:not([open]) > summary svg.i { transform: rotate(-90deg); }
-.sp-section > summary .sp-count { margin-left: auto; color: var(--muted); font-size: 15px; }
+.sp-section > summary .sp-count { flex: none; margin-left: auto; white-space: nowrap; color: var(--muted); font-size: 15px; }
 .sp-card { list-style: none; margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); padding: 0 var(--s5); }
 /* The figures take a set width: rows are separate grids, and their bars line up. */
 .sp-row { display: grid; grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1.35fr); align-items: center; gap: var(--s4); min-height: 58px; padding: 11px 0; }
@@ -1548,6 +1548,8 @@ body.public .sp-head { display: flex; align-items: flex-start; justify-content: 
   .banner .art { width: 84px; }
   .sp-past { padding: 0 var(--s4); }
   .sp-services { flex-direction: column; align-items: flex-start; }
+  /* It has half the window to hang in. */
+  .squares li > span { max-width: min(260px, 50vw); }
   /* Two rows of 45 days: each row's right half opens to the left. */
   .squares-90 li:nth-child(n) > span { left: 0; right: auto; }
   .squares-90 li:is(:nth-child(n + 23):nth-child(-n + 45), :nth-child(n + 68)) > span { left: auto; right: 0; }

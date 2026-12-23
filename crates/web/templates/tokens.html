@@ -17,7 +17,7 @@
   </div>
   <details class="adder"{% if !errors.is_empty() %} open{% endif %}>
     <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
-    <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
+    <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
       {% call m::form_error(errors) %}{% endcall %}
       <div class="row">
         {% call m::input("name", "Name", form_name, "text", "What will use it, such as CI deploys.", errors) %}{% endcall %}

@@ -26,7 +26,7 @@
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
-      <form method="post" action="/maintenance/{{ w.id }}/end" hx-boost="true" hx-push-url="false"><button type="submit" class="button">{% call i::icon("check") %}{% endcall %}End now</button></form>
+      <form method="post" action="/maintenance/{{ w.id }}/end" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost"><button type="submit" class="button">{% call i::icon("check") %}{% endcall %}End now</button></form>
       <a class="button subtle" href="/maintenance/{{ w.id }}/edit">Edit<span class="visually-hidden"> {{ w.title }}</span></a>
       <a class="button subtle quiet-delete" href="/maintenance/{{ w.id }}/delete">Delete<span class="visually-hidden"> {{ w.title }}</span></a>
     </div>

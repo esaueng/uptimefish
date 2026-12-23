@@ -2,8 +2,6 @@
 {% import "icons.html" as i %}
 {% import "theme_mini.html" as mini %}
 {% block content %}
-{% if let Some(name) = saved %}<div class="notice success" role="status">Saved. Everyone in the account now sees {{ name }}.</div>{% endif %}
-{% if deleted %}<div class="notice success" role="status">The theme is deleted.</div>{% endif %}
 {% if let Some(why) = refused %}<div class="notice error" role="alert" tabindex="-1">{{ why }}</div>{% endif %}
 <section class="card form-grid" aria-labelledby="view-heading">
   <header><h2 id="view-heading">Your view</h2><p>Only for you, in this browser.</p></header>
@@ -23,7 +21,7 @@
 <section class="card" aria-labelledby="theme-heading">
   {% if layout.can_edit() %}
   <div class="card-head"><div><h2 id="theme-heading">Theme for everyone</h2><p class="meta">Colours, type and corners for the whole account, in dark and in light. Pick one to try it on this page; nothing changes for anyone until you save.</p></div></div>
-  <form id="theme-gallery" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" autocomplete="off">
+  <form id="theme-gallery" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" autocomplete="off">
     <div class="gallery-box"><div class="gallery">
       <div class="gallery-choices" role="radiogroup" aria-labelledby="theme-heading">
       {% for card in cards %}

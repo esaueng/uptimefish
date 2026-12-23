@@ -1334,3 +1334,24 @@ async fn design_review_fixes_hold() {
         "focus moves only in the frame"
     );
 }
+
+/// A link inside a boosted form would inherit its boost, and then load its
+/// page under the form's own address: Cancel after Delete left `/delete`
+/// behind for the next reload.
+#[test]
+fn links_in_a_boosted_form_are_plain_links() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        let html = std::fs::read_to_string(&path).unwrap();
+        for form in html.split("<form").skip(1) {
+            let tag = form.split_once("\n").map_or(form, |(tag, _)| tag);
+            assert!(
+                !tag.contains(r#"hx-push-url="false""#)
+                    || tag.contains(r#"hx-disinherit="hx-boost""#),
+                "{}: {tag}",
+                path.display()
+            );
+        }
+    }
+}

@@ -476,6 +476,17 @@ async fn a_new_channel_can_alert_for_existing_monitors() {
     assert_eq!(alerts, [ops, new], "added to the one it had");
     assert_eq!(app.alerts(account, two).await, [new]);
 
+    // One that is off alerts for nobody, whichever monitors have it.
+    let off = [
+        ("kind", "webhook"),
+        ("name", "Off"),
+        ("url", "https://hook.example/"),
+        ("existing", "on"),
+    ];
+    let off = app.post("/channels").cookie(&owner).form(&off).send().await;
+    let cookie = off.header("set-cookie").unwrap();
+    assert!(cookie.starts_with("uf_done=channel-added-off."), "{cookie}");
+
     // The choice survives a mistake elsewhere on the form.
     let refused = create("", &[]).await.text;
     assert!(!tag(&refused, "<input id=\"f-existing\"").contains(" checked"));

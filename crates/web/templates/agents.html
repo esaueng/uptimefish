@@ -13,7 +13,7 @@
   {% if layout.can_edit() %}
   <details class="adder"{% if !errors.is_empty() %} open{% endif %}>
     <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New agent</span><span class="when-open">Close</span></summary>
-    <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" novalidate>
+    <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
       {% call m::form_error(errors) %}{% endcall %}
       {% call m::input("name", "Name", form_name, "text", "Where it runs, such as Office NAS.", errors) %}{% endcall %}
       {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. The local addresses it may check, separated by commas, such as 192.168.1.0/24, 10.0.0.0/8. They only fill in the install command you get next; they are not stored.", errors) %}{% endcall %}

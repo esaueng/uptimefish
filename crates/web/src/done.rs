@@ -23,7 +23,7 @@ pub const DONE_COOKIE: &str = "uf_done";
 
 /// Every code, its words for one, and for more where it counts something:
 /// `{n}` is the number.
-const WORDS: [(&str, &str, &str); 34] = [
+const WORDS: [(&str, &str, &str); 38] = [
     ("monitor-created", "Monitor created.", ""),
     ("monitor-saved", "Monitor saved.", ""),
     ("monitor-paused", "Monitor paused.", ""),
@@ -67,14 +67,19 @@ const WORDS: [(&str, &str, &str); 34] = [
     ),
     (
         "monitors-alerting",
-        "That channel now alerts for 1 monitor.",
-        "That channel now alerts for {n} monitors.",
+        "1 monitor now alerts through that channel.",
+        "{n} monitors now alert through that channel.",
     ),
     ("channel-added", "Channel added.", ""),
     (
         "channel-added-for",
         "Channel added. It alerts for 1 monitor.",
         "Channel added. It alerts for {n} monitors.",
+    ),
+    (
+        "channel-added-off",
+        "Channel added. It is off, so it sends no alerts yet.",
+        "",
     ),
     ("channel-saved", "Channel saved.", ""),
     ("channel-deleted", "Channel deleted.", ""),
@@ -102,11 +107,26 @@ const WORDS: [(&str, &str, &str); 34] = [
     ("window-ended", "Maintenance ended.", ""),
     ("window-deleted", "Maintenance deleted.", ""),
     ("update-posted", "Update posted.", ""),
+    (
+        "theme-chosen",
+        "Theme saved. Everyone in the account sees it now.",
+        "",
+    ),
+    (
+        THEME_MADE,
+        "Theme saved. Everyone in the account sees it now.",
+        "",
+    ),
+    ("theme-deleted", "Theme deleted.", ""),
 ];
 
 /// A published status page was saved. Its number is the page's id, for a
 /// link to it.
 pub(crate) const PAGE_LIVE: &str = "page-live";
+
+/// The studio saved a theme. It stays open, so its words lead back to the
+/// gallery.
+pub(crate) const THEME_MADE: &str = "theme-made";
 
 /// What a form post did: a row of [`WORDS`], and its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +155,8 @@ impl Done {
         };
         Some(Note {
             text,
-            link: None,
+            link: (code == THEME_MADE)
+                .then(|| ("/settings/appearance".to_owned(), "Back to Appearance")),
             page: (code == PAGE_LIVE).then_some(self.n),
         })
     }

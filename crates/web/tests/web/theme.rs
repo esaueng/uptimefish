@@ -451,12 +451,7 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
         .form(&fields(&form))
         .send()
         .await;
-    assert_eq!(
-        saved.redirect(),
-        Some("/account/theme?saved=1"),
-        "{}",
-        saved.text
-    );
+    assert_eq!(saved.redirect(), Some("/account/theme"), "{}", saved.text);
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -467,12 +462,13 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
     assert_eq!(stored, Some(expected));
 
     let page = app
-        .get("/account/theme?saved=1")
+        .get("/account/theme")
         .cookie(&owner)
+        .with_cookie("uf_done=theme-made.1")
         .send()
         .await;
     let html = &page.ok().text;
-    assert!(html.contains("The theme is saved."));
+    assert!(html.contains(r#"<a href="/settings/appearance">Back to Appearance</a>"#));
     assert!(html.contains(r#"value="Quayside""#));
     assert!(html.contains("The saved theme as JSON"));
 }
@@ -734,12 +730,7 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         .form(&fields(&form))
         .send()
         .await;
-    assert_eq!(
-        saved.redirect(),
-        Some("/account/theme?saved=1"),
-        "{}",
-        saved.text
-    );
+    assert_eq!(saved.redirect(), Some("/account/theme"), "{}", saved.text);
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -766,15 +757,13 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
     assert!(html.contains(r#"value="Sonar""#));
     assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
     assert!(html.contains("No changes yet."));
-    // A link that says "saved" does not mark a theme just opened as saved.
     let page = app
-        .get("/account/theme?start=coral&saved=1")
+        .get("/account/theme?start=coral")
         .cookie(&owner)
         .send()
         .await;
     let html = &page.ok().text;
     assert!(html.contains(r#"value="Coral""#));
-    assert!(!html.contains("The theme is saved."));
     assert!(html.contains("Not saved yet."));
     let stored = app
         .store

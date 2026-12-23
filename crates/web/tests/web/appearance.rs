@@ -291,7 +291,7 @@ async fn a_theme_from_the_gallery_is_saved_for_everyone() {
     let saved = choose(&app, &owner, "sonar").await;
     assert_eq!(
         saved.redirect(),
-        Some("/settings/appearance?saved=1"),
+        Some("/settings/appearance"),
         "{}",
         saved.text
     );
@@ -300,12 +300,13 @@ async fn a_theme_from_the_gallery_is_saved_for_everyone() {
         Some(json!(Preset::find("sonar").unwrap().pack()))
     );
     let page = app
-        .get(&format!("{PAGE}?saved=1"))
+        .get(PAGE)
         .cookie(&owner)
+        .with_cookie("uf_done=theme-chosen.1")
         .send()
         .await;
     let html = &page.ok().text;
-    assert!(html.contains("Everyone in the account now sees Sonar."));
+    assert!(html.contains("Theme saved. Everyone in the account sees it now."));
     assert!(is_in_use(html, "sonar"));
     let seen = app.get("/").cookie(&viewer).send().await;
     assert!(seen.ok().text.contains(r#"href="/theme/"#));
@@ -368,7 +369,7 @@ async fn a_theme_from_the_api_survives_choosing_another() {
 
     // Resetting keeps it as well.
     let reset = app.post("/account/theme/reset").cookie(&owner).send().await;
-    assert_eq!(reset.redirect(), Some("/settings/appearance?saved=1"));
+    assert_eq!(reset.redirect(), Some("/settings/appearance"));
     assert_eq!(stored(&app, account).await, None);
     assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme"]);
 
@@ -389,7 +390,7 @@ async fn an_account_keeps_every_theme_it_makes() {
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
     let saved = save(&app, &owner, "Acme A", "4", "fish").await;
-    assert_eq!(saved.redirect(), Some("/account/theme?saved=1"));
+    assert_eq!(saved.redirect(), Some("/account/theme"));
     assert!(choose(&app, &owner, "harbour").await.redirect().is_some());
     let saved = save(&app, &owner, "Acme B", "9", "harbour").await;
     assert!(saved.redirect().is_some(), "{}", saved.text);
@@ -499,7 +500,7 @@ async fn a_theme_that_is_not_in_use_can_be_deleted() {
     assert_eq!(own_themes(&gallery(&app, &owner).await).len(), 2);
 
     let deleted = app.post(&first).cookie(&owner).send().await;
-    assert_eq!(deleted.redirect(), Some("/settings/appearance?deleted=1"));
+    assert_eq!(deleted.redirect(), Some("/settings/appearance"));
     assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme B"]);
     assert_eq!(stored(&app, account).await.unwrap()["name"], "Acme B");
     // Once more, from another tab: there is nothing to delete.

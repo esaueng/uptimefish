@@ -210,8 +210,8 @@ pub(crate) async fn create(
         Ok(config) => config,
         Err(errors) => return invalid(form, errors),
     };
-    let created =
-        actions::create_channel(state.api(), &user, &form.name, form.is_enabled(), config).await;
+    let enabled = form.is_enabled();
+    let created = actions::create_channel(state.api(), &user, &form.name, enabled, config).await;
     let channel = match created {
         Ok(channel) => channel.id,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
@@ -223,16 +223,22 @@ pub(crate) async fn create(
         Err(error) => return Err(error.into()),
     };
     let list = see_other(&headers, "/channels");
+    let added = if enabled {
+        "channel-added"
+    } else {
+        "channel-added-off"
+    };
     if monitors.is_empty() || !form.is_for_existing() {
-        return Ok(said(list, "channel-added"));
+        return Ok(said(list, added));
     }
     let monitors: Vec<MonitorId> = monitors.iter().map(|record| record.monitor.id).collect();
     match alert_for(&state, &user, channel, &monitors).await {
+        Ok(()) if !enabled => Ok(said(list, added)),
         Ok(()) => Ok(said_of(list, "channel-added-for", monitors.len() as u64)),
         // The channel is there, and the list says how many use it.
         Err(error) => {
             tracing::warn!(%error, channel = channel.get(), "could not give monitors a new channel");
-            Ok(said(list, "channel-added"))
+            Ok(said(list, added))
         }
     }
 }
