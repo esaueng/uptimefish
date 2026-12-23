@@ -17,15 +17,107 @@ use super::{
     FieldErrors, SelectOption, checked, exact_lines, header_lines, header_text, lines, options,
 };
 
-/// Check types, as the form's `type` values.
-pub(crate) const CHECK_TYPES: &[(&str, &str)] = &[
-    ("http", "HTTP(S)"),
-    ("keyword", "Keyword on a page"),
-    ("json", "JSON value"),
-    ("tcp", "TCP port"),
-    ("dns", "DNS record"),
-    ("tls", "TLS certificate"),
-    ("heartbeat", "Heartbeat (cron job pings us)"),
+/// A kind of check, as the form offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckType {
+    /// The form's `type` value.
+    pub value: &'static str,
+    /// Its drawing in `icons.html`.
+    pub icon: &'static str,
+    /// What it watches, in the words of someone who has not met it before.
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+/// Check types, the most used first.
+pub(crate) const CHECK_TYPES: &[CheckType] = &[
+    CheckType {
+        value: "http",
+        icon: "globe",
+        label: "Website or API",
+        hint: "An address is up and answers as it should",
+    },
+    CheckType {
+        value: "keyword",
+        icon: "text",
+        label: "Words on a page",
+        hint: "A page still says what it should",
+    },
+    CheckType {
+        value: "heartbeat",
+        icon: "heart",
+        label: "Cron job or script",
+        hint: "Your job tells us it ran",
+    },
+    CheckType {
+        value: "tcp",
+        icon: "plug",
+        label: "Is a port open?",
+        hint: "Any TCP port on a server",
+    },
+    CheckType {
+        value: "tls",
+        icon: "lock",
+        label: "Certificate expiry",
+        hint: "A warning before it lapses",
+    },
+    CheckType {
+        value: "dns",
+        icon: "server",
+        label: "DNS record",
+        hint: "A name still points where it should",
+    },
+    CheckType {
+        value: "json",
+        icon: "braces",
+        label: "Value in an API answer",
+        hint: "A field in the JSON is what it should be",
+    },
+];
+
+/// A length of time to choose with one click, in place of counting seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Preset {
+    pub seconds: u32,
+    pub label: &'static str,
+}
+
+impl Preset {
+    /// Whether the field holds this length of time.
+    pub(crate) fn is(&self, value: &str) -> bool {
+        value.trim().parse() == Ok(self.seconds)
+    }
+}
+
+const fn preset(seconds: u32, label: &'static str) -> Preset {
+    Preset { seconds, label }
+}
+
+/// How often to check.
+const CHECK_PRESETS: &[Preset] = &[
+    preset(30, "30 sec"),
+    preset(60, "1 min"),
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(3600, "1 hour"),
+];
+
+/// How often a job runs.
+const JOB_PRESETS: &[Preset] = &[
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(3600, "1 hour"),
+    preset(21_600, "6 hours"),
+    preset(86_400, "1 day"),
+];
+
+/// How late a job may be.
+const GRACE_PRESETS: &[Preset] = &[
+    preset(60, "1 min"),
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(1800, "30 min"),
+    preset(3600, "1 hour"),
 ];
 
 const METHODS: &[(&str, &str)] = &[("GET", "GET"), ("HEAD", "HEAD")];
@@ -40,8 +132,8 @@ const RECORD_TYPES: &[(&str, &str)] = &[
 ];
 
 const JSON_EXPECTS: &[(&str, &str)] = &[
-    ("exists", "has any value"),
-    ("equals", "equals the value below"),
+    ("exists", "be there, whatever it says"),
+    ("equals", "be exactly the value below"),
 ];
 
 /// A monitor as the form's fields. Durations are in whole seconds.
@@ -89,14 +181,15 @@ pub(crate) struct MonitorForm {
 impl MonitorForm {
     /// A blank form for a new monitor of `kind`, with sensible defaults.
     pub(crate) fn new(kind: &str) -> Self {
-        let kind = if CHECK_TYPES.iter().any(|(value, _)| *value == kind) {
+        let kind = if CHECK_TYPES.iter().any(|check| check.value == kind) {
             kind
         } else {
             "http"
         };
         Self {
             kind: kind.to_owned(),
-            interval: "60".into(),
+            // A website is worth a look each minute; most jobs run each day.
+            interval: if kind == "heartbeat" { "86400" } else { "60" }.into(),
             timeout: "10".into(),
             failure_threshold: "1".into(),
             method: "GET".into(),
@@ -110,7 +203,7 @@ impl MonitorForm {
             },
             record_type: "A".into(),
             min_days: "14".into(),
-            grace: "300".into(),
+            grace: "3600".into(),
             ..Self::default()
         }
     }
@@ -232,9 +325,40 @@ impl MonitorForm {
             }
     }
 
-    /// The type choices, with this form's selected.
-    pub(crate) fn type_options(&self) -> Vec<SelectOption> {
-        options(CHECK_TYPES, &self.kind)
+    /// The kinds of check to pick from.
+    pub(crate) fn types(&self) -> &'static [CheckType] {
+        CHECK_TYPES
+    }
+
+    /// This form's kind of check. A form posted with an unknown one shows
+    /// none as picked, but still reads as the first.
+    pub(crate) fn chosen(&self) -> &'static CheckType {
+        CHECK_TYPES
+            .iter()
+            .find(|check| check.value == self.kind)
+            .unwrap_or(&CHECK_TYPES[0])
+    }
+
+    /// What the name is for. Only a heartbeat has no address to be named
+    /// after.
+    pub(crate) fn name_hint(&self) -> &'static str {
+        if self.is_active() {
+            "Shown in alerts and on status pages. Leave it blank to use the address."
+        } else {
+            "Shown in alerts and on status pages."
+        }
+    }
+
+    pub(crate) fn interval_presets(&self) -> &'static [Preset] {
+        if self.is_active() {
+            CHECK_PRESETS
+        } else {
+            JOB_PRESETS
+        }
+    }
+
+    pub(crate) fn grace_presets(&self) -> &'static [Preset] {
+        GRACE_PRESETS
     }
 
     pub(crate) fn method_options(&self) -> Vec<SelectOption> {
@@ -249,9 +373,19 @@ impl MonitorForm {
         options(JSON_EXPECTS, &self.json_expect)
     }
 
-    /// Whether the request differs from a plain GET, so the form shows its
-    /// options unfolded.
-    pub(crate) fn has_request_options(&self) -> bool {
+    /// Whether an option most people leave alone was changed, or needs
+    /// putting right, so the form shows them unfolded.
+    pub(crate) fn shows_advanced(&self, errors: &FieldErrors) -> bool {
+        ["timeout", "method", "accepted_status", "headers", "sni"]
+            .iter()
+            .any(|field| errors.has(field))
+            || self.timeout.trim() != Self::new(&self.kind).timeout
+            || (self.is_http() && self.has_request_options())
+            || (self.kind == "tls" && !self.sni.trim().is_empty())
+    }
+
+    /// Whether the request differs from a plain GET.
+    fn has_request_options(&self) -> bool {
         let plain = Self::new(&self.kind);
         self.method != plain.method
             || self.accepted_status.trim() != plain.accepted_status

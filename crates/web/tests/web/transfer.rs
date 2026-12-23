@@ -7,7 +7,8 @@ use uptimefish_web::CONTENT_SECURITY_POLICY;
 
 use crate::harness::{OWNER, app};
 
-fn multipart(fields: &[(&str, Option<&str>, &str)]) -> (String, Vec<u8>) {
+/// A multipart body of `(name, filename, value)` parts, and its content type.
+pub fn multipart(fields: &[(&str, Option<&str>, &str)]) -> (String, Vec<u8>) {
     let boundary = "----uptimefish-test-boundary";
     let mut body = Vec::new();
     for (name, filename, value) in fields {

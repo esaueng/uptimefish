@@ -1,12 +1,14 @@
 {% extends "base.html" %}
+{% import "icons.html" as i %}
 {% block content %}
-<section class="card" aria-labelledby="ping-heading">
-  <h1 id="ping-heading">Ping URL</h1>
+<section class="card ping-card alone" aria-labelledby="ping-heading">
+  <h1 id="ping-heading">Your ping URL</h1>
   {% if labels_failed %}
   <div class="notice warn" role="alert"><p><strong>Saved, but its group, tags or alerts could not be applied.</strong> Open the monitor to try again.</p></div>
   {% endif %}
-  <div class="notice success" role="status"><strong>Copy this URL now.</strong> It is shown only once; only a hash of it is stored. The monitor's page could not be loaded just now.</div>
-  <p><code class="secret" tabindex="0">{{ url }}</code></p>
-  <p><a class="button" href="/monitors/{{ id }}">Open the monitor</a></p>
+  <div class="notice success" role="status"><p><strong>Copy this URL now.</strong> It is shown only this once: we keep no copy of it, only a fingerprint to know it by.</p></div>
+  <div class="copy-row"><code class="secret" tabindex="0">{{ url }}</code><button type="button" class="button primary" data-copy aria-label="Copy the ping URL">{% call i::icon("copy") %}{% endcall %}<span data-copy-label>Copy</span></button></div>
+  <p class="hint">Your job calls it each time it runs. The monitor is saved, but its page could not be loaded just now.</p>
+  <p class="form-actions"><a class="button" href="/monitors/{{ id }}">Open the monitor</a></p>
 </section>
 {% endblock %}

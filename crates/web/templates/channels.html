@@ -1,29 +1,40 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% block content %}
-<div class="card flush">
+<section class="card flush" aria-labelledby="channels-heading">
   <div class="card-head">
-    <div><h2>Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers. Choose which monitors use each channel on the monitor's page.</p></div>
-    {% if layout.can_edit() %}<a class="button primary small" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
+    <div><h2 id="channels-heading">Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers. Choose which monitors use each channel on the monitor’s own page.</p></div>
+    {% if layout.can_edit() && !channels.is_empty() %}<a class="button primary" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
   </div>
 {% if channels.is_empty() %}
-<section class="empty-state">{% call i::empty_art("send") %}{% endcall %}<h2>No channels yet</h2><p>Add email, Slack, Discord, Telegram, Microsoft Teams, Pushover, ntfy or a webhook.</p></section>
+<div class="empty-state">
+  {% call art::lighthouse("spot spot-tall") %}{% endcall %}
+  <h3>No channels yet</h3>
+  <p>Without one, nobody hears when something goes down. Alerts can go to email, Slack, Discord, Telegram, Microsoft Teams, your phone or a webhook.</p>
+  {% if layout.can_edit() %}<a class="button primary" href="/channels/new">{% call i::icon("plus") %}{% endcall %}Add your first channel</a>
+  {% else %}<p>An owner or admin can add one.</p>{% endif %}
+</div>
 {% else %}
-<ul class="list">
+<ul class="list tiled">
   {% for channel in channels %}
-  <li>
-    <span class="dot dot-sm {% if channel.enabled %}dot-up{% else %}dot-paused{% endif %}" aria-hidden="true"></span>
+  <li{% if !channel.enabled %} class="is-off"{% endif %}>
+    <span class="tile">{% call i::icon(channel.icon) %}{% endcall %}</span>
     <div class="grow">
-      <span class="title">{{ channel.name }}</span>
-      <div class="sub"><span>{{ channel.kind }}</span>{% if !channel.enabled %}<span class="badge">Disabled</span>{% endif %}</div>
+      {% if layout.can_edit() %}<a class="title" href="/channels/{{ channel.id }}/edit">{{ channel.name }}</a>{% else %}<span class="title">{{ channel.name }}</span>{% endif %}
+      <div class="sub">
+        <span>{{ channel.kind }}</span>
+        {% if channel.enabled %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>On</span>
+        {% else %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Off</span><span>Sends no alerts</span>{% endif %}
+      </div>
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
-      <form method="post" action="/channels/{{ channel.id }}/test" hx-post="/channels/{{ channel.id }}/test" hx-target="#test-{{ channel.id }}" hx-swap="innerHTML">
-        <button type="submit" class="button small">{% call i::icon("send") %}{% endcall %}Send test</button>
+      <form method="post" action="/channels/{{ channel.id }}/test" hx-post="/channels/{{ channel.id }}/test" hx-target="#test-{{ channel.id }}" hx-swap="innerHTML" hx-sync="this:drop">
+        <button type="submit" class="button small send-test" aria-label="Send test to {{ channel.name }}">{% call i::icon("send") %}{% endcall %}<span class="idle">Send test</span><span class="busy">Sending…</span></button>
       </form>
-      <a class="button small" href="/channels/{{ channel.id }}/edit">Edit</a>
-      <a class="button small danger-outline" href="/channels/{{ channel.id }}/delete">Delete</a>
+      <a class="button small" href="/channels/{{ channel.id }}/edit" aria-label="Edit {{ channel.name }}">Edit</a>
+      <a class="button small danger-outline" href="/channels/{{ channel.id }}/delete" aria-label="Delete {{ channel.name }}">Delete</a>
     </div>
     <div class="test-result" id="test-{{ channel.id }}" aria-live="polite"></div>
     {% endif %}
@@ -31,5 +42,5 @@
   {% endfor %}
 </ul>
 {% endif %}
-</div>
+</section>
 {% endblock %}

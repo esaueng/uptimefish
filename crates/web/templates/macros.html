@@ -1,3 +1,4 @@
+{% import "icons.html" as i %}
 {#- Form fields with a label, an optional hint and an inline error. The
     hint comes under the control, so fields side by side line up however
     long their hints are. `name` is the field's form name; ids are derived
@@ -5,7 +6,7 @@
 {% macro input(name, label, value, kind, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}</label>
-  <input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
+  {% if kind == "password" %}<span class="with-reveal"><input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}><button type="button" class="icon-button reveal" data-reveal aria-pressed="false" aria-label="Show {{ label }}">{% call i::icon("eye") %}{% endcall %}{% call i::icon("eye-off") %}{% endcall %}</button></span>{% else %}<input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>{% endif %}
   {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
@@ -14,7 +15,7 @@
 {% macro secret(name, label, keep, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}</label>
-  <input id="f-{{ name }}" name="{{ name }}" type="password" value="" autocomplete="off" spellcheck="false"{% if keep %} placeholder="••••••••"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}>
+  <span class="with-reveal"><input id="f-{{ name }}" name="{{ name }}" type="password" value="" autocomplete="off" spellcheck="false"{% if keep %} placeholder="••••••••"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><button type="button" class="icon-button reveal" data-reveal aria-pressed="false" aria-label="Show {{ label }}">{% call i::icon("eye") %}{% endcall %}{% call i::icon("eye-off") %}{% endcall %}</button></span>
   {% if keep %}<p class="hint" id="h-{{ name }}">Stored and hidden. Leave blank to keep it.</p>{% else %}{% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
@@ -45,3 +46,18 @@
 {% endmacro %}
 
 {% macro status(view) %}<span class="status status-{{ view.class }}"><span class="status-icon" aria-hidden="true">{{ view.icon }}</span>{{ view.label }}</span>{% endmacro %}
+
+{#- A password with what a password manager should do with it: fill in the
+    `current-password`, or offer to save a `new-password`. -#}
+{% macro password(name, label, autocomplete, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}</label>
+  <span class="with-reveal"><input id="f-{{ name }}" name="{{ name }}" type="password" value="" autocomplete="{{ autocomplete }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}><button type="button" class="icon-button reveal" data-reveal aria-pressed="false" aria-label="Show {{ label }}">{% call i::icon("eye") %}{% endcall %}{% call i::icon("eye-off") %}{% endcall %}</button></span>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{#- A button that copies the element `target` selects, or with "" the code
+    before it (actions.js). -#}
+{% macro copy(target, what) %}<button type="button" class="button small" data-copy="{{ target }}" aria-label="Copy {{ what }}">{% call i::icon("copy") %}{% endcall %}<span data-copy-label>Copy</span></button>{% endmacro %}

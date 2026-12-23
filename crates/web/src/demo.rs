@@ -173,8 +173,6 @@ pub(crate) async fn seed_account(
                 published: true,
                 custom_hostname: None,
                 bar_window: Some(BarWindow::Hours24),
-                // The owner opted this page into the fish look.
-                look: Some(uptimefish_storage::PageLook::Fish),
                 subscriptions_enabled: Some(true),
                 use_theme: None,
             },

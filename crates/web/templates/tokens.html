@@ -1,49 +1,71 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% block content %}
 {% if let Some((name, secret)) = created %}
-<section class="card notice success" role="status" aria-labelledby="created-heading">
-  <h2 id="created-heading">Token “{{ name }}” created</h2>
-  <p><strong>Copy it now.</strong> It is shown only once; only a hash of it is stored.</p>
-  <p><code class="secret" tabindex="0">{{ secret }}</code></p>
+<section class="card secret-card" role="status" aria-labelledby="created-heading">
+  <h2 id="created-heading"><span class="dot dot-up" aria-hidden="true"></span>Token “{{ name }}” created</h2>
+  <p><strong>Copy it now.</strong> It is shown only this once; the server keeps a fingerprint of it, not the token.</p>
+  <div class="copy-row"><code class="secret" tabindex="0">{{ secret }}</code>{% call m::copy("", "the token") %}{% endcall %}</div>
+  <p class="meta">Keep it where you keep passwords. If it gets out, delete it below and create another.</p>
 </section>
 {% endif %}
-<section class="card form-grid">
-  <header><h2>New token</h2><p>Tokens let scripts use the REST API as you, with your role. Send them as <code>Authorization: Bearer uw_…</code>.</p></header>
-  <div class="fields">
-  {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
-    <div class="row">
-      {% call m::input("name", "Name", form_name, "text", "What uses it, such as CI deploys.", errors) %}{% endcall %}
-      {% call m::input("expires_in_days", "Expires after (days)", form_days, "number", "1 to 3650. Blank never expires.", errors) %}{% endcall %}
-    </div>
-    {% call m::checkbox("read_only", "Read only", form_read_only, "Can read but not change anything.") %}{% endcall %}
-    <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Create token</button></div>
-  </form>
+<section class="card flush has-adder" aria-labelledby="tokens-heading">
+  <div class="card-head">
+    <div><h2 id="tokens-heading">API tokens</h2><p class="meta">A token lets a script or another app use Uptime Fish as you, without your password. It can do what your role can.</p></div>
   </div>
-</section>
-<section class="card flush">
-  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
-  {% if tokens.is_empty() %}<p class="menu-empty">No tokens yet.</p>{% else %}
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Name</th><th scope="col">User</th><th scope="col">Access</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-    <tbody>
+  <details class="adder"{% if !errors.is_empty() %} open{% endif %}>
+    <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
+    <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
+      {% call m::form_error(errors) %}{% endcall %}
+      <div class="row">
+        {% call m::input("name", "Name", form_name, "text", "What will use it, such as CI deploys.", errors) %}{% endcall %}
+        <div class="field{% if errors.has("expires_in_days") %} has-error{% endif %}">
+          <label for="f-expires_in_days">Expires after</label>
+          <span class="with-unit"><input id="f-expires_in_days" name="expires_in_days" type="number" inputmode="numeric" min="1" max="3650" value="{{ form_days }}" placeholder="Never" {% if errors.has("expires_in_days") %} aria-invalid="true" aria-describedby="e-expires_in_days"{% else %} aria-describedby="h-expires_in_days"{% endif %}><span class="unit">days</span></span>
+          <p class="hint" id="h-expires_in_days">Up to 3650. Leave it blank for one that never expires.</p>
+          {% if let Some(message) = errors.get("expires_in_days") %}<p class="error" id="e-expires_in_days">{{ message }}</p>{% endif %}
+        </div>
+      </div>
+      {% call m::checkbox("read_only", "Read only", form_read_only, "It can look at everything but change nothing. Enough for dashboards and reports.") %}{% endcall %}
+      <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Create token</button></div>
+    </form>
+  </details>
+  {% if tokens.is_empty() %}
+  <div class="empty-state">
+    {% call art::chest("spot") %}{% endcall %}
+    <h3>No tokens yet</h3>
+    <p>You only need one to connect a script, a CI job or another tool. Choose New token to make it.</p>
+  </div>
+  {% else %}
+  <ul class="list tiled">
     {% for token in tokens %}
-    <tr>
-      <td data-label="Name">{{ token.name }}</td>
-      <td data-label="User">{{ token.user }}</td>
-      <td data-label="Access">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</td>
-      <td data-label="Created" class="meta">{{ token.created }}</td>
-      <td data-label="Last used" class="meta">{% if let Some(at) = token.last_used %}{{ at }}{% else %}never{% endif %}</td>
-      <td data-label="Expires" class="meta">{{ token.expires }}</td>
-      <td><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete">Delete</a></td>
-    </tr>
+    <li>
+      <span class="tile">{% call i::icon("key") %}{% endcall %}</span>
+      <div class="grow">
+        <span class="title">{{ token.name }}</span>
+        <div class="sub">
+          <span class="badge">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</span>
+          {% if token.expired %}<span class="badge badge-warn">Expired</span>{% endif %}
+          <span>{{ token.user }}</span>
+        </div>
+      </div>
+      <dl class="row-facts">
+        <div><dt>Created</dt><dd>{{ token.created }}</dd></div>
+        <div><dt>Last used</dt><dd>{% if let Some(at) = token.last_used %}{{ at }}{% else %}Never{% endif %}</dd></div>
+        <div><dt>{% if token.expired %}Expired{% else %}Expires{% endif %}</dt><dd>{{ token.expires }}</dd></div>
+      </dl>
+      <div class="actions"><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete" aria-label="Delete {{ token.name }}">Delete</a></div>
+    </li>
     {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  </ul>
   {% endif %}
+</section>
+<section class="card" aria-labelledby="use-heading">
+  <h2 id="use-heading">Using a token</h2>
+  <p>Send it with each request, in the <code>Authorization</code> header. This lists your monitors:</p>
+  <div class="snippet-box"><pre class="snippet" tabindex="0"><code>{{ example }}</code></pre>{% call m::copy("", "the example") %}{% endcall %}</div>
+  <p class="meta">Put your own token in place of <code>YOUR_TOKEN</code>. The <a href="https://github.com/esaueng/uptimefish/blob/main/crates/api/API.md" target="_blank" rel="noopener noreferrer">API guide</a> lists everything else it can do.</p>
 </section>
 {% endblock %}

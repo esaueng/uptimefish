@@ -1,28 +1,26 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
 {% block content %}
-<div class="card flush">
+<section class="card flush" aria-labelledby="users-heading">
   <div class="card-head">
-    <div><h2>Users</h2><p class="meta">Owners and admins can change everything; viewers can only look.</p></div>
-    <a class="button primary small" href="/users/new">{% call i::icon("plus") %}{% endcall %}Add user</a>
+    <div><h2 id="users-heading">Users</h2><p class="meta">Everyone who can log in and see your monitors. Viewers can only look; admins and owners can change things.</p></div>
+    <a class="button primary" href="/users/new">{% call i::icon("plus") %}{% endcall %}Add user</a>
   </div>
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Added</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-    <tbody>
+  <ul class="list tiled">
     {% for user in users %}
-    <tr>
-      <td data-label="Email">{{ user.email }}{% if user.is_me %} <span class="badge">You</span>{% endif %}</td>
-      <td data-label="Role">{{ user.role }}</td>
-      <td data-label="Added" class="meta">{{ user.created }}</td>
-      <td><div class="actions right">
-        <a class="button small" href="/users/{{ user.id }}/edit">Edit</a>
-        {% if !user.is_me %}<a class="button small danger-outline" href="/users/{{ user.id }}/delete">Remove</a>{% endif %}
-      </div></td>
-    </tr>
+    <li>
+      <span class="tile tile-round" aria-hidden="true">{{ user.initial }}</span>
+      <div class="grow">
+        <a class="title" href="/users/{{ user.id }}/edit">{{ user.email }}</a>{% if user.is_me %} <span class="badge">You</span>{% endif %}
+        <div class="sub"><span class="role-name">{{ user.role }}</span><span>Added {{ user.created }}</span></div>
+      </div>
+      <div class="actions">
+        <a class="button small" href="/users/{{ user.id }}/edit" aria-label="Edit {{ user.email }}">Edit</a>
+        {% if !user.is_me %}<a class="button small danger-outline" href="/users/{{ user.id }}/delete" aria-label="Remove {{ user.email }}">Remove</a>{% endif %}
+      </div>
+    </li>
     {% endfor %}
-    </tbody>
-  </table>
-  </div>
-</div>
+  </ul>
+  {% if users.len() == 1 %}<p class="card-foot">It is just you for now. Add the people you work with, so more than one of you can look when something goes down.</p>{% endif %}
+</section>
 {% endblock %}

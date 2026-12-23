@@ -1,0 +1,19 @@
+{#- A piece of the dashboard to judge a theme by, in the real classes, so
+    its corners, type and colours are the page's own. It shows nothing that
+    is not said elsewhere and nothing in it works, so it is inert. -#}
+<div class="sample-page scheme-{% if layout.theme_is("light") %}light{% else %}dark{% endif %}" id="theme-sample" inert>
+  <div class="sample-hero">
+    {% call art::harbour() %}{% endcall %}
+    <p class="sample-title">1 monitor is down</p>
+    <p><b>Orders API</b> <span class="muted">7 minutes ago</span></p>
+  </div>
+  <ul class="sample-list">
+    <li class="is-down"><span class="dot dot-down"></span><b>Orders API</b><svg class="strip" viewBox="0 0 94 18" preserveAspectRatio="none">{% for n in 0..16 %}<rect class="{% if n < 12 %}s-up{% else %}s-down{% endif %}" x="{{ n * 6 }}" y="{% if n < 12 %}0{% else %}10{% endif %}" width="4" height="{% if n < 12 %}18{% else %}8{% endif %}" rx="1"/>{% endfor %}</svg><span class="t-down num">91%</span></li>
+    <li><span class="dot dot-up"></span><b>Website</b><svg class="strip" viewBox="0 0 94 18" preserveAspectRatio="none">{% for n in 0..16 %}<rect class="{% if n == 9 %}s-slow{% else %}s-up{% endif %}" x="{{ n * 6 }}" y="{% if n == 9 %}6{% else %}0{% endif %}" width="4" height="{% if n == 9 %}12{% else %}18{% endif %}" rx="1"/>{% endfor %}</svg><span class="num">100%</span></li>
+    <li><span class="dot dot-maint"></span><b>Backups</b><svg class="strip" viewBox="0 0 94 18" preserveAspectRatio="none">{% for n in 0..16 %}<rect class="{% if n < 10 %}s-up{% else %}s-maint{% endif %}" x="{{ n * 6 }}" y="{% if n < 10 %}0{% else %}7{% endif %}" width="4" height="{% if n < 10 %}18{% else %}4{% endif %}" rx="1"/>{% endfor %}</svg><span class="num">100%</span></li>
+  </ul>
+  <div class="sample-row"><span class="button primary">New monitor</span><span class="button">Pause</span><span class="button danger">Delete</span></div>
+  <div class="sample-row"><span class="badge badge-up">Up</span><span class="badge badge-down">Down</span><span class="badge badge-warn">Slow</span><span class="badge badge-maint">Maintenance</span><span class="tag">prod</span></div>
+  <div class="field"><span class="label">Name</span><span class="sample-field">Orders API</span><span class="hint">Shown in alerts, and as a <span class="sample-link">link</span>.</span></div>
+  <p class="notice success">Orders API is back up after 7 minutes.</p>
+</div>

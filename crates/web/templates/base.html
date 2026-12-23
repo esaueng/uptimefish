@@ -1,6 +1,6 @@
 {% import "icons.html" as i -%}
 <!doctype html>
-<html lang="en"{% if let Some(theme) = layout.theme %} data-theme="{{ theme }}"{% endif %}{% if let Some(look) = layout.look %} data-look="{{ look }}"{% endif %}>
+<html lang="en"{% if let Some(theme) = layout.theme %} data-theme="{{ theme }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -34,14 +34,13 @@
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
-      {% call i::wordmark("masthead bm-fish") %}{% endcall %}
-      <img class="brand-mark bm-plain" src="{{ layout.asset("favicon-plain.svg") }}" alt="" width="32" height="32"><span class="brand-name bm-plain">Uptime Fish</span>
+      {% call i::wordmark("masthead") %}{% endcall %}
     </a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
       <a href="/" aria-current="{{ layout.current("monitors") }}">{% call i::icon("activity") %}{% endcall %}Monitors</a>
       <a href="/incidents" aria-current="{{ layout.current("incidents") }}">{% call i::icon("incident") %}{% endcall %}Incidents</a>
-      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status Pages</a>
+      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status pages</a>
       <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">{% call i::icon("calendar") %}{% endcall %}Maintenance</a>
       <a href="/settings" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
       {% if layout.demo() %}<a href="/inbox" aria-current="{{ layout.current("inbox") }}">{% call i::icon("mail") %}{% endcall %}Inbox</a>{% endif %}
@@ -70,15 +69,11 @@
           <hr>
           <div class="menu-label micro" id="theme-label">Theme</div>
           <div class="theme-switch" role="radiogroup" aria-labelledby="theme-label">
-            <button type="button" class="menu-item" role="radio" data-theme-set="system" aria-checked="{{ layout.theme_is("system") }}" title="System">{% call i::icon("system") %}{% endcall %}<span class="visually-hidden">System</span></button>
+            <button type="button" class="menu-item" role="radio" data-theme-set="system" aria-checked="{{ layout.theme_is("system") }}" title="Match my device">{% call i::icon("system") %}{% endcall %}<span class="visually-hidden">Match my device</span></button>
             <button type="button" class="menu-item" role="radio" data-theme-set="dark" aria-checked="{{ layout.theme_is("dark") }}" title="Dark">{% call i::icon("moon") %}{% endcall %}<span class="visually-hidden">Dark</span></button>
             <button type="button" class="menu-item" role="radio" data-theme-set="light" aria-checked="{{ layout.theme_is("light") }}" title="Light">{% call i::icon("sun") %}{% endcall %}<span class="visually-hidden">Light</span></button>
           </div>
-          <div class="menu-label micro" id="look-label">Look</div>
-          <div class="theme-switch look-choice" role="radiogroup" aria-labelledby="look-label">
-            <button type="button" class="menu-item" role="radio" data-look-set="fish" aria-checked="{{ layout.look_is("fish") }}">Fish</button>
-            <button type="button" class="menu-item" role="radio" data-look-set="plain" aria-checked="{{ layout.look_is("plain") }}">Basic</button>
-          </div>
+          <a class="menu-item" href="/settings/appearance">{% call i::icon("palette") %}{% endcall %}Appearance</a>
           <hr>
           <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
             <button type="submit" class="menu-item">{% call i::icon("logout") %}{% endcall %}Log out</button>
@@ -88,7 +83,6 @@
     </div>
     {% else %}
     <div class="topbar-tools">
-      <button type="button" class="look-switch" data-look-toggle aria-pressed="{{ layout.look_is("plain") }}" aria-label="Basic look"><span>Fish</span><span>Basic</span></button>
       {% call i::theme_toggle() %}{% endcall %}
     </div>
     {% endif %}
@@ -96,14 +90,26 @@
 </header>
 {% if layout.demo() %}<p class="demo-notice" id="demo-notice">{% if layout.user.is_some() %}Your own demo copy, deleted after two hours · <a href="/inbox">Inbox</a>{% else %}Demo with made-up monitors{% endif %} · <a href="https://uptime.fish/">Get your own</a></p>{% endif %}
 <noscript><p class="notice warn">The dashboard needs JavaScript for forms and live updates. Status pages work without it.</p></noscript>
-<main id="main" class="wrap" tabindex="-1">
+<main id="main" tabindex="-1">
+{#- A page fills `content`; the dashboard also has a `hero` across the
+    window, and signing in takes the whole `frame`. -#}
+{% block frame %}
+{% block hero %}{% endblock %}
+<div class="wrap">
 {% if layout.in_settings() %}
 <div class="page-head"><h1>Settings</h1></div>
+<div class="settings">
 <nav class="subnav" aria-label="Settings">
-  {% for (key, href, label) in layout.settings_tabs() %}<a href="{{ href }}" aria-current="{% if layout.section == key %}page{% else %}false{% endif %}">{{ label }}</a>{% endfor %}
+  {% for (key, href, label) in layout.settings_tabs() %}<a href="{{ href }}" aria-current="{% if layout.section == key %}page{% else %}false{% endif %}">{% call i::icon(layout.settings_icon(key)) %}{% endcall %}{{ label }}</a>{% endfor %}
 </nav>
+<div class="settings-body">
 {% endif %}
 {% block content %}{% endblock %}
+{% if layout.in_settings() %}</div>
+</div>
+{% endif %}
+</div>
+{% endblock %}
 </main>
 {% call i::aquarium(layout.user.is_some(), layout.sea) %}{% endcall %}
 {% if layout.user.is_some() %}
@@ -121,6 +127,8 @@
   <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
 </dialog>
 {% endif %}
+{#- Short messages about what just happened (toasts.js). -#}
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <!--/email_off-->
 </body>
 </html>

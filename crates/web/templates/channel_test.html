@@ -1,1 +1,1 @@
-<p class="notice {% if ok %}success{% else %}error{% endif %}" role="status"><span aria-hidden="true">{% if ok %}✓{% else %}✕{% endif %}</span> {{ message }}</p>
+<p class="notice {% if ok %}success{% else %}error{% endif %}" role="status"><span class="dot dot-{% if ok %}up{% else %}down{% endif %}" aria-hidden="true"></span><span>{{ message }}{% if inbox %} In the demo, it lands in <a href="/inbox">your inbox</a>.{% endif %}{% if !ok %} <a href="/channels/{{ channel }}/edit">Check its settings</a>, then try again.{% endif %}</span></p>

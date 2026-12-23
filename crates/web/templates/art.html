@@ -1,0 +1,69 @@
+{#- The drawings: the trawler, the fish and what lives around them, from the
+    Uptime Fish website. All of it is decoration, hidden from assistive
+    technology; the words beside a drawing say what it means. app.css colours
+    the inks and moves the parts.
+
+    A drawing that faces the other way is mirrored on a group inside its SVG,
+    never on something that moves: Firefox draws nothing while a mirrored
+    element is animated. -#}
+
+{% macro fish_shape() %}<path class="ink-body" d="M3 40Q15 24 42 21Q53 11 70 10L64 22Q78 25 89 31Q96 35 117 19L108 41L117 61Q98 48 89 51Q75 56 57 59L59 69Q48 67 39 59Q16 57 4 47L13 46Z"/>
+<path class="ink" d="M7 40Q16 40 21 49L9 48L16 46ZM30 27C46 34 43 56 24 54Q47 49 30 27M37 25Q46 28 45 37Q54 32 46 24ZM51 24Q58 28 57 36Q66 32 60 25ZM65 26Q71 30 70 36Q78 34 73 28ZM44 49Q67 48 83 43Q62 54 44 49M81 35Q96 41 111 26Q100 44 81 35M81 46Q99 36 111 55Q96 41 81 46M50 21L65 13L58 21M44 57L55 64L53 57"/>
+<circle class="ink" cx="23" cy="36" r="7.6"/><circle class="ink-body" cx="23" cy="36" r="4.9"/><circle class="ink-eye" cx="23" cy="36" r="3"/>{% endmacro %}
+
+{#- A fish is a monitor: whole while it is up, bones when it is down. -#}
+{% macro bones_shape() %}<path class="ink-body" d="M3 40Q13 26 33 22.5Q43 33 40.5 45Q38.5 54 30 57.5Q14 55 4 47L13 46ZM89 38Q98 35 117 19L108 41L117 61Q99 48 89 44Z"/>
+<path class="ink" d="M7 40Q16 40 21 49L9 48L16 46ZM17.5 30.5L20.5 28.5L25 34L29.5 28.5L32.3 30.8L27.5 36.5L32 42L28.8 44.2L24.8 39.3L20.5 44.3L17.7 42L22.3 36.6ZM95 38.5Q104 35 111 27Q104 40 95 38.5M95 43.5Q104 45 111 54Q102 46 95 43.5"/>
+<path class="ink-line" stroke-width="3.8" d="M42 41H94M50 24Q58 40 48 58M61 25.5Q68 40 59.5 56M72 28.5Q77 40 70.5 53M82 32.5Q85 40 80.5 49.5"/>{% endmacro %}
+
+{% macro fish(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 120 80" aria-hidden="true" focusable="false">{% call fish_shape() %}{% endcall %}</svg>{% endmacro %}
+
+{% macro bones(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 120 80" aria-hidden="true" focusable="false">{% call bones_shape() %}{% endcall %}</svg>{% endmacro %}
+
+{% macro boat(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 260 190" aria-hidden="true" focusable="false"><path class="ink-line" stroke-width="2.2" d="M112 16L22 118M112 16L206 72M112 30L238 124M112 56L206 72M206 72L228 126"/>
+<path class="ink-body" d="M108.5 8H115.5V80H108.5ZM197 134L203 66H209L213 134Z"/>
+<path class="ink-eye" d="M116 12L150 20L138 28L152 38L116 40Z"/>
+<path class="ink-body" d="M78 134V88L70 86L76 74H146L154 86L146 88V134ZM156 134V98L153 97V90H175V97L172 98V134Z"/>
+<path class="ink" d="M84 94H98V110H84ZM104 94H118V110H104ZM124 94H138V126H124ZM76 85H148L146 88H78ZM156 104H172V110H156ZM84 116H118V118.5H84ZM84 122H118V124.5H84Z"/>
+<path class="ink-body" d="M8 108Q34 128 84 131H214L246 121Q243 152 226 180H56Q24 156 8 108Z"/>
+<path class="ink" d="M19 122Q46 137 86 138.5H214L240 131L239 134.5L215 143H86Q44 142 21.5 126ZM40 145Q62 151 92 151H150L149 153.5H92Q62 154 42 148ZM160 151H222L221 153.5H160ZM27 133a4 4 0 1 0 8 3.5Q31 136 27 133Z"/>
+<path class="ink-eye" d="M39 158Q48 161 62 161H236L230 173H51Q45 167 39 158Z"/></svg>{% endmacro %}
+
+{% macro lighthouse(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 120 200" aria-hidden="true" focusable="false"><path class="ink-body" d="M34 62H86L98 176H22ZM28 54H92V62H28ZM38 26H82V54H38ZM32 26Q38 8 60 4Q82 8 88 26ZM57.5 0H62.5V6H57.5ZM0 200Q6 180 22 176H98Q112 180 120 200Z"/>
+<path class="ink" d="M42 30H49V50H42ZM71 30H78V50H71ZM33 72H87L89.4 95H30.6ZM27.5 124H92.5L95 148H25ZM60 104a6 6 0 0 1 6 6V118H54V110a6 6 0 0 1 6 -6ZM54 176V162a6 6 0 0 1 12 0V176ZM30 57H90V58.8H30ZM14 194Q20 184 34 182Q24 188 22 196ZM44 192Q58 184 74 186Q58 190 52 197ZM84 184Q100 184 108 195Q98 189 84 184Z"/>
+<circle class="ink-eye" cx="60" cy="40" r="8.5"/></svg>{% endmacro %}
+
+{#- Two more for empty lists: a chest for keys, and the watchdog. -#}
+{% macro chest(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 140 110" aria-hidden="true" focusable="false"><path class="ink-body" d="M10 52Q8 16 38 10H102Q132 16 130 52ZM10 57H130L126 102H14Z"/>
+<path class="ink" d="M22 48Q22 24 38 17H46Q32 26 32 48ZM52 19H88V23H52ZM48 29H92V33H48ZM94 17H102Q118 24 118 48H108Q108 26 94 17ZM22 63H32L34 96H25ZM108 63H118L115 96H106ZM42 66H54V70H42ZM86 66H98V70H86ZM43 78H56V82H43ZM84 78H97V82H84ZM43 89H97V93H43Z"/>
+<path class="ink-body" d="M58 42H82V76Q70 86 58 76Z"/>
+<path class="ink-eye" d="M61 45H79V74.5Q70 81.5 61 74.5Z"/>
+<path class="ink" d="M70 53a5 5 0 0 1 2.8 9.2L74 71H66L67.2 62.2A5 5 0 0 1 70 53Z"/></svg>{% endmacro %}
+
+{% macro watchdog(class) %}<svg class="art scenery {{ class }}" viewBox="0 0 230 110" aria-hidden="true" focusable="false"><path class="ink-body" d="M4 58Q22 38 62 32Q72 30 82 30Q90 12 110 4Q108 20 116 33Q136 37 152 43Q158 32 170 28Q168 38 172 48Q182 50 190 46Q204 30 226 8Q220 34 206 54Q212 66 214 82Q198 70 186 62Q164 70 138 73Q134 90 114 102Q115 86 110 76Q48 80 24 70L36 66Q20 64 4 58Z"/>
+<path class="ink" d="M14 58.5Q34 58 44 67Q34 69 27 68.5Q34 66 36 65Q24 62 14 58.5ZM90 30Q96 18 105 12Q104 24 110 32ZM157 44Q161 37 166 34Q165 41 168 47ZM116 75L132 73Q128 85 118 93Q119 83 116 75ZM192 51Q206 40 217 22Q208 46 192 51ZM192 56Q202 60 208 72Q200 64 192 56ZM116 44Q150 46 184 55Q150 52 116 48ZM118 57Q142 58 162 61Q142 63 118 62ZM54 50Q60 55 56 62Q64 57 58 49ZM62 49Q68 55 64 63Q72 57 66 48ZM70 48Q76 55 72 63Q80 57 74 47Z"/>
+<path class="ink-eye" d="M83 30Q97 52 87 77.3L95 77.2Q106 52 92 30.3Z"/>
+<circle class="ink-body" cx="88" cy="87" r="8.5"/><circle class="ink-eye" cx="88" cy="87" r="5.8"/>
+<circle class="ink" cx="40" cy="49" r="7"/><circle class="ink-body" cx="40" cy="49" r="4.5"/><circle class="ink-eye" cx="40" cy="49" r="2.7"/></svg>{% endmacro %}
+
+{% macro weed(class) %}<svg class="weed {{ class }}" viewBox="0 0 90 160" aria-hidden="true" focusable="false"><path d="M46 160Q36 130 48 104Q58 78 44 50Q38 30 48 4Q52 32 54 50Q66 78 56 104Q48 130 54 160Z"/><path d="M46 118Q20 112 14 88Q40 90 50 110Z"/><path d="M52 94Q80 84 84 60Q58 66 50 88Z"/><path d="M48 66Q22 58 20 36Q42 40 52 60Z"/><path d="M49 42Q68 34 70 16Q54 22 46 36Z"/></svg>{% endmacro %}
+
+{#- The trawler at anchor in front of the moon, over a strip of water. It
+    fills the box it is put in and sits behind its words. -#}
+{% macro harbour() %}<div class="harbour scenery" aria-hidden="true">
+<svg class="orb" viewBox="0 0 400 400" focusable="false"><circle cx="200" cy="200" r="150"/><path d="M200 20V2M200 398v-18M20 200H2M398 200h-18M72.7 72.7L60 60M340 340l-12.7-12.7M72.7 327.3L60 340M340 60l-12.7 12.7M131 34l-7-17M269 34l7-17M34 131l-17-7M366 131l17-7M34 269l-17 7M366 269l17 7"/></svg>
+<svg class="gulls" viewBox="0 0 90 40" focusable="false"><path d="M4 22q9 -2 14 6q5 -11 14 -11M42 9q8 0 12 5q5 -9 13 -9M62 31q6 0 9 3q3 -6 11 -8"/></svg>
+{% call boat("ship") %}{% endcall %}
+<div class="water"><div class="swell"></div><div class="swell shore"></div></div>
+<svg class="pings" focusable="false"><path d="M-40 0a40 40 0 0 0 80 0"/><path d="M-40 0a40 40 0 0 0 80 0"/></svg>
+</div>{% endmacro %}
+
+{#- The sea bed at the foot of the page. -#}
+{% macro seabed() %}<div class="tank">
+<div class="swell"></div>
+{% call weed("weed-1") %}{% endcall %}{% call weed("weed-2") %}{% endcall %}{% call weed("weed-3") %}{% endcall %}
+<svg class="art swims fish-1" viewBox="0 0 120 80" focusable="false">{% call fish_shape() %}{% endcall %}</svg>
+<svg class="art swims fish-2" viewBox="0 0 120 80" focusable="false"><g transform="translate(120 0) scale(-1 1)"><g class="alive">{% call fish_shape() %}{% endcall %}</g><g class="dead">{% call bones_shape() %}{% endcall %}</g></g></svg>
+<svg class="art swims fish-3" viewBox="0 0 120 80" focusable="false">{% call fish_shape() %}{% endcall %}</svg>
+<div class="bed"></div>
+</div>{% endmacro %}

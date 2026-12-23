@@ -1,30 +1,63 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/maintenance">Maintenance</a></nav>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/maintenance">Maintenance</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if editing.is_some() %}Edit{% else %}Schedule{% endif %}</span></nav>
 <div class="page-head"><h1>{{ layout.title }}</h1></div>
 {% call m::form_error(errors) %}{% endcall %}
 <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
-  {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade.", errors) %}{% endcall %}
-  {% call m::textarea("description", "Description", form.description, "Optional. Status pages show it to visitors.", errors) %}{% endcall %}
-  <div class="row">
-    {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
-    {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
-  </div>
+  {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade. Visitors see it on status pages.", errors) %}{% endcall %}
+  <fieldset class="group" data-window>
+    <legend>When</legend>
+    <p class="hint">These times are in UTC.</p>
+    <div class="row">
+      {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
+      {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
+    </div>
+    <div class="quick-times">
+      <div class="chips" role="group" aria-label="How long">
+        <button type="button" class="chip" data-minutes="30" aria-pressed="false">30 min</button>
+        <button type="button" class="chip" data-minutes="60" aria-pressed="false">1 hour</button>
+        <button type="button" class="chip" data-minutes="120" aria-pressed="false">2 hours</button>
+        <button type="button" class="chip" data-minutes="240" aria-pressed="false">4 hours</button>
+      </div>
+      <button type="button" class="button small" data-start-now>{% call i::icon("clock") %}{% endcall %}Start now</button>
+    </div>
+    <p class="window-words" data-window-words aria-live="polite"></p>
+  </fieldset>
   <fieldset class="group">
     <legend>Monitors</legend>
+    <p class="hint">These stay quiet during the window.</p>
     {% if let Some(message) = errors.get("monitors") %}<p class="error" id="e-monitors">{{ message }}</p>{% endif %}
     {% if form.monitors.is_empty() %}
-    <p class="meta">Create monitors first.</p>
+    <p class="muted">You have no monitors yet. <a href="/monitors/new">Add one first</a>.</p>
     {% else %}
-    <div class="checklist"{% if errors.has("monitors") %} aria-describedby="e-monitors"{% endif %}>
-      {% for choice in form.monitors %}
-      <label class="check"><input type="checkbox" name="monitor" value="{{ choice.id }}"{% if choice.checked %} checked{% endif %}>{{ choice.name }}</label>
-      {% endfor %}
+    <div class="ticks" data-ticks>
+      <div class="ticks-tools">
+        {% if form.monitors.len() > 8 %}<span class="ticks-find">{% call i::icon("search") %}{% endcall %}<label class="visually-hidden" for="find-monitor">Find a monitor</label><input id="find-monitor" type="search" placeholder="Find a monitor…" autocomplete="off" spellcheck="false" data-find></span>{% endif %}
+        <span class="meta" data-ticked aria-live="polite"></span>
+        <button type="button" class="button small subtle" data-tick="all">Select all</button>
+        <button type="button" class="button small subtle" data-tick="none">Clear</button>
+      </div>
+      <div class="checklist"{% if errors.has("monitors") %} role="group" aria-label="Monitors" aria-describedby="e-monitors"{% endif %}>
+        {% for choice in form.monitors %}
+        <label class="check" data-item><input type="checkbox" name="monitor" value="{{ choice.id }}"{% if choice.checked %} checked{% endif %}><span>{{ choice.name }}</span></label>
+        {% endfor %}
+      </div>
+      <p class="meta" data-none hidden>No monitor has that in its name.</p>
     </div>
     {% endif %}
   </fieldset>
-  <div class="form-actions">
+  <fieldset class="group">
+    <legend>Note for visitors</legend>
+    <div class="field{% if errors.has("description") %} has-error{% endif %}">
+      <label for="f-description">Description <span class="optional">optional</span></label>
+      <textarea id="f-description" class="prose" name="description" rows="3" placeholder="What is happening, and what people may notice" aria-describedby="h-description">
+{{ form.description }}</textarea>
+      <p class="hint" id="h-description">Shown on status pages that list these monitors.</p>
+    </div>
+  </fieldset>
+  <div class="form-actions save-bar">
     <button type="submit" class="button primary">{% if editing.is_some() %}Save changes{% else %}Schedule{% endif %}</button>
     <a class="button subtle" href="/maintenance">Cancel</a>
   </div>

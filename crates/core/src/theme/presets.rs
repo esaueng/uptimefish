@@ -17,6 +17,8 @@ pub struct Preset {
     pub light: Palette,
     pub fonts: Fonts,
     pub radius: Option<u8>,
+    /// `Some(false)` for a theme without the sea artwork.
+    pub scenery: Option<bool>,
 }
 
 impl Preset {
@@ -34,12 +36,13 @@ impl Preset {
             light: Some(self.light),
             fonts: self.fonts,
             radius: self.radius,
+            scenery: self.scenery,
         }
     }
 }
 
 /// Every built-in theme, in the order they are offered.
-pub static PRESETS: [Preset; 5] = [
+pub static PRESETS: [Preset; 7] = [
     Preset {
         slug: "deep-sea",
         name: "Deep Sea",
@@ -95,11 +98,12 @@ pub static PRESETS: [Preset; 5] = [
             headings: Some(FontStack::Geometric),
         },
         radius: Some(10),
+        scenery: None,
     },
     Preset {
         slug: "kelp",
         name: "Kelp",
-        description: "Forest greens, with humanist type and book-serif headings.",
+        description: "Forest green and lime, with humanist type and book-serif headings.",
         dark: Palette {
             bg: rgb(0x0c_1f_17),
             surface: rgb(0x11_28_1e),
@@ -151,11 +155,12 @@ pub static PRESETS: [Preset; 5] = [
             headings: Some(FontStack::Book),
         },
         radius: Some(6),
+        scenery: None,
     },
     Preset {
         slug: "coral",
         name: "Coral",
-        description: "Plum and coral, with rounded type and round corners.",
+        description: "Plum and coral pink, with rounded type and very round corners.",
         dark: Palette {
             bg: rgb(0x24_14_20),
             surface: rgb(0x2d_19_28),
@@ -207,11 +212,12 @@ pub static PRESETS: [Preset; 5] = [
             headings: Some(FontStack::Rounded),
         },
         radius: Some(16),
+        scenery: None,
     },
     Preset {
         slug: "sonar",
         name: "Sonar",
-        description: "Green on black like a terminal, monospace and square.",
+        description: "Phosphor green on black, in monospace with square corners.",
         dark: Palette {
             bg: rgb(0x05_0a_07),
             surface: rgb(0x0a_12_0d),
@@ -263,11 +269,12 @@ pub static PRESETS: [Preset; 5] = [
             headings: Some(FontStack::Mono),
         },
         radius: Some(0),
+        scenery: None,
     },
     Preset {
         slug: "newsprint",
         name: "Newsprint",
-        description: "Black and white like a newspaper, with book-serif headings.",
+        description: "Ink on newspaper, with book-serif headings and hardly any colour.",
         dark: Palette {
             bg: rgb(0x14_14_14),
             surface: rgb(0x1b_1b_1b),
@@ -319,11 +326,127 @@ pub static PRESETS: [Preset; 5] = [
             headings: Some(FontStack::Book),
         },
         radius: Some(2),
+        scenery: None,
+    },
+    Preset {
+        slug: "harbour",
+        name: "Harbour",
+        description: "Quiet greys with one blue-teal accent, and no sea artwork.",
+        dark: Palette {
+            bg: rgb(0x16_18_1a),
+            surface: rgb(0x1d_20_22),
+            surface_2: rgb(0x25_28_2b),
+            surface_3: rgb(0x2f_33_36),
+            border: rgb(0x3d_42_46),
+            border_strong: rgb(0x7f_87_8c),
+            text: rgb(0xec_ee_ef),
+            text_2: rgb(0xd5_d9_db),
+            muted: rgb(0xa9_b0_b4),
+            accent: rgb(0x86_c5_d8),
+            focus: rgb(0x86_c5_d8),
+            primary: rgb(0x2c_7c_96),
+            primary_text: rgb(0xff_ff_ff),
+            button: rgb(0x33_38_3b),
+            danger: rgb(0xf0_8c_7d),
+            danger_text: rgb(0x16_18_1a),
+            up: rgb(0x7c_ca_a2),
+            warn: rgb(0xe6_b5_66),
+            down: rgb(0xf0_8c_7d),
+            paused: rgb(0xad_b3_b7),
+            maint: rgb(0xbc_ab_e8),
+        },
+        light: Palette {
+            bg: rgb(0xf4_f5_f6),
+            surface: rgb(0xff_ff_ff),
+            surface_2: rgb(0xeb_ed_ee),
+            surface_3: rgb(0xdf_e2_e4),
+            border: rgb(0xce_d3_d6),
+            border_strong: rgb(0x6a_72_77),
+            text: rgb(0x1a_1d_1f),
+            text_2: rgb(0x2e_33_36),
+            muted: rgb(0x54_5c_61),
+            accent: rgb(0x1b_66_80),
+            focus: rgb(0x1b_66_80),
+            primary: rgb(0x1f_6a_84),
+            primary_text: rgb(0xff_ff_ff),
+            button: rgb(0xe6_e9_eb),
+            danger: rgb(0xa8_32_1f),
+            danger_text: rgb(0xff_ff_ff),
+            up: rgb(0x1f_6b_48),
+            warn: rgb(0x80_50_00),
+            down: rgb(0xa8_32_1f),
+            paused: rgb(0x55_5c_61),
+            maint: rgb(0x5f_45_9c),
+        },
+        fonts: Fonts {
+            body: Some(FontStack::System),
+            headings: Some(FontStack::System),
+        },
+        radius: Some(4),
+        scenery: Some(false),
+    },
+    Preset {
+        slug: "lighthouse",
+        name: "Lighthouse",
+        description: "Black and white with lamp yellow: the highest contrast and strong edges.",
+        dark: Palette {
+            bg: rgb(0x00_00_00),
+            surface: rgb(0x0b_0b_0b),
+            surface_2: rgb(0x15_15_15),
+            surface_3: rgb(0x20_20_20),
+            border: rgb(0x5e_5e_5e),
+            border_strong: rgb(0xb4_b4_b4),
+            text: rgb(0xff_ff_ff),
+            text_2: rgb(0xf0_f0_f0),
+            muted: rgb(0xcf_cf_cf),
+            accent: rgb(0xff_df_6b),
+            focus: rgb(0xff_df_6b),
+            primary: rgb(0xff_df_6b),
+            primary_text: rgb(0x00_00_00),
+            button: rgb(0x26_26_26),
+            danger: rgb(0xff_9d_8f),
+            danger_text: rgb(0x00_00_00),
+            up: rgb(0x74_e3_ae),
+            warn: rgb(0xff_c0_5c),
+            down: rgb(0xff_9d_8f),
+            paused: rgb(0xc4_c4_c4),
+            maint: rgb(0xd3_bd_ff),
+        },
+        light: Palette {
+            bg: rgb(0xff_ff_ff),
+            surface: rgb(0xff_ff_ff),
+            surface_2: rgb(0xf3_f3_f3),
+            surface_3: rgb(0xe8_e8_e8),
+            border: rgb(0x9a_9a_9a),
+            border_strong: rgb(0x44_44_44),
+            text: rgb(0x00_00_00),
+            text_2: rgb(0x14_14_14),
+            muted: rgb(0x38_38_38),
+            accent: rgb(0x00_3f_8f),
+            focus: rgb(0x00_3f_8f),
+            primary: rgb(0x0a_2f_66),
+            primary_text: rgb(0xff_ff_ff),
+            button: rgb(0xe8_e8_e8),
+            danger: rgb(0x8c_14_08),
+            danger_text: rgb(0xff_ff_ff),
+            up: rgb(0x00_50_2f),
+            warn: rgb(0x66_3c_00),
+            down: rgb(0x8c_14_08),
+            paused: rgb(0x42_42_42),
+            maint: rgb(0x4d_26_90),
+        },
+        fonts: Fonts {
+            body: Some(FontStack::System),
+            headings: Some(FontStack::System),
+        },
+        radius: Some(4),
+        scenery: None,
     },
 ];
 
 #[cfg(test)]
 mod tests {
+    use super::super::contrast;
     use super::*;
 
     #[test]
@@ -355,5 +478,66 @@ mod tests {
         assert_eq!(slugs.len(), PRESETS.len());
         assert_eq!(Preset::find("fish"), None);
         assert_eq!(Preset::find(""), None);
+    }
+
+    #[test]
+    fn harbour_is_undecorated() {
+        let harbour = Preset::find("harbour").unwrap();
+        assert_eq!(harbour.scenery, Some(false));
+        for palette in [harbour.dark, harbour.light] {
+            for ground in [
+                palette.bg,
+                palette.surface,
+                palette.surface_2,
+                palette.surface_3,
+                palette.border,
+            ] {
+                assert!(ground.oklch()[1] < 0.012, "{ground} is not a grey");
+            }
+        }
+        for preset in PRESETS.iter().filter(|preset| preset.slug != "harbour") {
+            assert_eq!(preset.scenery, None, "{}", preset.name);
+        }
+    }
+
+    /// What Lighthouse is for: far more contrast than the rules ask, in
+    /// both schemes, and edges that can be seen.
+    #[test]
+    fn lighthouse_has_the_highest_contrast() {
+        let lighthouse = Preset::find("lighthouse").unwrap();
+        for palette in [lighthouse.dark, lighthouse.light] {
+            let backgrounds = [
+                palette.bg,
+                palette.surface,
+                palette.surface_2,
+                palette.surface_3,
+            ];
+            for (what, color, min) in [
+                ("text", palette.text, 10.0),
+                ("text_2", palette.text_2, 10.0),
+                ("muted", palette.muted, 7.0),
+                ("accent", palette.accent, 7.0),
+                ("focus", palette.focus, 7.0),
+                ("up", palette.up, 6.0),
+                ("warn", palette.warn, 6.0),
+                ("down", palette.down, 6.0),
+                ("paused", palette.paused, 6.0),
+                ("maint", palette.maint, 6.0),
+                ("border_strong", palette.border_strong, 6.0),
+                ("border", palette.border, 2.2),
+            ] {
+                for bg in backgrounds {
+                    let ratio = contrast(color, bg);
+                    assert!(ratio >= min, "{what} {color} on {bg}: {ratio:.2}");
+                }
+            }
+            for (label, fill) in [
+                (palette.primary_text, palette.primary),
+                (palette.danger_text, palette.danger),
+                (palette.text, palette.button),
+            ] {
+                assert!(contrast(label, fill) >= 7.0, "{label} on {fill}");
+            }
+        }
     }
 }

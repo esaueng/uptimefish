@@ -35,18 +35,16 @@ JavaScript build step and nothing else to run.
 
 ## Dashboard appearance
 
-Choose **Fish** for the illustrated watch log or **Basic** for a plain,
-hand-written page from the early web, under Look in the account menu. The
-sun and moon button switches between light and dark. Choose **System** in
-the account menu to follow the device again. These
-preferences stay in the browser. Public status pages use the look selected
-by the page owner.
+The sun and moon button switches between light and dark, on the dashboard
+and on public status pages. Choose **Match my device** under **Settings →
+Appearance** to follow the device again. The choice stays in the browser.
 
-To go further, an account can lay its own colours, fonts and corner radius
-over the Fish look with a theme pack. Owners and admins can pick them under
-**Account → Theme**, with a live preview, or start from one of the five
-built-in themes there. A pack is checked data, not CSS, so
-you can also hand the job to an AI agent with an API token. See
+Owners and admins pick a theme for the whole account on the same page: one
+of eight ready-made ones, or one of their own. The theme studio makes one
+from a single brand colour, for dark and light, checks that everything can
+be read, and lets you change the fonts, corners, scenery and any colour. A
+theme is checked data, not CSS, so you can also write one through the API or
+hand the job to an AI agent. See
 [crates/api/THEMING.md](crates/api/THEMING.md), which includes a prompt to
 give the agent.
 

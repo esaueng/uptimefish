@@ -1,12 +1,14 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
 {% block content %}
-<section class="card narrow">
-  <h1>{{ layout.title }}</h1>
-  <p class="meta">{{ message }}</p>
+<section class="card confirm">
+  <span class="empty-icon">{% call i::icon("trash") %}{% endcall %}</span>
+  {# Settings pages have their h1 already. #}
+  {% if layout.in_settings() %}<h2>{{ layout.title }}</h2>{% else %}<h1>{{ layout.title }}</h1>{% endif %}
+  <p>{{ message }}</p>
   <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="form-actions">
-    <button type="submit" class="button danger">{% call i::icon("trash") %}{% endcall %}{{ button }}</button>
-    <a class="button subtle" href="{{ cancel }}">Cancel</a>
+    <button type="submit" class="button danger">{{ button }}</button>
+    <a class="button" href="{{ cancel }}">Cancel</a>
   </form>
 </section>
 {% endblock %}

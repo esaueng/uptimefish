@@ -330,8 +330,52 @@ pub(crate) struct DownMonitor {
     pub since: Option<When>,
 }
 
+/// How the monitors are doing, for the top of the dashboard: a sentence,
+/// and a line under it for when none is down (otherwise their names).
+fn headline(counts: &Counts) -> (String, String) {
+    let Counts {
+        all,
+        up,
+        down,
+        pending,
+        paused,
+        maintenance,
+    } = *counts;
+    let sentence = match (all, down) {
+        (0, _) => "No monitors yet".to_owned(),
+        (_, 1) => "1 monitor is down".to_owned(),
+        (_, 2..) => format!("{down} monitors are down"),
+        (1, _) if up == 1 => "Your monitor is up".to_owned(),
+        _ if up == all => format!("All {all} monitors are up"),
+        _ if paused == all => "Everything is paused".to_owned(),
+        _ if pending == all => "Waiting for the first checks".to_owned(),
+        _ => "Nothing is down".to_owned(),
+    };
+    let detail = if all == 0 {
+        "Add one, and hear about it the moment something breaks.".to_owned()
+    } else if up == all {
+        "This page refreshes by itself.".to_owned()
+    } else {
+        [
+            (up, "up"),
+            (maintenance, "in maintenance"),
+            (pending, "waiting for a first check"),
+            (paused, "paused"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    };
+    (sentence, detail)
+}
+
 /// The monitor table, inside the page and alone for polling.
 pub(crate) struct Table {
+    /// See [`headline`].
+    pub headline: String,
+    pub detail: String,
     /// Every monitor that is down, whatever the filters show.
     pub down: Vec<DownMonitor>,
     pub groups: Vec<Group>,
@@ -710,8 +754,11 @@ async fn table(
             name: tag.name,
         })
         .collect();
+    let (headline, detail) = headline(&counts);
     Ok((
         Table {
+            headline,
+            detail,
             down,
             groups,
             group_names,

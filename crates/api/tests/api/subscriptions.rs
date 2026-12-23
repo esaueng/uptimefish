@@ -66,7 +66,6 @@ async fn sections_and_settings_round_trip() {
         .await;
     let body = &shown.body;
     assert_eq!(body["bar_window"], "24h", "new pages show 24 hours");
-    assert_eq!(body["look"], "plain", "new pages are plain");
     assert_eq!(body["subscriptions_enabled"], true);
     assert_eq!(
         body["subscriptions_available"], false,
@@ -131,26 +130,37 @@ async fn sections_and_settings_round_trip() {
         .await;
     assert_eq!(ninety.body["bar_window"], "90d");
     assert_eq!(ninety.body["subscriptions_enabled"], false);
+}
 
-    // The look: fish on request, kept when left out, and nothing else.
-    let fish = app
-        .put(&format!("/api/v1/status-pages/{id}"))
+/// Pages once had a choice of looks. Clients that still send `look` get no
+/// error, whatever it says, and no answer carries it.
+#[tokio::test]
+async fn a_pages_old_look_is_ignored() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let created = app
+        .post("/api/v1/status-pages")
         .auth(&owner)
-        .json(json!({ "slug": "acme", "title": "Acme", "look": "fish" }))
+        .json(json!({ "slug": "acme", "title": "Acme", "look": "plain" }))
         .send()
         .await;
-    fish.expect(StatusCode::OK, "");
-    assert_eq!(fish.body["look"], "fish");
-    let kept = app
-        .put(&format!("/api/v1/status-pages/{id}"))
+    created.expect(StatusCode::CREATED, "");
+    assert_eq!(created.body.get("look"), None);
+    let path = format!("/api/v1/status-pages/{}", created.body["id"]);
+    for look in [json!("fish"), json!("plain"), json!("Fish"), json!(null)] {
+        let updated = app
+            .put(&path)
+            .auth(&owner)
+            .json(json!({ "slug": "acme", "title": "Acme", "look": look }))
+            .send()
+            .await;
+        updated.expect(StatusCode::OK, "");
+        assert_eq!(updated.body.get("look"), None, "{look}");
+    }
+    // Other unknown fields are still refused.
+    app.put(&path)
         .auth(&owner)
-        .json(json!({ "slug": "acme", "title": "Acme" }))
-        .send()
-        .await;
-    assert_eq!(kept.body["look"], "fish");
-    app.put(&format!("/api/v1/status-pages/{id}"))
-        .auth(&owner)
-        .json(json!({ "slug": "acme", "title": "Acme", "look": "Fish" }))
+        .json(json!({ "slug": "acme", "title": "Acme", "looks": "fish" }))
         .send()
         .await
         .expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body");

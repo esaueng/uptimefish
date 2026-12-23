@@ -1,6 +1,5 @@
 //! The signed-in user's own account: their details and a password change,
-//! which every role may make, and the account's theme pack, which owners
-//! and admins can reset to the Fish look.
+//! which every role may make.
 
 use askama::Template;
 use axum::Form;
@@ -14,7 +13,7 @@ use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
-use crate::layout::Layout;
+use crate::layout::{Layout, initial};
 use crate::state::WebState;
 
 #[derive(Template)]
@@ -22,10 +21,12 @@ use crate::state::WebState;
 struct AccountPage {
     layout: Layout,
     email: String,
+    /// The avatar's letter.
+    initial: char,
     role: &'static str,
+    /// What the role may do, in a sentence.
+    role_means: &'static str,
     account: String,
-    /// The name of the account's theme pack, if it has one.
-    theme: Option<String>,
     errors: FieldErrors,
     changed: bool,
 }
@@ -50,15 +51,13 @@ async fn page(
     changed: bool,
 ) -> Result<AccountPage, WebError> {
     let account = state.api().storage().account(user.account()).await?;
-    let theme = actions::account_theme(state.api(), user.account())
-        .await?
-        .map(|pack| pack.name);
     Ok(AccountPage {
         layout: Layout::signed_in("Your account", "account", user),
         email: user.user.email.clone(),
+        initial: initial(&user.user.email),
         role: user.role().as_str(),
+        role_means: super::users::role_means(user.role().as_str()),
         account: account.name,
-        theme,
         errors,
         changed,
     })
@@ -72,18 +71,6 @@ pub(crate) async fn show(
 ) -> Result<Response, WebError> {
     let changed = query.changed.is_some();
     html(&page(&state, &user, FieldErrors::default(), changed).await?)
-}
-
-/// `POST /account/theme/reset`: removes the account's theme pack, back to
-/// the Fish look. Owners and admins only.
-pub(crate) async fn reset_theme(
-    State(state): State<WebState>,
-    user: SignedIn,
-    headers: HeaderMap,
-) -> Result<Response, WebError> {
-    user.require_admin()?;
-    actions::clear_account_theme(state.api(), &user).await?;
-    Ok(see_other(&headers, "/account"))
 }
 
 /// `POST /account/password`: checks the current password, sets the new

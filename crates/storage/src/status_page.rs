@@ -37,13 +37,11 @@ pub struct StatusPage {
     pub custom_hostname: Option<String>,
     /// Which uptime bars the page shows.
     pub bar_window: BarWindow,
-    /// The page's look: plain (the default) or the Uptime Fish look.
-    pub look: PageLook,
     /// Whether visitors may subscribe by email. Subscribing also needs the
     /// server to have SMTP configured.
     pub subscriptions_enabled: bool,
     /// Whether the page shows the account's theme pack (the setting
-    /// `appearance.theme`). Packs apply to the fish look only.
+    /// `appearance.theme`).
     pub use_theme: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -61,10 +59,6 @@ pub struct StatusPageInput {
     /// page, and on an update whatever the stored page has when the write
     /// happens, so leaving them out never undoes a concurrent change.
     pub bar_window: Option<BarWindow>,
-    /// The look to save, or `None` to leave it: plain for a new page, and
-    /// on an update whatever the stored page has when the write happens,
-    /// so leaving it out never undoes a concurrent change.
-    pub look: Option<PageLook>,
     /// Whether visitors may subscribe, or `None` to leave it: off for a new
     /// page, and on an update whatever the stored page has when the write
     /// happens.
@@ -111,45 +105,6 @@ impl FromStr for BarWindow {
             "24h" => Ok(Self::Hours24),
             "90d" => Ok(Self::Days90),
             _ => Err(StorageError::Invalid("unknown bar window")),
-        }
-    }
-}
-
-/// A status page's look. Visitors' own preferences never change it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PageLook {
-    /// The neutral look. The default, and what pages made before the
-    /// setting existed keep.
-    #[default]
-    Plain,
-    /// The Uptime Fish look: a tinted palette, a wave and the fish badge.
-    Fish,
-}
-
-impl PageLook {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::Fish => "fish",
-        }
-    }
-}
-
-impl fmt::Display for PageLook {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PageLook {
-    type Err = StorageError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "plain" => Ok(Self::Plain),
-            "fish" => Ok(Self::Fish),
-            _ => Err(StorageError::Invalid("unknown look")),
         }
     }
 }
@@ -351,19 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn looks_round_trip() {
-        for look in [PageLook::Plain, PageLook::Fish] {
-            assert_eq!(look.as_str().parse::<PageLook>().unwrap(), look);
-            assert_eq!(
-                serde_json::to_value(look).unwrap(),
-                serde_json::json!(look.as_str())
-            );
-        }
-        assert!("Fish".parse::<PageLook>().is_err());
-        assert_eq!(PageLook::default(), PageLook::Plain);
-    }
-
-    #[test]
     fn input_is_normalized() {
         let input = StatusPageInput {
             slug: "acme".into(),
@@ -372,7 +314,6 @@ mod tests {
             published: true,
             custom_hostname: Some("STATUS.acme.io".into()),
             bar_window: Some(BarWindow::Hours24),
-            look: Default::default(),
             subscriptions_enabled: Some(false),
             use_theme: None,
         };

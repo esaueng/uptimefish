@@ -12,7 +12,7 @@ use uptimefish_core::{
     Check, DnsCheck, DnsRecordType, HeartbeatCheck, HttpCheck, HttpMethod, Interval, JsonExpect,
     JsonMatch, KeywordMatch, StatusRange, TcpCheck, Timestamp, TlsCheck,
 };
-use uptimefish_storage::{BarWindow, PageLook, is_valid_slug, normalize_hostname};
+use uptimefish_storage::{BarWindow, is_valid_slug, normalize_hostname};
 use url::Url;
 
 use super::format::{
@@ -1656,7 +1656,6 @@ fn parse_legacy_status_page(
             published: bool_field(cfg, &["published"]).unwrap_or(true),
             custom_hostname,
             bar_window: BarWindow::Hours24,
-            look: PageLook::Plain,
             subscriptions_enabled: bool_field(
                 cfg,
                 &["subscriptionEnabled", "subscriptions_enabled"],

@@ -2,49 +2,74 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a></nav>
-<div class="page-head"><h1>{{ layout.title }}</h1></div>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if view.is_some() || layout.title != "New status page" %}Edit{% else %}New{% endif %}</span></nav>
+<div class="page-head">
+  <h1>{{ layout.title }}</h1>
+  {% if let Some(href) = view %}<a class="button" href="{{ href }}">{% call i::icon("external") %}{% endcall %}Open page</a>{% endif %}
+</div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
+{#- show:none: a section's buttons send the form and show it again, and the
+    page should stay where it was. A form with errors moves to the first
+    (forms.js). -#}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-swap="innerHTML show:none" class="card form" id="page-form" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save,
       not a section's move button. -#}
-  <button type="submit" class="visually-hidden" tabindex="-1">Save status page</button>
-  <div class="row">
-    {% call m::input("title", "Title", form.title, "text", "Such as Acme status.", errors) %}{% endcall %}
-    {% call m::input("slug", "Slug", form.slug, "text", "The page's address: /status/your-slug. Lowercase letters, digits and hyphens.", errors) %}{% endcall %}
+  <button type="submit" class="visually-hidden" tabindex="-1">Save page</button>
+  {% call m::input("title", "Title", form.title, "text", "What visitors see at the top, such as Acme status.", errors) %}{% endcall %}
+  <div class="field{% if errors.has("slug") %} has-error{% endif %}">
+    <label for="f-slug">Address</label>
+    <div class="with-prefix"><span id="slug-base">{{ base }}</span><input id="f-slug" name="slug" type="text" value="{{ form.slug }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if form.slug.is_empty() %} data-slug-of="#f-title"{% endif %}{% if errors.has("slug") %} aria-invalid="true" aria-describedby="slug-base e-slug"{% else %} aria-describedby="slug-base h-slug"{% endif %}></div>
+    <p class="hint" id="h-slug">The end of the page's link. Lowercase letters, digits and hyphens.</p>
+    {% if let Some(message) = errors.get("slug") %}<p class="error" id="e-slug">{{ message }}</p>{% endif %}
   </div>
-  {% call m::textarea("description", "Description", form.description, "Optional. Shown under the title.", errors) %}{% endcall %}
-  {% call m::input("custom_hostname", "Custom hostname", form.custom_hostname, "text", "Optional, such as status.example.com. Point its DNS at this server to serve the page at its root.", errors) %}{% endcall %}
-  {% call m::checkbox("published", "Published", form.published, "Unpublished pages are not shown to anyone.") %}{% endcall %}
+  <div class="field{% if errors.has("description") %} has-error{% endif %}">
+    <label for="f-description">Description <span class="optional">optional</span></label>
+    <textarea id="f-description" class="prose" name="description" rows="2"{% if errors.has("description") %} aria-invalid="true" aria-describedby="e-description"{% else %} aria-describedby="h-description"{% endif %}>
+{{ form.description }}</textarea>
+    <p class="hint" id="h-description">A line under the title.</p>
+    {% if let Some(message) = errors.get("description") %}<p class="error" id="e-description">{{ message }}</p>{% endif %}
+  </div>
 
   <fieldset class="group">
-    <legend>Uptime bars</legend>
-    <div class="segmented-choice" role="radiogroup" aria-label="Uptime bars">
-      <label class="check"><input type="radio" name="bar_window" value="24h"{% if form.bar_window == "24h" %} checked{% endif %}><span><strong>Last 24 hours</strong> <span class="hint">24 hourly bars</span></span></label>
-      <label class="check"><input type="radio" name="bar_window" value="90d"{% if form.bar_window == "90d" %} checked{% endif %}><span><strong>Last 90 days</strong> <span class="hint">90 daily bars</span></span></label>
+    <legend>Monitors</legend>
+    <p class="hint">Tick what visitors should see. The name on the page can differ from yours.{% if form.sections.len() > 1 %} Lower numbers come first within a section.{% else %} Lower numbers come first.{% endif %}</p>
+    {% if let Some(message) = errors.get("monitors") %}<p class="error">{{ message }}</p>{% endif %}
+    {% if form.monitors.is_empty() %}
+    <p class="muted">You have no monitors yet. <a href="/monitors/new">Add one</a>, then come back and list it here.</p>
+    {% else %}
+    <div class="ticks" data-ticks>
+      <div class="ticks-tools">
+        {% if form.monitors.len() > 8 %}<span class="ticks-find">{% call i::icon("search") %}{% endcall %}<label class="visually-hidden" for="find-monitor">Find a monitor</label><input id="find-monitor" type="search" placeholder="Find a monitor…" autocomplete="off" spellcheck="false" data-find></span>{% endif %}
+        <span class="meta" data-ticked aria-live="polite"></span>
+        <button type="button" class="button small subtle" data-tick="all">Select all</button>
+        <button type="button" class="button small subtle" data-tick="none">Clear</button>
+      </div>
+      <div class="page-picks">
+      <table class="compact page-monitors{% if form.sections.len() == 1 %} one-section{% endif %}">
+        <thead><tr><th scope="col"><span class="visually-hidden">Show</span></th><th scope="col">Monitor</th><th scope="col">Name on the page</th><th scope="col">Section</th><th scope="col">Order</th></tr></thead>
+        <tbody>
+        {% for choice in form.monitors %}
+        <tr data-item>
+          <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
+          <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
+          <td data-label="Name"><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Name on the page for {{ choice.name }}"></td>
+          <td data-label="Section"><select name="section_{{ choice.id }}" aria-label="Section of {{ choice.name }}">
+            {% for section in form.sections %}<option value="{{ loop.index }}"{% if choice.section == loop.index %} selected{% endif %}>{% if section.name.trim().is_empty() %}Section {{ loop.index }} (no heading){% else %}{{ section.name }}{% endif %}</option>{% endfor %}
+          </select></td>
+          <td data-label="Order"><input class="narrow-input" type="number" min="1" inputmode="numeric" name="position_{{ choice.id }}" value="{{ choice.position }}" aria-label="Order of {{ choice.name }}"></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+      <p class="meta" data-none hidden>No monitor has that in its name.</p>
     </div>
-    {% if let Some(message) = errors.get("bar_window") %}<p class="error" id="e-bar_window">{{ message }}</p>{% endif %}
-  </fieldset>
-
-  <fieldset class="group">
-    <legend>Look</legend>
-    <div class="segmented-choice" role="radiogroup" aria-label="Look">
-      <label class="check"><input type="radio" name="look" value="plain"{% if form.look == "plain" %} checked{% endif %}><span><strong>Basic</strong> <span class="hint">A hand-written page from the early web: Times, blue links, grey buttons</span></span></label>
-      <label class="check"><input type="radio" name="look" value="fish"{% if form.look == "fish" %} checked{% endif %}><span><strong>Uptime Fish</strong> <span class="hint">Illustrated watch log with a maritime theme</span></span></label>
-    </div>
-    {% if let Some(message) = errors.get("look") %}<p class="error" id="e-look">{{ message }}</p>{% endif %}
-    {% call m::checkbox("use_theme", "Use the account's theme", form.use_theme, "Lays the account's own colours, fonts and corners over the Uptime Fish look. Basic is not changed.") %}{% endcall %}
-  </fieldset>
-
-  <fieldset class="group">
-    <legend>Subscriptions</legend>
-    {% call m::checkbox("subscriptions_enabled", "Let visitors subscribe by email", form.subscriptions_enabled, "They confirm their address first, then hear when a listed monitor goes down or recovers, and when maintenance starts.") %}{% endcall %}
-    {% if !email %}<p class="notice warn">This server has no email (SMTP) set up, so the sign-up form stays hidden until it is.</p>{% endif %}
+    {% endif %}
   </fieldset>
 
   <fieldset class="group">
     <legend>Sections</legend>
-    <p class="hint">Monitors are shown under these headings, in this order. Leave a name blank to show its monitors without a heading.</p>
+    <p class="hint">Headings to group a longer list, such as Website and API. {% if form.sections.len() > 1 %}Choose each monitor's section above.{% else %}Add a second one to split the list.{% endif %} One with no name shows no heading.</p>
     {% if let Some(message) = errors.get("sections") %}<p class="error">{{ message }}</p>{% endif %}
     <ol class="section-list">
       {% for section in form.sections %}
@@ -52,46 +77,40 @@
       <li>
         <label class="visually-hidden" for="section-name-{{ n }}">Section {{ n }} name</label>
         <input id="section-name-{{ n }}" type="text" name="section_name_{{ n }}" value="{{ section.name }}" placeholder="No heading">
+        {% if form.sections.len() > 1 %}
         <span class="section-tools">
           <button type="submit" class="icon-button" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>
           <button type="submit" class="icon-button" name="op" value="down:{{ n }}"{% if loop.last %} disabled{% endif %} aria-label="Move section {{ n }} down" title="Move down">{% call i::icon("arrow-down") %}{% endcall %}</button>
-          <button type="submit" class="icon-button" name="op" value="remove:{{ n }}"{% if form.sections.len() == 1 %} disabled{% endif %} aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" name="op" value="remove:{{ n }}" aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
         </span>
+        {% endif %}
       </li>
       {% endfor %}
     </ol>
     <p><button type="submit" class="button small" name="op" value="add">{% call i::icon("plus") %}{% endcall %}Add section</button></p>
   </fieldset>
 
-  <fieldset class="group">
-    <legend>Monitors</legend>
-    {% if let Some(message) = errors.get("monitors") %}<p class="error">{{ message }}</p>{% endif %}
-    {% if form.monitors.is_empty() %}
-    <p class="meta">Create monitors first, then list them here.</p>
-    {% else %}
-    <p class="hint">Tick the monitors to show and pick their section. Lower positions come first. The display name replaces the monitor's name on the page.</p>
-    <div class="table-wrap">
-    <table class="compact page-monitors">
-      <thead><tr><th scope="col">Show</th><th scope="col">Monitor</th><th scope="col">Section</th><th scope="col">Position</th><th scope="col">Display name</th></tr></thead>
-      <tbody>
-      {% for choice in form.monitors %}
-      <tr>
-        <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
-        <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
-        <td><select name="section_{{ choice.id }}" aria-label="Section of {{ choice.name }}">
-          {% for section in form.sections %}<option value="{{ loop.index }}"{% if choice.section == loop.index %} selected{% endif %}>{% if section.name.trim().is_empty() %}Section {{ loop.index }} (no heading){% else %}{{ section.name }}{% endif %}</option>{% endfor %}
-        </select></td>
-        <td><input class="narrow-input" type="number" min="1" name="position_{{ choice.id }}" value="{{ choice.position }}" aria-label="Position of {{ choice.name }}"></td>
-        <td><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Display name of {{ choice.name }}"></td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table>
+  <details class="more" id="page-options"{% if options_wrong() %} open{% endif %}>
+    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Look and options</span><span class="meta">{{ options_brief() }}</span></summary>
+    <div class="fields">
+      <div class="field" role="radiogroup" aria-labelledby="bars-label">
+        <span class="label" id="bars-label">Uptime bars</span>
+        <div class="segmented-choice">
+          <label class="check"><input type="radio" name="bar_window" value="24h"{% if form.bar_window == "24h" %} checked{% endif %}><span><strong>Last 24 hours</strong> <span class="hint">A square for each hour. Best for spotting what is wrong today.</span></span></label>
+          <label class="check"><input type="radio" name="bar_window" value="90d"{% if form.bar_window == "90d" %} checked{% endif %}><span><strong>Last 90 days</strong> <span class="hint">A square for each day. Best for showing a track record.</span></span></label>
+        </div>
+        {% if let Some(message) = errors.get("bar_window") %}<p class="error" id="e-bar_window">{{ message }}</p>{% endif %}
+      </div>
+      {% call m::checkbox("use_theme", "Use your account's theme", form.use_theme, "Your colours, fonts and corners instead of ours.") %}{% endcall %}
+      {% call m::checkbox("subscriptions_enabled", "Let visitors subscribe by email", form.subscriptions_enabled, "They confirm their address, then hear when something listed goes down or recovers, and when maintenance starts.") %}{% endcall %}
+      {% if !email %}<p class="notice warn">This server has no email (SMTP) set up, so the sign-up form stays hidden until it is.</p>{% endif %}
+      {% call m::input("custom_hostname", "Your own domain", form.custom_hostname, "text", "Optional, such as status.example.com. Point its DNS at this server first; the page then opens there as well.", errors) %}{% endcall %}
     </div>
-    {% endif %}
-  </fieldset>
-  <div class="form-actions">
-    <button type="submit" class="button primary">Save status page</button>
+  </details>
+
+  <div class="form-actions save-bar">
+    <div class="publish">{% call m::checkbox("published", "Published", form.published, "Anyone with the link can see it") %}{% endcall %}</div>
+    <button type="submit" class="button primary">Save page</button>
     <a class="button subtle" href="/status-pages">Cancel</a>
   </div>
 </form>

@@ -14,7 +14,7 @@ use uptimefish_notify::ChannelConfig;
 use uptimefish_storage::Channel;
 use url::Url;
 
-use super::{FieldErrors, SelectOption, checked, header_lines, options};
+use super::{FieldErrors, checked, header_lines};
 
 /// Channel kinds, as notify's `kind` values.
 pub(crate) const KINDS: &[(&str, &str)] = &[
@@ -27,6 +27,44 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ("ntfy", "ntfy"),
     ("webhook", "Webhook"),
 ];
+
+/// A kind's icon (`icons.html`) and, in a few words, what it is for.
+fn kind_look(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "email" => ("mail", "To one or more inboxes"),
+        "slack" => ("hash", "Posts in a channel"),
+        "discord" => ("chat", "Posts in a channel"),
+        "telegram" => ("send", "From a bot of your own"),
+        "teams" => ("users", "Posts in a channel"),
+        "pushover" => ("phone", "Alerts on your phone"),
+        "ntfy" => ("bell", "Free push alerts"),
+        "webhook" => ("braces", "JSON to any address"),
+        _ => ("bell", ""),
+    }
+}
+
+/// The icon for a kind.
+pub(crate) fn kind_icon(kind: &str) -> &'static str {
+    kind_look(kind).0
+}
+
+/// The icon for a kind given by its display name, as notify's previews do.
+pub(crate) fn label_icon(label: &str) -> &'static str {
+    KINDS
+        .iter()
+        .find(|(_, name)| *name == label)
+        .map_or("bell", |(kind, _)| kind_icon(kind))
+}
+
+/// One card of the form's kind picker.
+#[derive(Debug, Clone)]
+pub(crate) struct KindChoice {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub hint: &'static str,
+    pub selected: bool,
+}
 
 /// A display name for a kind.
 pub(crate) fn kind_label(kind: &str) -> &'static str {
@@ -150,8 +188,21 @@ impl ChannelForm {
         self
     }
 
-    pub(crate) fn kind_options(&self) -> Vec<SelectOption> {
-        options(KINDS, &self.kind)
+    /// The kinds to pick from, most common first, with this form's marked.
+    pub(crate) fn kind_choices(&self) -> Vec<KindChoice> {
+        KINDS
+            .iter()
+            .map(|&(value, label)| {
+                let (icon, hint) = kind_look(value);
+                KindChoice {
+                    value,
+                    label,
+                    icon,
+                    hint,
+                    selected: value == self.kind,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -177,6 +228,19 @@ impl ChannelForm {
                 errors.add(field, "Required.");
             }
         };
+        // The API checks these too, but one at a time: this marks all of
+        // them at once.
+        let mut required = |field: &'static str, value: &str| {
+            if value.trim().is_empty() {
+                errors.add(field, "Required.");
+            }
+        };
+        required("name", &self.name);
+        match self.kind.as_str() {
+            "email" => required("recipients", &self.recipients),
+            "telegram" => required("chat_id", &self.chat_id),
+            _ => {}
+        }
         match self.kind.as_str() {
             "email" => {
                 let recipients: Vec<&str> = self
@@ -316,6 +380,7 @@ mod tests {
         assert!(errors.has("user_key") && errors.has("app_token"));
 
         let mut form = ChannelForm::new("telegram");
+        form.name = "Ops".into();
         form.bot_token = "123:abc".into();
         form.chat_id = " @ops ".into();
         assert_eq!(
@@ -380,6 +445,7 @@ mod tests {
         let mut forms = Vec::new();
         for (kind, _) in KINDS {
             let mut form = ChannelForm::new(kind);
+            form.name = "Ops".into();
             form.recipients = "ops@example.com".into();
             form.url = "https://hooks.example.com/abc".into();
             form.bot_token = "123456:abcDEF_-".into();
@@ -403,5 +469,15 @@ mod tests {
         form.url = "https://hooks.slack.com/services/secret".into();
         assert!(form.without_secrets().url.is_empty());
         assert_eq!(kind_label("teams"), "Microsoft Teams");
+    }
+
+    #[test]
+    fn every_kind_has_a_card_and_one_is_chosen() {
+        let choices = ChannelForm::new("discord").kind_choices();
+        assert_eq!(choices.len(), KINDS.len());
+        assert!(choices.iter().all(|choice| !choice.hint.is_empty()));
+        let chosen: Vec<_> = choices.iter().filter(|choice| choice.selected).collect();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].label, "Discord");
     }
 }

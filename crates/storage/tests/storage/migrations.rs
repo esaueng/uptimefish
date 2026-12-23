@@ -14,8 +14,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use uptimefish_core::{Failure, Incident, MonitorState};
 use uptimefish_storage::{
     AccountId, ClaimToken, DeliveryKey, EMAIL_KIND, MigrationName, NewDelivery, NewOutbox, Page,
-    PageLook, PostgresStore, SchemaMismatch, SenderId, SqliteStore, StatusPageInput, Storage,
-    StorageError, SubscriberId,
+    PostgresStore, SchemaMismatch, SenderId, SqliteStore, StatusPageInput, Storage, StorageError,
+    SubscriberId,
 };
 
 use crate::harness::{
@@ -179,57 +179,53 @@ async fn postgres_delivery_keys_migrate_existing_rows() {
     drop_schema(&url, &schema).await;
 }
 
-/// The last migration before status pages had a look.
+/// The last migration before status pages had a `look` column.
 const BEFORE_PAGE_LOOKS: i64 = 3;
 
-/// A status page made before looks, written as that schema had it.
+/// A status page made before the column, written as that schema had it.
 const OLD_PAGE: &str = "    INSERT INTO accounts (name, created_at) VALUES ('Acme', 0);
     INSERT INTO status_pages (account_id, slug, title, description, published, created_at,
         updated_at) VALUES (1, 'acme', 'Acme', '', TRUE, 0, 0);";
 
-/// After the look migration, pages made before it are plain, and an owner
-/// can switch one to the fish look and back.
-async fn old_pages_stay_plain(store: &dyn Storage) {
+/// The column a build from before the Basic look was removed still reads.
+const LOOKS: &str = "SELECT slug, look FROM status_pages ORDER BY id";
+
+/// Every write sets the unused `look` column to 'fish', so that after going
+/// back to a build that reads it, pages look as they did here. The migration
+/// had made existing pages 'plain'.
+async fn writes_leave_pages_fish(store: &dyn Storage) {
     let page = store.status_page_by_slug("acme").await.unwrap().unwrap();
-    assert_eq!(page.look, PageLook::Plain);
     let mut input = StatusPageInput {
         slug: page.slug.clone(),
-        title: page.title.clone(),
+        title: "Acme Inc".into(),
         description: page.description.clone(),
         published: page.published,
         custom_hostname: None,
         bar_window: Some(page.bar_window),
-        look: Some(PageLook::Fish),
         subscriptions_enabled: Some(page.subscriptions_enabled),
         use_theme: None,
     };
-    let fish = store
+    let saved = store
         .update_status_page(AccountId(1), page.id, &input, ts(BASE))
         .await
         .unwrap();
-    assert_eq!(fish.look, PageLook::Fish);
-    let read = store.status_page_by_slug("acme").await.unwrap().unwrap();
-    assert_eq!(read.look, PageLook::Fish);
-    // An update made from a read taken before the switch to fish leaves
-    // the look out: the switch stands.
-    input.look = None;
-    input.title = "Acme Inc".into();
-    let kept = store
-        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
+    assert_eq!(saved.title, "Acme Inc");
+    input.slug = "new".into();
+    store
+        .create_status_page(AccountId(1), &input, ts(BASE))
         .await
         .unwrap();
-    assert_eq!(kept.look, PageLook::Fish);
-    assert_eq!(kept.title, "Acme Inc");
-    input.look = Some(PageLook::Plain);
-    let plain = store
-        .update_status_page(AccountId(1), page.id, &input, ts(BASE))
-        .await
-        .unwrap();
-    assert_eq!(plain.look, PageLook::Plain);
+}
+
+/// What [`LOOKS`] finds after [`writes_leave_pages_fish`].
+fn all_fish() -> Vec<(String, String)> {
+    ["acme", "new"]
+        .map(|slug| (slug.into(), "fish".into()))
+        .into()
 }
 
 #[tokio::test]
-async fn sqlite_page_looks_migrate_existing_pages() {
+async fn sqlite_page_writes_suit_older_builds() {
     let dir = tempfile::tempdir().unwrap();
     let migrations = dir.path().join("migrations");
     std::fs::create_dir(&migrations).unwrap();
@@ -240,7 +236,7 @@ async fn sqlite_page_looks_migrate_existing_pages() {
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect_with(options.clone())
         .await
         .unwrap();
     migrator_through("sqlite", BEFORE_PAGE_LOOKS, &migrations)
@@ -252,12 +248,19 @@ async fn sqlite_page_looks_migrate_existing_pages() {
     pool.close().await;
 
     let store = SqliteStore::open(&file).await.unwrap();
-    old_pages_stay_plain(&store).await;
+    writes_leave_pages_fish(&store).await;
     store.close().await;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    let looks: Vec<(String, String)> = sqlx::query_as(LOOKS).fetch_all(&pool).await.unwrap();
+    assert_eq!(looks, all_fish());
+    pool.close().await;
 }
 
 #[tokio::test]
-async fn postgres_page_looks_migrate_existing_pages() {
+async fn postgres_page_writes_suit_older_builds() {
     let Some(url) = postgres_url() else {
         return;
     };
@@ -275,8 +278,12 @@ async fn postgres_page_looks_migrate_existing_pages() {
     let store = PostgresStore::from_pool(postgres_pool(&url, &schema).await)
         .await
         .unwrap();
-    old_pages_stay_plain(&store).await;
+    writes_leave_pages_fish(&store).await;
     store.close().await;
+    let pool = postgres_pool(&url, &schema).await;
+    let looks: Vec<(String, String)> = sqlx::query_as(LOOKS).fetch_all(&pool).await.unwrap();
+    assert_eq!(looks, all_fish());
+    pool.close().await;
     drop_schema(&url, &schema).await;
 }
 

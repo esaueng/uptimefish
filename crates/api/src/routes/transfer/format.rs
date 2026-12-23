@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uptimefish_core::time::millis;
 use uptimefish_core::{Check, Interval, Timestamp};
-use uptimefish_storage::{BarWindow, PageLook};
+use uptimefish_storage::BarWindow;
 
 /// Format identifier written into native Uptime Fish exports.
 pub const EXPORT_FORMAT: &str = "uptimefish";
@@ -102,7 +102,9 @@ pub struct ExportMonitor {
     pub channels: Vec<String>,
 }
 
-/// A public status page and its sections.
+/// A public status page and its sections. Exports made while pages had a
+/// choice of looks also carry `look`, which is ignored like any other
+/// unknown field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportStatusPage {
     pub slug: String,
@@ -115,8 +117,6 @@ pub struct ExportStatusPage {
     pub custom_hostname: Option<String>,
     #[serde(default)]
     pub bar_window: BarWindow,
-    #[serde(default)]
-    pub look: PageLook,
     #[serde(default)]
     pub subscriptions_enabled: bool,
     #[serde(default)]

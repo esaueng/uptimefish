@@ -1,0 +1,38 @@
+{% import "icons.html" as i %}
+{#- A length of time in whole seconds: buttons for the usual choices, which
+    fields.js fills in, beside the number itself for any other. -#}
+{% macro seconds(name, label, value, presets, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}<span class="visually-hidden">, in seconds</span></label>
+  <div class="timing">
+    <div class="segmented presets" role="group" aria-label="{{ label }}, common choices">
+      {% for preset in presets %}<button type="button" data-fill="f-{{ name }}" value="{{ preset.seconds }}" aria-pressed="{{ preset.is(value) }}">{{ preset.label }}</button>{% endfor %}
+    </div>
+    {% call number(name, value, "seconds", errors) %}{% endcall %}
+  </div>
+  <p class="hint" id="h-{{ name }}">{{ hint }} <span data-spell="f-{{ name }}"></span></p>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{#- A number with its unit inside the box. -#}
+{% macro number(name, value, unit, errors) %}<span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" min="{% if name == "min_days" || name == "grace" %}0{% else %}1{% endif %}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><span class="unit" aria-hidden="true">{{ unit }}</span></span>{% endmacro %}
+
+{% macro counted(name, label, value, unit, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}<span class="visually-hidden">, {{ unit }}</span></label>
+  {% call number(name, value, unit, errors) %}{% endcall %}
+  <p class="hint" id="h-{{ name }}">{{ hint }}</p>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{#- The kinds of check, a card each. The form asks for the new kind's fields
+    when the choice changes. -#}
+{% macro kinds(form) %}
+<div class="picker kinds">
+  {% for check in form.types() %}
+  <label class="pick"><input type="radio" name="type" value="{{ check.value }}"{% if check.value == form.chosen().value %} checked{% endif %}>{% call i::icon(check.icon) %}{% endcall %}<b>{{ check.label }}</b><span class="hint">{{ check.hint }}</span></label>
+  {% endfor %}
+</div>
+{% endmacro %}

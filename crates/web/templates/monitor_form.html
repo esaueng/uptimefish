@@ -1,51 +1,63 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
+{% import "monitor_macros.html" as mm %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ cancel }}">{% if editing %}Back to monitor{% else %}Monitors{% endif %}</a></nav>
-<div class="page-head"><h1>{{ layout.title }}</h1></div>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a>{% call i::icon("chevron-right") %}{% endcall %}{% if let Some(name) = editing %}<a href="{{ cancel }}">{{ name }}</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">Edit</span>{% else %}<span aria-current="page">New</span>{% endif %}</nav>
+<div class="page-head"><div><h1>{{ layout.title }}</h1>{% if editing.is_none() %}<p class="summary">Choose what to watch. We check it around the clock and tell you when it goes down.</p>{% endif %}</div></div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
-  <div class="row lead">
-    <div class="field">
-      <label for="f-type">What to check</label>
-      <select id="f-type" name="type" hx-get="/monitors/check-fields" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
-        {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-      </select>
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form monitor-form" novalidate>
+  {#- The kind of check. Changing it asks for that kind's fields, for here
+      and for the two places further down that depend on it. -#}
+  <fieldset class="group first" id="f-type" hx-get="/monitors/check-fields" hx-include="#f-type input:checked" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change" hx-sync="this:replace">
+    <legend>What to check</legend>
+    {% if editing.is_some() %}
+    <details class="kind-now">
+      <summary>{% call i::icon(form.chosen().icon) %}{% endcall %}<b>{{ form.chosen().label }}</b><span class="hint">{{ form.chosen().hint }}</span><span class="button small">Change</span></summary>
+      {% call mm::kinds(form) %}{% endcall %}
+    </details>
+    {% else %}
+    {% call mm::kinds(form) %}{% endcall %}
+    {% endif %}
+  </fieldset>
+  <div class="fields">
+    <div id="check-fields" aria-live="polite"{% if editing.is_some() || !errors.is_empty() %} data-filled{% endif %}>
+      {% include "monitor_fields.html" %}
     </div>
-    {% call m::input("name", "Name", form.name, "text", "Shown in alerts and on status pages. Blank uses the address; heartbeats need one.", errors) %}{% endcall %}
+    {% call m::input("name", "Name", form.name, "text", form.name_hint(), errors) %}{% endcall %}
   </div>
-  <div id="check-fields" aria-live="polite"{% if editing || !errors.is_empty() %} data-filled{% endif %}>
-    {% include "monitor_fields.html" %}
-  </div>
-  {% if let Some(agents) = agents %}
-  <div class="field{% if errors.has("runs_from") %} has-error{% endif %}">
-    <label for="f-runs-from">Runs from</label>
-    <select id="f-runs-from" name="runs_from"{% if errors.has("runs_from") %} aria-invalid="true" aria-describedby="e-runs-from"{% else %} aria-describedby="h-runs-from"{% endif %}>
-      <option value="server"{% if self.runs_from_is("server") %} selected{% endif %}>This server</option>
-      {% for (id, name) in agents %}<option value="{{ id }}"{% if self.runs_from_is(id.to_string().as_str()) %} selected{% endif %}>Agent: {{ name }}</option>{% endfor %}
-    </select>
-    <p class="hint" id="h-runs-from">This server, or one of your agents inside another network. Heartbeat monitors are pinged, so they always use this server.</p>
-    {% if let Some(message) = errors.get("runs_from") %}<p class="error" id="e-runs-from">{{ message }}</p>{% endif %}
-  </div>
-  {% endif %}
   {% if let Some(channels) = channels %}
   <fieldset class="group" id="alerts">
     <legend>Alerts</legend>
     {% if channels.is_empty() %}
-    <p class="hint">No notification channels yet, so nobody hears about it when this goes down. <a href="/channels/new">Add a channel</a>, then choose it on the monitor's page.</p>
+    <p class="notice warn">No notification channels yet, so nobody hears about it when this goes down. <a href="/channels/new">Add a channel</a>, or save this first and choose one on the monitor's page.</p>
     {% else %}
-    <p class="hint">Tell these channels when it goes down and when it recovers.</p>
+    <p class="hint">Who hears about it when this goes down, and when it is back up.</p>
     <div class="choices">
       {% for channel in channels %}
       <div class="field check">
         <input type="checkbox" id="channel-{{ channel.id }}" name="channel-{{ channel.id }}" value="on"{% if channel.linked %} checked{% endif %}>
-        <label for="channel-{{ channel.id }}">{{ channel.name }} <span class="meta">{{ channel.kind }}{% if !channel.enabled %}, disabled{% endif %}</span></label>
+        <label for="channel-{{ channel.id }}">{{ channel.name }} <span class="meta">{{ channel.kind }}{% if !channel.enabled %}, turned off{% endif %}</span></label>
       </div>
       {% endfor %}
     </div>
     {% endif %}
   </fieldset>
   {% endif %}
+  <div class="fields">
+    <div id="schedule-fields">{% include "monitor_schedule_fields.html" %}</div>
+    {% if let Some(agents) = agents %}
+    <div class="field{% if errors.has("runs_from") %} has-error{% endif %}">
+      <label for="f-runs-from">Runs from</label>
+      <select id="f-runs-from" name="runs_from"{% if errors.has("runs_from") %} aria-invalid="true" aria-describedby="e-runs-from"{% else %} aria-describedby="h-runs-from"{% endif %}>
+        <option value="server"{% if self.runs_from_is("server") %} selected{% endif %}>This server</option>
+        {% for (id, name) in agents %}<option value="{{ id }}"{% if self.runs_from_is(id.to_string().as_str()) %} selected{% endif %}>Agent: {{ name }}</option>{% endfor %}
+      </select>
+      <p class="hint" id="h-runs-from">This server, or one of your agents inside another network. Jobs that ping us always use this server.</p>
+      {% if let Some(message) = errors.get("runs_from") %}<p class="error" id="e-runs-from">{{ message }}</p>{% endif %}
+    </div>
+    {% endif %}
+  </div>
   <fieldset class="group">
     <legend>Organise</legend>
     <div class="row">
@@ -53,19 +65,21 @@
         <label for="f-group">Group</label>
         <input id="f-group" name="group" type="text" value="{{ form.group }}" list="group-names" autocomplete="off"{% if errors.has("group") %} aria-invalid="true" aria-describedby="e-group"{% else %} aria-describedby="h-group"{% endif %}>
         <datalist id="group-names">{% for name in groups %}<option value="{{ name }}"></option>{% endfor %}</datalist>
-        <p class="hint" id="h-group">Monitors are listed under their group. Type a new name to add one.</p>
+        <p class="hint" id="h-group">Optional. Monitors are listed under their group. Type a new name to start one.</p>
         {% if let Some(message) = errors.get("group") %}<p class="error" id="e-group">{{ message }}</p>{% endif %}
       </div>
       <div class="field{% if errors.has("tags") %} has-error{% endif %}">
         <label for="f-tags">Tags</label>
         <input id="f-tags" name="tags" type="text" value="{{ form.tags }}" autocomplete="off"{% if errors.has("tags") %} aria-invalid="true" aria-describedby="e-tags"{% else %} aria-describedby="h-tags"{% endif %}>
-        <p class="hint" id="h-tags">Separate tags with commas{% if !tag_names.is_empty() %}, such as {% for name in tag_names.iter().take(3) %}{% if !loop.first %}, {% endif %}{{ name }}{% endfor %}{% endif %}.</p>
+        <p class="hint" id="h-tags">Optional. Separate them with commas{% if !tag_names.is_empty() %}, or pick from the ones you use{% endif %}.</p>
+        {% if !tag_names.is_empty() %}<div class="chips tag-choices" role="group" aria-label="Tags in use">{% for name in tag_names.iter().take(12) %}<button type="button" class="chip" data-tag="{{ name }}" aria-pressed="false">{{ name }}</button>{% endfor %}</div>{% endif %}
         {% if let Some(message) = errors.get("tags") %}<p class="error" id="e-tags">{{ message }}</p>{% endif %}
       </div>
     </div>
   </fieldset>
-  <div class="form-actions">
-    <button type="submit" class="button primary">{% if editing %}Save changes{% else %}Create monitor{% endif %}</button>
+  <div id="advanced-fields">{% include "monitor_advanced_fields.html" %}</div>
+  <div class="form-actions save-bar">
+    <button type="submit" class="button primary">{% if editing.is_some() %}Save changes{% else %}Create monitor{% endif %}</button>
     <a class="button subtle" href="{{ cancel }}">Cancel</a>
   </div>
 </form>

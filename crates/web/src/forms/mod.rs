@@ -28,6 +28,21 @@ impl FieldErrors {
         errors
     }
 
+    /// A refusal from the API, beside the field its message is about: the
+    /// first of `fields` that it names, or the form as a whole.
+    pub(crate) fn beside(message: impl Into<String>, fields: &[&'static str]) -> Self {
+        let message = message.into();
+        let named = |field: &&&str| {
+            message
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == **field)
+        };
+        let field = fields.iter().find(named);
+        let mut errors = Self::default();
+        errors.add(field.copied().unwrap_or(""), message);
+        errors
+    }
+
     /// Adds `other`'s errors, keeping this one's for a field both have.
     pub(crate) fn extend(&mut self, other: Self) {
         for (field, message) in other.0 {

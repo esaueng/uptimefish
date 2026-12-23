@@ -1,8 +1,8 @@
-{#- The dashboard table's poll: the table, plus the incident banner out of band. -#}
+{#- The dashboard table's poll: the table, plus the headline and the counts out of band. -#}
 {% import "incident_banner.html" as b %}
 {% import "icons.html" as i %}
 {% call i::fish_mood(table.sea, "", true) %}{% endcall %}
-{% call b::incident_banner(table.down, true) %}{% endcall %}
+{% call b::incident_banner(table, true) %}{% endcall %}
 {# Refresh only the numbers so a focused filter stays focused. #}
 {% for (key, _, count) in counts.chips() %}
 <span class="n" id="count-{{ key.unwrap_or("all") }}" hx-swap-oob="true">{{ count }}</span>

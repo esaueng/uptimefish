@@ -11,6 +11,53 @@ cut.
 
 ## Unreleased
 
+- A new design for the whole app, in the harbour style of uptime.fish: a
+  slab headline that says in a sentence what is wrong, a boat on the water
+  that shows how things are, drawings where a list is empty, and one set of
+  buttons, cards and forms on every page. On phones the main pages sit in a
+  tab bar at the bottom. Motion is small, and none of it runs for people who
+  ask for less.
+
+- Themes have a page of their own, **Settings → Appearance**, open to every
+  role for light, dark or matching the device. Owners and admins choose the
+  account's theme there from pictures, and see it on the page before saving.
+  Two new ones: Harbour, quiet greys without scenery, and Lighthouse, the
+  highest contrast.
+
+- The theme studio (`/account/theme`) makes a whole theme from one brand
+  colour, dark and light, in three strengths, and can undo it. It has samples
+  of the fonts, a switch for the scenery, colours one by one for those who
+  want them, problems in plain words and a button that fixes contrast. A
+  theme the account made is kept when another is chosen.
+
+- Theme packs can turn the scenery off (`"scenery": false`) and use the
+  `slab` font, Besley, which is served by the app.
+
+- New monitors start from a picture of what to check, with buttons for the
+  usual intervals and the tags in use. A new heartbeat starts at every day
+  with an hour of grace; it was every minute with five. A monitor's page says
+  what each uptime figure is based on, copies its address, and changes the
+  chart's period in place. Replacing a ping URL asks first.
+
+- Incidents list what is ongoing first and the rest by day, with a filter.
+  Posting an update offers words to start with and says which public pages
+  will show it. The bell lists every ongoing incident.
+
+- Status pages are cards with their state and a link to copy. Their form
+  suggests the address from the title and can filter long lists of monitors.
+  A public page explains its colours, folds older incidents, and refreshes
+  itself once a minute while it is open.
+
+- Maintenance is split into in progress, upcoming and past. A window can
+  start now and last 30 minutes to 4 hours with one click each.
+
+- Channels explain where to find each service's URL or token, keep what was
+  typed when the kind changes, and show the result of a test in the list.
+  Import previews first. Passwords can be shown while typing, commands and
+  secrets copied, and quick search has more commands, light and dark among
+  them. A note appears when a monitor goes down or recovers while the
+  dashboard is open.
+
 - Setting up a monitor takes less: the name is optional (the host is used),
   `https://` is assumed when a URL has no scheme, options most checks do not
   need are folded away, and the form lists the account's alert channels with
@@ -46,32 +93,26 @@ cut.
   for them. Importing monitors, and resuming ones that were paused when the
   server started, no longer reads every monitor once for each.
 
-- Five built-in themes in the theme editor: Deep Sea, Kelp, Coral, Sonar
-  and Newsprint, each with dark and light colours, fonts and corners. Under
-  **Start from**, choosing one, or the Fish look, opens it as an unsaved
-  draft to preview, change and save.
+- Five more built-in themes: Deep Sea, Kelp, Coral, Sonar and Newsprint,
+  each with dark and light colours, fonts and corners.
 
-- A theme editor under Account → Theme (`/account/theme`) for owners and
-  admins: colour pickers for dark and light, fonts and corner radius, with a
-  live preview of the page as you change them. It saves the same theme pack
-  as the API, through the same contrast checks, and shows each problem by
-  its field.
+- The studio saves the same theme pack as the API, through the same contrast
+  checks.
 
 - Theming tools for people and agents: `GET /api/v1/theme/fish` returns the
-  Fish look's colours as a valid pack to start from, and
+  Fish theme's colours as a valid pack to start from, and
   `GET /api/v1/theme/guide` serves a theming guide
   ([crates/api/THEMING.md](crates/api/THEMING.md)) an agent can follow with
   just an API token. `uptimefish theme fish|validate|css|schema|guide` does
   the same offline, with no configuration or database.
 
 - Theme packs: an account can lay its own colours, fonts and corner radius
-  over the Fish look with `PUT /api/v1/theme`, for example from an AI agent.
+  over the Fish theme with `PUT /api/v1/theme`, for example from an AI agent.
   Packs are data, not CSS: colours are `#rrggbb`, fonts come from a list of
   system stacks, and every palette must pass the same WCAG contrast checks
-  as the built-in looks. `POST /api/v1/theme/validate` lists every problem
+  as the Fish theme. `POST /api/v1/theme/validate` lists every problem
   and `GET /api/v1/theme/schema` serves a JSON Schema. Status pages opt in
-  with `use_theme` (migration 0009); Basic is never themed, and the Account
-  page can reset to the Fish look. After migrating, an older build refuses
+  with `use_theme` (migration 0009). After migrating, an older build refuses
   to start against the database.
 
 - Embedded servers can share an engine limits source with
@@ -93,6 +134,19 @@ cut.
   Postgres were not affected.
 
 ### Breaking
+
+- The Basic look is gone, and with it the Fish/Basic switch in the account
+  menu and the status page setting. The dashboard and status pages that used
+  it now show Uptime Fish, and a status page that has **Use the account's
+  theme** ticked shows that theme, whose colours anyone can then read. In
+  the API, a status page's `look` is ignored on input and absent from
+  responses and exports; older exports still import.
+
+- Rust code that uses `uptimefish_storage` must drop `PageLook` and the
+  `look` fields of `StatusPage` and `StatusPageInput`. In `uptimefish_api`,
+  `ExportStatusPage` has no `look` and `PageInput::look` is a placeholder to
+  fill with `Default::default()`. `uptimefish_web::theme::LOOK_COOKIE` is
+  gone.
 
 - Migration 0010 drops the SQLite index on raw results by time and, on
   Postgres, adds an index on incidents. After migrating, an older build

@@ -70,3 +70,9 @@ prefersLight.addEventListener("change", () => {
 });
 
 sync();
+// A form's answer can replace the page, the toggles with it.
+document.addEventListener("htmx:afterSettle", (event) => {
+  if (event.detail.target === document.body) {
+    sync();
+  }
+});

@@ -2,52 +2,59 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/agents">Agents</a></nav>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/agents">Agents</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ agent.name }}</span></nav>
 {% if let Some(created) = created %}
 {% include "agent_secret.html" %}
 {% endif %}
 {% call m::form_error(errors) %}{% endcall %}
 <section class="card" aria-labelledby="agent-heading">
-  <h2 id="agent-heading">{{ agent.name }}</h2>
-  <dl class="pairs">
-    <dt>Status</dt><dd><span class="status status-{{ agent.class }}">{{ agent.status }}</span></dd>
-    <dt>Last seen</dt><dd>{{ agent.last_seen }}</dd>
-    <dt>Monitors</dt><dd>{{ agent.monitors }}</dd>
-  </dl>
-</section>
-<section class="card flush">
-  <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
-  <p class="meta">At most two tokens work at once, so a new one can be put in place before the old one is revoked.</p>
-  {% if tokens.is_empty() %}<p class="menu-empty">No tokens.</p>{% else %}
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">State</th>{% if layout.can_edit() %}<th scope="col"><span class="visually-hidden">Actions</span></th>{% endif %}</tr></thead>
-    <tbody>
-    {% for token in tokens %}
-    <tr>
-      <td data-label="Created" class="meta">{{ token.created }}</td>
-      <td data-label="Last used" class="meta">{{ token.last_used }}</td>
-      <td data-label="State">{% if let Some(at) = token.revoked %}Revoked {{ at }}{% else %}Works{% endif %}</td>
-      {% if layout.can_edit() %}<td>{% if token.revoked.is_none() %}<a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke</a>{% endif %}</td>{% endif %}
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table>
+  <div class="agent-head">
+    <div class="grow">
+      <h2 id="agent-heading">{{ agent.name }}</h2>
+      <span class="status status-{{ agent.class }}"><span class="dot dot-{{ agent.class }}" aria-hidden="true"></span>{{ agent.status }}</span>
+    </div>
+    <dl class="row-facts">
+      <div><dt>Last seen</dt><dd>{{ agent.last_seen }}</dd></div>
+      <div><dt>Monitors</dt><dd>{{ agent.monitors }}</dd></div>
+    </dl>
   </div>
+  {% if agent.class == "pending" %}<p class="meta agent-note">It shows as Online once its machine has run the install command.{% if layout.can_edit() %} Lost the command? Create a new token below.{% endif %}</p>{% endif %}
+  {% if agent.class == "down" %}<p class="meta agent-note">It has stopped reporting, so its monitors are not being checked. See that its machine is on, its container is running and its token still works.</p>{% endif %}
+</section>
+<section class="card flush{% if layout.can_edit() && can_add_token %} has-adder{% endif %}" aria-labelledby="agent-tokens-heading">
+  <div class="card-head">
+    <div><h2 id="agent-tokens-heading">Tokens</h2><p class="meta">What the agent proves who it is with. Two can work at once, so you can put a new one in place before you revoke the old one.</p></div>
+  </div>
+  {% if layout.can_edit() && can_add_token %}
+  <details class="adder"{% if errors.has("ranges") %} open{% endif %}>
+    <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
+    <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" novalidate>
+      <p>For a new install, or to replace this agent’s token. It is shown once, with the command that installs the agent.</p>
+      {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. The local addresses it may check, separated by commas, such as 192.168.1.0/24, 10.0.0.0/8. They only fill in the install command; they are not stored.", errors) %}{% endcall %}
+      <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}New token</button></div>
+    </form>
+  </details>
+  {% endif %}
+  {% if tokens.is_empty() %}<p class="menu-empty">No tokens, so this agent cannot report.</p>{% else %}
+  <ul class="list tiled">
+    {% for token in tokens %}
+    <li{% if token.revoked.is_some() %} class="is-off"{% endif %}>
+      <span class="tile">{% call i::icon("key") %}{% endcall %}</span>
+      <div class="grow">
+        <span class="title">Created {{ token.created }}</span>
+        <div class="sub">
+          {% if let Some(at) = token.revoked %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Revoked {{ at }}</span>
+          {% else %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>Works</span>{% endif %}
+          <span>Last used {{ token.last_used }}</span>
+        </div>
+      </div>
+      {% if layout.can_edit() && token.revoked.is_none() %}<div class="actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke</a></div>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
   {% endif %}
 </section>
-{% if layout.can_edit() && can_add_token %}
-<section class="card form-grid">
-  <header><h2>New token</h2><p>For a new install, or to rotate this agent’s token. It is shown once, with a command that installs the agent with it.</p></header>
-  <div class="fields">
-  <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" novalidate>
-    {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. Comma-separated, such as 192.168.1.0/24, 10.0.0.0/8. Only fills in the install command; it is not stored.", errors) %}{% endcall %}
-    <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}New token</button></div>
-  </form>
-  </div>
-</section>
-{% endif %}
 {% if layout.can_edit() %}
-<div class="form-actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
+<div class="danger-zone"><a class="button danger-outline" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
 {% endif %}
 {% endblock %}

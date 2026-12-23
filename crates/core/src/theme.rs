@@ -1,5 +1,5 @@
-//! Theme packs: an account's own colours, fonts and corner radius, laid
-//! over the Uptime Fish look.
+//! Theme packs: an account's own colours, fonts, corner radius and scenery,
+//! laid over the Uptime Fish theme.
 //!
 //! A theme pack is data, never code. It names a fixed set of design tokens
 //! (the public theming contract, version [`THEME_SCHEMA`]) and the server
@@ -8,23 +8,34 @@
 //! so a themed install keeps upgrading.
 //!
 //! Every value is checked before it is stored: colours must be `#rrggbb`,
-//! fonts come from a fixed list of system font stacks, and
+//! fonts come from a fixed list of stacks, and
 //! [`ThemePack::validate`] holds each palette to the same WCAG contrast
 //! rules the built-in looks meet (4.5:1 for text, 3:1 for graphics). A
 //! pack's text never reaches the stylesheet except as a parsed colour,
 //! number or one of the listed font stacks, so it cannot inject CSS.
+//!
+//! Nobody has to pick every colour by hand: [`ThemePack::from_brand`] makes
+//! a whole pack from one brand colour, and [`ThemePack::repaired`] moves the
+//! colours that fail those checks just far enough to pass.
 //!
 //! The JSON Schema in [`THEME_JSON_SCHEMA`] describes the same format for
 //! tools and agents.
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+mod generate;
+mod oklch;
 mod presets;
+mod repair;
+mod rules;
 
+pub use generate::Mood;
 pub use presets::{PRESETS, Preset};
+pub use repair::Repair;
 
 /// The theme pack format this build reads and writes.
 pub const THEME_SCHEMA: u32 = 1;
@@ -46,8 +57,8 @@ pub const GRAPHIC_CONTRAST: f64 = 3.0;
 /// [`ThemePack::validate`] also checks what a schema cannot: contrast.
 pub const THEME_JSON_SCHEMA: &str = include_str!("../theme.schema.json");
 
-/// An account's theme: colours for dark and light, fonts and corner
-/// radius. Each part is optional; what a pack leaves out keeps the Fish
+/// An account's theme: colours for dark and light, fonts, corner radius
+/// and scenery. Each part is optional; what a pack leaves out keeps the Fish
 /// look's value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +79,10 @@ pub struct ThemePack {
     /// (square) to [`MAX_RADIUS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<u8>,
+    /// Whether the look's sea artwork is shown. Absent means shown; `false`
+    /// hides it, for people who want a plain page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenery: Option<bool>,
 }
 
 /// One colour scheme. Every colour is required, so the whole scheme can be
@@ -146,8 +161,9 @@ pub const PALETTE_KEYS: [&str; 21] = [
     "maint",
 ];
 
-/// Font choices. Only these system font stacks are offered: nothing is
-/// downloaded, and the page's Content Security Policy stays as it is.
+/// Font choices. Only these stacks are offered: they name system fonts and
+/// the one face the server hosts itself, so nothing is fetched from
+/// elsewhere, and the page's Content Security Policy stays as it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fonts {
@@ -165,13 +181,17 @@ impl Fonts {
     }
 }
 
-/// A font stack made of fonts that ship with common systems.
+/// A font stack: fonts that ship with common systems, or the Fish theme's
+/// own heading face, which the server hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FontStack {
-    /// The system's interface font: the Fish look's body text.
+    /// The system's interface font: the Fish theme's body text.
     System,
-    /// Georgia: the Fish look's headings.
+    /// Besley, a sturdy slab serif served with the app: the Fish theme's
+    /// headings.
+    Slab,
+    /// Georgia.
     Serif,
     /// A book serif such as Charter or Cambria.
     Book,
@@ -187,8 +207,9 @@ pub enum FontStack {
 
 impl FontStack {
     /// Every stack, for forms and documentation.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::System,
+        Self::Slab,
         Self::Serif,
         Self::Book,
         Self::Rounded,
@@ -201,6 +222,7 @@ impl FontStack {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
+            Self::Slab => "slab",
             Self::Serif => "serif",
             Self::Book => "book",
             Self::Rounded => "rounded",
@@ -210,13 +232,14 @@ impl FontStack {
         }
     }
 
-    /// The CSS `font-family` value. The non-default stacks follow
+    /// The CSS `font-family` value. All but System, Slab and Serif follow
     /// modernfontstacks.com (CC0).
     pub fn css(self) -> &'static str {
         match self {
             Self::System => {
                 r#"system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif"#
             }
+            Self::Slab => r#"Besley, Georgia, "Times New Roman", serif"#,
             Self::Serif => r#"Georgia, "Times New Roman", serif"#,
             Self::Book => r#"Charter, "Bitstream Charter", "Sitka Text", Cambria, serif"#,
             Self::Rounded => {
@@ -245,16 +268,28 @@ impl Color {
 
     /// The WCAG 2 relative luminance, from 0 (black) to 1 (white).
     pub fn luminance(self) -> f64 {
-        let channel = |c: u8| {
-            let c = f64::from(c) / 255.0;
-            if c <= 0.039_28 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
+        let [r, g, b] = self.linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// The channels without their gamma, from 0 to 1. Looked up, because
+    /// settling a palette compares thousands of colours.
+    fn linear(self) -> [f64; 3] {
+        static LINEAR: LazyLock<[f64; 256]> = LazyLock::new(|| {
+            let mut table = [0.0; 256];
+            for (slot, c) in table.iter_mut().zip(0_u8..=255) {
+                let c = f64::from(c) / 255.0;
+                // sRGB says 0.04045 where WCAG 2 says 0.03928; no byte
+                // falls between them.
+                *slot = if c <= 0.040_45 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
             }
-        };
-        let [r, g, b] = self.0;
-        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            table
+        });
+        self.0.map(|c| LINEAR[usize::from(c)])
     }
 
     /// `amount` (0 to 1) of the way from this colour to `other`, per
@@ -397,7 +432,9 @@ const PRESSED: f64 = 0.24;
 const SOFT: f64 = 0.10;
 
 /// The keys a pack may have.
-const PACK_KEYS: [&str; 6] = ["schema", "name", "dark", "light", "fonts", "radius"];
+const PACK_KEYS: [&str; 7] = [
+    "schema", "name", "dark", "light", "fonts", "radius", "scenery",
+];
 
 /// Reads a pack's JSON by hand, so that every unknown key and malformed
 /// value is reported with its path rather than only the first. Returns the
@@ -494,6 +531,17 @@ fn read(value: &serde_json::Value) -> Result<(ThemePack, Vec<Problem>), Vec<Prob
             }
         },
     };
+    let scenery = match map.get("scenery") {
+        None => None,
+        Some(Value::Bool(shown)) => Some(*shown),
+        Some(_) => {
+            problems.push(Problem::new(
+                "scenery",
+                "true to show the sea artwork, or false to hide it",
+            ));
+            None
+        }
+    };
     let pack = ThemePack {
         schema,
         name,
@@ -501,6 +549,7 @@ fn read(value: &serde_json::Value) -> Result<(ThemePack, Vec<Problem>), Vec<Prob
         light,
         fonts,
         radius,
+        scenery,
     };
     Ok((pack, problems))
 }
@@ -554,9 +603,9 @@ fn read_palette(
 }
 
 impl ThemePack {
-    /// The Fish look's colours as a pack, to start a theme from: change
-    /// what you like and leave out what you don't. Fonts and corners are
-    /// left out, so they stay the Fish look's.
+    /// The Fish theme's colours as a pack, to start a theme from: change
+    /// what you like and leave out what you don't. Fonts, corners and
+    /// scenery are left out, so they stay the Fish theme's.
     pub fn fish() -> Self {
         Self {
             schema: THEME_SCHEMA,
@@ -565,6 +614,7 @@ impl ThemePack {
             light: Some(Palette::FISH_LIGHT),
             fonts: Fonts::default(),
             radius: None,
+            scenery: None,
         }
     }
 
@@ -618,19 +668,22 @@ impl ThemePack {
             ));
         }
         if let Some(palette) = &self.dark {
-            palette.check(Scheme::Dark, &mut problems);
+            rules::check(&palette.colors(), Scheme::Dark, &mut problems);
         }
         if let Some(palette) = &self.light {
-            palette.check(Scheme::Light, &mut problems);
+            rules::check(&palette.colors(), Scheme::Light, &mut problems);
         }
         problems
     }
 
-    /// The pack as a stylesheet to load after `app.css`. Its rules apply
-    /// only to the Fish look: Basic (`data-look="plain"`) stays as shipped,
-    /// so a person can always switch to it. Call it on a valid pack.
+    /// The pack as a stylesheet to load after `app.css`. Call it on a valid
+    /// pack.
+    ///
+    /// Each palette is written for the page itself and for two classes,
+    /// `scheme-dark` and `scheme-light`, which give one part of a page that
+    /// scheme's colours whatever the page around it shows, such as a
+    /// preview of both.
     pub fn css(&self) -> String {
-        const FISH: &str = r#":root:not([data-look="plain"])"#;
         let mut css = String::from("/* Uptime Fish theme pack, generated by the server. */\n");
         let mut shared = Vec::new();
         if let Some(body) = self.fonts.body {
@@ -655,66 +708,61 @@ impl ThemePack {
                 shared.push(format!("{token}: {radius}px;"));
             }
         }
-        if !shared.is_empty() {
-            block(&mut css, FISH, None, &shared, false);
+        if self.scenery == Some(false) {
+            shared.push("--scene: none;".to_owned());
         }
-        // The same conditions as app.css: dark unless the system prefers
-        // light, and the person's own choice in data-theme over both. These
-        // selectors are more specific than app.css's token blocks.
+        if !shared.is_empty() {
+            block(&mut css, ROOT, &shared, "");
+        }
         if let Some(dark) = &self.dark {
-            let tokens = dark.tokens();
-            css.push_str("@media not all and (prefers-color-scheme: light) {\n");
-            block(
-                &mut css,
-                &format!(r#"  {FISH}:not([data-theme="light"])"#),
-                Some("color-scheme: dark;"),
-                &tokens,
-                true,
-            );
-            css.push_str("}\n");
-            block(
-                &mut css,
-                &format!(r#"{FISH}[data-theme="dark"]"#),
-                Some("color-scheme: dark;"),
-                &tokens,
-                false,
-            );
+            scheme_css(&mut css, Scheme::Dark, &dark.tokens());
         }
         if let Some(light) = &self.light {
-            let tokens = light.tokens();
-            css.push_str("@media (prefers-color-scheme: light) {\n");
-            block(
-                &mut css,
-                &format!(r#"  {FISH}:not([data-theme="dark"])"#),
-                Some("color-scheme: light;"),
-                &tokens,
-                true,
-            );
-            css.push_str("}\n");
-            block(
-                &mut css,
-                &format!(r#"{FISH}[data-theme="light"]"#),
-                Some("color-scheme: light;"),
-                &tokens,
-                false,
-            );
+            scheme_css(&mut css, Scheme::Light, &light.tokens());
         }
         css
     }
 }
 
-/// Writes `selector { first tokens… }`, indented one more level when
-/// `nested`.
-fn block(css: &mut String, selector: &str, first: Option<&str>, tokens: &[String], nested: bool) {
-    let indent = if nested { "    " } else { "  " };
-    css.push_str(selector);
-    css.push_str(" {\n");
-    for line in first.into_iter().chain(tokens.iter().map(String::as_str)) {
-        css.push_str(indent);
-        css.push_str(line);
-        css.push('\n');
+/// The page's root, written twice so that it outranks the token blocks in
+/// `app.css`, which name it once.
+const ROOT: &str = ":root:root";
+
+/// Writes one scheme's tokens under the conditions `app.css` uses: dark
+/// unless the system prefers light, and the person's own choice in
+/// `data-theme` over both. The tokens are written twice, because a list of
+/// selectors cannot reach across the media query.
+fn scheme_css(css: &mut String, scheme: Scheme, tokens: &[String]) {
+    let name = scheme.as_str();
+    let (query, other) = match scheme {
+        Scheme::Dark => ("not all and (prefers-color-scheme: light)", "light"),
+        Scheme::Light => ("(prefers-color-scheme: light)", "dark"),
+    };
+    let mut lines = vec![format!("color-scheme: {name};")];
+    lines.extend_from_slice(tokens);
+    css.push_str(&format!("@media {query} {{\n"));
+    block(
+        css,
+        &format!(r#"{ROOT}:not([data-theme="{other}"])"#),
+        &lines,
+        "  ",
+    );
+    css.push_str("}\n");
+    block(
+        css,
+        &format!(r#"{ROOT}[data-theme="{name}"], .scheme-{name}.scheme-{name}"#),
+        &lines,
+        "",
+    );
+}
+
+/// Writes `selector { lines… }`, with `indent` before each line.
+fn block(css: &mut String, selector: &str, lines: &[String], indent: &str) {
+    css.push_str(&format!("{indent}{selector} {{\n"));
+    for line in lines {
+        css.push_str(&format!("{indent}  {line}\n"));
     }
-    css.push_str(if nested { "  }\n" } else { "}\n" });
+    css.push_str(&format!("{indent}}}\n"));
 }
 
 /// `#rrggbb` as a number, for the built-in palettes.
@@ -724,7 +772,7 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Palette {
-    /// The Fish look's dark colours, as `app.css` sets them.
+    /// The Fish theme's dark colours, as `app.css` sets them.
     pub const FISH_DARK: Self = Self {
         bg: rgb(0x05_29_39),
         surface: rgb(0x0a_31_42),
@@ -749,9 +797,9 @@ impl Palette {
         maint: rgb(0xe5_b6_60),
     };
 
-    /// The Fish look's light colours, as `app.css` sets them, except for
+    /// The Fish theme's light colours, as `app.css` sets them, except for
     /// two status colours. A pack's status colour is also its text and
-    /// badge label, on a 10% tint, so `warn` is the Fish look's darker
+    /// badge label, on a 10% tint, so `warn` is the Fish theme's darker
     /// warning text colour and `down` is a shade darker than the Fish
     /// look's (`#b23a10`, still the `danger` button).
     pub const FISH_LIGHT: Self = Self {
@@ -832,135 +880,9 @@ impl Palette {
         ]
     }
 
-    /// Checks the scheme's direction and every contrast pair the built-in
-    /// looks are held to.
-    fn check(&self, scheme: Scheme, problems: &mut Vec<Problem>) {
-        let name = scheme.as_str();
-        let at = |key: &str| format!("{name}.{key}");
-        let darker_bg = self.bg.luminance() < self.text.luminance();
-        match scheme {
-            Scheme::Dark if !darker_bg => problems.push(Problem::new(
-                at("bg"),
-                "a dark palette needs a background darker than its text",
-            )),
-            Scheme::Light if darker_bg => problems.push(Problem::new(
-                at("bg"),
-                "a light palette needs a background lighter than its text",
-            )),
-            _ => {}
-        }
-        let backgrounds = [
-            ("bg", self.bg),
-            ("surface", self.surface),
-            ("surface_2", self.surface_2),
-            ("surface_3", self.surface_3),
-        ];
-        let mut need = |fg: (&str, Color), bg: (&str, Color), min: f64, what: &str| {
-            let ratio = contrast(fg.1, bg.1);
-            if ratio < min {
-                problems.push(Problem::new(
-                    at(fg.0),
-                    format!(
-                        "{what} {} on {name}.{} ({}) is {:.2}:1; it needs at least {min}:1",
-                        fg.1,
-                        bg.0,
-                        bg.1,
-                        floor2(ratio),
-                    ),
-                ));
-            }
-        };
-        // Text, links and the status colours, which are also used as text.
-        for fg in [
-            ("text", self.text),
-            ("text_2", self.text_2),
-            ("muted", self.muted),
-            ("accent", self.accent),
-            ("up", self.up),
-            ("warn", self.warn),
-            ("down", self.down),
-            ("paused", self.paused),
-            ("maint", self.maint),
-        ] {
-            for bg in backgrounds {
-                need(fg, bg, TEXT_CONTRAST, "text");
-            }
-        }
-        // Graphics: the focus ring and control edges.
-        for fg in [("focus", self.focus), ("border_strong", self.border_strong)] {
-            for bg in backgrounds {
-                need(fg, bg, GRAPHIC_CONTRAST, "edge");
-            }
-        }
-        // Button labels. Hover and pressed shades move away from the
-        // label, so they only gain contrast.
-        need(
-            ("primary_text", self.primary_text),
-            ("primary", self.primary),
-            TEXT_CONTRAST,
-            "label",
-        );
-        need(
-            ("danger_text", self.danger_text),
-            ("danger", self.danger),
-            TEXT_CONTRAST,
-            "label",
-        );
-        for fg in [
-            ("text", self.text),
-            ("text_2", self.text_2),
-            ("muted", self.muted),
-        ] {
-            need(fg, ("button", self.button), TEXT_CONTRAST, "label");
-        }
-        // The incident ribbon writes the page colour on a down chip.
-        need(("bg", self.bg), ("down", self.down), TEXT_CONTRAST, "label");
-        let squares = [
-            ("up", self.up),
-            ("warn", self.warn),
-            ("down", self.down),
-            ("maint", self.maint),
-        ];
-        // Uptime squares: an empty square and the shapes cut out of down,
-        // partial and maintenance squares are painted in `border`, so each
-        // status colour must stand apart from it (3:1, as graphics).
-        for fg in squares {
-            need(
-                fg,
-                ("border", self.border),
-                GRAPHIC_CONTRAST,
-                "uptime square",
-            );
-        }
-        // Badges and notices sit on a 10% tint of their status colour over
-        // the page or a card (never the top surface, which only marks the
-        // current navigation entry), labelled in the status colour or in
-        // `text`, with links in `accent`.
-        for (status, color) in squares {
-            for (bg_name, bg) in &backgrounds[..3] {
-                let (bg_name, bg) = (*bg_name, *bg);
-                let tint = bg.mix(color, SOFT);
-                let labels = [
-                    (status, color),
-                    ("text", self.text),
-                    // Links in notices, such as a maintenance notice's.
-                    ("accent", self.accent),
-                ];
-                for (label, label_color) in labels {
-                    let ratio = contrast(label_color, tint);
-                    if ratio < TEXT_CONTRAST {
-                        problems.push(Problem::new(
-                            at(label),
-                            format!(
-                                "label {label_color} on the {status} tint over {name}.{bg_name} \
-                                 ({tint}) is {:.2}:1; it needs at least {TEXT_CONTRAST}:1",
-                                floor2(ratio),
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+    /// The palette's colours in [`PALETTE_KEYS`] order.
+    fn colors(&self) -> [Color; 21] {
+        self.entries().map(|(_, color)| color)
     }
 
     /// The palette as `--token: value;` declarations, with the derived
@@ -1056,6 +978,7 @@ mod tests {
                 headings: None,
             },
             radius: Some(10),
+            scenery: None,
         }
     }
 
@@ -1314,22 +1237,83 @@ mod tests {
     }
 
     #[test]
-    fn css_is_scoped_to_the_fish_look_and_each_scheme() {
+    fn css_outranks_the_built_in_tokens_in_each_scheme() {
         let css = pack().css();
-        assert!(
-            css.contains(":root:not([data-look=\"plain\"]) {\n  --ui: Seravek, \"Gill Sans Nova\"")
-        );
+        assert!(css.contains("\n:root:root {\n  --ui: Seravek, \"Gill Sans Nova\""));
         assert!(css.contains("--r1: 7px; --r-chip: 7px;"));
         assert!(css.contains("--r-card: 10px;"));
-        assert!(css.contains("@media not all and (prefers-color-scheme: light) {\n  :root:not([data-look=\"plain\"]):not([data-theme=\"light\"]) {\n    color-scheme: dark;\n    --bg: #052939;"));
         assert!(css.contains(
-            ":root:not([data-look=\"plain\"])[data-theme=\"dark\"] {\n  color-scheme: dark;"
+            "@media not all and (prefers-color-scheme: light) {\n  \
+             :root:root:not([data-theme=\"light\"]) {\n    color-scheme: dark;\n    --bg: #052939;"
+        ));
+        assert!(css.contains(
+            "\n:root:root[data-theme=\"dark\"], .scheme-dark.scheme-dark {\n  \
+             color-scheme: dark;\n  --bg: #052939;"
         ));
         assert!(css.contains("--up-soft: rgba(127, 214, 180, 0.10);"));
-        assert!(!css.contains("data-theme=\"light\"] {"), "no light palette");
+        assert!(!css.contains("color-scheme: light;"), "no light palette");
+        assert!(!css.contains("scheme-light"), "no light palette");
+        assert!(!css.contains("data-look"), "{css}");
         assert_eq!(css.matches('{').count(), css.matches('}').count());
         // Only the pack's parsed values reach the stylesheet.
         assert!(!css.contains("Harbour"));
+    }
+
+    /// The tokens are written no more often than the media query makes
+    /// necessary: each class shares its scheme's `data-theme` block.
+    #[test]
+    fn css_writes_each_palette_twice() {
+        let css = ThemePack::fish().css();
+        assert_eq!(css.matches("--bg: #052939;").count(), 2);
+        assert_eq!(css.matches("--bg: #fdf5e4;").count(), 2);
+        assert!(css.contains(
+            "@media (prefers-color-scheme: light) {\n  \
+             :root:root:not([data-theme=\"dark\"]) {\n    color-scheme: light;"
+        ));
+        assert!(css.contains(
+            "\n:root:root[data-theme=\"light\"], .scheme-light.scheme-light {\n  \
+             color-scheme: light;"
+        ));
+    }
+
+    #[test]
+    fn scenery_is_hidden_only_when_turned_off() {
+        let base = json!({"schema": 1, "name": "Plain"});
+        for (given, hidden) in [(None, false), (Some(true), false), (Some(false), true)] {
+            let mut value = base.clone();
+            if let Some(given) = given {
+                value["scenery"] = json!(given);
+            }
+            let pack = ThemePack::parse(value.clone()).unwrap();
+            assert_eq!(pack.scenery, given);
+            assert_eq!(
+                pack.css().contains(":root:root {\n  --scene: none;\n}"),
+                hidden
+            );
+            // Written back only when it was set.
+            assert_eq!(serde_json::to_value(&pack).unwrap(), value);
+            assert_eq!(ThemePack::from_json(value).unwrap(), pack);
+        }
+        for bad in [json!(null), json!("no"), json!(0)] {
+            let mut value = base.clone();
+            value["scenery"] = bad;
+            let problems = ThemePack::parse(value).unwrap_err();
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].path, "scenery");
+            assert!(problems[0].message.contains("false to hide"));
+        }
+    }
+
+    #[test]
+    fn the_slab_is_the_apps_own_face_with_a_fallback() {
+        let mut slab = pack();
+        slab.fonts.headings = Some(FontStack::Slab);
+        assert!(
+            slab.css()
+                .contains("  --serif: Besley, Georgia, \"Times New Roman\", serif;\n")
+        );
+        assert_eq!(FontStack::ALL[1], FontStack::Slab);
+        assert_eq!(serde_json::to_value(FontStack::Slab).unwrap(), "slab");
     }
 
     #[test]
@@ -1364,6 +1348,12 @@ mod tests {
             fish_dark().entries().map(|(k, _)| k).to_vec(),
             PALETTE_KEYS.to_vec()
         );
+        let mut pack_keys: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+        let mut expected = PACK_KEYS.to_vec();
+        pack_keys.sort();
+        expected.sort_unstable();
+        assert_eq!(pack_keys, expected);
+        assert_eq!(schema["properties"]["scenery"]["type"], "boolean");
         let fonts: Vec<_> = schema["$defs"]["font"]["enum"]
             .as_array()
             .unwrap()

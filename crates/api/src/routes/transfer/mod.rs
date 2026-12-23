@@ -276,7 +276,6 @@ async fn export_bundle(
             published: page.published,
             custom_hostname: page.custom_hostname,
             bar_window: page.bar_window,
-            look: page.look,
             subscriptions_enabled: page.subscriptions_enabled,
             use_theme: page.use_theme,
             sections: export_sections,
@@ -1290,7 +1289,7 @@ pub async fn import_account(
                     monitors: Vec::new(),
                     sections: Some(sections),
                     bar_window: Some(page.bar_window),
-                    look: Some(page.look),
+                    look: Default::default(),
                     subscriptions_enabled: Some(page.subscriptions_enabled),
                     use_theme: Some(page.use_theme),
                 };

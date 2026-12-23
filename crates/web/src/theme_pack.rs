@@ -3,10 +3,10 @@
 //! A pack ([`uptimefish_core::theme`]) is compiled to CSS on the server and
 //! served at `/theme/{account}/{hash}.css`, where `hash` is taken from the
 //! CSS itself. Pages link it after `app.css`: signed-in pages always, and a
-//! public status page when its owner turned "Use the account's theme" on
-//! and it has the fish look. The URL changes whenever the CSS does, and the
-//! Content Security Policy needs no change: it is a same-origin stylesheet,
-//! never an inline style.
+//! public status page when its owner turned "Use the account's theme"
+//! on. The URL changes whenever the CSS does, and the Content Security
+//! Policy needs no change: it is a same-origin stylesheet, never an inline
+//! style.
 //!
 //! Who may load it: the account's own signed-in users, and anyone while
 //! the account has a published status page that shows the theme.
@@ -18,19 +18,71 @@
 //! reused after signing out, and a public copy lives as long as the status
 //! page that links it (30 seconds), so it is not served long after the last
 //! page stops showing the theme. A page left open across a change falls
-//! back to the Fish look until it reloads.
+//! back to the Fish theme until it reloads.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use uptimefish_api::actions;
 use uptimefish_api::auth::CurrentUser;
-use uptimefish_core::theme::ThemePack;
+use uptimefish_core::theme::{PRESETS, ThemePack};
 use uptimefish_storage::AccountId;
 
 use crate::assets::hex;
+use crate::auth::SignedIn;
+use crate::error::WebError;
+use crate::pages::appearance::CUSTOM;
+use crate::pages::theme_editor::FISH;
 use crate::state::WebState;
+
+/// The account setting that holds a theme the account made and is not using
+/// at the moment. The theme in use has a setting of its own, which the API
+/// reads and writes.
+const KEPT_SETTING: &str = "appearance.custom_theme";
+
+/// What the gallery calls the theme in use: the Fish theme for none, a
+/// ready-made one when `stored` is exactly that, and otherwise the
+/// account's own.
+pub(crate) fn slug_of(stored: Option<&ThemePack>) -> &'static str {
+    match stored {
+        None => FISH,
+        Some(pack) => PRESETS
+            .iter()
+            .find(|preset| preset.pack() == *pack)
+            .map_or(CUSTOM, |preset| preset.slug),
+    }
+}
+
+/// The theme the account made and put aside, if it has one. One this build
+/// cannot read counts as none, as for the theme in use.
+pub(crate) async fn kept(
+    state: &WebState,
+    account: AccountId,
+) -> Result<Option<ThemePack>, WebError> {
+    let value = state.api().storage().setting(account, KEPT_SETTING).await?;
+    Ok(value.and_then(|value| ThemePack::from_json(value).ok()))
+}
+
+/// Puts `stored` aside before another theme replaces it, when the account
+/// made it: a ready-made theme can always be chosen again. Owners and
+/// admins only.
+pub(crate) async fn keep(
+    state: &WebState,
+    user: &SignedIn,
+    stored: Option<&ThemePack>,
+) -> Result<(), WebError> {
+    user.require_admin()?;
+    if let Some(pack) = stored.filter(|pack| slug_of(Some(pack)) == CUSTOM) {
+        state
+            .api()
+            .storage()
+            .set_setting(user.account(), KEPT_SETTING, &json!(pack))
+            .await?;
+    }
+    Ok(())
+}
 
 /// The stylesheet route.
 pub(crate) const ROUTE: &str = "/theme/{account}/{file}";
@@ -52,7 +104,7 @@ fn compiled(pack: &ThemePack) -> (String, String) {
 
 /// The URL of the account's theme stylesheet, or `None` when it has no
 /// pack. A storage failure is logged and also gives `None`, so pages still
-/// render, in the Fish look.
+/// render, in the Fish theme.
 pub(crate) async fn link(state: &WebState, account: AccountId) -> Option<String> {
     match actions::account_theme(state.api(), account).await {
         Ok(pack) => pack.map(|pack| url(account, &pack)),
@@ -158,6 +210,31 @@ mod tests {
         assert_eq!(cache(true, true), Some(PRIVATE_CACHE));
         assert_eq!(cache(false, true), Some(PUBLIC_CACHE));
         assert_eq!(cache(false, false), None);
+    }
+
+    #[test]
+    fn a_theme_is_ready_made_only_when_it_is_exactly_that() {
+        assert_eq!(slug_of(None), FISH);
+        for preset in &PRESETS {
+            let mut pack = preset.pack();
+            assert_eq!(slug_of(Some(&pack)), preset.slug);
+            pack.radius = Some(13);
+            assert_eq!(slug_of(Some(&pack)), CUSTOM);
+        }
+    }
+
+    /// The URL names the text of the stylesheet, not the pack: a release
+    /// that writes the same pack differently gets a new URL too.
+    #[test]
+    fn the_url_changes_with_the_stylesheets_text() {
+        let pack = PRESETS[0].pack();
+        let (css, hash) = compiled(&pack);
+        assert_eq!(hash, hex(&Sha256::digest(css.as_bytes())[..16]));
+        assert_ne!(
+            hash,
+            hex(&Sha256::digest(format!("{css}\n").as_bytes())[..16])
+        );
+        assert_eq!(url(AccountId(7), &pack), format!("/theme/7/{hash}.css"));
     }
 
     #[test]

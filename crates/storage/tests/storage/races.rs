@@ -160,7 +160,6 @@ async fn concurrent_link_replacements_do_not_merge(store: Arc<dyn Storage>) {
                     published: true,
                     custom_hostname: None,
                     bar_window: Some(uptimefish_storage::BarWindow::Days90),
-                    look: Default::default(),
                     subscriptions_enabled: Some(false),
                     use_theme: None,
                 },

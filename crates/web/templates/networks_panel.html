@@ -1,48 +1,51 @@
 {#- The Tailscale card's body, refreshed while the page is open. Links carry
     stable ids so htmx keeps keyboard focus on them across a refresh. -#}
-<div id="tailscale-panel" hx-get="/settings/networks/panel" hx-trigger="{{ panel.poll }}" hx-swap="outerHTML" aria-live="polite">
+{%- import "macros.html" as m -%}
+<div class="panel" id="tailscale-panel" hx-get="/settings/networks/panel" hx-trigger="{{ panel.poll }}" hx-swap="outerHTML" aria-live="polite">
 {% if panel.network_any %}<p class="notice info">Checks on this server may already reach any address (<code>network = "any"</code>), so Tailscale changes nothing for them.</p>{% endif %}
 {% if panel.kind == "needs_login" %}
   <ol class="steps">
     <li>
-      <p><strong>Once:</strong> in your tailnet's access controls, let the <code>tag:uptimefish</code> tag exist and reach only what you monitor. For example, tag the devices you monitor <code>tag:monitored</code> and add:</p>
-<pre class="snippet"><code>"tagOwners": {
+      <p><strong>Once:</strong> in your tailnet’s access controls, let the <code>tag:uptimefish</code> tag exist and reach only what you monitor. For example, tag the devices you monitor <code>tag:monitored</code> and add:</p>
+<div class="snippet-box"><pre class="snippet" id="tailscale-rules" tabindex="0"><code>"tagOwners": {
   "tag:uptimefish": ["autogroup:admin"],
 },
 "grants": [
   {"src": ["tag:uptimefish"], "dst": ["tag:monitored"], "ip": ["*"]},
-],</code></pre>
+],</code></pre>{% call m::copy("#tailscale-rules", "the access rules") %}{% endcall %}</div>
     </li>
     <li>
       {% if let Some(url) = panel.login_url %}
-      <p><a class="button primary" href="{{ url }}" target="_blank" rel="noopener noreferrer">Connect Tailscale</a></p>
+      <p><a class="button primary" id="tailscale-connect" href="{{ url }}" target="_blank" rel="noopener noreferrer">Connect Tailscale</a></p>
       <p class="meta">Sign in and approve the device. It joins as <code>tag:uptimefish</code>, not as you. This page updates by itself.</p>
       {% else %}
-      <p>Waiting for Tailscale to start the sign-in. If this stays, start it with <code>tailscale up --advertise-tags=tag:uptimefish --shields-up</code>.</p>
+      <p>Waiting for Tailscale to start the sign-in. If this stays, start it on the server with:</p>
+      <div class="snippet-box"><pre class="snippet" id="tailscale-up" tabindex="0"><code>tailscale up --advertise-tags=tag:uptimefish --shields-up</code></pre>{% call m::copy("#tailscale-up", "the command") %}{% endcall %}</div>
       {% endif %}
     </li>
   </ol>
 {% else if panel.kind == "connected" %}
   <p class="notice success" role="status">Connected to <strong>{{ panel.tailnet }}</strong> as <strong>{{ panel.host_name }}</strong> ({{ panel.addresses }}), tagged {{ panel.tags }}.</p>
-  <p>Checks may reach {{ panel.peers.len() }} {% if panel.peers.len() == 1 %}device{% else %}devices{% endif %}. A device the access rules hide is not listed and stays out of reach. To disconnect, remove this device in the Tailscale admin console.</p>
-  {% if !panel.peers.is_empty() %}<p class="meta">To monitor a device, add a monitor from its row. The form starts with the device's Tailscale address, which works whether or not MagicDNS does here.</p>{% endif %}
+  <p>Checks may reach {{ panel.peers.len() }} {% if panel.peers.len() == 1 %}device{% else %}devices{% endif %}. A device the access rules hide is not listed and stays out of reach.</p>
   {% if !panel.peers.is_empty() %}
   <div class="table-wrap">
   <table class="stacked">
-    <thead><tr><th scope="col">Device</th><th scope="col">Addresses</th><th scope="col">Online</th><th scope="col">System</th><th scope="col">Add a monitor</th></tr></thead>
+    <thead><tr><th scope="col">Device</th><th scope="col">Online</th><th scope="col">Addresses</th><th scope="col">Monitor it</th></tr></thead>
     <tbody>
     {% for peer in panel.peers %}
     <tr>
-      <td data-label="Device">{{ peer.name }}</td>
+      <td data-label="Device"><span><b>{{ peer.name }}</b>{% if !peer.os.is_empty() %} <span class="meta">{{ peer.os }}</span>{% endif %}</span></td>
+      <td data-label="Online">{% if peer.online %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>Yes</span>{% else %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>No</span>{% endif %}</td>
       <td data-label="Addresses" class="mono">{{ peer.addresses }}</td>
-      <td data-label="Online">{% if peer.online %}Yes{% else %}No{% endif %}</td>
-      <td data-label="System">{{ peer.os }}</td>
-      <td data-label="Add a monitor">{% if let Some(links) = peer.monitor_links %}<a id="peer-{{ loop.index }}-http" href="{{ links.http }}" aria-label="Add an HTTP monitor for {{ peer.name }}">HTTP</a> · <a id="peer-{{ loop.index }}-tcp" href="{{ links.tcp }}" aria-label="Add a TCP port monitor for {{ peer.name }}">TCP port</a>{% endif %}</td>
+      <td data-label="Monitor it"><span class="nowrap">{% if let Some(links) = peer.monitor_links %}<a id="peer-{{ loop.index }}-http" href="{{ links.http }}" aria-label="Add an HTTP monitor for {{ peer.name }}">HTTP</a> · <a id="peer-{{ loop.index }}-tcp" href="{{ links.tcp }}" aria-label="Add a TCP port monitor for {{ peer.name }}">TCP port</a>{% endif %}</span></td>
     </tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
+  <p class="meta">HTTP and TCP port start a new monitor with the device’s Tailscale address filled in. To disconnect, remove this server in the Tailscale admin console.</p>
+  {% else %}
+  <p class="meta">To disconnect, remove this server in the Tailscale admin console.</p>
   {% endif %}
 {% else if panel.kind == "untagged" %}
   <p class="notice warn" role="alert">Connected to <strong>{{ panel.tailnet }}</strong> as a person rather than as a tagged device, so it could reach everything that person can. Uptime Fish uses none of it. Sign the device out with <code>tailscale logout</code> and connect again with <code>--advertise-tags=tag:uptimefish --shields-up</code>.</p>
@@ -51,7 +54,7 @@
 {% else if panel.kind == "stopped" %}
   <p class="notice warn">Tailscale is turned off on this server. Start it with <code>tailscale up --advertise-tags=tag:uptimefish --shields-up</code>.</p>
 {% else if panel.kind == "unreachable" %}
-  <p class="notice error">Uptime Fish cannot read Tailscale's status. Check that Tailscale is running and that Uptime Fish can open its socket.</p>
+  <p class="notice error">Uptime Fish cannot read Tailscale’s status. Check that Tailscale is running and that Uptime Fish can open its socket.</p>
 {% else %}
   <p>Looking at Tailscale…</p>
 {% endif %}

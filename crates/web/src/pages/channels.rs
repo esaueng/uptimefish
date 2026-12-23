@@ -14,7 +14,7 @@ use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
-use crate::forms::channel::{ChannelForm, Stored, kind_label};
+use crate::forms::channel::{ChannelForm, Stored, kind_icon, kind_label};
 use crate::layout::Layout;
 use crate::state::WebState;
 
@@ -23,6 +23,7 @@ pub(crate) struct ChannelRow {
     pub id: u64,
     pub name: String,
     pub kind: &'static str,
+    pub icon: &'static str,
     pub enabled: bool,
 }
 
@@ -59,6 +60,10 @@ struct KindFields {
 struct TestResult {
     ok: bool,
     message: String,
+    /// The channel, to link its settings when the test failed.
+    channel: u64,
+    /// Whether it went to the demo's inbox instead of the service.
+    inbox: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -98,6 +103,7 @@ pub(crate) async fn list(
         .map(|channel| ChannelRow {
             id: channel.id.get(),
             kind: kind_label(&channel.kind),
+            icon: kind_icon(&channel.kind),
             name: channel.name,
             enabled: channel.enabled,
         })
@@ -188,9 +194,10 @@ pub(crate) async fn create(
         actions::create_channel(state.api(), &user, &form.name, form.is_enabled(), config).await;
     match created {
         Ok(_) => Ok(see_other(&headers, "/channels")),
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            invalid(form, FieldErrors::form(sentence(error.message())))
-        }
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => invalid(
+            form,
+            FieldErrors::beside(sentence(error.message()), &["name"]),
+        ),
         Err(error) => Err(error.into()),
     }
 }
@@ -259,9 +266,11 @@ pub(crate) async fn update(
     };
     match actions::update_channel(state.api(), &user, ChannelId(id), change).await {
         Ok(_) => Ok(see_other(&headers, "/channels")),
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            invalid(form, FieldErrors::form(sentence(error.message())), stored)
-        }
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => invalid(
+            form,
+            FieldErrors::beside(sentence(error.message()), &["name"]),
+            stored,
+        ),
         Err(error) => Err(error.into()),
     }
 }
@@ -316,16 +325,25 @@ pub(crate) async fn test(
     Path(id): Path<String>,
 ) -> Result<Response, WebError> {
     let id = path_id(&id)?;
+    let inbox = crate::demo::current().is_some();
     let result = match actions::test_channel(state.api(), &user, ChannelId(id)).await {
         Ok(()) => TestResult {
             ok: true,
-            message: "Test notification sent.".to_owned(),
+            message: if inbox {
+                "Test sent.".to_owned()
+            } else {
+                "Test sent. It should arrive within a minute.".to_owned()
+            },
+            channel: id,
+            inbox,
         },
         Err(error) if error.status() == StatusCode::NOT_FOUND => return Err(error.into()),
         Err(error) if error.status() == StatusCode::FORBIDDEN => return Err(error.into()),
         Err(error) => TestResult {
             ok: false,
             message: format!("Not delivered: {}", sentence(error.message())),
+            channel: id,
+            inbox: false,
         },
     };
     html(&result)

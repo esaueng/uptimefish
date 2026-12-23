@@ -199,7 +199,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use uptimefish_core::Timestamp;
-    use uptimefish_storage::{AccountId, BarWindow, PageLook};
+    use uptimefish_storage::{AccountId, BarWindow};
 
     use super::*;
 
@@ -213,7 +213,6 @@ mod tests {
             published: true,
             custom_hostname: None,
             bar_window: BarWindow::Hours24,
-            look: PageLook::Fish,
             subscriptions_enabled: false,
             use_theme: false,
             created_at: Timestamp::from_unix_millis(0),

@@ -1,16 +1,23 @@
-//! The theme editor: the account's theme pack as a form, for owners and
-//! admins who would rather pick colours than write JSON.
+//! The theme studio: the account's theme pack as a guided form, for owners
+//! and admins who would rather pick colours than write JSON.
 //!
-//! The form writes the same pack as `PUT /api/v1/theme` and goes through
-//! the same checks, so every problem is shown next to its field. While it
-//! is open the page previews the draft: its theme stylesheet points at
-//! `/account/theme/preview.css` with the form's values, which
-//! `js/theme_editor.js` keeps current as fields change.
+//! It leads with the choices that matter: one brand colour, from which
+//! [`ThemePack::from_brand`] makes both palettes, then type, corners and
+//! scenery. All 21 colours of each scheme are there too, folded away under
+//! "Fine-tune". The form writes the same pack as `PUT /api/v1/theme` and
+//! goes through the same checks, so every problem is shown next to its
+//! field, in words; [`ThemePack::repaired`] can put the colours right.
 //!
-//! The themes that come with Uptime Fish are offered above the form:
-//! choosing one opens it as an unsaved draft, previewed like any other.
+//! While it is open the page previews the draft: its theme stylesheet
+//! points at `/account/theme/preview.css` with the form's values, which
+//! `js/theme_editor.js` keeps current as fields change. The other small
+//! endpoints here answer the same script: the palettes a brand colour
+//! makes, and what is wrong with a draft. None of them stores anything.
+//!
+//! The themes that come with Uptime Fish can be opened here as an unsaved
+//! draft, previewed like any other.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use askama::Template;
 use axum::Form;
@@ -20,70 +27,195 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use uptimefish_api::actions;
 use uptimefish_core::theme::{
-    FontStack, PALETTE_KEYS, PRESETS, Palette, Preset, Problem, THEME_SCHEMA, ThemePack,
+    Color, FontStack, Mood, PALETTE_KEYS, PRESETS, Palette, Preset, Problem, THEME_SCHEMA,
+    ThemePack,
 };
 use url::form_urlencoded;
 
+use super::appearance::{CUSTOM, Picture};
 use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::error::WebError;
+use crate::error::{WebError, sentence};
 use crate::forms::{FieldErrors, SelectOption, options};
 use crate::layout::Layout;
 use crate::state::WebState;
+use crate::theme_pack;
 
-/// Where the editor lives, and where its preview stylesheet is served.
+/// Where the studio lives, and where its preview stylesheet is served.
 pub(crate) const ROUTE: &str = "/account/theme";
 pub(crate) const PREVIEW_ROUTE: &str = "/account/theme/preview.css";
+/// The three palettes a brand colour makes.
+pub(crate) const MOODS_ROUTE: &str = "/account/theme/moods";
+/// What is wrong with a draft, and what would put it right.
+pub(crate) const CHECK_ROUTE: &str = "/account/theme/check";
+/// Opens a pasted pack as a draft.
+pub(crate) const IMPORT_ROUTE: &str = "/account/theme/import";
 
-/// Each colour's label and what it paints, in [`PALETTE_KEYS`] order.
-const COLOURS: [(&str, &str); 21] = [
-    ("Page", "Behind everything."),
-    ("Cards", "Cards and panels."),
+/// One of a palette's colours, as the studio describes it.
+struct Colour {
+    key: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    /// What it is called as something to read words on, in a sentence.
+    ground: &'static str,
+}
+
+const fn colour(
+    key: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    ground: &'static str,
+) -> Colour {
+    Colour {
+        key,
+        label,
+        hint,
+        ground,
+    }
+}
+
+/// Every colour, in the groups the studio shows them in. A test checks that
+/// it lists each palette key once.
+const GROUPS: [(&str, &[Colour]); 4] = [
     (
-        "Raised",
-        "Areas raised inside cards, such as table headers.",
+        "Page and surfaces",
+        &[
+            colour("bg", "Page", "Behind everything.", "the page"),
+            colour("surface", "Cards", "Cards and panels.", "cards"),
+            colour(
+                "surface_2",
+                "Raised",
+                "Table headers and other raised areas.",
+                "raised areas",
+            ),
+            colour(
+                "surface_3",
+                "Highest",
+                "Tags, messages and the top layer.",
+                "the highest areas",
+            ),
+            colour(
+                "border",
+                "Dividers",
+                "Quiet lines, and empty uptime bars.",
+                "empty uptime bars",
+            ),
+            colour(
+                "border_strong",
+                "Edges",
+                "Around fields and buttons.",
+                "edges",
+            ),
+        ],
     ),
-    ("Highest", "The current navigation entry."),
-    ("Dividers", "Quiet lines, and empty uptime squares."),
-    ("Control edges", "Fields and buttons."),
-    ("Text", "Body text."),
-    ("Secondary text", ""),
-    ("Hints", "Hints and labels."),
-    ("Links", ""),
-    ("Focus ring", "Shows where the keyboard is."),
-    ("Primary button", ""),
-    ("Primary button label", ""),
-    ("Secondary button", "Labelled in Text."),
-    ("Danger button", "For deleting."),
-    ("Danger button label", ""),
-    ("Up", "Also used as text."),
-    ("Degraded", "Also used as text."),
-    ("Down", "Also used as text."),
-    ("Paused", "Also used as text."),
-    ("Maintenance", "Also used as text."),
+    (
+        "Text",
+        &[
+            colour("text", "Text", "Headings and body text.", "text"),
+            colour(
+                "text_2",
+                "Second text",
+                "Introductions and menus.",
+                "second text",
+            ),
+            colour("muted", "Hints", "Hints, labels and times.", "hints"),
+            colour("accent", "Links", "Links in text.", "links"),
+            colour(
+                "focus",
+                "Focus ring",
+                "Shows where the keyboard is.",
+                "the focus ring",
+            ),
+        ],
+    ),
+    (
+        "Buttons",
+        &[
+            colour(
+                "primary",
+                "Main button",
+                "Also the current page's tab.",
+                "the main button",
+            ),
+            colour(
+                "primary_text",
+                "Main button words",
+                "",
+                "the main button's words",
+            ),
+            colour("button", "Other buttons", "", "other buttons"),
+            colour(
+                "danger",
+                "Delete button",
+                "For what cannot be undone.",
+                "the delete button",
+            ),
+            colour(
+                "danger_text",
+                "Delete button words",
+                "",
+                "the delete button's words",
+            ),
+        ],
+    ),
+    (
+        "Status",
+        &[
+            colour("up", "Up", "", "the Up colour"),
+            colour("warn", "Slow or pending", "", "the Slow colour"),
+            colour("down", "Down", "", "the Down colour"),
+            colour("paused", "Paused", "", "the Paused colour"),
+            colour("maint", "Maintenance", "", "the Maintenance colour"),
+        ],
+    ),
 ];
 
-/// The font choices, with the Fish look's own first.
-const FONTS: [(&str, &str); 8] = [
-    ("", "As the Fish look"),
-    ("system", "System (the Fish look's body text)"),
-    ("serif", "Serif (the Fish look's headings)"),
-    ("book", "Book serif"),
-    ("rounded", "Rounded"),
-    ("humanist", "Humanist sans-serif"),
-    ("geometric", "Geometric sans-serif"),
-    ("mono", "Monospace"),
+/// The colour called `key`.
+fn described(key: &str) -> Option<&'static Colour> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, colours)| colours.iter())
+        .find(|colour| colour.key == key)
+}
+
+/// The fonts, with the Fish theme's own first.
+const FONTS: [(&str, &str); 9] = [
+    ("", "Same as Fish"),
+    ("system", "System: your device's own"),
+    ("slab", "Slab: Besley, sturdy"),
+    ("serif", "Serif: Georgia"),
+    ("book", "Book: a quieter serif"),
+    ("rounded", "Rounded: soft and friendly"),
+    ("humanist", "Humanist: warm and open"),
+    ("geometric", "Geometric: clean circles"),
+    ("mono", "Monospace: like a terminal"),
 ];
+
+/// Corners by name, with the radius each sets: none is the Fish theme's own,
+/// which are soft.
+const CORNERS: [(&str, &str); 3] = [("0", "Square"), ("", "Soft"), ("14", "Round")];
 
 /// One colour field.
 pub(crate) struct ColourField {
     /// The form name, such as `dark.muted`.
     pub name: String,
-    pub label: &'static str,
-    pub hint: &'static str,
+    /// Its name with the scheme, for people who cannot see the columns.
+    pub label: String,
     pub value: String,
     /// What the checks found wrong with it.
     pub problems: Vec<String>,
+}
+
+/// A colour in both schemes, side by side.
+pub(crate) struct ColourRow {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub fields: Vec<ColourField>,
+}
+
+pub(crate) struct ColourGroup {
+    pub title: &'static str,
+    pub rows: Vec<ColourRow>,
 }
 
 /// A font choice.
@@ -91,79 +223,128 @@ pub(crate) struct FontField {
     /// `body` or `headings`.
     pub name: &'static str,
     pub label: &'static str,
+    /// Words to show the font with.
+    pub sample: &'static str,
     pub options: Vec<SelectOption>,
 }
 
-/// A few of a scheme's colours, drawn as a small picture of a card.
-pub(crate) struct Swatch {
-    pub bg: String,
-    pub surface: String,
-    pub text: String,
-    pub primary: String,
-    pub up: String,
-    pub warn: String,
-    pub down: String,
-}
-
-impl Swatch {
-    fn of(palette: &Palette) -> Self {
-        Self {
-            bg: palette.bg.to_string(),
-            surface: palette.surface.to_string(),
-            text: palette.text.to_string(),
-            primary: palette.primary.to_string(),
-            up: palette.up.to_string(),
-            warn: palette.warn.to_string(),
-            down: palette.down.to_string(),
-        }
-    }
-}
-
-/// A theme to start from: the Fish look or one that comes with Uptime
-/// Fish.
+/// A theme to start from, as a link with its main colours.
 pub(crate) struct StartFrom {
     pub slug: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub dark: Swatch,
-    pub light: Swatch,
+    pub name: String,
+    pub picture: Picture,
     /// The draft on the page was opened from it.
     pub current: bool,
 }
 
-/// The slug that starts from the Fish look's colours.
-const FISH: &str = "fish";
+/// The slug that starts from the Fish theme's colours.
+pub(crate) const FISH: &str = "fish";
 
-/// The themes to start from, with `current` marked.
-fn start_from(current: Option<&str>) -> Vec<StartFrom> {
-    let fish = StartFrom {
-        slug: FISH,
-        name: "Fish",
-        description: "The Uptime Fish look's own colours, to change as you like.",
-        dark: Swatch::of(&Palette::FISH_DARK),
-        light: Swatch::of(&Palette::FISH_LIGHT),
-        current: current == Some(FISH),
+/// The studio with the theme called `slug` open.
+pub(crate) fn start_url(slug: &str) -> String {
+    format!("{ROUTE}?start={slug}")
+}
+
+/// The stylesheet that previews `pack`.
+pub(crate) fn preview_url(pack: &ThemePack) -> String {
+    format!("{PREVIEW_ROUTE}?{}", Draft::from_pack(Some(pack)).query())
+}
+
+/// The orange of the fish's eye, offered as a brand colour until there is a
+/// better one to offer.
+const EYE: Color = Color([0xff, 0x69, 0x2e]);
+
+/// The colour to offer as `pack`'s brand colour: its main button in the
+/// light, which a theme made from a brand colour paints in it. The Fish
+/// look's own button is its ink, which makes no theme to speak of.
+pub(crate) fn brand_of(pack: &ThemePack) -> String {
+    pack.light
+        .or(pack.dark)
+        .map(|palette| palette.primary)
+        .filter(|colour| *colour != Palette::FISH_LIGHT.primary)
+        .unwrap_or(EYE)
+        .to_string()
+}
+
+/// The themes to start from, with `current` marked: the Fish theme, those
+/// that come with Uptime Fish and the account's own, `custom`, if it is not
+/// the one the studio opens by itself.
+fn start_from(current: Option<&str>, custom: Option<&ThemePack>) -> Vec<StartFrom> {
+    let entry = |slug: &'static str, name: &str, pack: &ThemePack| StartFrom {
+        slug,
+        name: name.to_owned(),
+        picture: Picture::of(pack),
+        current: current == Some(slug),
     };
-    std::iter::once(fish)
-        .chain(PRESETS.iter().map(|preset| StartFrom {
-            slug: preset.slug,
-            name: preset.name,
-            description: preset.description,
-            dark: Swatch::of(&preset.dark),
-            light: Swatch::of(&preset.light),
-            current: current == Some(preset.slug),
-        }))
+    custom
+        .map(|pack| entry(CUSTOM, &pack.name, pack))
+        .into_iter()
+        .chain([entry(FISH, "Fish", &ThemePack::fish())])
+        .chain(
+            PRESETS
+                .iter()
+                .map(|preset| entry(preset.slug, preset.name, &preset.pack())),
+        )
         .collect()
 }
 
-/// One scheme's colours.
-pub(crate) struct SchemeForm {
-    /// `dark` or `light`.
-    pub scheme: &'static str,
-    pub title: &'static str,
-    /// Whether the pack sets this scheme's colours at all.
-    pub on: bool,
-    pub colours: Vec<ColourField>,
+/// A mood: how strongly the brand colour tints the pages.
+struct MoodCard {
+    value: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    picture: Picture,
+    /// Both palettes by form field, as JSON, for the script to fill in.
+    palettes: String,
+    checked: bool,
+}
+
+/// The moods of one brand colour, which the page includes and the script
+/// swaps when the colour changes.
+#[derive(Template)]
+#[template(path = "theme_moods.html")]
+struct Moods {
+    moods: Vec<MoodCard>,
+}
+
+/// The three moods of `brand`, with `chosen` ticked.
+fn mood_cards(brand: Color, chosen: Option<Mood>) -> Vec<MoodCard> {
+    Mood::ALL
+        .into_iter()
+        .map(|mood| {
+            let pack = ThemePack::from_brand("Preview", brand, mood);
+            let (label, hint) = match mood {
+                Mood::Calm => ("Calm", "Nearly neutral pages"),
+                Mood::Tinted => ("Tinted", "A clear hint of the colour"),
+                Mood::Bold => ("Bold", "Deep, full colour"),
+            };
+            MoodCard {
+                value: mood.as_str(),
+                label,
+                hint,
+                picture: Picture::of(&pack),
+                palettes: json!(by_field(&pack)).to_string(),
+                checked: chosen == Some(mood),
+            }
+        })
+        .collect()
+}
+
+/// `pack`'s colours by form field, such as `dark.muted`.
+fn by_field(pack: &ThemePack) -> BTreeMap<String, String> {
+    [("dark", pack.dark), ("light", pack.light)]
+        .into_iter()
+        .filter_map(|(scheme, palette)| Some((scheme, palette?)))
+        .flat_map(|(scheme, palette)| {
+            palette
+                .entries()
+                .map(|(key, colour)| (format!("{scheme}.{key}"), colour.to_string()))
+        })
+        .collect()
+}
+
+fn mood(name: &str) -> Option<Mood> {
+    Mood::ALL.into_iter().find(|mood| mood.as_str() == name)
 }
 
 #[derive(Template)]
@@ -172,36 +353,71 @@ struct EditorPage {
     layout: Layout,
     route: &'static str,
     preview_route: &'static str,
+    check_route: &'static str,
+    moods_route: &'static str,
+    import_route: &'static str,
+    /// The name of the theme the studio opens by itself, when the draft was
+    /// opened from another.
+    saved_name: Option<String>,
+    /// The account's own theme, when saving this draft replaces it.
+    replaces: Option<String>,
     start_from: Vec<StartFrom>,
     theme_name: String,
+    brand: String,
+    moods: Vec<MoodCard>,
     fonts: Vec<FontField>,
+    corners: [(&'static str, &'static str); 3],
     radius: String,
-    schemes: Vec<SchemeForm>,
+    /// Whether the sea artwork is shown, and the field's value for that.
+    scenery: bool,
+    scenery_value: &'static str,
+    dark: bool,
+    light: bool,
+    groups: Vec<ColourGroup>,
     errors: FieldErrors,
     /// Problems that belong to no field.
     general: Vec<String>,
     /// The page is showing an unsaved draft.
     previewing: bool,
+    /// The draft holds work that leaving would lose.
+    unsaved: bool,
     /// Some field has a problem.
     has_problems: bool,
+    /// Some colour has a problem, so its fields are unfolded.
+    colour_problems: bool,
+    /// The colours "Fix contrast for me" just changed.
+    fixed: Vec<String>,
     saved: bool,
     /// The stored pack as JSON, for copying into a file or an agent.
     stored_json: Option<String>,
+    /// A pasted pack that could not be read, and why.
+    pasted: String,
+    paste_error: Option<String>,
 }
 
 /// The form's values. Colours are read only for a scheme that is ticked.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Draft {
     name: String,
     body: String,
     headings: String,
     radius: String,
+    /// `off` hides the sea artwork. `on` leaves the choice out of the pack,
+    /// which shows it, and `true` writes it down, as some packs do.
+    scenery: String,
     dark: bool,
     light: bool,
     colours: HashMap<String, String>,
+    /// The brand colour and mood last used, as typed: not part of the pack.
+    brand: String,
+    mood: String,
+    /// "Fix contrast for me" was pressed instead of Save.
+    fix: bool,
     /// The draft is not the stored pack: it came back with problems, or
     /// was opened from a theme to start from.
     preview: bool,
+    /// The draft holds changes somebody made by hand.
+    unsaved: bool,
     /// The theme to start from that the draft was opened from.
     started_from: Option<&'static str>,
     saved: bool,
@@ -216,6 +432,12 @@ impl Draft {
                 "body" => draft.body = value,
                 "headings" => draft.headings = value,
                 "radius" => draft.radius = value,
+                // The switch sends `off` before its own value, so the last
+                // one counts.
+                "scenery" => draft.scenery = value,
+                "brand" => draft.brand = value,
+                "mood" => draft.mood = value,
+                "fix" => draft.fix = !value.is_empty(),
                 "dark" => draft.dark = !value.is_empty(),
                 "light" => draft.light = !value.is_empty(),
                 "saved" => draft.saved = true,
@@ -228,20 +450,35 @@ impl Draft {
         draft
     }
 
-    /// The unsaved draft of a theme to start from, by its slug.
-    fn start_from(slug: &str) -> Option<Self> {
-        let (mut draft, slug) = if slug == FISH {
-            (Self::from_pack(None), FISH)
-        } else {
-            let preset = Preset::find(slug)?;
-            (Self::from_pack(Some(&preset.pack())), preset.slug)
+    /// The unsaved draft of a theme to start from, by its slug. `custom` is
+    /// the account's own.
+    fn start_from(slug: &str, custom: Option<&ThemePack>) -> Option<Self> {
+        let (mut draft, slug) = match slug {
+            FISH => (Self::from_pack(None), FISH),
+            CUSTOM => (Self::from_pack(Some(custom?)), CUSTOM),
+            _ => {
+                let preset = Preset::find(slug)?;
+                (Self::from_pack(Some(&preset.pack())), preset.slug)
+            }
         };
         draft.preview = true;
         draft.started_from = Some(slug);
         Some(draft)
     }
 
-    /// The draft of a stored pack, or of the Fish look when there is none.
+    /// The unsaved draft of a theme made from a brand colour, or `None` when
+    /// it is not a colour. The mood is Tinted unless it is one of the others.
+    fn from_brand(brand: &str, mood_name: &str) -> Option<Self> {
+        let colour: Color = brand.trim().parse().ok()?;
+        let mood = mood(mood_name).unwrap_or_default();
+        let mut draft = Self::from_pack(Some(&ThemePack::from_brand("", colour, mood)));
+        draft.brand = colour.to_string();
+        draft.mood = mood.as_str().to_owned();
+        draft.preview = true;
+        Some(draft)
+    }
+
+    /// The draft of a stored pack, or of the Fish theme when there is none.
     fn from_pack(pack: Option<&ThemePack>) -> Self {
         let mut draft = Self::default();
         let fish = ThemePack::fish();
@@ -260,6 +497,13 @@ impl Draft {
         draft.radius = pack_or_fish
             .radius
             .map_or_else(String::new, |r| r.to_string());
+        draft.scenery = match pack_or_fish.scenery {
+            None => "on",
+            Some(true) => "true",
+            Some(false) => "off",
+        }
+        .to_owned();
+        draft.brand = brand_of(pack_or_fish);
         draft.dark = pack.is_some_and(|p| p.dark.is_some());
         draft.light = pack.is_some_and(|p| p.light.is_some());
         for (scheme, palette, fish) in [
@@ -275,7 +519,7 @@ impl Draft {
         draft
     }
 
-    /// The colour the form gives for `scheme.key`, or the Fish look's.
+    /// The colour the form gives for `scheme.key`, or the Fish theme's.
     fn colour(&self, scheme: &str, key: &str) -> String {
         self.colours
             .get(&format!("{scheme}.{key}"))
@@ -307,6 +551,15 @@ impl Draft {
                 .map_or_else(|_| json!(radius), |n| json!(n));
             pack.insert("radius".into(), radius);
         }
+        match self.scenery.as_str() {
+            "off" => {
+                pack.insert("scenery".into(), json!(false));
+            }
+            "true" => {
+                pack.insert("scenery".into(), json!(true));
+            }
+            _ => {}
+        }
         for (scheme, on) in [("dark", self.dark), ("light", self.light)] {
             if on {
                 let palette: Map<String, Value> = PALETTE_KEYS
@@ -329,6 +582,29 @@ impl Draft {
         ThemePack::parse(value)
     }
 
+    /// The draft with readable colours, and the form fields that changed,
+    /// or `None` when some value is not even a colour.
+    fn repaired(&self) -> Option<(Self, BTreeMap<String, String>)> {
+        let mut value = self.pack();
+        value["name"] = json!("Preview");
+        // A radius the checks refuse is no reason not to fix the colours.
+        if let Some(pack) = value.as_object_mut() {
+            pack.remove("radius");
+            pack.remove("fonts");
+        }
+        let (pack, _) = ThemePack::from_json(value).ok()?.repaired();
+        let mut draft = self.clone();
+        let mut changed = BTreeMap::new();
+        for (field, colour) in by_field(&pack) {
+            let (scheme, key) = field.split_once('.')?;
+            if !self.colour(scheme, key).eq_ignore_ascii_case(&colour) {
+                draft.colours.insert(field.clone(), colour.clone());
+                changed.insert(field, colour);
+            }
+        }
+        Some((draft, changed))
+    }
+
     /// The query string that previews this draft.
     fn query(&self) -> String {
         let mut query = form_urlencoded::Serializer::new(String::new());
@@ -336,6 +612,7 @@ impl Draft {
         query.append_pair("body", &self.body);
         query.append_pair("headings", &self.headings);
         query.append_pair("radius", &self.radius);
+        query.append_pair("scenery", &self.scenery);
         for (scheme, on) in [("dark", self.dark), ("light", self.light)] {
             if on {
                 query.append_pair(scheme, "on");
@@ -348,7 +625,7 @@ impl Draft {
     }
 }
 
-/// The Fish look's colour for `scheme.key`.
+/// The Fish theme's colour for `scheme.key`.
 fn fish_colour(scheme: &str, key: &str) -> String {
     let palette = if scheme == "light" {
         Palette::FISH_LIGHT
@@ -362,131 +639,295 @@ fn fish_colour(scheme: &str, key: &str) -> String {
         .map_or_else(String::new, |(_, c)| c.to_string())
 }
 
-/// The editor for `draft`, with `problems` shown by their fields.
-fn editor(
-    user: &SignedIn,
-    draft: &Draft,
-    problems: Vec<Problem>,
-    stored: Option<&ThemePack>,
-) -> EditorPage {
+/// What is known about the account's themes when the studio opens.
+struct Themes {
+    /// The theme in use.
+    stored: Option<ThemePack>,
+    /// The account's own theme: the one in use or the one it put aside.
+    custom: Option<ThemePack>,
+}
+
+impl Themes {
+    async fn load(state: &WebState, user: &SignedIn) -> Result<Self, WebError> {
+        let stored = actions::account_theme(state.api(), user.account()).await?;
+        let custom = if theme_pack::slug_of(stored.as_ref()) == CUSTOM {
+            stored.clone()
+        } else {
+            theme_pack::kept(state, user.account()).await?
+        };
+        Ok(Self { stored, custom })
+    }
+
+    /// Whether the account's own theme is the one in use.
+    fn custom_in_use(&self) -> bool {
+        theme_pack::slug_of(self.stored.as_ref()) == CUSTOM
+    }
+}
+
+/// The studio for `draft`, with `problems` shown by their fields.
+fn editor(user: &SignedIn, draft: &Draft, problems: &[Problem], themes: &Themes) -> EditorPage {
     let mut errors = FieldErrors::default();
     let mut general = Vec::new();
-    let mut by_colour: HashMap<String, Vec<String>> = HashMap::new();
     for problem in problems {
         match problem.path.as_str() {
             "name" => errors.add("name", sentence(&problem.message)),
             "radius" => errors.add("radius", sentence(&problem.message)),
             "fonts.body" => errors.add("body", sentence(&problem.message)),
             "fonts.headings" => errors.add("headings", sentence(&problem.message)),
-            path if path.starts_with("dark.") || path.starts_with("light.") => by_colour
-                .entry(path.to_owned())
-                .or_default()
-                .push(sentence(&problem.message)),
+            path if path.starts_with("dark.") || path.starts_with("light.") => {}
             _ => general.push(problem.to_string()),
         }
     }
-    let schemes: Vec<SchemeForm> = [
-        ("dark", "Dark colours", draft.dark),
-        ("light", "Light colours", draft.light),
-    ]
-    .into_iter()
-    .map(|(scheme, title, on)| SchemeForm {
-        scheme,
-        title,
-        on,
-        colours: PALETTE_KEYS
-            .iter()
-            .zip(COLOURS)
-            .map(|(key, (label, hint))| {
-                let name = format!("{scheme}.{key}");
-                ColourField {
-                    value: draft.colour(scheme, key),
-                    problems: by_colour.remove(&name).unwrap_or_default(),
-                    name,
-                    label,
-                    hint,
-                }
-            })
-            .collect(),
-    })
-    .collect();
-    let has_problems = !errors.is_empty()
-        || !general.is_empty()
-        || schemes
-            .iter()
-            .any(|s: &SchemeForm| s.colours.iter().any(|c| !c.problems.is_empty()));
+    let mut by_colour = colour_problems(problems);
+    let colour_problems = !by_colour.is_empty();
+    let has_problems = colour_problems || !errors.is_empty() || !general.is_empty();
+    let groups = GROUPS
+        .iter()
+        .map(|(title, colours)| ColourGroup {
+            title,
+            rows: colours
+                .iter()
+                .map(|colour| ColourRow {
+                    label: colour.label,
+                    hint: colour.hint,
+                    fields: ["dark", "light"]
+                        .into_iter()
+                        .map(|scheme| {
+                            let name = format!("{scheme}.{}", colour.key);
+                            ColourField {
+                                label: format!("{}, {scheme}", colour.label),
+                                value: draft.colour(scheme, colour.key),
+                                problems: by_colour.remove(&name).unwrap_or_default(),
+                                name,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect();
     // Preview the draft when it passes; otherwise keep the account's saved
     // theme, as the script does while editing.
-    let mut layout = Layout::signed_in("Theme", "account", user);
+    let mut layout = Layout::signed_in("Theme studio", "appearance", user);
     if draft.preview_pack().is_ok() {
         layout.theme_css = Some(format!("{PREVIEW_ROUTE}?{}", draft.query()));
     }
+    let brand = draft.brand.parse::<Color>().unwrap_or(EYE);
+    let saved_name = draft
+        .started_from
+        .or_else(|| (draft.preview && !draft.mood.is_empty()).then_some("brand"))
+        .and(themes.stored.as_ref())
+        .map(|pack| pack.name.clone());
+    // Only a theme in use is written over: one put aside stays there.
+    let replaces = themes
+        .stored
+        .as_ref()
+        .filter(|_| themes.custom_in_use() && saved_name.is_some())
+        .filter(|_| draft.started_from != Some(CUSTOM))
+        .map(|pack| pack.name.clone());
+    let custom = themes.custom.as_ref().filter(|_| !themes.custom_in_use());
     EditorPage {
         layout,
         route: ROUTE,
         preview_route: PREVIEW_ROUTE,
-        start_from: start_from(draft.started_from),
+        check_route: CHECK_ROUTE,
+        moods_route: MOODS_ROUTE,
+        import_route: IMPORT_ROUTE,
+        saved_name,
+        replaces,
+        start_from: start_from(draft.started_from, custom),
         theme_name: draft.name.clone(),
+        brand: brand.to_string(),
+        moods: mood_cards(brand, mood(&draft.mood)),
         fonts: vec![
             FontField {
-                name: "body",
-                label: "Body font",
-                options: options(&FONTS, &draft.body),
-            },
-            FontField {
                 name: "headings",
-                label: "Heading font",
+                label: "Headings",
+                sample: "Calm waters",
                 options: options(&FONTS, &draft.headings),
             },
+            FontField {
+                name: "body",
+                label: "Everything else",
+                sample: "Orders API answered in 127 ms, 2 minutes ago.",
+                options: options(&FONTS, &draft.body),
+            },
         ],
+        corners: CORNERS,
         radius: draft.radius.clone(),
-        schemes,
+        scenery: draft.scenery != "off",
+        scenery_value: if draft.scenery == "true" {
+            "true"
+        } else {
+            "on"
+        },
+        dark: draft.dark,
+        light: draft.light,
+        groups,
         errors,
         general,
         previewing: draft.preview,
+        unsaved: draft.unsaved,
         has_problems,
+        colour_problems,
+        fixed: Vec::new(),
         saved: draft.saved,
-        stored_json: stored.and_then(|p| serde_json::to_string_pretty(p).ok()),
+        stored_json: themes
+            .stored
+            .as_ref()
+            .and_then(|p| serde_json::to_string_pretty(p).ok()),
+        pasted: String::new(),
+        paste_error: None,
     }
 }
 
-/// A validator message as a sentence for a form.
-fn sentence(message: &str) -> String {
-    let mut chars = message.chars();
-    let mut out: String = chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default();
-    if !out.ends_with('.') {
-        out.push('.');
+/// The problems with colours in words, by form field.
+///
+/// The checks report every pair of colours on its own, which suits a tool:
+/// "text #3a5a6a on dark.bg (#052939) is 2.10:1; it needs at least 4.5:1",
+/// and again for each background. A person needs one line per colour, so
+/// pairs that need the same contrast are gathered into one, with the lowest.
+fn colour_problems(problems: &[Problem]) -> BTreeMap<String, Vec<String>> {
+    /// The pairs of one colour that need the same contrast.
+    struct Gathered<'a> {
+        needs: &'a str,
+        lowest: f64,
+        on: Vec<String>,
+        /// Whether the colour is lighter than what it is on.
+        lighter: bool,
     }
-    out
+    let mut pairs: BTreeMap<&str, Vec<Gathered<'_>>> = BTreeMap::new();
+    let mut words: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for problem in problems {
+        let path = problem.path.as_str();
+        if !path.starts_with("dark.") && !path.starts_with("light.") {
+            continue;
+        }
+        let Some(pair) = Pair::read(&problem.message) else {
+            words
+                .entry(path.to_owned())
+                .or_default()
+                .push(sentence(&problem.message));
+            continue;
+        };
+        let gathered = pairs.entry(path).or_default();
+        match gathered.iter_mut().find(|g| g.needs == pair.needs) {
+            Some(same) => {
+                same.lowest = same.lowest.min(pair.ratio);
+                if !same.on.contains(&pair.on) {
+                    same.on.push(pair.on);
+                }
+            }
+            None => gathered.push(Gathered {
+                needs: pair.needs,
+                lowest: pair.ratio,
+                on: vec![pair.on],
+                lighter: pair.lighter,
+            }),
+        }
+    }
+    for (path, gathered) in pairs {
+        // The page's own colour is what everything else is measured
+        // against, so changing it is not the way out.
+        let way_out = |lighter: bool| match (path.ends_with(".bg"), lighter) {
+            (true, _) => "",
+            (false, true) => " Try a lighter colour.",
+            (false, false) => " Try a darker colour.",
+        };
+        words
+            .entry(path.to_owned())
+            .or_default()
+            .extend(gathered.iter().map(|g| {
+                // Rounded down, so 4.47 does not read as the 4.5 it needs.
+                format!(
+                    "Hard to {} on {}: contrast is {:.1} and needs {}.{}",
+                    if g.needs == "3" { "see" } else { "read" },
+                    list(&g.on),
+                    (g.lowest * 10.0).floor() / 10.0,
+                    g.needs,
+                    way_out(g.lighter),
+                )
+            }));
+    }
+    words
 }
 
-/// `GET /account/theme`: the editor, filled from the stored pack or the
-/// Fish look's colours, or with `?start=` a theme to start from, as an
-/// unsaved draft. Owners and admins only.
+/// One contrast the checks report.
+struct Pair<'a> {
+    on: String,
+    ratio: f64,
+    needs: &'a str,
+    lighter: bool,
+}
+
+impl<'a> Pair<'a> {
+    /// Reads a message of the contrast checks, or `None` for any other.
+    fn read(message: &'a str) -> Option<Self> {
+        let (what, rest) = message.split_once(" on ")?;
+        let (ground, rest) = rest.split_once(") is ")?;
+        let (ground, ground_colour) = ground.rsplit_once(" (")?;
+        let (ratio, rest) = rest.split_once(":1; it needs at least ")?;
+        let colour: Color = what.rsplit_once(' ')?.1.parse().ok()?;
+        let ground_colour: Color = ground_colour.parse().ok()?;
+        let on = match ground.strip_prefix("the ") {
+            // "the up tint over dark.surface": what badges and notices sit on.
+            Some(tint) => format!("{} badges", described(tint.split(' ').next()?)?.label),
+            None => described(ground.split_once('.')?.1)?.ground.to_owned(),
+        };
+        Some(Self {
+            on,
+            ratio: ratio.parse().ok()?,
+            needs: rest.strip_suffix(":1")?,
+            lighter: colour.luminance() >= ground_colour.luminance(),
+        })
+    }
+}
+
+/// "the page, cards and tags"
+fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// A form field's colour in words, such as "Hints (dark)".
+fn field_words(field: &str) -> String {
+    field
+        .split_once('.')
+        .and_then(|(scheme, key)| Some(format!("{} ({scheme})", described(key)?.label)))
+        .unwrap_or_else(|| field.to_owned())
+}
+
+/// `GET /account/theme`: the studio, filled from the stored pack or the
+/// Fish theme's colours. `?start=` opens a theme to start from and
+/// `?brand=` with `?mood=` one made from a brand colour, as an unsaved
+/// draft. Owners and admins only.
 pub(crate) async fn show(
     State(state): State<WebState>,
     user: SignedIn,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let stored = actions::account_theme(state.api(), user.account()).await?;
+    let themes = Themes::load(&state, &user).await?;
     let start = pairs
         .iter()
         .find_map(|(key, value)| (key == "start").then_some(value.as_str()));
+    let asked = Draft::from_pairs(pairs.clone());
     let mut draft = start
-        .and_then(Draft::start_from)
-        .unwrap_or_else(|| Draft::from_pack(stored.as_ref()));
+        .and_then(|slug| Draft::start_from(slug, themes.custom.as_ref()))
+        .or_else(|| Draft::from_brand(&asked.brand, &asked.mood))
+        .unwrap_or_else(|| Draft::from_pack(themes.stored.as_ref()));
     // Only the saved theme was saved: a theme just opened to start from
     // is not, whatever the link says.
-    draft.saved = draft.started_from.is_none() && Draft::from_pairs(pairs).saved;
-    html(&editor(&user, &draft, Vec::new(), stored.as_ref()))
+    draft.saved = !draft.preview && asked.saved;
+    html(&editor(&user, &draft, &[], &themes))
 }
 
 /// `POST /account/theme`: checks the draft and stores it, or shows every
-/// problem by its field. Owners and admins only.
+/// problem by its field. With `fix`, puts its colours right and shows it
+/// again instead of storing it. Owners and admins only.
 pub(crate) async fn save(
     State(state): State<WebState>,
     user: SignedIn,
@@ -494,36 +935,100 @@ pub(crate) async fn save(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let draft = Draft::from_pairs(pairs);
+    let mut draft = Draft::from_pairs(pairs);
+    draft.preview = true;
+    draft.unsaved = true;
+    if draft.fix
+        && let Some((repaired, changed)) = draft.repaired()
+    {
+        let themes = Themes::load(&state, &user).await?;
+        let mut page = editor(&user, &repaired, &[], &themes);
+        page.fixed = changed
+            .iter()
+            .map(|(field, colour)| format!("{} is now {colour}", field_words(field)))
+            .collect();
+        return html(&page);
+    }
     match ThemePack::parse(draft.pack()) {
         Ok(_) => {
             actions::set_account_theme(state.api(), &user, draft.pack()).await?;
             Ok(see_other(&headers, &format!("{ROUTE}?saved=1")))
         }
         Err(problems) => {
-            let stored = actions::account_theme(state.api(), user.account()).await?;
-            let mut draft = draft;
-            draft.preview = true;
+            let themes = Themes::load(&state, &user).await?;
             html_with(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &editor(&user, &draft, problems, stored.as_ref()),
+                &editor(&user, &draft, &problems, &themes),
             )
         }
     }
 }
 
+/// A pasted theme pack.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Pasted {
+    json: String,
+}
+
+/// `POST /account/theme/import`: opens a pasted pack as an unsaved draft,
+/// with whatever is wrong with its colours shown by their fields. Stores
+/// nothing. Owners and admins only.
+pub(crate) async fn import(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Form(pasted): Form<Pasted>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let themes = Themes::load(&state, &user).await?;
+    let read = serde_json::from_str::<Value>(&pasted.json)
+        .map_err(|_| "That is not JSON. Copy the whole theme, from { to }.".to_owned())
+        .and_then(|value| {
+            ThemePack::from_json(value)
+                .map_err(|problem| format!("That is not a theme Uptime Fish can read: {problem}."))
+        });
+    match read {
+        Ok(pack) => {
+            let mut draft = Draft::from_pack(Some(&pack));
+            draft.preview = true;
+            draft.unsaved = true;
+            let problems = pack.validate();
+            let status = if problems.is_empty() {
+                StatusCode::OK
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            html_with(status, &editor(&user, &draft, &problems, &themes))
+        }
+        Err(message) => {
+            let draft = Draft::from_pack(themes.stored.as_ref());
+            let mut page = editor(&user, &draft, &[], &themes);
+            page.pasted = pasted.json;
+            page.paste_error = Some(message);
+            html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
+        }
+    }
+}
+
 /// `GET /account/theme/preview.css`: the stylesheet of the draft in the
-/// query, for the editor's preview. A draft that fails the checks gets an
-/// empty 422, which the editor's script takes as "keep the last preview".
-/// Owners and admins only, and never cached.
+/// query, or of the ready-made theme `?start=` names, for previews. A draft
+/// that fails the checks gets an empty 422, which the scripts take as "keep
+/// the last preview". Owners and admins only, and never cached.
 pub(crate) async fn preview_css(
     user: SignedIn,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let (status, css) = match Draft::from_pairs(pairs).preview_pack() {
-        Ok(pack) => (StatusCode::OK, pack.css()),
-        Err(_) => (StatusCode::UNPROCESSABLE_ENTITY, String::new()),
+    let start = pairs
+        .iter()
+        .find_map(|(key, value)| (key == "start").then_some(value));
+    let pack = match start {
+        Some(slug) => Preset::find(slug).map(Preset::pack),
+        None => Draft::from_pairs(pairs).preview_pack().ok(),
+    };
+    let (status, css) = match pack {
+        Some(pack) => (StatusCode::OK, pack.css()),
+        None => (StatusCode::UNPROCESSABLE_ENTITY, String::new()),
     };
     Ok((
         status,
@@ -537,6 +1042,54 @@ pub(crate) async fn preview_css(
         css,
     )
         .into_response())
+}
+
+/// `GET /account/theme/moods?brand=&mood=`: the themes a brand colour
+/// makes, as the studio's three cards, with Tinted ticked unless another is
+/// asked for. 422 for anything but a colour. Owners and admins only.
+pub(crate) async fn moods(
+    user: SignedIn,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let asked = Draft::from_pairs(pairs);
+    let Ok(brand) = asked.brand.trim().parse::<Color>() else {
+        return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
+    };
+    html(&Moods {
+        moods: mood_cards(brand, Some(mood(&asked.mood).unwrap_or_default())),
+    })
+}
+
+/// `GET /account/theme/check`: what is wrong with the draft in the query, in
+/// words by form field, and the colours that would put it right, as JSON
+/// for the studio's script. The name is left out: a theme is named last.
+/// Owners and admins only.
+pub(crate) async fn check(
+    user: SignedIn,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, WebError> {
+    user.require_admin()?;
+    let draft = Draft::from_pairs(pairs);
+    let problems = draft.preview_pack().err().unwrap_or_default();
+    let mut words = colour_problems(&problems);
+    for problem in &problems {
+        let field = match problem.path.as_str() {
+            "radius" => "radius",
+            "fonts.body" => "body",
+            "fonts.headings" => "headings",
+            _ => continue,
+        };
+        words
+            .entry(field.to_owned())
+            .or_default()
+            .push(sentence(&problem.message));
+    }
+    let fixes = draft
+        .repaired()
+        .map(|(_, changed)| changed)
+        .unwrap_or_default();
+    Ok(axum::Json(json!({ "problems": words, "fixes": fixes })).into_response())
 }
 
 #[cfg(test)]
@@ -575,7 +1128,7 @@ mod tests {
         let pack = draft.pack();
         assert!(pack.get("dark").is_none());
         assert_eq!(pack["light"]["bg"], "#ffffff");
-        // Colours the form leaves out keep the Fish look's.
+        // Colours the form leaves out keep the Fish theme's.
         assert_eq!(pack["light"]["text"], "#102e39");
         assert_eq!(pack["radius"], 4);
         assert_eq!(pack["fonts"], json!({"body": "mono"}));
@@ -612,17 +1165,18 @@ mod tests {
     #[test]
     fn a_theme_to_start_from_opens_as_an_unsaved_draft() {
         for preset in &PRESETS {
-            let draft = Draft::start_from(preset.slug).unwrap();
+            let draft = Draft::start_from(preset.slug, None).unwrap();
             assert!(draft.preview && draft.dark && draft.light);
             assert_eq!(draft.started_from, Some(preset.slug));
             assert_eq!(draft.pack(), serde_json::to_value(preset.pack()).unwrap());
             assert!(draft.preview_pack().is_ok(), "{}", preset.name);
         }
-        let fish = Draft::start_from(FISH).unwrap();
+        let fish = Draft::start_from(FISH, None).unwrap();
         assert_eq!(fish.pack(), Draft::from_pack(None).pack());
         assert!(fish.preview);
-        assert!(Draft::start_from("nope").is_none());
-        let list = start_from(Some("kelp"));
+        assert!(Draft::start_from("nope", None).is_none());
+        assert!(Draft::start_from(CUSTOM, None).is_none());
+        let list = start_from(Some("kelp"), None);
         assert_eq!(list.len(), PRESETS.len() + 1);
         assert_eq!(list[0].slug, FISH);
         assert_eq!(
@@ -656,5 +1210,104 @@ mod tests {
         assert!(paths.contains(&"name".to_owned()), "{paths:?}");
         assert!(paths.contains(&"dark.muted".to_owned()), "{paths:?}");
         assert_eq!(sentence("give the theme a name"), "Give the theme a name.");
+    }
+
+    #[test]
+    fn every_colour_is_described_once() {
+        let mut keys: Vec<_> = GROUPS
+            .iter()
+            .flat_map(|(_, colours)| colours.iter().map(|c| c.key))
+            .collect();
+        let mut all = PALETTE_KEYS.to_vec();
+        keys.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(keys, all);
+        assert!(
+            FontStack::ALL
+                .iter()
+                .all(|font| { FONTS.iter().any(|(value, _)| *value == font.as_str()) })
+        );
+    }
+
+    #[test]
+    fn scenery_reads_back_as_it_was() {
+        for scenery in [None, Some(true), Some(false)] {
+            let mut pack = ThemePack::fish();
+            pack.scenery = scenery;
+            let draft = Draft::from_pack(Some(&pack));
+            assert_eq!(draft.pack(), json!(pack));
+        }
+        // The switch sends `off` and then its own value when it is on.
+        let on = Draft::from_pairs(pairs(&[("scenery", "off"), ("scenery", "on")]));
+        assert!(on.pack().get("scenery").is_none());
+        let off = Draft::from_pairs(pairs(&[("scenery", "off")]));
+        assert_eq!(off.pack()["scenery"], false);
+    }
+
+    /// Every message the contrast checks write is understood: nobody is
+    /// shown a field's name in the pack, such as `dark.surface_2`.
+    #[test]
+    fn contrast_problems_are_put_in_words() {
+        let same = |hex: &str| {
+            let mut draft = Draft::from_pack(None);
+            draft.dark = true;
+            draft.light = true;
+            for colour in draft.colours.values_mut() {
+                hex.clone_into(colour);
+            }
+            draft.preview_pack().unwrap_err()
+        };
+        for hex in ["#777777", "#000000"] {
+            let problems = same(hex);
+            assert!(problems.len() > 100);
+            for (field, words) in colour_problems(&problems) {
+                for word in words {
+                    assert!(!word.contains("dark.") && !word.contains('_'), "{word}");
+                    assert!(
+                        word.starts_with("Hard to ") || word.contains("needs a background"),
+                        "{field}: {word}"
+                    );
+                }
+            }
+        }
+        let mut draft = Draft::from_pack(None);
+        draft.dark = true;
+        draft.colours.insert("dark.muted".into(), "#3a5a6a".into());
+        let words = colour_problems(&draft.preview_pack().unwrap_err());
+        assert_eq!(words.keys().collect::<Vec<_>>(), ["dark.muted"]);
+        assert_eq!(
+            words["dark.muted"],
+            [
+                "Hard to read on the page, cards, raised areas, the highest areas and other \
+                 buttons: contrast is 1.3 and needs 4.5. Try a lighter colour."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_draft_is_repaired_only_where_it_fails() {
+        let mut draft = Draft::from_pack(None);
+        draft.dark = true;
+        draft.radius = "99".into();
+        assert!(draft.repaired().unwrap().1.is_empty());
+        draft.colours.insert("dark.muted".into(), "#3A5A6A".into());
+        let (repaired, changed) = draft.repaired().unwrap();
+        assert_eq!(changed.keys().collect::<Vec<_>>(), ["dark.muted"]);
+        assert_eq!(repaired.radius, "99", "left for the person to settle");
+        let mut fine = repaired;
+        fine.radius = String::new();
+        assert!(fine.preview_pack().is_ok());
+        draft.colours.insert("dark.muted".into(), "teal".into());
+        assert!(draft.repaired().is_none());
+    }
+
+    #[test]
+    fn a_brand_colour_opens_as_a_draft() {
+        let draft = Draft::from_brand("#C0392B", "bold").unwrap();
+        assert!(draft.dark && draft.light && draft.preview);
+        assert_eq!(draft.mood, "bold");
+        assert!(draft.preview_pack().is_ok());
+        assert_eq!(Draft::from_brand("#c0392b", "loud").unwrap().mood, "tinted");
+        assert!(Draft::from_brand("red", "bold").is_none());
     }
 }

@@ -47,7 +47,7 @@ document.addEventListener("keydown", (event) => {
   });
 });
 
-// Radio groups made of buttons (the account menu's Theme and Look) follow
+// Radio groups made of buttons (the account menu's Theme) follow
 // the ARIA radio-group pattern: one tab stop, on the checked radio, and the
 // arrow keys (or Home and End) move to the next radio and choose it.
 
@@ -89,7 +89,7 @@ document.addEventListener("keydown", (event) => {
   next.click();
 });
 
-// The theme and look scripts set aria-checked; keep the tab stop on it.
+// theme.js sets aria-checked; keep the tab stop on it.
 new MutationObserver(roveAll).observe(document.body, {
   subtree: true,
   attributes: true,

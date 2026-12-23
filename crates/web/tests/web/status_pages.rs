@@ -154,7 +154,6 @@ async fn visitors_share_a_built_page() {
         published: true,
         custom_hostname: host.map(str::to_owned),
         bar_window: None,
-        look: Default::default(),
         subscriptions_enabled: None,
         use_theme: None,
     };

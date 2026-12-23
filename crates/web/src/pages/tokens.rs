@@ -28,6 +28,8 @@ pub(crate) struct TokenRow {
     pub created: String,
     pub last_used: Option<Stamp>,
     pub expires: String,
+    /// Whether it has stopped working by itself.
+    pub expired: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -49,6 +51,8 @@ struct TokensPage {
     errors: FieldErrors,
     /// A token just created: its name and secret, shown this once.
     created: Option<(String, String)>,
+    /// A first request to try a token with, against this server.
+    example: String,
 }
 
 async fn page(
@@ -60,6 +64,7 @@ async fn page(
 ) -> Result<TokensPage, WebError> {
     let storage = state.api().storage();
     let account = user.account();
+    let now = state.api().now();
     let emails: HashMap<_, _> = storage
         .users(account)
         .await?
@@ -79,7 +84,8 @@ async fn page(
             last_used: token.last_used_at.map(Stamp),
             expires: token
                 .expires_at
-                .map_or_else(|| "never".to_owned(), format::date),
+                .map_or_else(|| "Never".to_owned(), format::date),
+            expired: token.expires_at.is_some_and(|at| at <= now),
         })
         .collect();
     Ok(TokensPage {
@@ -90,6 +96,10 @@ async fn page(
         form_days: form.expires_in_days,
         errors,
         created,
+        example: format!(
+            "curl -H \"Authorization: Bearer YOUR_TOKEN\" \\\n  {}/api/v1/monitors",
+            state.api().config().base_url.as_str().trim_end_matches('/')
+        ),
     })
 }
 
@@ -121,15 +131,18 @@ pub(crate) async fn create(
     user.require_admin()?;
     let days = form.expires_in_days.trim();
     let days = if days.is_empty() {
-        Ok(None)
+        Some(None)
     } else {
-        days.parse::<u32>().map(Some)
+        days.parse::<u32>()
+            .ok()
+            .filter(|days| (1..=3650).contains(days))
+            .map(Some)
     };
-    let Ok(days) = days else {
+    let Some(days) = days else {
         let mut errors = FieldErrors::default();
         errors.add(
             "expires_in_days",
-            "Enter a number of days, or leave it blank.",
+            "Enter a number of days up to 3650, or leave it blank.",
         );
         let page = page(&state, &user, form, errors, None).await?;
         return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
@@ -150,7 +163,7 @@ pub(crate) async fn create(
             )
         }
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            let errors = FieldErrors::form(sentence(error.message()));
+            let errors = FieldErrors::beside(sentence(error.message()), &["name"]);
             let page = page(&state, &user, form, errors, None).await?;
             html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
         }

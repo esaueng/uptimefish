@@ -1,6 +1,7 @@
 //! Maintenance windows: planned periods when some monitors are expected to
 //! fail. Their checks still run and are shown, but do not count towards
-//! uptime, change status or alert. Times are entered and shown in UTC.
+//! uptime, change status or alert. Times are entered in UTC, and the form
+//! says what they are in the reader's own time zone.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -19,7 +20,7 @@ use super::monitors::path_id;
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
-use crate::format;
+use crate::format::{self, Span};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
 use crate::state::WebState;
@@ -28,6 +29,8 @@ use crate::state::WebState;
 const LIST_LIMIT: u32 = 100;
 /// Monitors named in a list row before "and N more".
 const NAMED: usize = 3;
+/// Past windows shown before the rest are folded away.
+const PAST_SHOWN: usize = 5;
 
 /// A window in the list.
 pub(crate) struct WindowRow {
@@ -36,8 +39,10 @@ pub(crate) struct WindowRow {
     /// `active`, `upcoming` or `past`.
     pub state: &'static str,
     pub state_label: &'static str,
-    pub starts: String,
-    pub ends: String,
+    /// What matters about its time: `Ends in 40m`, `Starts in 1d 2h`,
+    /// `Lasted 2h`.
+    pub timing: String,
+    pub span: Span,
     pub monitors: String,
 }
 
@@ -65,8 +70,12 @@ pub(crate) struct WindowForm {
 #[template(path = "maintenance.html")]
 struct ListPage {
     layout: Layout,
-    current: Vec<WindowRow>,
+    active: Vec<WindowRow>,
+    /// The next one first.
+    upcoming: Vec<WindowRow>,
     past: Vec<WindowRow>,
+    /// Past windows folded away.
+    older: Vec<WindowRow>,
 }
 
 #[derive(Template)]
@@ -194,6 +203,14 @@ fn row(window: &MaintenanceWindow, names: &HashMap<MonitorId, &str>, now: Timest
     } else {
         ("past", "Completed")
     };
+    let between = |from: Timestamp, to: Timestamp| {
+        format::duration(to.duration_since(from).unwrap_or_default())
+    };
+    let timing = match state {
+        "active" => format!("Ends in {}", between(now, window.ends_at)),
+        "upcoming" => format!("Starts in {}", between(now, window.starts_at)),
+        _ => format!("Lasted {}", between(window.starts_at, window.ends_at)),
+    };
     let mut listed: Vec<&str> = window
         .monitors
         .iter()
@@ -210,13 +227,13 @@ fn row(window: &MaintenanceWindow, names: &HashMap<MonitorId, &str>, now: Timest
         title: window.title.clone(),
         state,
         state_label,
-        starts: format::time(window.starts_at),
-        ends: format::time(window.ends_at),
+        timing,
+        span: Span(window.starts_at, window.ends_at),
         monitors,
     }
 }
 
-/// `GET /maintenance`: current and planned windows, then past ones.
+/// `GET /maintenance`: windows in progress, then planned, then past ones.
 pub(crate) async fn list(
     State(state): State<WebState>,
     user: SignedIn,
@@ -243,10 +260,19 @@ pub(crate) async fn list(
             Page::first(LIST_LIMIT),
         )
         .await?;
+    let (active, mut upcoming): (Vec<_>, Vec<_>) =
+        current.iter().partition(|window| window.is_active(now));
+    upcoming.sort_by_key(|window| window.starts_at);
+    let rows = |windows: Vec<&MaintenanceWindow>| -> Vec<WindowRow> {
+        windows.into_iter().map(|w| row(w, &names, now)).collect()
+    };
+    let mut past = rows(past.iter().collect());
     html(&ListPage {
         layout: Layout::signed_in("Maintenance", "maintenance", &user),
-        current: current.iter().map(|w| row(w, &names, now)).collect(),
-        past: past.iter().map(|w| row(w, &names, now)).collect(),
+        active: rows(active),
+        upcoming: rows(upcoming),
+        older: past.split_off(past.len().min(PAST_SHOWN)),
+        past,
     })
 }
 

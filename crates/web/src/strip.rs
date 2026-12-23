@@ -19,6 +19,8 @@ use crate::format;
 pub(crate) const STRIP_CHECKS: usize = 70;
 /// Horizontal distance between checks, in SVG units.
 const PITCH: usize = 6;
+/// A good check's height, and so the strip's, in SVG units.
+const HEIGHT: usize = 18;
 
 /// How one check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,10 @@ pub(crate) struct StripCheck {
 pub(crate) struct Mark {
     pub class: &'static str,
     pub x: usize,
+    /// Where the bar starts, from the top, and its height: each kind of
+    /// check has its own, so they differ by more than colour.
+    pub y: usize,
+    pub height: usize,
     pub title: String,
 }
 
@@ -90,7 +96,7 @@ pub(crate) fn strip(checks: &[StripCheck]) -> Strip {
         if let Some((first, last)) = run.take() {
             let x = first * PITCH;
             let length = (last - first + 1) * PITCH;
-            runs.push_str(&format!("M{x} 0h{length}v6H{x}Z"));
+            runs.push_str(&format!("M{x} 0h{length}v{HEIGHT}H{x}Z"));
         }
     };
     for (i, check) in checks.iter().enumerate() {
@@ -112,26 +118,33 @@ pub(crate) fn strip(checks: &[StripCheck]) -> Strip {
         flush(&mut run, &mut runs);
         let when = format::time(check.at);
         let took = format::millis(check.latency);
-        let (class, title) = match check.kind {
+        let (class, y, height, title) = match check.kind {
             CheckKind::Up => {
                 slow_count += 1;
-                ("s-slow", format!("{when}: slow, {took}"))
+                ("s-slow", 6, 12, format!("{when}: slow, {took}"))
             }
             CheckKind::Down => {
                 down += 1;
                 let why = check.detail.as_deref().map_or_else(String::new, |detail| {
                     format!(", {}", detail.trim_end_matches('.'))
                 });
-                ("s-down", format!("{when}: down{why}, {took}"))
+                ("s-down", 11, 7, format!("{when}: down{why}, {took}"))
             }
             CheckKind::Maintenance => {
                 maint += 1;
-                ("s-maint", format!("{when}: during maintenance, {took}"))
+                (
+                    "s-maint",
+                    6,
+                    6,
+                    format!("{when}: during maintenance, {took}"),
+                )
             }
         };
         marks.push(Mark {
             class,
             x: slot * PITCH,
+            y,
+            height,
             title,
         });
     }
@@ -222,7 +235,7 @@ mod tests {
         checks[4] = check(CheckKind::Down, 30);
         let strip = strip(&checks);
         // Right-aligned: the first check is in slot 60.
-        assert_eq!(strip.runs, "M360 0h24v6H360ZM390 0h30v6H390Z");
+        assert_eq!(strip.runs, "M360 0h24v18H360ZM390 0h30v18H390Z");
         assert_eq!(strip.marks.len(), 1);
         assert_eq!(strip.marks[0].class, "s-down");
         assert_eq!(strip.marks[0].x, 64 * 6);

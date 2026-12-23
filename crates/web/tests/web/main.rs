@@ -4,16 +4,20 @@
 mod harness;
 
 mod agents;
+mod appearance;
 mod assets;
 mod auth;
+mod content;
 mod demo;
 mod design;
 mod features;
 mod forms;
 mod lists;
+mod monitors;
 mod networks;
 mod roles;
 mod security;
+mod settings;
 mod status_pages;
 mod templates;
 mod theme;

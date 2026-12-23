@@ -1,31 +1,31 @@
-// The aquarium at the foot of signed-in pages (fish look only; plain hides
-// it with CSS, and reduced motion keeps the boat and gulls still). It is
-// decoration: aria-hidden, never clickable, and paused while the tab is
-// hidden.
+// The state of the sea, shown in the favicon, and rest for the scenery (see
+// "Motion" in app.css) while the tab is hidden. The scenery is decoration:
+// aria-hidden, never clickable, and still for prefers-reduced-motion.
 //
 // The account's sea needs no script: the server renders it on #fish-mood
-// ("down", "maint" or "calm"), htmx polls it, and look.js badges the
-// favicon from it.
+// ("down", "maint" or "calm") and htmx polls it. This badges the favicon
+// from it.
 
-import { current as look, favicon } from "./look.js";
-
-function tank() {
-  return document.getElementById("aquarium");
+/** Shows the favicon with or without its down badge. */
+function favicon(down) {
+  const link = document.querySelector("link[rel=icon]");
+  if (link) {
+    link.href = link.href.replace(/favicon[a-z-]*\.svg$/, down ? "favicon-down.svg" : "favicon.svg");
+  }
 }
 
-// In plain, a page fetches the sea once (for the favicon) and skips the
-// polls after; switching to fish fetches it at once and the polls resume.
-document.body.addEventListener("htmx:beforeRequest", (event) => {
-  const source = event.detail.elt;
-  if (source && source.id === "fish-mood" && look() === "plain" && source.dataset.sea !== "unknown") {
-    event.preventDefault();
+// The favicon follows the polls: on the dashboard, #monitor-table says
+// whether any monitor is down (data-down), whatever the filter shows;
+// elsewhere the aquarium's #fish-mood says so once it has loaded.
+document.addEventListener("htmx:afterSettle", () => {
+  const table = document.getElementById("monitor-table");
+  if (table && table.dataset.down) {
+    favicon(table.dataset.down === "true");
+    return;
   }
-});
-
-document.addEventListener("uf:look", (event) => {
-  const source = document.getElementById("fish-mood");
-  if (event.detail.look === "fish" && source && source.hasAttribute("hx-get")) {
-    window.htmx?.trigger(source, "refresh-mood");
+  const mood = document.getElementById("fish-mood");
+  if (mood && mood.dataset.sea && mood.dataset.sea !== "unknown") {
+    favicon(mood.dataset.sea === "down");
   }
 });
 
@@ -49,7 +49,7 @@ async function badge() {
   const sea = /data-sea="(\w+)"/.exec(await response.text());
   // Shown meanwhile: the table's own refresh knows better.
   if (sea && document.hidden) {
-    favicon(look(), sea[1] === "down");
+    favicon(sea[1] === "down");
   }
 }
 
@@ -71,7 +71,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function pause() {
-  tank()?.classList.toggle("is-paused", document.hidden);
+  document.documentElement.classList.toggle("tab-hidden", document.hidden);
 }
 
 document.addEventListener("visibilitychange", pause);

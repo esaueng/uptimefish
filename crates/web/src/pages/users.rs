@@ -16,22 +16,46 @@ use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::format;
-use crate::forms::{FieldErrors, SelectOption, options};
-use crate::layout::Layout;
+use crate::forms::FieldErrors;
+use crate::layout::{Layout, initial};
 use crate::state::WebState;
 
-const ROLES: &[(&str, &str)] = &[
-    ("viewer", "Viewer: can only look"),
+/// The roles, the least able first: value, name, icon and what each may do.
+const ROLES: &[(&str, &str, &str, &str)] = &[
+    (
+        "viewer",
+        "Viewer",
+        "eye",
+        "Can see everything, and change nothing.",
+    ),
     (
         "admin",
-        "Admin: can change monitors, channels, pages and users",
+        "Admin",
+        "edit",
+        "Can change monitors, alerts, status pages and users.",
     ),
-    ("owner", "Owner: can also manage owners"),
+    (
+        "owner",
+        "Owner",
+        "key",
+        "Can change everything, including owners and private networks.",
+    ),
 ];
+
+/// One card of the role picker.
+pub(crate) struct RoleChoice {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub hint: &'static str,
+    pub selected: bool,
+}
 
 pub(crate) struct UserRow {
     pub id: u64,
     pub email: String,
+    /// The first letter or digit of the email, for the avatar.
+    pub initial: char,
     pub role: &'static str,
     pub created: String,
     pub is_me: bool,
@@ -57,13 +81,21 @@ struct ListPage {
 struct FormPage {
     layout: Layout,
     email: String,
-    roles: Vec<SelectOption>,
+    roles: Vec<RoleChoice>,
     errors: FieldErrors,
     action: String,
     editing: bool,
     /// Whether the password field is offered: not for your own account,
     /// which changes its password on the account page.
     password: bool,
+}
+
+/// What the role named `value` may do, in a sentence.
+pub(crate) fn role_means(value: &str) -> &'static str {
+    ROLES
+        .iter()
+        .find(|(role, ..)| *role == value)
+        .map_or("", |(.., hint)| hint)
 }
 
 fn role_of(value: &str) -> Option<Role> {
@@ -76,13 +108,22 @@ fn role_of(value: &str) -> Option<Role> {
 }
 
 /// Role choices: only owners may hand out the owner role.
-fn role_options(user: &SignedIn, current: &str) -> Vec<SelectOption> {
-    let choices: &[(&str, &str)] = if user.role() == Role::Owner {
+fn role_options(user: &SignedIn, current: &str) -> Vec<RoleChoice> {
+    let choices = if user.role() == Role::Owner {
         ROLES
     } else {
         &ROLES[..2]
     };
-    options(choices, current)
+    choices
+        .iter()
+        .map(|&(value, label, icon, hint)| RoleChoice {
+            value,
+            label,
+            icon,
+            hint,
+            selected: value == current,
+        })
+        .collect()
 }
 
 /// `GET /users`.
@@ -100,6 +141,7 @@ pub(crate) async fn list(
         .map(|other| UserRow {
             id: other.id.get(),
             is_me: other.id == user.user.id,
+            initial: initial(&other.email),
             email: other.email,
             role: other.role.as_str(),
             created: format::date(other.created_at),
@@ -128,9 +170,10 @@ pub(crate) async fn new_form(user: SignedIn) -> Result<Response, WebError> {
 /// A refused change as a form error, or the error itself.
 fn refusal(error: ApiError) -> Result<FieldErrors, WebError> {
     match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => {
-            Ok(FieldErrors::form(sentence(error.message())))
-        }
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => Ok(FieldErrors::beside(
+            sentence(error.message()),
+            &["password", "email"],
+        )),
         _ => Err(error.into()),
     }
 }
