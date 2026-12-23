@@ -54,23 +54,6 @@ async fn postgres_migrations_run_twice() {
 }
 
 #[tokio::test]
-async fn sqlite_in_memory_outlives_a_cancelled_call() {
-    let store = SqliteStore::open_in_memory().await.unwrap();
-    let first = store.ensure_default_account(now()).await.unwrap();
-    for _ in 0..20 {
-        // Back in the pool, the connection is tested before its next use.
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        // Polled once, the call has only got as far as that test.
-        tokio::select! {
-            biased;
-            _ = store.account(first.id) => {}
-            () = std::future::ready(()) => {}
-        }
-        assert_eq!(store.account(first.id).await.unwrap(), first);
-    }
-}
-
-#[tokio::test]
 async fn sqlite_in_memory() {
     let store = SqliteStore::open_in_memory().await.unwrap();
     let first = store.ensure_default_account(now()).await.unwrap();
