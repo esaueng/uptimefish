@@ -156,6 +156,9 @@ impl SqliteStore {
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
+            // The pool closes a connection whose caller gives up during this
+            // test, and all the data would go with it.
+            .test_before_acquire(false)
             .connect_with(options)
             .await?;
         Self::migrated(pool).await
