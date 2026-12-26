@@ -461,14 +461,13 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
     expected["name"] = json!("Quayside");
     assert_eq!(stored, Some(expected));
 
-    let page = app
-        .get("/account/theme")
-        .cookie(&owner)
-        .with_cookie("uf_done=theme-made.1")
-        .send()
-        .await;
+    let cookie = saved.header("set-cookie").unwrap();
+    assert!(
+        cookie.contains("|Back%20to%20Appearance|%2Fsettings%2Fappearance;"),
+        "{cookie}"
+    );
+    let page = app.get("/account/theme").cookie(&owner).send().await;
     let html = &page.ok().text;
-    assert!(html.contains(r#"<a href="/settings/appearance">Back to Appearance</a>"#));
     assert!(html.contains(r#"value="Quayside""#));
     assert!(html.contains("The saved theme as JSON"));
 }

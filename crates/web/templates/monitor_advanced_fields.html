@@ -1,10 +1,11 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% import "monitor_macros.html" as mm %}
-{#- Options most people leave alone. A heartbeat has none. -#}
+{#- Options most people leave alone, with what they hold beside the fold. A
+    heartbeat has none. -#}
 {% if form.is_active() %}
-<details class="group more"{% if form.shows_advanced(errors) %} open{% endif %}>
-  <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Advanced</span><span class="hint">{% if form.is_http() %}Timeout, method, status codes, headers and redirects{% else if form.kind == "tls" %}Timeout and server name{% else %}Timeout{% endif %}</span></summary>
+<details class="group more" id="advanced"{% if form.shows_advanced(errors) %} open{% endif %}>
+  <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Advanced</span><span class="held">{% for held in form.held() %}<span>{{ held.label }} <span data-holds="{{ held.field }}">{{ held.value }}</span></span> {% endfor %}</span></summary>
   <div class="row">
     {% call mm::counted("timeout", "Give up after", form.timeout, "seconds", "Up to 60, and less than the time between checks.", errors) %}{% endcall %}
     {% if form.is_http() %}
@@ -16,9 +17,9 @@
       <p class="hint" id="h-method">HEAD asks for the answer without its body.</p>
       {% if let Some(message) = errors.get("method") %}<p class="error" id="e-method">{{ message }}</p>{% endif %}
     </div>
-    {% call m::input("accepted_status", "Status codes that count as up", form.accepted_status, "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
+    {% call mm::exact("accepted_status", "Status codes that count as up", form.accepted_status, "text", "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
     {% else if form.kind == "tls" %}
-    {% call m::input("sni", "Server name (SNI)", form.sni, "text", "The name the certificate must match, if it is not the server above.", errors) %}{% endcall %}
+    {% call mm::exact("sni", "Server name (SNI)", form.sni, "text", "url", "The name the certificate must match, if it is not the server above.", errors) %}{% endcall %}
     {% endif %}
   </div>
   {% if form.is_http() %}

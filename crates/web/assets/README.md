@@ -15,27 +15,31 @@ There is no npm, Vite or other front-end build step.
 | `app.css` | Hand-written styles: design tokens as CSS variables, dark and light themes, the scenery and its motion. Text is in the system's fonts, headings in Besley. |
 | `favicon.svg` | The tab's mark: the woodcut mackerel's head on a navy tile, from the Uptime Fish logo pack. The wordmark itself is inline SVG (`templates/icons.html`), coloured by app.css. |
 | `favicon-down.svg` | Shown while a monitor is down: the mackerel's bones on a red tile. |
-| `theme-init.js` | A classic script that applies the `uf_theme` cookie before the first paint, for cached pages. |
+| `theme-init.js` | A classic script that applies the `uf_theme` cookie before the first paint, for cached pages, and marks the page as one where scripts run (`data-scripts`). |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
 | `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie, and the switch that keeps the scenery still (`uf_still`). |
 | `fonts/besley-700.woff2` | The headings' font; see [Fonts](#fonts). |
 | `js/fish.js` | Keeps the favicon's down badge current, and rests the monitor table's refresh and the scenery in a hidden tab. |
 | `js/menus.js` | One open `<details>` menu at a time; Escape, outside clicks and tabbing on close it. |
-| `js/time.js` | Shows `<time data-local>` in the browser's time zone and keeps `<time data-relative>` text such as "5 minutes ago" current. |
-| `js/toasts.js` | Short messages in the corner: what the last form did, a form the server did not answer, or a monitor that went down while the dashboard was open. |
-| `js/actions.js` | Copy buttons (`data-copy`), show-password buttons (`data-reveal`) and table rows that open where they are clicked (`data-row-link`). |
-| `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
+| `js/time.js` | Shows `<time data-local>` in the browser's time zone and splits lists under day headings at the reader's midnights, and keeps `<time data-relative>` text such as "5 minutes ago" or "in 5 days" current. `data-local="short"` is "31 Jan 14:05" for lists, `data-local="clock"` the time alone, `data-until` a stretch of time, and `<time data-soon>` counts down, "in 40 seconds". |
+| `js/toast.js` | Notices in the corner: what a button did, a server that did not answer, or a monitor that went down while the list was open. |
+| `js/actions.js` | Buttons that act and keep the page (`data-act`), such as Check now and Pause, and forms that do (`data-act-form`). |
+| `js/copy.js` | Copy buttons (`data-copy`). |
+| `js/clicks.js` | Show-password buttons (`data-reveal`) and table rows that open where they are clicked (`data-row-link`). |
+| `js/shortcuts.js` | Keyboard shortcuts (`data-key`) and the list of them that `?` opens. |
+| `js/settings.js` | Lists of boxes to tick, with "select all shown" and what a search hides, and lists in parts (maintenance windows) while they are searched or refreshed. |
+| `js/palette.js` | Quick search (Ctrl-K): the dialog, its keyboard navigation and choosing what it found. |
 | `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie, and the monitor rows that open to show more. |
-| `js/filters.js` | Keeps the open Filter menu, the focus and what is being typed when a filter replaces the monitor list. |
-| `js/place.js` | Puts back the scroll, the open rows and the focus after an action that reloads the page it was made from, such as Pause. |
+| `js/filters.js` | Keeps the open Filter menu, the focus and what is being typed when a filter replaces the monitor or incident list, and filters the short lists in Settings as you type (`data-list-filter`). |
+| `js/place.js` | Puts back the scroll, the open rows and the focus after an action that reloads the page it was made from, such as tagging several monitors. |
 | `js/appearance.js` | Previews a theme from the gallery in Settings, Appearance on the page itself, by swapping its theme stylesheet. |
 | `js/theme_editor.js` | The theme studio's live side: previews the draft as fields change, shows each contrast problem at its field, fills in the colours a brand colour makes and undoes that step by step, and asks before leaving unsaved changes. |
-| `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, and fills in the usual lengths of time and the tags in use. |
-| `js/quickfill.js` | Shortcuts on forms: a maintenance window's times in the reader's own zone, a length that fills in its end, words to start an incident update with, a filter over long lists of monitors and a status page's address from its title. |
+| `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, adds `https://`, suggests the name, sums up the closed advanced options, and fills in the usual lengths of time and the tags in use. |
+| `js/quickfill.js` | Shortcuts on forms: a maintenance window's times in the reader's own zone and what they mean in words, a length that fills in its end, words to start an incident update with, and a status page's address from its title. |
 | `js/kinds.js` | Keeps what was typed for each kind of notification channel while another is looked at. |
 | `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones, and what the keyboard reaches fully in view. |
 | `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors, or to the question when it comes back asking for one. |
-| `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
+| `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes and after Check now, Pause and Resume. |
 | `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs, and changes their period in place. |
 | `js/public.js` | The public status pages' entry module: theme toggle, times in the reader's zone, the squares by keyboard, and a refresh in place every minute while the page is open. |
 

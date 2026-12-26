@@ -2,7 +2,10 @@
 //! from Uptime Fish, Uptime Worker (`wgsglobalservices/uptimeworker`), or
 //! Uptime Kuma JSON backups.
 
+use std::error::Error;
+
 use askama::Template;
+use axum::extract::multipart::MultipartError;
 use axum::extract::{Multipart, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,8 +32,9 @@ const NOT_JSON: &str = "This is not a JSON file. Choose the .json file you expor
 const MAX_PREVIEW_ECHO_BYTES: usize = 2 * 1024 * 1024;
 
 /// One-line console snippet for exporting all resources from a signed-in
-/// Uptime Worker (`wgsglobalservices/uptimeworker`) browser session.
-const UPTIME_WORKER_SNIPPET: &str = r#"(async()=>{const g=async u=>(await fetch(u,{credentials:"include"})).json();const[m,t,n,sp,mt]=await Promise.all([g("/api/monitors"),g("/api/tags"),g("/api/notifications"),g("/api/status-pages"),g("/api/maintenances")]);const statusPageDetails=await Promise.all((sp.statusPages||[]).map(p=>g("/api/status-page/"+encodeURIComponent(p.slug)).catch(()=>({config:p}))));const b=new Blob([JSON.stringify({monitors:m.monitors||[],tags:t.tags||[],notifications:n.notifications||[],statusPages:sp.statusPages||[],statusPageDetails,maintenances:mt.maintenances||[]},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="uptimeworker-export.json";a.click();})();"#;
+/// Uptime Worker (`wgsglobalservices/uptimeworker`) browser session. Its
+/// status pages come as an object keyed by id, not as a list.
+const UPTIME_WORKER_SNIPPET: &str = r#"(async()=>{const g=async u=>(await fetch(u,{credentials:"include"})).json();const[m,t,n,sp,mt]=await Promise.all([g("/api/monitors"),g("/api/tags"),g("/api/notifications"),g("/api/status-pages"),g("/api/maintenances")]);const pages=Object.values(sp.statusPages||{});const statusPageDetails=await Promise.all(pages.map(p=>g("/api/status-page/"+encodeURIComponent(p.slug)).then(d=>d.config?d:{config:p}).catch(()=>({config:p}))));const b=new Blob([JSON.stringify({monitors:m.monitors||[],tags:t.tags||[],notifications:n.notifications||[],statusPages:pages,statusPageDetails,maintenances:mt.maintenances||[]},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="uptimeworker-export.json";a.click();})();"#;
 
 struct ReportItemView {
     kind: &'static str,
@@ -231,6 +235,28 @@ impl TransferPage {
     }
 }
 
+/// Whether an upload could not be read because it goes over the body limit.
+/// `MultipartError::status` misses it once a layer has wrapped the body.
+fn is_too_large(error: &MultipartError) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// The answer to an upload that could not be read.
+fn refused(too_large: bool) -> StatusCode {
+    if too_large {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
 async fn render_page(
     state: &WebState,
     user: &SignedIn,
@@ -315,11 +341,19 @@ pub(crate) async fn import_submit(
         let field = match form.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(_) => {
+            Err(error) => {
+                let too_large = is_too_large(&error);
                 let mut errors = FieldErrors::default();
-                errors.add("", "The upload could not be read. Try again.");
+                errors.add(
+                    "",
+                    if too_large {
+                        "The upload is larger than the 10 MiB limit."
+                    } else {
+                        "The upload could not be read. Try again."
+                    },
+                );
                 let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
-                return html_with(StatusCode::BAD_REQUEST, &page);
+                return html_with(refused(too_large), &page);
             }
         };
         let Some(name) = field.name().map(str::to_owned) else {
@@ -343,13 +377,21 @@ pub(crate) async fn import_submit(
                             bytes.extend_from_slice(&chunk);
                         }
                         Ok(None) => break,
-                        Err(_) => {
+                        Err(error) => {
+                            let too_large = is_too_large(&error);
                             let mut errors = FieldErrors::default();
-                            errors.add("file", "The uploaded file could not be read.");
+                            errors.add(
+                                "file",
+                                if too_large {
+                                    "The file is larger than the 10 MiB limit."
+                                } else {
+                                    "The uploaded file could not be read."
+                                },
+                            );
                             let page =
                                 render_page(&state, &user, mode_str, pasted_text, errors, None)
                                     .await?;
-                            return html_with(StatusCode::BAD_REQUEST, &page);
+                            return html_with(refused(too_large), &page);
                         }
                     }
                 }
@@ -369,12 +411,20 @@ pub(crate) async fn import_submit(
                     }
                     pasted_text = text;
                 }
-                Err(_) => {
+                Err(error) => {
+                    let too_large = is_too_large(&error);
                     let mut errors = FieldErrors::default();
-                    errors.add("json", "The pasted JSON could not be read.");
+                    errors.add(
+                        "json",
+                        if too_large {
+                            "The pasted JSON is larger than the 10 MiB limit."
+                        } else {
+                            "The pasted JSON could not be read."
+                        },
+                    );
                     let page =
                         render_page(&state, &user, mode_str, String::new(), errors, None).await?;
-                    return html_with(StatusCode::BAD_REQUEST, &page);
+                    return html_with(refused(too_large), &page);
                 }
             },
             "mode" => {

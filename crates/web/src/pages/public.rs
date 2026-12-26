@@ -62,6 +62,8 @@ pub(crate) struct Section {
     pub up: usize,
     /// How many are down, shown before the up count.
     pub down: usize,
+    /// How many are in maintenance, which visitors must not read as down.
+    pub maintenance: usize,
 }
 
 pub(crate) struct PublicIncident {
@@ -290,6 +292,10 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
                 name: section.name.clone(),
                 up: monitors.iter().filter(|m| m.status.class == "up").count(),
                 down: monitors.iter().filter(|m| m.status.class == "down").count(),
+                maintenance: monitors
+                    .iter()
+                    .filter(|m| m.status.class == "maint")
+                    .count(),
                 monitors,
             }
         })
@@ -301,7 +307,10 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
             title: window.title.clone(),
             description: window.description.clone(),
             active: window.state == WindowState::Active,
-            span: Span(window.starts_at, window.ends_at),
+            span: Span {
+                from: window.starts_at,
+                to: window.ends_at,
+            },
             monitors: window.monitors.join(", "),
         })
         .collect();

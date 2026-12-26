@@ -2,7 +2,8 @@
 //! demo's sandboxes.
 //!
 //! [`seed`] fills an empty store, for screenshots and design work: the
-//! `examples/demo.rs` example serves it. `uptimefish demo` serves the
+//! `examples/demo.rs` example serves it, and makes up the checks asked for
+//! there with [`made_up_check`]. `uptimefish demo` serves the
 //! public demo with a [`Demo`]: everyone who selects Log in with the
 //! published login gets an account of their own, seeded the same way, to
 //! change as they like until it is deleted. Its made-up monitors keep
@@ -31,7 +32,8 @@ use uptimefish_core::{
 use uptimefish_notify::Network;
 use uptimefish_storage::{
     AccountId, BarWindow, ChannelConfig, ChannelInput, MaintenanceInput, MonitorGroupId, NewUser,
-    Role, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError, User,
+    Page, Role, SectionInput, StatusPageInput, StatusPageMonitor, Storage, StorageError, TimeRange,
+    User,
 };
 use url::Url;
 
@@ -641,6 +643,60 @@ pub(crate) fn made_up_result(
     }
 }
 
+/// Makes up a check of a monitor at `at` and stores it as the engine would
+/// store a real one, sending nothing: for `examples/demo.rs`, which runs no
+/// engine. It fails, as the monitor's check would, if the monitor is down,
+/// and otherwise passes about as fast as it did lately, so the monitor's
+/// state and incidents stay as they are; only one never checked before
+/// comes up. `None` if the monitor is paused, gone or a heartbeat.
+pub async fn made_up_check(
+    store: &Arc<dyn Storage>,
+    id: MonitorId,
+    at: Timestamp,
+) -> Result<Option<CheckResult>, StorageError> {
+    let Some(record) = store.active_monitor(id).await? else {
+        return Ok(None);
+    };
+    let monitor = &record.monitor;
+    if matches!(monitor.check, Check::Heartbeat(_)) {
+        return Ok(None);
+    }
+    let mut state = store
+        .monitor_state(record.account, id)
+        .await?
+        .unwrap_or_default();
+    let up = state.status != Status::Down && state.outage_since.is_none();
+    let now = at.as_unix_millis();
+    let day = TimeRange::new(Timestamp::from_unix_millis(now - DAY), at);
+    let mut recent: Vec<u128> = store
+        .results(record.account, id, day, Page::first(15))
+        .await?
+        .iter()
+        .filter(|result| result.outcome.is_up())
+        .map(|result| result.elapsed.as_millis())
+        .collect();
+    // The median, which a slow check among them does not move.
+    recent.sort_unstable();
+    let usual = recent.get(recent.len() / 2).map_or(120.0, |ms| *ms as f64);
+    let ms = usual * (0.85 + sandbox::unit(id.get() ^ now.unsigned_abs()) * 0.3);
+    let result = made_up_result(id, &monitor.check, now, up, ms);
+    let in_maintenance = store
+        .current_maintenance(at)
+        .await?
+        .iter()
+        .any(|window| window.starts_at <= at && window.monitors.contains(&id));
+    if in_maintenance {
+        store
+            .append_maintenance_results(std::slice::from_ref(&result))
+            .await?;
+    } else {
+        // Never a transition: only a monitor already down fails.
+        state.observe(&result.outcome, at, monitor.failure_threshold);
+        store.record_observation(&result, &state).await?;
+    }
+    Ok(Some(result))
+}
+
 async fn seed_monitors(
     store: &Arc<dyn Storage>,
     account: AccountId,
@@ -688,6 +744,12 @@ async fn seed_monitors(
             continue;
         }
         let results = results_for(id, &demo, now, detail, &mut rng);
+        // Its results stand for pings, so the last one is on record too.
+        if let (Check::Heartbeat(_), Some(last)) =
+            (&demo.check, results.iter().map(|r| r.started_at).max())
+        {
+            store.record_ping(id, last).await?;
+        }
         // Checks in the active maintenance window are stored as such.
         let (during, outside): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| {
             demo.name == IN_MAINTENANCE && r.started_at.as_unix_millis() >= now - MAINTENANCE_AGO

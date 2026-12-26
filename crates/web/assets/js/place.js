@@ -1,5 +1,5 @@
 // Keeps someone's place through an action that lands on the page it was
-// made from, such as Pause or Save alerts. A form that worked is answered
+// made from, such as tagging the monitors chosen. A form that worked is answered
 // with a full page load, which starts over at the top: the scroll, the
 // opened rows and the focus are put back after it.
 import { openRows, showRow } from "./groups.js";
@@ -43,10 +43,9 @@ async function restore() {
   }
   await Promise.all(place.rows.map((id) => showRow(id, true)));
   window.scrollTo({ top: place.scroll, behavior: "instant" });
-  // What the action has to say, then the button that was pressed, or after
-  // a bulk action the first monitor it was for.
+  // The button that was pressed, or after a bulk action the first monitor it
+  // was for.
   const target =
-    document.querySelector("main .notice.success[tabindex]") ||
     (place.button && document.getElementById(place.button)) ||
     (place.monitor && document.querySelector('.select-box[value="' + CSS.escape(place.monitor) + '"]'));
   if (document.activeElement === document.body) {

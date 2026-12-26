@@ -1,14 +1,16 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 <section class="card flush" aria-labelledby="users-heading">
   <div class="card-head">
     <div><h2 id="users-heading">Users</h2><p class="meta">Everyone who can log in and see your monitors. Viewers can only look; admins and owners can change things.</p></div>
-    <a class="button primary" href="/users/new">{% call i::icon("plus") %}{% endcall %}Add user</a>
+    <a class="button primary" href="/users/new" data-key="n">{% call i::icon("plus") %}{% endcall %}Add user</a>
   </div>
-  <ul class="list tiled">
+  {% if searched() %}{% call l::search("user-search", "user-list", "Find a user") %}{% endcall %}{% endif %}
+  <ul class="list tiled" id="user-list">
     {% for user in users %}
-    <li>
+    <li data-item="{{ user.email }} {{ user.role }}">
       <span class="tile tile-round" aria-hidden="true">{{ user.initial }}</span>
       <div class="grow">
         <a class="title" href="/users/{{ user.id }}/edit">{{ user.email }}</a>{% if user.is_me %} <span class="badge">You</span>{% endif %}
@@ -21,6 +23,7 @@
     </li>
     {% endfor %}
   </ul>
+  {% call l::nothing("user-list") %}{% endcall %}
   {% if users.len() == 1 %}<p class="card-foot">It is just you for now. Add the people you work with, so more than one of you can look when something goes down.</p>{% endif %}
 </section>
 {% endblock %}

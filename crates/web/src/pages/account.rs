@@ -11,10 +11,10 @@ use uptimefish_api::actions;
 
 use super::{html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::done::said;
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::{Layout, initial};
+use crate::notice::Notice;
 use crate::state::WebState;
 
 #[derive(Template)]
@@ -83,11 +83,14 @@ pub(crate) async fn change_password(
             .await;
     match result {
         Ok(cookie) => {
-            let mut response = said(see_other(&headers, "/account"), "password-changed");
+            let mut response = see_other(&headers, "/account");
             if let Some(cookie) = cookie {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
-            Ok(response)
+            let changed = Notice::good(
+                "Password changed. Everywhere else you were logged in is now logged out.",
+            );
+            Ok(changed.waiting(&state, response))
         }
         Err(error)
             if matches!(

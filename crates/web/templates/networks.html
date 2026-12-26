@@ -42,7 +42,7 @@
       <li><p>Upload it here. The Twingate client next to Uptime Fish starts with it within about a minute; this card updates by itself.</p></li>
     </ol>
     {% endif %}
-    <form class="form" method="post" action="/settings/networks/twingate/key" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+    <form class="form" method="post" action="/settings/networks/twingate/key" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       <div class="field{% if errors.has("key") %} has-error{% endif %}">
         <label for="f-key">{% if twingate.key_present %}Replace the service key{% else %}Service key file{% endif %}</label>
         <input class="drop" id="f-key" name="key" type="file" accept=".json,application/json" aria-describedby="h-key{% if errors.has("key") %} e-key{% endif %}"{% if errors.has("key") %} aria-invalid="true"{% endif %}>

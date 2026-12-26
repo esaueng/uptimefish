@@ -10,19 +10,20 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use uptimefish_api::ApiError;
 use uptimefish_api::actions::{self, PageInput, PageMonitor, PageSection};
-use uptimefish_core::{MonitorId, Status};
+use uptimefish_core::MonitorId;
 use uptimefish_storage::{
     BarWindow, MAX_DESCRIPTION_BYTES, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage,
     StatusPageId, StatusPageSection, is_valid_slug, normalize_hostname,
 };
 
+use super::dashboard::in_maintenance;
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, StatusView, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::done::{PAGE_LIVE, said, said_of};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 /// A status page in the list.
@@ -31,26 +32,47 @@ pub(crate) struct PageRow {
     pub title: String,
     pub slug: String,
     pub published: bool,
+    pub custom_hostname: Option<String>,
     /// The address to share: the page's own hostname if it has one.
     pub url: String,
-    /// How its monitors are doing: a glyph's class and the words.
-    pub state: (&'static str, String),
+    pub state: PageState,
     /// What its uptime bars cover.
     pub bars: &'static str,
     pub subscriptions: bool,
 }
 
-/// How a page's monitors are doing, in a few words.
-fn state_words(statuses: &[Status]) -> (&'static str, String) {
-    let count = |status| statuses.iter().filter(|s| **s == status).count();
-    let (all, down) = (statuses.len(), count(Status::Down));
-    match (all, down) {
-        (0, _) => ("paused", "No monitors on it yet".to_owned()),
-        (1, 1) => ("down", "Its monitor is down".to_owned()),
-        (_, 1..) => ("down", format!("{down} of {all} monitors down")),
-        (1, 0) if count(Status::Up) == 1 => ("up", "Its monitor is up".to_owned()),
-        (_, 0) if count(Status::Up) == all => ("up", format!("All {all} monitors up")),
-        _ => ("up", format!("{} of {all} monitors up", count(Status::Up))),
+/// How a page's monitors are doing: a glyph's class and the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageState {
+    pub class: &'static str,
+    pub words: String,
+}
+
+impl PageState {
+    /// The worst news first, from each monitor's status class.
+    fn of(monitors: &[&'static str]) -> Self {
+        let all = monitors.len();
+        let count = |class| monitors.iter().filter(|other| **other == class).count();
+        // "Its monitor is down", "2 of 5 monitors down", "All 5 monitors down".
+        let some = |n: usize, what: &str| match (all, n) {
+            (1, _) => format!("Its monitor is {what}"),
+            (_, n) if n == all => format!("All {all} monitors {what}"),
+            (_, n) => format!("{n} of {all} monitors {what}"),
+        };
+        let (class, words) = if all == 0 {
+            ("paused", "No monitors on it yet".to_owned())
+        } else if count("down") > 0 {
+            ("down", some(count("down"), "down"))
+        } else if count("maint") > 0 {
+            ("maint", some(count("maint"), "in maintenance"))
+        } else if count("paused") == all {
+            ("paused", some(all, "paused"))
+        } else if count("pending") > 0 {
+            ("pending", some(count("pending"), "not checked yet"))
+        } else {
+            ("up", some(count("up"), "up"))
+        };
+        Self { class, words }
     }
 }
 
@@ -138,6 +160,12 @@ struct ListPage {
     pages: Vec<PageRow>,
 }
 
+impl ListPage {
+    fn searched(&self) -> bool {
+        self.pages.len() > UNSEARCHED
+    }
+}
+
 #[derive(Template)]
 #[template(path = "status_page_form.html")]
 struct FormPage {
@@ -154,6 +182,10 @@ struct FormPage {
 }
 
 impl FormPage {
+    fn searched(&self) -> bool {
+        self.form.monitors.len() > UNSEARCHED
+    }
+
     /// Whether the page is still to be made. Until then its address can
     /// follow its title.
     fn is_new(&self) -> bool {
@@ -563,24 +595,30 @@ pub(crate) async fn list(
     let storage = state.api().storage();
     let account = user.account();
     let states = super::states(storage.as_ref(), account).await?;
-    let statuses: HashMap<MonitorId, Status> = storage
+    let maintenance = in_maintenance(&state, account, state.api().now()).await?;
+    let classes: HashMap<MonitorId, &'static str> = storage
         .monitors(account)
         .await?
         .iter()
         .map(|record| {
             let id = record.monitor.id;
-            (id, super::status_of(record, states.get(&id)))
+            let class = if maintenance.contains(&id) && !record.monitor.paused {
+                StatusView::MAINTENANCE.class
+            } else {
+                StatusView::of(super::status_of(record, states.get(&id))).class
+            };
+            (id, class)
         })
         .collect();
     let base = base(&state);
     let scheme = state.api().config().base_url.scheme();
     let mut pages = Vec::new();
     for page in storage.status_pages(account).await? {
-        let listed: Vec<Status> = storage
+        let listed: Vec<&'static str> = storage
             .status_page_monitors(account, page.id)
             .await?
             .iter()
-            .filter_map(|entry| statuses.get(&entry.monitor).copied())
+            .filter_map(|entry| classes.get(&entry.monitor).copied())
             .collect();
         pages.push(PageRow {
             id: page.id.get(),
@@ -591,7 +629,8 @@ pub(crate) async fn list(
             title: page.title,
             slug: page.slug,
             published: page.published,
-            state: state_words(&listed),
+            custom_hostname: page.custom_hostname,
+            state: PageState::of(&listed),
             bars: match page.bar_window {
                 BarWindow::Hours24 => "24-hour bars",
                 BarWindow::Days90 => "90-day bars",
@@ -599,24 +638,28 @@ pub(crate) async fn list(
             subscriptions: page.subscriptions_enabled,
         });
     }
-    let mut layout = Layout::signed_in("Status pages", "status-pages", &user);
-    if let Some(done) = &mut layout.done {
-        done.link = pages
-            .iter()
-            .find(|page| page.published && done.page == Some(page.id))
-            .map(|page| (format!("/status/{}", page.slug), "Open the page"));
-    }
+    let layout = Layout::signed_in("Status pages", "status-pages", &user);
     html(&ListPage { layout, pages })
 }
 
+/// The form again after one of its section buttons, scrolled where it was.
+fn in_place(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "hx-reswap",
+        axum::http::HeaderValue::from_static("innerHTML show:none"),
+    );
+    response
+}
+
 /// Back to the list, which says who can see the page just saved.
-fn saved_page(headers: &HeaderMap, page: &StatusPage) -> Response {
-    let list = see_other(headers, "/status-pages");
-    if page.published {
-        said_of(list, PAGE_LIVE, page.id.get())
+fn saved_page(state: &WebState, headers: &HeaderMap, page: &StatusPage) -> Response {
+    let saved = if page.published {
+        Notice::good("Status page saved. Everyone can see it.")
+            .link("Open the page", format!("/status/{}", page.slug))
     } else {
-        said(list, "page-draft")
-    }
+        Notice::good("Status page saved. Nobody can see it until you publish it.")
+    };
+    saved.waiting(state, see_other(headers, "/status-pages"))
 }
 
 /// `GET /status-pages/new`.
@@ -659,14 +702,14 @@ pub(crate) async fn create(
     if let Some(op) = form.read(fields) {
         form.apply(op);
         let errors = form.layout_errors();
-        return html(&page(form, errors));
+        return Ok(in_place(html(&page(form, errors))?));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::create_status_page(state.api(), &user, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(page) => Ok(saved_page(&headers, &page)),
+        Ok(page) => Ok(saved_page(&state, &headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &page(form, errors)),
     }
 }
@@ -760,14 +803,14 @@ pub(crate) async fn update(
     if let Some(op) = form.read(fields) {
         form.apply(op);
         let errors = form.layout_errors();
-        return html(&shown(form, errors));
+        return Ok(in_place(html(&shown(form, errors))?));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::update_status_page(state.api(), &user, id, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(page) => Ok(saved_page(&headers, &page)),
+        Ok(page) => Ok(saved_page(&state, &headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &shown(form, errors)),
     }
 }
@@ -811,7 +854,7 @@ pub(crate) async fn delete(
         .storage()
         .delete_status_page(user.account(), StatusPageId(id))
         .await?;
-    Ok(said(see_other(&headers, "/status-pages"), "page-deleted"))
+    Ok(Notice::good("Status page deleted.").waiting(&state, see_other(&headers, "/status-pages")))
 }
 
 #[cfg(test)]
@@ -819,16 +862,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_page_says_how_its_monitors_are() {
-        use Status::{Down, Paused, Up};
-        assert_eq!(state_words(&[]).0, "paused");
-        assert_eq!(state_words(&[Up, Up]).1, "All 2 monitors up");
-        assert_eq!(state_words(&[Up, Paused]).1, "1 of 2 monitors up");
-        assert_eq!(state_words(&[Down]).1, "Its monitor is down");
+    fn a_page_says_its_worst_news() {
+        let state = |classes: &[&'static str]| {
+            let PageState { class, words } = PageState::of(classes);
+            format!("{class}: {words}")
+        };
+        assert_eq!(state(&[]), "paused: No monitors on it yet");
+        assert_eq!(state(&["down"]), "down: Its monitor is down");
         assert_eq!(
-            state_words(&[Down, Up]),
-            ("down", "1 of 2 monitors down".into())
+            state(&["up", "down", "maint", "down"]),
+            "down: 2 of 4 monitors down"
         );
+        assert_eq!(
+            state(&["up", "maint", "paused"]),
+            "maint: 1 of 3 monitors in maintenance"
+        );
+        assert_eq!(
+            state(&["paused", "paused"]),
+            "paused: All 2 monitors paused"
+        );
+        assert_eq!(
+            state(&["pending", "paused"]),
+            "pending: 1 of 2 monitors not checked yet"
+        );
+        assert_eq!(state(&["up", "paused"]), "up: 1 of 2 monitors up");
+        assert_eq!(state(&["up", "up"]), "up: All 2 monitors up");
+        assert_eq!(state(&["up"]), "up: Its monitor is up");
     }
 
     fn choice(id: u64) -> MonitorChoice {

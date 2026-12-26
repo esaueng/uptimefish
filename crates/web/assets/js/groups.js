@@ -25,6 +25,10 @@ document.addEventListener("click", (event) => {
   const open = toggle.getAttribute("aria-expanded") !== "true";
   toggle.setAttribute("aria-expanded", String(open));
   body.classList.toggle("collapsed", !open);
+  if (document.querySelector("#monitors .active-filters")) {
+    // Filtering opens every group; that says nothing about the whole list.
+    return;
+  }
   const keys = collapsed();
   if (open) {
     keys.delete(toggle.dataset.groupToggle);
@@ -60,10 +64,7 @@ export async function showRow(id, open) {
   note.className = "row-note";
   note.textContent = "Loading…";
   cell.replaceChildren(note);
-  // The table's address with its filters, for the buttons to return to.
-  const [path, query] = document.getElementById("monitor-table").getAttribute("hx-get").split("?");
-  const url = path + "/" + id + (query ? "?" + query : "");
-  await window.htmx.ajax("GET", url, { source: cell, target: cell, swap: "innerHTML" }).catch(() => {});
+  await window.htmx.ajax("GET", "/fragments/monitors/" + id, { source: cell, target: cell, swap: "innerHTML" }).catch(() => {});
   note.textContent = "This did not load. Close it and try again.";
 }
 
@@ -94,6 +95,7 @@ function selectorOf(control) {
 }
 
 let expanded = null;
+let folded = [];
 let focused = null;
 document.addEventListener("htmx:beforeSwap", (event) => {
   const { target, xhr } = event.detail;
@@ -101,8 +103,26 @@ document.addEventListener("htmx:beforeSwap", (event) => {
     const active = document.activeElement;
     focused = target.contains(active) ? selectorOf(active) : null;
     expanded = new Set(openRows());
+    folded = Array.from(target.querySelectorAll("tbody.collapsed"), (body) => body.id);
   } else if (target?.closest(".row-details") && xhr.status >= 400) {
     event.detail.shouldSwap = false; // An error page does not fit in a row.
+  }
+});
+
+// Groups folded by hand in a filtered list, which no cookie remembers.
+function fold() {
+  folded.forEach((id) => {
+    const body = document.getElementById(id);
+    body?.classList.add("collapsed");
+    body?.querySelector("[data-group-toggle]")?.setAttribute("aria-expanded", "false");
+  });
+}
+
+// Again once settled, when htmx puts back the server's own classes.
+document.addEventListener("htmx:afterSettle", (event) => {
+  if (event.detail.target?.id === "monitor-table") {
+    fold();
+    folded = [];
   }
 });
 
@@ -114,6 +134,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
     expanded.forEach((id) => sent.has(id) || showRow(id, true));
     sent.forEach((id) => expanded.has(id) || showRow(id, false));
     expanded = null;
+    fold();
     // Last, once a summary's link is visible again.
     if (focused && document.activeElement === document.body) {
       document.querySelector("#monitor-table " + focused)?.focus({ preventScroll: true });
@@ -121,3 +142,22 @@ document.addEventListener("htmx:afterSwap", (event) => {
     focused = null;
   }
 });
+
+// A dialog gives the focus back to what had it, which a refresh behind it
+// may have replaced.
+let opener = null;
+document.addEventListener("focusout", (event) => {
+  if (event.relatedTarget?.closest("dialog") && !event.target.closest("dialog")) {
+    opener = event.target.closest("#monitor-table") && { control: event.target, selector: selectorOf(event.target) };
+  }
+});
+document.addEventListener(
+  "close",
+  () => {
+    if (opener?.selector && !opener.control.isConnected) {
+      document.querySelector("#monitor-table " + opener.selector)?.focus({ preventScroll: true });
+    }
+    opener = null;
+  },
+  true,
+);

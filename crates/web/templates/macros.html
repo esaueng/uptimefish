@@ -45,8 +45,6 @@
 {% if !errors.is_empty() %}{% if errors.get("").is_none() %}<div class="notice error" role="alert" tabindex="-1">Please correct the fields marked below.</div>{% endif %}{% endif %}
 {% endmacro %}
 
-{% macro status(view) %}<span class="status status-{{ view.class }}"><span class="status-icon" aria-hidden="true">{{ view.icon }}</span>{{ view.label }}</span>{% endmacro %}
-
 {#- A password with what a password manager should do with it: fill in the
     `current-password`, or offer to save a `new-password`. -#}
 {% macro password(name, label, autocomplete, hint, errors) %}
@@ -59,5 +57,5 @@
 {% endmacro %}
 
 {#- A button that copies the element `target` selects, or with "" the code
-    before it (actions.js). -#}
-{% macro copy(target, what) %}<button type="button" class="button small" data-copy="{{ target }}" aria-label="Copy {{ what }}">{% call i::icon("copy") %}{% endcall %}<span data-copy-label>Copy</span></button>{% endmacro %}
+    before it (copy.js). -#}
+{% macro copy(target, what) %}<button type="button" class="button small" data-copy="{{ target }}" data-copied="Copied {{ what }}." aria-label="Copy {{ what }}">{% call i::icon("copy") %}{% endcall %}<span>Copy</span></button>{% endmacro %}

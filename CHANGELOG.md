@@ -24,58 +24,138 @@ cut.
   Two new ones: Harbour, quiet greys without scenery, and Lighthouse, the
   highest contrast.
 
-- The theme studio (`/account/theme`) makes a whole theme from one brand
-  colour, dark and light, in three strengths, and can undo it. It has samples
-  of the fonts, a switch for the scenery, colours one by one for those who
-  want them, problems in plain words and a button that fixes contrast. An
-  account can keep ten themes of its own; those stored through the API join
-  them, and are kept when another is chosen.
+- The theme editor (`/account/theme`) is now a studio: it makes a whole theme
+  from one brand colour, dark and light, in three strengths, and can undo it.
+  It has samples of the fonts, a switch for the scenery, colours one by one
+  for those who want them, problems in plain words and a button that fixes
+  contrast. An account can keep ten themes of its own; those stored through
+  the API join them, and are kept when another is chosen.
 
 - Theme packs can turn the scenery off (`"scenery": false`) and use the
-  `slab` font, Besley, which is served by the app.
+  `slab` font, Besley, which is served by the app. It is now the default for
+  headings: a pack without `fonts.headings` shows it instead of Georgia,
+  which `"headings": "serif"` keeps.
 
 - New monitors start from a picture of what to check, with buttons for the
   usual intervals and the tags in use. A new heartbeat starts at every day
-  with an hour of grace; it was every minute with five. A monitor's page says
-  what each uptime figure is based on, copies its address, and changes the
-  chart's period in place. Replacing a ping URL asks first.
+  with an hour of grace; it was every minute with five.
 
-- Incidents list what is ongoing first and the rest by day, with a filter.
-  Posting an update offers words to start with and says which public pages
-  will show it. The bell lists every ongoing incident.
+- The Monitors list loads what an opened row shows when it is opened, so the
+  refresh every 30 seconds is smaller. Replacing a ping URL asks first.
 
-- Status pages are cards with their state and a link to copy. Their form
-  suggests the address from the title and can filter long lists of monitors.
-  A public page explains its colours, folds older incidents, and refreshes
-  itself once a minute while it is open.
+- Incidents are listed by day. Posting an update offers words to start with
+  and says which public pages will show it.
+
+- A status page's form suggests the address from the title. A public page
+  explains its colours, folds older incidents, says when a section is in
+  maintenance, and refreshes itself once a minute while it is open.
 
 - Maintenance is split into in progress, upcoming and past, and is planned
-  in the browser's time zone. A window can start now and last 30 minutes to
-  4 hours with one click each. One that has already ended is refused.
+  in the browser's time zone; it was UTC. A window can start now with
+  one click. One that has already ended is refused.
 
-- The dashboard asks before it deletes several monitors at once. The Filter
-  menu stays open while you tick, pausing keeps your place, and the refresh
-  every 30 seconds is about a third smaller: a row's details load when it is
-  opened.
+- Channels explain where to find each service's URL or token, and keep what
+  was typed when the kind changes. A new channel can be used at once
+  for the monitors that are already there.
 
-- Every action says what it did, and a form the server does not answer says
-  so. Form errors say what to change, all at once.
-
-- The channel list shows how many monitors each channel alerts for and warns
-  when none does. A new channel can be used at once for the monitors that are
-  already there.
+- Forms say what to change, all at once, when something is wrong. A notice
+  says when a monitor goes down or recovers while the list is open. Passwords
+  can be shown while typing. An import that is too large says what the limit
+  is.
 
 - Keyboard and screen reader use is better throughout: focus stays where it
   was, sticky bars do not cover the field you are in, the squares on status
   pages can be read with the arrow keys, and states keep their shapes in
   forced colours.
 
-- Channels explain where to find each service's URL or token, keep what was
-  typed when the kind changes, and show the result of a test in the list.
-  Import previews first. Passwords can be shown while typing, commands and
-  secrets copied, and quick search has more commands, light and dark among
-  them. A note appears when a monitor goes down or recovers while the
-  dashboard is open.
+### Breaking
+
+- The Basic look is gone, and with it the Fish/Basic switch in the account
+  menu and the status page setting. The dashboard and status pages that used
+  it now show Uptime Fish, and a status page that has **Use the account's
+  theme** ticked shows that theme, whose colours anyone can then read. In
+  the API, a status page's `look` is ignored on input and absent from
+  responses and exports; older exports still import.
+
+- Rust code that uses `uptimefish_storage` must drop `PageLook` and the
+  `look` fields of `StatusPage` and `StatusPageInput`. In `uptimefish_api`,
+  `ExportStatusPage` has no `look` and `PageInput::look` is a placeholder to
+  fill with `Default::default()`. In
+  `uptimefish_core::theme`, code that builds a `ThemePack` or `Preset` with
+  every field must add `scenery`, exhaustive matches on `FontStack` must
+  handle `Slab`, and `FontStack::ALL` and `PRESETS` are longer.
+
+## 0.13.0 - 2026-12-26
+
+- **Import and export** under **Settings → Import & export**, for owners and
+  admins: move monitors, groups, alert channels, status pages and maintenance
+  windows here from Uptime Worker, Uptime Kuma or another Uptime Fish. The
+  file's kind is recognised, a preview lists what would be created or left
+  out before anything is saved, and duplicates are skipped or overwritten.
+  Check history is not imported, heartbeats get new ping URLs, shown once,
+  and Uptime Worker's alert channels must be added again, because it does not
+  export their secrets. Exports leave out channel secrets. The same is
+  available as `GET /api/v1/export`, `POST /api/v1/import`,
+  `uptimefish export` and `uptimefish import`; only
+  `uptimefish export --include-secrets` writes secrets.
+
+- **Check now:** a monitor can be checked at once from its row, its page,
+  an incident, quick search or, for many, the bulk bar, and through
+  `POST /api/v1/monitors/{id}/check`. The result is listed with the others and
+  can open or resolve an incident. Asking often leaves the uptime alone, adds
+  nothing toward "Down after", and holds up no scheduled check. Agents and
+  heartbeats run on their own time and have no button. A monitor that is added, resumed, or changed in what it checks is also
+  checked at once, instead of an interval later.
+
+- The Monitors list shows what each monitor checks, or why it is down, and
+  its 30-day uptime. It can be filtered by status, type, group, tag, agent
+  and missing alerts, with the number of monitors each choice would show
+  beside the other filters, and searched by address, group and tag as well as
+  name. Filters in use are listed above the table and go away one by one. Any column heading sorts.
+  A row opens to its last check and to View, Check now, Pause, Edit and
+  Duplicate.
+
+- A monitor's page starts with what is wrong, since when and why, with the
+  buttons to act on it beside its name. It says when the next check runs,
+  how long the monitor was down in each period, and how its response times
+  were, and can list only the failed checks. Heartbeats show when the last
+  ping came and when the next is due.
+
+- Incidents can be filtered by state, monitor, period and cause. Ongoing
+  ones come first however old they are, here and under the bell. An
+  incident's page has its duration, a timeline from the outage to the
+  recovery, and the way to the monitor's other incidents.
+
+- Quick search (Ctrl K) also acts: "pause orders", "check orders", "new
+  channel". It finds monitors by address, and offers to add one for an
+  address nothing checks yet.
+
+- A monitor can be duplicated. Headers that may hold a secret are left out
+  and named, to enter again.
+
+- Buttons say what they did in a short notice, with a button that takes a
+  pause back, and no longer reload the page or lose a selection. A form is
+  sent once however often its button is pressed, a notice says when the
+  server cannot be reached, and signing in again after a session has ended
+  leads back to the page.
+
+- Keyboard shortcuts: `/` searches the page, `?` lists the rest. They can
+  be turned off there.
+
+- Fixed: deleting monitors from the bulk bar asks first. The question was
+  there but never shown.
+
+- Fixed: a heartbeat whose pings are not stored read as 0% up on the
+  Monitors list after one that did not come. It is counted by the clock now,
+  as on its own page.
+
+- A paused monitor's uptime ends at the pause, and does not go on counting
+  an outage nobody watched the end of. Times "ago" are rounded down, as
+  durations are.
+
+- API: `GET /incidents` takes `status`, `monitor_id`, `since` and `q`,
+  `GET /monitors/{id}/incidents` takes `status`, and
+  `GET /monitors/{id}/results` takes `outcome=down`.
 
 - Setting up a monitor takes less: the name is optional (the host is used),
   `https://` is assumed when a URL has no scheme, options most checks do not
@@ -88,8 +168,16 @@ cut.
   shown and can add an alert channel to them. The table no longer jumps when
   a monitor is selected.
 
-- Times are shown in the browser's time zone, with the zone named. Pages
-  without scripts stay in UTC.
+- The lists under Settings, Status Pages and Maintenance say more in less
+  room: how many monitors use a channel, when a token expires, whether a
+  status page is up, how long a window has left. Long lists have a search
+  field. A channel can be turned off and on from the list, a past window can
+  be repeated, and monitors can be found and ticked together when planning
+  maintenance or editing a status page. Saving and deleting there say so.
+
+- Times are shown in the browser's time zone, with the zone named. The
+  maintenance form is filled in in UTC and shows the same times in the
+  browser's zone. Pages without scripts stay in UTC.
 
 - A monitor's page updates itself while it waits for a first check or is
   down. Status pages say how many services are down. On phones, check
@@ -111,26 +199,32 @@ cut.
   for them. Importing monitors, and resuming ones that were paused when the
   server started, no longer reads every monitor once for each.
 
-- Five more built-in themes: Deep Sea, Kelp, Coral, Sonar and Newsprint,
-  each with dark and light colours, fonts and corners.
+- Five built-in themes in the theme editor: Deep Sea, Kelp, Coral, Sonar
+  and Newsprint, each with dark and light colours, fonts and corners. Under
+  **Start from**, choosing one, or the Fish look, opens it as an unsaved
+  draft to preview, change and save.
 
-- The studio saves the same theme pack as the API, through the same contrast
-  checks.
+- A theme editor under Account → Theme (`/account/theme`) for owners and
+  admins: colour pickers for dark and light, fonts and corner radius, with a
+  live preview of the page as you change them. It saves the same theme pack
+  as the API, through the same contrast checks, and shows each problem by
+  its field.
 
 - Theming tools for people and agents: `GET /api/v1/theme/fish` returns the
-  Fish theme's colours as a valid pack to start from, and
+  Fish look's colours as a valid pack to start from, and
   `GET /api/v1/theme/guide` serves a theming guide
   ([crates/api/THEMING.md](crates/api/THEMING.md)) an agent can follow with
   just an API token. `uptimefish theme fish|validate|css|schema|guide` does
   the same offline, with no configuration or database.
 
 - Theme packs: an account can lay its own colours, fonts and corner radius
-  over the Fish theme with `PUT /api/v1/theme`, for example from an AI agent.
+  over the Fish look with `PUT /api/v1/theme`, for example from an AI agent.
   Packs are data, not CSS: colours are `#rrggbb`, fonts come from a list of
   system stacks, and every palette must pass the same WCAG contrast checks
-  as the Fish theme. `POST /api/v1/theme/validate` lists every problem
+  as the built-in looks. `POST /api/v1/theme/validate` lists every problem
   and `GET /api/v1/theme/schema` serves a JSON Schema. Status pages opt in
-  with `use_theme` (migration 0009). After migrating, an older build refuses
+  with `use_theme` (migration 0009); Basic is never themed, and the Account
+  page can reset to the Fish look. After migrating, an older build refuses
   to start against the database.
 
 - Embedded servers can share an engine limits source with
@@ -153,26 +247,14 @@ cut.
 
 ### Breaking
 
-- The Basic look is gone, and with it the Fish/Basic switch in the account
-  menu and the status page setting. The dashboard and status pages that used
-  it now show Uptime Fish, and a status page that has **Use the account's
-  theme** ticked shows that theme, whose colours anyone can then read. In
-  the API, a status page's `look` is ignored on input and absent from
-  responses and exports; older exports still import.
-
-- Rust code that uses `uptimefish_storage` must drop `PageLook` and the
-  `look` fields of `StatusPage` and `StatusPageInput`. In `uptimefish_api`,
-  `ExportStatusPage` has no `look` and `PageInput::look` is a placeholder to
-  fill with `Default::default()`. `uptimefish_web::theme::LOOK_COOKIE` is
-  gone.
-
 - Migration 0010 drops the SQLite index on raw results by time and, on
   Postgres, adds an index on incidents. After migrating, an older build
   refuses to start against the database: back up first, and upgrade both
-  nodes of a pair together.
+  nodes of a pair together. Migrations 0009 (themed status pages) and 0011
+  (checks made on request are left out of uptime) apply at the same time.
 
 - Rust implementations of `Storage` must add `active_monitor`,
-  `monitor_state`, `recent_incidents` and `channel_monitor_counts`, and code that builds a
+  `monitor_state` and `recent_incidents`, and code that builds a
   `PublicMonitor` must set its `id`, which is not serialized. Servers that
   compress responses should skip `uptimefish_web::STATUS_PAGE_ROUTE`, whose
   pages arrive compressed.

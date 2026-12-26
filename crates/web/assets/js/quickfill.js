@@ -1,9 +1,9 @@
 // Shortcuts on longer forms: words to start an update with, a length that
-// fills in a maintenance window's end, a filter over a long list of ticks
-// and an address made from a title. Each only types into fields that can be
-// filled in without it. Behaviour hangs off data attributes, so a form that
-// comes back with errors needs setting up only where it shows something.
-import { zoneName } from "./time.js";
+// fills in a maintenance window's end and an address made from a title. Each
+// only types into fields that can be filled in without it. Behaviour hangs
+// off data attributes, so a form that comes back with errors needs setting up
+// only where it shows something. Lists of boxes to tick are in settings.js.
+import { ago, ahead, lengthWords, zoneName } from "./time.js";
 
 /* Updates: [data-starter="#id"] puts its data-words into that field. */
 
@@ -58,18 +58,6 @@ function localFields(box) {
   });
 }
 
-function inWords(minutes) {
-  const parts = [
-    [Math.floor(minutes / 1440), "day"],
-    [Math.floor((minutes % 1440) / 60), "hour"],
-    [Math.round(minutes % 60), "minute"],
-  ];
-  return parts
-    .filter(([n]) => n)
-    .map(([n, unit]) => n + " " + unit + (n === 1 ? "" : "s"))
-    .join(" ");
-}
-
 function windowParts(box) {
   const [starts, ends] = box.querySelectorAll('input[type="datetime-local"]');
   return { starts, ends, lengths: [...box.querySelectorAll("[data-minutes]")] };
@@ -100,16 +88,19 @@ function describe(box) {
   nameZone(starts);
   nameZone(ends);
   let words = "";
-  if (box.querySelector(".error")) {
-    words = minutes > 0 ? "Lasts " + inWords(minutes) + "." : ""; // The error says what is wrong.
-  } else if (minutes <= 0) {
-    words = "The end needs to be after the start.";
-  } else if (read(ends) <= Date.now()) {
-    words = "This has already ended.";
-  } else if (minutes > 0) {
-    words = "Lasts " + inWords(minutes) + ".";
+  if (minutes > 0 && read(ends) > Date.now()) {
+    const wait = (read(starts) - Date.now()) / 1000;
+    words = (wait > 0 ? "Starts " + ahead(wait) : "Started " + ago(-wait)) + " and lasts " + lengthWords(minutes) + ".";
+  } else if (!box.querySelector(".error") && !Number.isNaN(minutes)) {
+    // The error, where there is one, says what is wrong.
+    words = minutes > 0 ? "This has already ended." : "The end needs to be after the start.";
   }
-  box.querySelector("[data-window-words]").textContent = words + skipped(starts) + skipped(ends);
+  words += skipped(starts) + skipped(ends);
+  const note = box.querySelector("[data-window-words]");
+  // It is read out when it changes, so leave it alone when it has not.
+  if (note.textContent !== words) {
+    note.textContent = words;
+  }
 }
 
 function windowChanged(field) {
@@ -137,36 +128,6 @@ function startNow(button) {
   const { starts } = windowParts(button.closest("[data-window]"));
   write(starts, Date.now());
   windowChanged(starts);
-}
-
-/* Lists of ticks: [data-ticks] holds rows marked [data-item]. */
-
-const box = (item) => item.querySelector('input[type="checkbox"]');
-
-function count(list) {
-  const boxes = [...list.querySelectorAll("[data-item]")].map(box);
-  list.querySelector("[data-ticked]").textContent = boxes.filter((tick) => tick.checked).length + " of " + boxes.length + " selected";
-}
-
-function find(field) {
-  const list = field.closest("[data-ticks]");
-  const words = field.value.trim().toLowerCase();
-  let shown = 0;
-  list.querySelectorAll("[data-item]").forEach((item) => {
-    const name = item.querySelector("label")?.textContent ?? item.textContent;
-    item.hidden = !name.toLowerCase().includes(words);
-    shown += item.hidden ? 0 : 1;
-  });
-  list.querySelector("[data-none]").hidden = shown > 0;
-}
-
-// The ones the filter hides keep their ticks: nobody sees them change.
-function tickAll(button) {
-  const list = button.closest("[data-ticks]");
-  list.querySelectorAll("[data-item]:not([hidden])").forEach((item) => {
-    box(item).checked = button.dataset.tick === "all";
-  });
-  count(list);
 }
 
 /* Addresses: [data-slug-from="#id"] follows that field until it is edited.
@@ -201,18 +162,12 @@ document.addEventListener("click", (event) => {
     setLength(button);
   } else if (button.matches("[data-start-now]")) {
     startNow(button);
-  } else if (button.matches("[data-tick]")) {
-    tickAll(button);
   }
 });
 
 document.addEventListener("input", (event) => {
   const field = event.target;
-  if (field.matches("[data-find]")) {
-    find(field);
-  } else if (field.closest("[data-ticks]") && field.type === "checkbox") {
-    count(field.closest("[data-ticks]"));
-  } else if (field.closest("[data-window]")) {
+  if (field.closest("[data-window]")) {
     carry(field, new Date(field.value).getTime());
     windowChanged(field);
   } else if (field.matches("[data-slug-of]")) {
@@ -225,13 +180,6 @@ document.addEventListener("input", (event) => {
   }
 });
 
-// Enter in the filter would send the form it sits in.
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && event.target instanceof Element && event.target.matches("[data-find]")) {
-    event.preventDefault();
-  }
-});
-
 function setUp() {
   document.querySelectorAll("[data-window]").forEach((box) => {
     if (windowParts(box).starts.name) {
@@ -240,14 +188,14 @@ function setUp() {
     describe(box);
   });
   document.querySelectorAll("[data-slug-from]").forEach(followTitle);
-  document.querySelectorAll("[data-ticks]").forEach(count);
 }
 
 setUp();
 document.addEventListener("htmx:load", setUp);
 
 /* A status page's sections: adding or moving one sends the form and shows
-   it again. Focus goes to the section that changed, not to the top. */
+   it again. The focus goes to the same button of the section that moved, so
+   it can be pressed again, and to a new section's name, which is typed next. */
 document.addEventListener("htmx:afterSettle", (event) => {
   const parameters = event.detail.requestConfig?.parameters;
   const op = parameters?.op ?? parameters?.get?.("op");
@@ -257,12 +205,16 @@ document.addEventListener("htmx:afterSettle", (event) => {
   }
   const [kind, n] = op.split(":");
   const at = { add: names.length, up: n - 1, down: Number(n) + 1, remove: Math.max(1, n - 1) }[kind];
-  const field = names[Math.min(at, names.length) - 1];
+  // At either end the button is off, and a last section has none.
+  const found = ["#section-" + kind + "-" + at, "#section-" + (kind === "up" ? "down" : "up") + "-" + at, "#section-down-" + at, "#section-add"]
+    .map((id) => document.querySelector(id))
+    .find((button) => button && !button.disabled);
+  const target = kind === "add" ? names[names.length - 1] : found;
   requestAnimationFrame(() => {
-    field?.focus({ preventScroll: true });
-    field?.scrollIntoView({ block: "nearest" });
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
     if (kind === "add") {
-      field?.select();
+      target?.select();
     }
   });
 });

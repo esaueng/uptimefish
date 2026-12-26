@@ -36,7 +36,7 @@ document.addEventListener("htmx:afterSettle", () => {
 let stale = false;
 
 async function badge() {
-  const response = await fetch("/fragments/mood", { headers: { "HX-Request": "true" } });
+  const response = await fetch("/fragments/mood", { headers: { "HX-Request": "true", "HX-Current-URL": location.href } });
   // Signed out: say so, or the tab would look calm through an outage.
   const login = response.headers.get("HX-Redirect");
   if (login) {

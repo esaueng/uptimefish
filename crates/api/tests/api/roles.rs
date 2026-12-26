@@ -29,6 +29,7 @@ async fn viewers_only_read() {
         ("PUT", format!("/api/v1/monitors/{id}")),
         ("DELETE", format!("/api/v1/monitors/{id}")),
         ("POST", format!("/api/v1/monitors/{id}/pause")),
+        ("POST", format!("/api/v1/monitors/{id}/check")),
         ("POST", "/api/v1/channels".to_owned()),
         ("POST", "/api/v1/status-pages".to_owned()),
         ("POST", "/api/v1/tokens".to_owned()),

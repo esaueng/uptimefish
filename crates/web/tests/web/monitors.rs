@@ -182,7 +182,7 @@ async fn the_head_shows_the_state_and_the_target() {
     assert!(shown.contains(
         "href=\"https://example.com/health\" target=\"_blank\" rel=\"noopener noreferrer\""
     ));
-    assert!(shown.contains("data-copy=\"#target\""));
+    assert!(shown.contains("data-copy=\"https://example.com/health\""));
     assert!(down.contains("<span class=\"figure-note\">3 of 3 failed</span>"));
     assert!(!down.contains("aria-label=\"Figures\" hidden"));
 
@@ -209,8 +209,13 @@ async fn chart_ranges_work_as_links_and_in_place() {
         .await;
     let page = get(&app, &owner, &format!("/monitors/{id}?range=7d")).await;
     for range in ["24h", "7d", "30d", "90d"] {
+        let query = if range == "24h" {
+            String::new() // What the page shows anyway.
+        } else {
+            format!("?range={range}")
+        };
         let link = format!(
-            "<a href=\"/monitors/{id}?range={range}\" data-range=\"/monitors/{id}/series.json?range={range}\"{}>",
+            "<a id=\"range-{range}\" href=\"/monitors/{id}{query}\" data-range=\"/monitors/{id}/series.json?range={range}\"{}>",
             if range == "7d" {
                 " aria-current=\"true\""
             } else {
@@ -364,7 +369,7 @@ async fn maintenance_counts_from_its_start() {
     assert!(page.contains(&edit));
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
     let page = get(&app, &viewer, &path).await;
-    assert!(!page.contains(&edit) && page.contains("<a href=\"/maintenance\">Upgrade</a>"));
+    assert!(!page.contains(&edit) && page.contains(" href=\"/maintenance\">Upgrade</a>"));
 }
 
 /// Editing a job that pings us does not promise it a new URL.

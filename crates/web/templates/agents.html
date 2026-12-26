@@ -2,6 +2,7 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% import "art.html" as art %}
+{% import "lists.html" as l %}
 {% block content %}
 {% if let Some(created) = created %}
 {% include "agent_secret.html" %}
@@ -12,8 +13,8 @@
   </div>
   {% if layout.can_edit() %}
   <details class="adder"{% if !errors.is_empty() %} open{% endif %}>
-    <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New agent</span><span class="when-open">Close</span></summary>
-    <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+    <summary class="button primary" data-key="n">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New agent</span><span class="when-open">Close</span></summary>
+    <form class="form" method="post" action="/settings/agents" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       {% call m::form_error(errors) %}{% endcall %}
       {% call m::input("name", "Name", form_name, "text", "Where it runs, such as Office NAS.", errors) %}{% endcall %}
       {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. The local addresses it may check, separated by commas, such as 192.168.1.0/24, 10.0.0.0/8. They only fill in the install command you get next; they are not stored.", errors) %}{% endcall %}
@@ -28,22 +29,24 @@
     <p>{% if layout.can_edit() %}Add one to watch what only your own network can see. You get a command to paste on a machine with Docker, and that is all it takes.{% else %}An owner or admin can add one to watch what only your own network can see.{% endif %}</p>
   </div>
   {% else %}
-  <ul class="list tiled">
+  {% if searched() %}{% call l::search("agent-search", "agent-list", "Find an agent") %}{% endcall %}{% endif %}
+  <ul class="list tiled" id="agent-list">
     {% for agent in agents %}
-    <li data-row-link>
+    <li data-item="{{ agent.name }} {{ agent.status }}" data-row-link>
       <span class="tile">{% call i::icon("server") %}{% endcall %}</span>
       <div class="grow">
         <a class="title" href="/settings/agents/{{ agent.id }}">{{ agent.name }}</a>
         <div class="sub"><span class="status status-{{ agent.class }}"><span class="dot dot-sm dot-{{ agent.class }}" aria-hidden="true"></span>{{ agent.status }}</span></div>
       </div>
       <dl class="row-facts">
-        <div><dt>Last seen</dt><dd>{{ agent.last_seen }}</dd></div>
+        <div><dt>Last seen</dt><dd>{% if let Some(at) = agent.last_seen %}{{ at }}{% else %}Never{% endif %}</dd></div>
         <div><dt>Monitors</dt><dd>{{ agent.monitors }}</dd></div>
       </dl>
       <span class="row-go" aria-hidden="true">{% call i::icon("chevron-right") %}{% endcall %}</span>
     </li>
     {% endfor %}
   </ul>
+  {% call l::nothing("agent-list") %}{% endcall %}
   {% if layout.can_edit() %}<p class="card-foot">To use an agent, edit a monitor and choose it under “Runs from”.</p>{% endif %}
   {% endif %}
 </section>

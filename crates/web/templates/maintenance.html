@@ -1,39 +1,45 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
 {% import "art.html" as art %}
+{% import "lists.html" as l %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1>Maintenance</h1>
     <p class="summary">Planned work. While a window is open, checks still run, but they alert nobody and do not count against your uptime.</p>
   </div>
-  {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
+  {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new" data-key="n">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
 </div>
 {% if active.is_empty() && upcoming.is_empty() && past.is_empty() %}
 <section class="empty-state card">{% call art::boat("spot") %}{% endcall %}<h2>No maintenance planned</h2><p>Working on something? Schedule a window first, so it wakes nobody and does not dent your uptime.</p></section>
 {% else %}
+{% if searched() %}{% call l::search("window-search", "window-list", "Find a window by title or monitor") %}{% endcall %}{% endif %}
+{#- Refreshed when a window is ended here, or reaches its start or end. -#}
+<div id="window-list" hx-get="/maintenance" hx-select="#window-list" hx-trigger="uf-refresh from:body" hx-swap="outerHTML" hx-disinherit="*">
 {% if !active.is_empty() %}
 <section aria-labelledby="active-heading">
   <h2 id="active-heading" class="section-title">In progress</h2>
-  <div class="active-windows">
+  <ul class="active-windows">
   {% for w in active %}
-  <article class="card window-now">
+  <li data-item="{{ w.search }}" class="window-now">
     <span class="dot dot-maint" aria-hidden="true"></span>
     <div>
-      <h3>{{ w.title }}</h3>
-      <p><b class="t-maint">{{ w.timing }}</b> · {{ w.monitors }}</p>
-      <p class="meta">{{ w.span }}</p>
+      <h3 class="title">{{ w.title }}</h3>
+      <p><b class="t-maint">Ends {{ w.at }}</b> <span class="sep" aria-hidden="true">·</span> <span class="meta">{{ w.times }}</span></p>
+      {% call names(w) %}{% endcall %}
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
-      <form method="post" action="/maintenance/{{ w.id }}/end" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost"><button type="submit" class="button">{% call i::icon("check") %}{% endcall %}End now</button></form>
-      <a class="button subtle" href="/maintenance/{{ w.id }}/edit">Edit<span class="visually-hidden"> {{ w.title }}</span></a>
-      <a class="button subtle quiet-delete" href="/maintenance/{{ w.id }}/delete">Delete<span class="visually-hidden"> {{ w.title }}</span></a>
+      {#- The same id as Repeat below: when the window ends, the focus moves
+          from the one to the other. -#}
+      <form method="post" action="/maintenance/{{ w.id }}/end"><button type="submit" class="button" id="act-{{ w.id }}" data-act="/maintenance/{{ w.id }}/end">{% call i::icon("check") %}{% endcall %}End now<span class="visually-hidden">: {{ w.title }}</span></button></form>
+      <a class="button subtle" id="edit-{{ w.id }}" href="/maintenance/{{ w.id }}/edit">Edit<span class="visually-hidden"> {{ w.title }}</span></a>
+      <a class="button subtle quiet-delete" id="delete-{{ w.id }}" href="/maintenance/{{ w.id }}/delete">Delete<span class="visually-hidden"> {{ w.title }}</span></a>
     </div>
     {% endif %}
-  </article>
+  </li>
   {% endfor %}
-  </div>
+  </ul>
 </section>
 {% endif %}
 <section aria-labelledby="upcoming-heading">
@@ -49,33 +55,43 @@
   <h2 id="past-heading" class="section-title">Past</h2>
   {% call windows(past) %}{% endcall %}
   {% if !older.is_empty() %}
-  <details class="fold">
-    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Show {{ older.len() }} older</span></summary>
+  <details class="fold" id="older-windows">
+    <summary id="older-windows-toggle">{% call i::icon("chevron-right") %}{% endcall %}<span>Show {{ older.len() }} older</span></summary>
     {% call windows(older) %}{% endcall %}
   </details>
   {% endif %}
 </section>
 {% endif %}
+</div>
+{% call l::nothing("window-list") %}{% endcall %}
 {% endif %}
 {% endblock %}
+
+{% macro links(window, monitors) %}{% for m in monitors.iter() %}<a id="w{{ window }}-m{{ m.id }}" href="/monitors/{{ m.id }}">{{ m.name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% endmacro %}
+
+{#- The monitors a window covers: a few by name, the rest one click away. -#}
+{% macro names(w) %}
+<div class="window-names">{% if w.named.is_empty() %}No monitors{% else %}<span>{% call links(w.id, w.named) %}{% endcall %}</span>{% if !w.more.is_empty() %} <details id="names-{{ w.id }}"><summary id="more-{{ w.id }}">{{ w.more.len() }} more<span class="visually-hidden"> monitors</span>{% call i::icon("chevron-down") %}{% endcall %}</summary>{% call links(w.id, w.more) %}{% endcall %}</details>{% endif %}{% endif %}</div>
+{% endmacro %}
 
 {% macro windows(rows) %}
 <ul class="card flush list windows">
   {% for w in rows %}
-  <li>
+  <li data-item="{{ w.search }}">
     <span class="dot dot-sm {% if w.state == "past" %}dot-paused{% else %}dot-maint{% endif %}" aria-hidden="true"></span>
     <div class="grow">
       <span class="title">{{ w.title }}</span>
-      <div class="sub"><span>{{ w.monitors }}</span></div>
+      {% call names(w) %}{% endcall %}
     </div>
     <div class="window-when">
-      {% if w.state == "past" %}<span>{{ w.state_label }} · {{ w.timing }}</span>{% else %}<b>{{ w.timing }}</b>{% endif %}
-      <span class="meta">{{ w.span }}</span>
+      {% if w.state == "past" %}<span>Completed {{ w.at }}, after {{ w.length }}</span>{% else %}<b>Starts {{ w.at }}, for {{ w.length }}</b>{% endif %}
+      <span class="meta">{{ w.times }}</span>
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
-      <a class="button small" href="/maintenance/{{ w.id }}/edit">Edit<span class="visually-hidden"> {{ w.title }}</span></a>
-      <a class="button small subtle quiet-delete" href="/maintenance/{{ w.id }}/delete">Delete<span class="visually-hidden"> {{ w.title }}</span></a>
+      {% if w.state == "past" %}<a class="button small" id="act-{{ w.id }}" href="/maintenance/new?copy={{ w.id }}" title="Schedule it again">{% call i::icon("refresh") %}{% endcall %}Repeat<span class="visually-hidden"> {{ w.title }}</span></a>{% endif %}
+      <a class="button small" id="edit-{{ w.id }}" href="/maintenance/{{ w.id }}/edit">Edit<span class="visually-hidden"> {{ w.title }}</span></a>
+      <a class="button small subtle quiet-delete" id="delete-{{ w.id }}" href="/maintenance/{{ w.id }}/delete">Delete<span class="visually-hidden"> {{ w.title }}</span></a>
     </div>
     {% endif %}
   </li>

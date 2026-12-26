@@ -7,4 +7,6 @@
 {% for (key, _, count) in counts.chips() %}
 <span class="n" id="count-{{ key.unwrap_or("all") }}" hx-swap-oob="true">{{ count }}</span>
 {% endfor %}
+{# Only while filters are in use is there a count of what they leave. #}
+{% if filtered %}<strong id="shown-count" hx-swap-oob="true">{{ table.shown() }}</strong>{% endif %}
 {% include "dashboard_table.html" %}

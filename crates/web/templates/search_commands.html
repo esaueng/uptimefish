@@ -1,4 +1,2 @@
-{% import "palette_items.html" as p -%}
-<ul class="palette-list" id="palette-list" role="listbox" aria-label="Commands">
-{% call p::items(layout.commands()) %}{% endcall %}
-</ul>
+{#- What quick search lists before anything is typed; every page has it. -#}
+{% let groups = crate::pages::shell::commands(layout) %}{% let query = "" %}{% include "search_list.html" %}

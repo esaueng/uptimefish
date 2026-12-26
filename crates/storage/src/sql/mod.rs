@@ -34,6 +34,7 @@ use uptimefish_core::{
     CheckResult, Incident, LocationId, Monitor, MonitorId, MonitorState, Timestamp,
 };
 
+use self::results::Counts;
 use super::{
     BEGIN_WRITE, DELETE_SOME_RESULTS, Db, LOCK_AGENT, LOCK_AGENT_RESULTS, LOCK_MAINTENANCE,
     LOCK_MONITOR, LOCK_MONITOR_LOCATION, LOCK_PAGE, LOCK_STATE, LOCK_SUBSCRIBER, LOCK_TO_DELETE,
@@ -50,11 +51,12 @@ use crate::outbox::{
 };
 use crate::{
     Account, Agent, AgentLiveness, AgentMark, AgentToken, ApiToken, Bucket, Channel, ChannelInput,
-    ClaimClock, DayUptime, Delivery, IncidentNote, IncidentRecord, MaintenanceFilter,
-    MaintenanceInput, MaintenanceWindow, MonitorGroup, MonitorRecord, MonitorSummary, NewApiToken,
-    NewDelivery, NewUser, Page, PageLayout, RollupBucket, SearchHit, SectionInput, Session,
-    StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, Storage, Subscriber,
-    SubscriberTarget, Subscription, Tag, TimeRange, TokenHash, Uptime, User, UserUpdate,
+    ClaimClock, DayUptime, Delivery, IncidentCounts, IncidentFilter, IncidentNote, IncidentRecord,
+    MaintenanceFilter, MaintenanceInput, MaintenanceWindow, MonitorGroup, MonitorRecord,
+    MonitorSummary, NewApiToken, NewDelivery, NewUser, Page, PageLayout, RollupBucket, SearchHit,
+    SectionInput, Session, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    Storage, Subscriber, SubscriberTarget, Subscription, Tag, TimeRange, TokenHash, Uptime, User,
+    UserUpdate,
 };
 
 type Pool = sqlx::Pool<Db>;
@@ -204,6 +206,21 @@ async fn ensure_monitor(conn: &mut Conn, account: AccountId, monitor: MonitorId)
         .await?
         .map(|_| ())
         .ok_or(StorageError::NotFound)
+}
+
+impl Store {
+    async fn append_batch(&self, batch: &[CheckResult], counts: Counts) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        results::lock_agent_results(&mut tx, batch).await?;
+        for result in in_lock_order(batch) {
+            results::append(&mut tx, result, counts).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -647,29 +664,15 @@ impl Storage for Store {
     }
 
     async fn append_results(&self, batch: &[CheckResult]) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.begin_write().await?;
-        results::lock_agent_results(&mut tx, batch).await?;
-        for result in in_lock_order(batch) {
-            results::append(&mut tx, result, false).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        self.append_batch(batch, Counts::Fully).await
     }
 
     async fn append_maintenance_results(&self, batch: &[CheckResult]) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.begin_write().await?;
-        results::lock_agent_results(&mut tx, batch).await?;
-        for result in in_lock_order(batch) {
-            results::append(&mut tx, result, true).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        self.append_batch(batch, Counts::Maintenance).await
+    }
+
+    async fn append_extra_results(&self, batch: &[CheckResult]) -> Result<()> {
+        self.append_batch(batch, Counts::Extra).await
     }
 
     async fn newest_result_at(&self, monitor: MonitorId) -> Result<Option<Timestamp>> {
@@ -686,6 +689,18 @@ impl Storage for Store {
         let mut conn = self.pool.acquire().await?;
         ensure_monitor(&mut conn, account, monitor).await?;
         results::list(&mut conn, monitor, range.check()?, page).await
+    }
+
+    async fn failed_results(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        range: TimeRange,
+        page: Page,
+    ) -> Result<Vec<CheckResult>> {
+        let mut conn = self.pool.acquire().await?;
+        ensure_monitor(&mut conn, account, monitor).await?;
+        results::failed(&mut conn, monitor, range.check()?, page).await
     }
 
     async fn uptime(
@@ -746,7 +761,7 @@ impl Storage for Store {
         // The append's shared lock keeps the monitor until the commit. If it
         // is already gone, the append skips the result and saving the state
         // fails with `NotFound`, which rolls the transaction back.
-        results::append(&mut tx, result, false).await?;
+        results::append(&mut tx, result, Counts::Fully).await?;
         incidents::save_state(&mut tx, result.monitor, state).await?;
         tx.commit().await?;
         Ok(())
@@ -799,7 +814,7 @@ impl Storage for Store {
         let mut tx = self.begin_write().await?;
         results::lock_agent_results(&mut tx, std::slice::from_ref(result)).await?;
         if results::lock_assigned(&mut tx, result.monitor, result.location).await? {
-            results::append(&mut tx, result, maintenance).await?;
+            results::append(&mut tx, result, Counts::in_maintenance(maintenance)).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -816,7 +831,7 @@ impl Storage for Store {
         if !results::lock_assigned(&mut tx, result.monitor, result.location).await? {
             return Err(StorageError::NotFound);
         }
-        results::append(&mut tx, result, false).await?;
+        results::append(&mut tx, result, Counts::Fully).await?;
         incidents::save_state(&mut tx, result.monitor, state).await?;
         tx.commit().await?;
         Ok(())
@@ -870,7 +885,24 @@ impl Storage for Store {
     }
 
     async fn incidents(&self, account: AccountId, page: Page) -> Result<Vec<IncidentRecord>> {
-        incidents::list(&self.pool, account, page).await
+        incidents::list(&self.pool, account, &IncidentFilter::default(), page).await
+    }
+
+    async fn filtered_incidents(
+        &self,
+        account: AccountId,
+        filter: &IncidentFilter,
+        page: Page,
+    ) -> Result<Vec<IncidentRecord>> {
+        incidents::list(&self.pool, account, filter, page).await
+    }
+
+    async fn incident_counts(
+        &self,
+        account: AccountId,
+        filter: &IncidentFilter,
+    ) -> Result<IncidentCounts> {
+        incidents::counts(&self.pool, account, filter).await
     }
 
     async fn monitor_incidents(
@@ -1022,8 +1054,8 @@ impl Storage for Store {
         channels::for_monitor(&mut conn, account, monitor).await
     }
 
-    async fn channel_monitor_counts(&self, account: AccountId) -> Result<Vec<(ChannelId, u64)>> {
-        channels::monitor_counts(&self.pool, account).await
+    async fn channel_links(&self, account: AccountId) -> Result<Vec<(MonitorId, ChannelId)>> {
+        channels::links(&self.pool, account).await
     }
 
     async fn record_delivery(&self, delivery: &NewDelivery) -> Result<Delivery> {

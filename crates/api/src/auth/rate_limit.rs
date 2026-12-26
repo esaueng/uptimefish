@@ -1,8 +1,8 @@
 //! In-memory rate limits for logins, heartbeat pings, status-page
-//! subscriptions and push agents.
+//! subscriptions, push agents and checks on request.
 //!
-//! Each limiter is a set of token buckets keyed by IP address, email or
-//! token hash. A bucket holds up to `capacity` tokens and refills at
+//! Each limiter is a set of token buckets keyed by IP address, email, token
+//! hash or id. A bucket holds up to `capacity` tokens and refills at
 //! `capacity` per `period`; each counted request takes one. The limits live
 //! in one process, which suits the single self-hosted binary; a hosted
 //! platform with several API processes also limits at its proxy.
@@ -51,6 +51,10 @@ pub(crate) const AGENT_RESULTS_PER_AGENT: (u32, Duration) = (1_000, Duration::fr
 /// new results arrive.
 pub(crate) const AGENT_CATCH_UP: f64 = 4.0;
 
+/// Checks a person may ask for per monitor, from everyone: three at once,
+/// then one every 10 s, twice as often as the shortest interval checks it.
+pub(crate) const CHECKS_PER_MONITOR: (u32, Duration) = (3, Duration::from_secs(30));
+
 /// How far to scale [`AGENT_RESULTS_PER_AGENT`] for an agent whose active
 /// monitors produce `per_minute` results a minute: to [`AGENT_CATCH_UP`]
 /// times that, and never below the base.
@@ -77,6 +81,8 @@ pub(crate) struct Limiters {
     pub agent: RateLimiter<u64>,
     /// Results, not calls, keyed by the agent's location id.
     pub agent_results: RateLimiter<u64>,
+    /// Keyed by the monitor's id.
+    pub check_now: RateLimiter<u64>,
 }
 
 impl Default for Limiters {
@@ -91,6 +97,7 @@ impl Default for Limiters {
             agent_ip: RateLimiter::new(AGENT_CALLS_PER_IP, MAX_KEYS),
             agent: RateLimiter::new(AGENT_CALLS_PER_AGENT, MAX_KEYS),
             agent_results: RateLimiter::new(AGENT_RESULTS_PER_AGENT, MAX_KEYS),
+            check_now: RateLimiter::new(CHECKS_PER_MONITOR, MAX_KEYS),
         }
     }
 }

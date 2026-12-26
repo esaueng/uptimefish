@@ -66,6 +66,16 @@ macro_rules! skip_locked {
     };
 }
 
+/// Joins each hour `h` to the results `r` that meet `$results`, up to and
+/// including the `WHERE` or `AND` before the conditions on the hours. SQLite
+/// joins a `CROSS JOIN` in the order written, so it looks up one hour's
+/// results after another.
+macro_rules! for_each_hour {
+    ($results:literal) => {
+        concat!("CROSS JOIN check_results r WHERE ", $results, " AND")
+    };
+}
+
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]
 #[path = "sql/mod.rs"]

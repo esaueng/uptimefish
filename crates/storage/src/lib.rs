@@ -99,7 +99,7 @@ pub use id::{
     MonitorGroupId, NoteId, OutboxId, SectionId, SessionId, StatusPageId, SubscriberId, TagId,
     UserId,
 };
-pub use incident::{IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
+pub use incident::{IncidentCounts, IncidentFilter, IncidentNote, IncidentRecord, MAX_NOTE_BYTES};
 pub use maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 pub use monitor::MonitorRecord;
 pub use outbox::{

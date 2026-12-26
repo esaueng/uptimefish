@@ -9,7 +9,7 @@
 {% if let Some(count) = full %}<div class="notice warn">You have {{ count }} themes of your own, which is as many as an account keeps. Delete one in <a href="/settings/appearance">Appearance</a> before you make another.</div>{% endif %}
 {% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>{% endif %}
 {% if !fixed.is_empty() %}<div class="notice success" role="status" tabindex="-1">Everything reads well now. {{ fixed.join(", ") }}. Save the theme to keep it.</div>{% endif %}
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
   <input type="hidden" name="started_from" value="{{ started_from }}">
   {% if let Some(own) = replaces %}<input type="hidden" name="replaces" value="{{ own.id }}">{% endif %}
   {#- Links in here say hx-boost="false": they are pages to go to, and would
@@ -134,12 +134,12 @@
   {% if let Some((name, json)) = saved_json %}
   <details class="more">
     <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Copy {{ name }}</span><span class="hint">The saved theme as JSON</span></summary>
-    <div class="snippet-box"><pre class="snippet" id="theme-json" tabindex="0"><code>{{ json }}</code></pre><button type="button" class="button small" data-copy="#theme-json">{% call i::icon("copy") %}{% endcall %}<span data-copy-label>Copy</span></button></div>
+    <div class="snippet-box"><pre class="snippet" id="theme-json" tabindex="0"><code>{{ json }}</code></pre><button type="button" class="button small" data-copy="#theme-json">{% call i::icon("copy") %}{% endcall %}<span>Copy</span></button></div>
   </details>
   {% endif %}
   <details class="more"{% if paste_error.is_some() %} open{% endif %}>
     <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Open a theme from JSON</span><span class="hint">Shows it here first; nothing is saved</span></summary>
-    <form class="form" method="post" action="{{ import_route }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+    <form class="form" method="post" action="{{ import_route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       <div class="field{% if paste_error.is_some() %} has-error{% endif %}">
         <label for="f-json">Theme JSON</label>
         <textarea id="f-json" name="json" rows="6" spellcheck="false"{% if paste_error.is_some() %} aria-invalid="true" aria-describedby="e-json"{% endif %}>

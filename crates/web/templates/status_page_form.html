@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if is_new() %}New{% else %}Edit{% endif %}</span></nav>
 <div class="page-head">
@@ -8,10 +9,7 @@
   {% if let Some(href) = view %}<a class="button" href="{{ href }}">{% call i::icon("external") %}{% endcall %}Open page</a>{% endif %}
 </div>
 {% call m::form_error(errors) %}{% endcall %}
-{#- show:none: a section's buttons send the form and show it again, and the
-    page should stay where it was. A form with errors moves to the first
-    (forms.js). -#}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" hx-swap="innerHTML show:none" class="card form" id="page-form" novalidate>
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="card form" id="page-form" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save,
       not a section's move button. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save page</button>
@@ -37,19 +35,14 @@
     {% if form.monitors.is_empty() %}
     <p class="muted">You have no monitors yet. <a href="/monitors/new">Add one</a>, then come back and list it here.</p>
     {% else %}
-    <div class="ticks" data-ticks>
-      <div class="ticks-tools">
-        {% if form.monitors.len() > 8 %}<span class="ticks-find">{% call i::icon("search") %}{% endcall %}<label class="visually-hidden" for="find-monitor">Find a monitor</label><input id="find-monitor" type="search" placeholder="Find a monitor…" autocomplete="off" spellcheck="false" data-find></span>{% endif %}
-        <span class="meta" data-ticked aria-live="polite"></span>
-        <button type="button" class="button small subtle" data-tick="all">Select all</button>
-        <button type="button" class="button small subtle" data-tick="none">Clear</button>
-      </div>
+    <div class="chooser" data-chooser>
+      {% call l::chooser("page-monitor-search", "page-monitors", searched()) %}{% endcall %}
       <div class="page-picks">
-      <table class="compact page-monitors{% if form.sections.len() == 1 %} one-section{% endif %}">
+      <table id="page-monitors" class="compact page-monitors{% if form.sections.len() == 1 %} one-section{% endif %}">
         <thead><tr><th scope="col"><span class="visually-hidden">Show</span></th><th scope="col">Monitor</th><th scope="col">Name on the page</th><th scope="col">Section</th><th scope="col">Order</th></tr></thead>
         <tbody>
         {% for choice in form.monitors %}
-        <tr data-item>
+        <tr data-item="{{ choice.name }} {{ choice.display_name }}">
           <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
           <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
           <td data-label="Name"><input type="text" name="display_name_{{ choice.id }}" value="{{ choice.display_name }}" placeholder="{{ choice.name }}" aria-label="Name on the page for {{ choice.name }}"{% if errors.has("monitors") && choice.name_too_long() %} aria-invalid="true" aria-describedby="e-monitors"{% endif %}></td>
@@ -62,7 +55,7 @@
         </tbody>
       </table>
       </div>
-      <p class="meta" data-none hidden>No monitor has that in its name.</p>
+      {% call l::nothing("page-monitors") %}{% endcall %}
     </div>
     {% endif %}
   </fieldset>
@@ -79,15 +72,15 @@
         <input id="section-name-{{ n }}" type="text" name="section_name_{{ n }}" value="{{ section.name }}" placeholder="No heading"{% if errors.has("sections") && section.too_long() %} aria-invalid="true" aria-describedby="e-sections"{% endif %}>
         {% if form.sections.len() > 1 %}
         <span class="section-tools">
-          <button type="submit" class="icon-button" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>
-          <button type="submit" class="icon-button" name="op" value="down:{{ n }}"{% if loop.last %} disabled{% endif %} aria-label="Move section {{ n }} down" title="Move down">{% call i::icon("arrow-down") %}{% endcall %}</button>
-          <button type="submit" class="icon-button" name="op" value="remove:{{ n }}" aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-up-{{ n }}" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-down-{{ n }}" name="op" value="down:{{ n }}"{% if loop.last %} disabled{% endif %} aria-label="Move section {{ n }} down" title="Move down">{% call i::icon("arrow-down") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-remove-{{ n }}" name="op" value="remove:{{ n }}" aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
         </span>
         {% endif %}
       </li>
       {% endfor %}
     </ol>
-    <p><button type="submit" class="button small" name="op" value="add">{% call i::icon("plus") %}{% endcall %}Add section</button></p>
+    <p><button type="submit" class="button small" id="section-add" name="op" value="add">{% call i::icon("plus") %}{% endcall %}Add section</button></p>
   </fieldset>
 
   <details class="more" id="page-options"{% if options_wrong() %} open{% endif %}>

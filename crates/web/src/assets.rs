@@ -84,14 +84,34 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/time.js"),
     },
     Asset {
-        name: "toasts.js",
+        name: "toast.js",
         content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../assets/js/toasts.js"),
+        bytes: include_bytes!("../assets/js/toast.js"),
     },
     Asset {
         name: "actions.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/actions.js"),
+    },
+    Asset {
+        name: "copy.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/copy.js"),
+    },
+    Asset {
+        name: "clicks.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/clicks.js"),
+    },
+    Asset {
+        name: "shortcuts.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/shortcuts.js"),
+    },
+    Asset {
+        name: "settings.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/settings.js"),
     },
     Asset {
         name: "palette.js",

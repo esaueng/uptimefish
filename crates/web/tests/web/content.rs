@@ -94,7 +94,7 @@ async fn ongoing_incidents_come_first_however_old() {
     in_order(
         &all.text,
         &[
-            r#"class="n">1</span>"#,
+            r#"id="count-open">1</span>"#,
             r#"id="ongoing-heading""#,
             "Stuck service",
             "Waiting for the &#60;host&#62;.",
@@ -105,23 +105,28 @@ async fn ongoing_incidents_come_first_however_old() {
             "/incidents?page=2",
         ],
     );
-    let ongoing = get("/incidents?show=ongoing").await;
-    assert!(ongoing.text.contains("Stuck service"));
-    assert!(!ongoing.text.contains("Flaky service"));
-    let resolved = get("/incidents?show=resolved").await;
-    assert!(resolved.text.contains("Flaky service"));
-    assert!(!resolved.text.contains("Stuck service"));
+    // Every monitor is a choice in the filters above the list.
+    let listed = |text: &str| {
+        let (_, list) = text.split_once(r#"id="incident-results""#).unwrap();
+        list.to_owned()
+    };
+    let ongoing = listed(&get("/incidents?status=open").await.text);
+    assert!(ongoing.contains("Stuck service"));
+    assert!(!ongoing.contains("Flaky service"));
+    let resolved = get("/incidents?status=resolved").await;
+    assert!(listed(&resolved.text).contains("Flaky service"));
+    assert!(!listed(&resolved.text).contains("Stuck service"));
     assert!(
         resolved
             .text
-            .contains("/incidents?show=resolved&#38;page=2")
+            .contains("/incidents?status=resolved&#38;page=2")
     );
-    let second = get("/incidents?show=resolved&page=2").await;
+    let second = get("/incidents?status=resolved&page=2").await;
     second.ok();
-    assert!(second.text.contains("Flaky service"));
-    assert!(second.text.contains(r#"href="/incidents?show=resolved""#));
+    assert!(listed(&second.text).contains("Flaky service"));
+    assert!(second.text.contains(r#"href="/incidents?status=resolved""#));
     // Anything else in the address shows everything.
-    get("/incidents?show=nonsense").await.ok();
+    get("/incidents?status=nonsense").await.ok();
 
     // The bell has it as well, though it is far from the newest.
     let bell = get("/fragments/notifications").await;
@@ -135,7 +140,7 @@ async fn empty_places_say_what_they_are_for() {
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
     for (path, words) in [
         ("/incidents", "Calm waters"),
-        ("/incidents?show=ongoing", "Nothing is down"),
+        ("/incidents?status=open", "Calm waters"),
         ("/status-pages", "Let people see for themselves"),
         ("/maintenance", "No maintenance planned"),
         ("/status-pages/new", "You have no monitors yet"),
@@ -204,14 +209,14 @@ async fn maintenance_is_split_into_now_next_and_over() {
         &[
             "In progress",
             "Right now",
-            "Ends in 1h",
+            "in 1 hour</time>",
             "Upcoming",
             "Tomorrow",
-            "Starts in 1d",
+            "in 1 day</time>, for 1 hour",
             "Next week",
             r#"id="past-heading""#,
             "Past 1",
-            "Lasted 2h",
+            ", after 2 hours",
             "Past 5",
             "Show 2 older",
             "Past 6",
@@ -419,7 +424,7 @@ async fn the_palette_offers_what_a_person_may_do() {
         "/monitors/new",
         "/status-pages/new",
         "/settings/appearance",
-        "data-palette-theme",
+        "data-press",
     ] {
         assert!(home.text.contains(command), "{command}");
     }
@@ -442,9 +447,13 @@ async fn the_palette_offers_what_a_person_may_do() {
         found.text
     );
     // Each group is named by its heading, and only the field is a tab stop.
-    assert!(found.text.contains(
-        r#"<li role="group" aria-labelledby="palette-found-1"><div class="palette-group micro" id="palette-found-1">Monitors</div>"#
-    ));
+    in_order(
+        &found.text,
+        &[
+            r#"<li role="group" aria-labelledby="pg-monitors">"#,
+            r#"id="pg-monitors" role="presentation">Monitors</div>"#,
+        ],
+    );
     for page in [&found.text, &home.text] {
         for option in page.split(r#"role="option""#).skip(1) {
             assert!(option.starts_with(r#" tabindex="-1""#));

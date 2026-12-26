@@ -44,7 +44,7 @@ use crate::id::{
     AccountId, AgentTokenId, ApiTokenId, ChannelId, IncidentId, MaintenanceId, MonitorGroupId,
     NoteId, OutboxId, SessionId, StatusPageId, SubscriberId, TagId, UserId,
 };
-use crate::incident::{IncidentNote, IncidentRecord};
+use crate::incident::{IncidentCounts, IncidentFilter, IncidentNote, IncidentRecord};
 use crate::maintenance::{MaintenanceFilter, MaintenanceInput, MaintenanceWindow};
 use crate::monitor::MonitorRecord;
 use crate::outbox::{
@@ -461,6 +461,11 @@ pub trait Storage: Send + Sync + 'static {
     /// them as maintenance checks, so no uptime figure includes them.
     async fn append_maintenance_results(&self, results: &[CheckResult]) -> Result<()>;
 
+    /// Like [`append_results`](Self::append_results), for checks someone
+    /// asked for soon after another: they are stored flagged, and the
+    /// rollups count them apart, so asking often changes no uptime figure.
+    async fn append_extra_results(&self, results: &[CheckResult]) -> Result<()>;
+
     /// When the newest stored result for the monitor started, from any
     /// location, or `None` without results. For the engine, which keeps an
     /// agent's late results from overriding newer ones across restarts.
@@ -468,6 +473,17 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Raw results in `range`, newest first.
     async fn results(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        range: TimeRange,
+        page: Page,
+    ) -> Result<Vec<CheckResult>>;
+
+    /// The failed results in `range`, newest first: [`results`](Self::results)
+    /// without the up ones, maintenance results included. See
+    /// [`crate::results`] for how it finds them.
+    async fn failed_results(
         &self,
         account: AccountId,
         monitor: MonitorId,
@@ -629,6 +645,28 @@ pub trait Storage: Send + Sync + 'static {
 
     /// The account's incidents, newest first.
     async fn incidents(&self, account: AccountId, page: Page) -> Result<Vec<IncidentRecord>>;
+
+    /// The account's incidents that `filter` selects, newest first. A filter
+    /// on another account's monitor selects nothing. `Invalid` if the text
+    /// is over 200 bytes or holds a NUL.
+    ///
+    /// A monitor has at most one unresolved incident, so with `open` set to
+    /// `Some(true)` a page of [`u32::MAX`] is every ongoing outage of the
+    /// account, one per monitor that is down, in one statement.
+    async fn filtered_incidents(
+        &self,
+        account: AccountId,
+        filter: &IncidentFilter,
+        page: Page,
+    ) -> Result<Vec<IncidentRecord>>;
+
+    /// How many incidents `filter` selects, unresolved and resolved. Its
+    /// `open` is ignored, so one call has the figures for either choice.
+    async fn incident_counts(
+        &self,
+        account: AccountId,
+        filter: &IncidentFilter,
+    ) -> Result<IncidentCounts>;
 
     /// One monitor's incidents, newest first.
     async fn monitor_incidents(
@@ -803,9 +841,9 @@ pub trait Storage: Send + Sync + 'static {
         monitor: MonitorId,
     ) -> Result<Vec<Channel>>;
 
-    /// How many monitors each of the account's channels alerts for, by
-    /// channel id. A channel no monitor uses is left out.
-    async fn channel_monitor_counts(&self, account: AccountId) -> Result<Vec<(ChannelId, u64)>>;
+    /// Every (monitor, channel) link in the account, by monitor then
+    /// channel, whether the channel is enabled or not.
+    async fn channel_links(&self, account: AccountId) -> Result<Vec<(MonitorId, ChannelId)>>;
 
     /// Logs a delivery. `NotFound` if its channel or incident is not in its
     /// account. Idempotent on [`NewDelivery::key`]: when an entry with the

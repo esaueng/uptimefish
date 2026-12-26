@@ -11,7 +11,7 @@
     {% if monitors.len() > Self::NAMED %}<li class="meta">and {{ monitors.len() - Self::NAMED }} more</li>{% endif %}
   </ul>
   <p>{% if monitors.len() == 1 %}All its check results and incidents go with it.{% else %}All their check results and incidents go with them.{% endif %} This cannot be undone. To stop checking but keep the history, pause instead.</p>
-  <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="form-actions">
+  <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="form-actions">
     {% for (id, _) in monitors %}<input type="hidden" name="id" value="{{ id }}">{% endfor %}
     <input type="hidden" name="return" value="{{ back }}">
     <input type="hidden" name="confirmed" value="1">

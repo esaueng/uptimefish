@@ -23,7 +23,7 @@
   <header><h2 id="password-heading">Change password</h2><p>Every other browser and phone logged in as you is logged out. This one stays.</p></header>
   <div class="fields narrow-card">
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
     {% call m::password("current_password", "Current password", "current-password", "", errors) %}{% endcall %}
     {% call m::password("new_password", "New password", "new-password", "At least 8 characters. A few random words are easy to remember and hard to guess.", errors) %}{% endcall %}
     {% call m::password("confirm_password", "New password again", "new-password", "", errors) %}{% endcall %}
@@ -34,7 +34,7 @@
 <section class="card form-grid" aria-labelledby="logout-heading">
   <header><h2 id="logout-heading">Log out</h2><p>Of this browser. Monitoring carries on without you.</p></header>
   <div class="fields">
-    <form method="post" action="/logout" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost"><button type="submit" class="button">{% call i::icon("logout") %}{% endcall %}Log out</button></form>
+    <form method="post" action="/logout" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync"><button type="submit" class="button">{% call i::icon("logout") %}{% endcall %}Log out</button></form>
   </div>
 </section>
 {% endblock %}

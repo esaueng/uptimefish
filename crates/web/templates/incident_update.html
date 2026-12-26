@@ -1,0 +1,23 @@
+{#- The form that posts an update on an incident. Pressed twice it posts
+    once, and it stops a refresh of the page that is on its way. The words
+    to start with are put in by quickfill.js. -#}
+<form class="form update-form" id="update" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false" hx-sync="#incident-now:drop" hx-disinherit="hx-boost hx-push-url hx-sync">
+  <div class="field{% if errors.has("body") %} has-error{% endif %}">
+    <label for="f-body">Post an update</label>
+    <div class="starters" role="group" aria-label="Start with">
+      {% if incident.open %}
+      <button type="button" class="chip" data-starter="#f-body" data-words="We are looking into this.">Looking into it</button>
+      <button type="button" class="chip" data-starter="#f-body" data-words="We have found the cause and are working on a fix.">Found the cause</button>
+      <button type="button" class="chip" data-starter="#f-body" data-words="A fix is in place and we are watching it.">Fix in place</button>
+      {% else %}
+      <button type="button" class="chip" data-starter="#f-body" data-words="This is fixed. Sorry for the trouble.">It is fixed</button>
+      <button type="button" class="chip" data-starter="#f-body" data-words="What happened: ">What happened</button>
+      {% endif %}
+    </div>
+    <textarea id="f-body" class="prose" name="body" rows="3" placeholder="What people should know"{% if errors.has("body") %} aria-invalid="true" aria-describedby="e-body h-body"{% else %} aria-describedby="h-body"{% endif %}>
+{{ body }}</textarea>
+    {% if let Some(message) = errors.get("body") %}<p class="error" id="e-body">{{ message }}</p>{% endif %}
+    <p class="hint" id="h-body">{% if shown_on.is_empty() %}No published status page lists this monitor, so only people who can log in here see updates.{% else %}Public: anyone can read it on {% for (title, slug) in shown_on %}<a href="/status/{{ slug }}">{{ title }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
+  </div>
+  <div><button type="submit" id="post-update" class="button{% if incident.open %} primary{% endif %}">Post update</button></div>
+</form>

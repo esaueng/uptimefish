@@ -145,7 +145,12 @@ async fn filters_search_and_sort() {
         .await;
     fragment.ok();
     assert_eq!(names(&fragment.text), ["Bravo"]);
-    assert!(fragment.text.contains("hx-trigger=\"every 30s\""));
+    // By itself, and at once after a button such as "Check now".
+    assert!(
+        fragment
+            .text
+            .contains("hx-trigger=\"every 30s, uf-refresh from:body\"")
+    );
     assert!(!fragment.text.contains("<html"));
     // Unknown values fall back to the defaults.
     assert_eq!(names(&get("/?status=nope&sort=nope").await).len(), 5);
@@ -238,6 +243,8 @@ async fn bulk_actions_pause_resume_and_delete() {
     ] {
         assert!(asked.text.contains(part), "{part}");
     }
+    // A step of its own, so that Back returns to the list.
+    assert_eq!(asked.header("hx-push-url"), Some("/?sort=name"));
     for id in [alpha, charlie] {
         assert!(app.store.monitor(account, id).await.is_ok());
     }
@@ -271,14 +278,15 @@ async fn row_details_load_when_opened() {
         );
     }
 
-    let details = get(format!("/fragments/monitors/{alpha}?q=a&sort=name")).await;
+    let details = get(format!("/fragments/monitors/{alpha}")).await;
     details.ok();
     assert!(!details.text.contains("<html"));
     for part in [
         "class=\"check-summary\"",
         &format!("id=\"pause-{alpha}\""),
-        "name=\"return\" value=\"/?q=a&#38;sort=name\"",
-        "<span class=\"micro\">Since</span>",
+        // It keeps the page, so the list stays as it is.
+        &format!("data-act=\"/monitors/{alpha}/pause\""),
+        "<dt>Since</dt>",
     ] {
         assert!(details.text.contains(part), "{part}");
     }
@@ -300,7 +308,6 @@ async fn row_details_load_when_opened() {
         poll.text
             .contains("hx-get=\"/fragments/monitors?sort=name\"")
     );
-    assert!(poll.text.contains("name=\"return\" value=\"/?sort=name\""));
 
     // Another account's monitor is not found, and a viewer gets no buttons
     // that would be refused.
@@ -342,7 +349,7 @@ async fn row_details_load_when_opened() {
 }
 
 /// Controls a filter replaces have ids, which the focus is given back by,
-/// and clearing the menu keeps the search and the order.
+/// and clearing them keeps the order.
 #[tokio::test]
 async fn filters_keep_their_ids_and_clear_alone() {
     let (app, owner, _) = seeded().await;
@@ -357,17 +364,22 @@ async fn filters_keep_their_ids_and_clear_alone() {
         "chip-all",
         "chip-down",
         "filter-summary",
-        "filter-down",
+        "filter-status-1",
         "group-toggle",
-        "sort-summary",
+        "sort-toggle",
     ] {
         assert!(page.text.contains(&format!("id=\"{id}\"")), "{id}");
     }
-    assert!(page.text.contains("href=\"/?q=b&#38;sort=name\">"));
-    assert!(page.text.contains("Clear filters</a>"));
-    // The search field clears itself.
-    let searched = app.get("/?q=b").cookie(&owner).send().await;
-    assert!(!searched.text.contains("Clear filters"));
+    // Each filter goes away alone, and all of them at once.
+    for href in ["/?q=b&#38;sort=name", "/?status=down&#38;sort=name"] {
+        assert!(page.text.contains(&format!("href=\"{href}\"")), "{href}");
+    }
+    assert!(
+        page.text
+            .contains("id=\"clear-filters\" href=\"/?sort=name\"")
+    );
+    let sorted = app.get("/?sort=name").cookie(&owner).send().await;
+    assert!(!sorted.ok().text.contains("clear-filters"));
 }
 
 #[tokio::test]
@@ -409,13 +421,26 @@ async fn a_bulk_action_adds_an_alert_channel() {
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
     assert_eq!(app.alerts(account, alpha).await, [mail]);
     for _ in 0..2 {
-        assert_eq!(add(ops.to_string()).await.redirect(), Some("/"));
+        let added = add(ops.to_string()).await;
+        assert_eq!(added.redirect(), Some("/"));
+        let notice = added.header("set-cookie").unwrap();
+        assert!(
+            notice.contains("good.Ops%20now%20alerts%20for%202%20monitors."),
+            "{notice}"
+        );
         let mut alerts = app.alerts(account, alpha).await;
         alerts.sort_unstable();
         assert_eq!(alerts, [ops, mail], "added to the one it had");
         assert_eq!(app.alerts(account, bravo).await, [ops]);
         assert!(app.alerts(account, charlie).await.is_empty());
     }
+    // One that is off is not said to alert.
+    let added = add(off.to_string()).await;
+    let notice = added.header("set-cookie").unwrap();
+    assert!(
+        notice.contains("info.Old%20pager%20is%20set%20for%202%20monitors"),
+        "{notice}"
+    );
 }
 
 #[tokio::test]

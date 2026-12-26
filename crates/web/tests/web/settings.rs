@@ -467,7 +467,7 @@ async fn a_new_channel_can_alert_for_existing_monitors() {
     assert!(
         both.header("set-cookie")
             .unwrap()
-            .starts_with("uf_done=channel-added-for.2;")
+            .starts_with("uf_notice=good.Channel%20added.%20It%20alerts%20for%202%20monitors.;")
     );
     let channels = app.store.channels(account).await.unwrap();
     let new = channels.iter().find(|c| c.name == "Both").unwrap().id;
@@ -485,7 +485,10 @@ async fn a_new_channel_can_alert_for_existing_monitors() {
     ];
     let off = app.post("/channels").cookie(&owner).form(&off).send().await;
     let cookie = off.header("set-cookie").unwrap();
-    assert!(cookie.starts_with("uf_done=channel-added-off."), "{cookie}");
+    assert!(
+        cookie.starts_with("uf_notice=good.Channel%20added.%20It%20is%20off"),
+        "{cookie}"
+    );
 
     // The choice survives a mistake elsewhere on the form.
     let refused = create("", &[]).await.text;

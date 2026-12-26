@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
+use serde::Deserialize;
 use uptimefish_core::{MonitorId, MonitorState, Status};
 use uptimefish_storage::{AccountId, MonitorRecord, Storage};
 
@@ -101,4 +102,19 @@ pub(crate) struct Confirm {
     pub action: String,
     pub button: &'static str,
     pub cancel: String,
+}
+
+/// The most entries a list shows without a search field above it.
+pub(crate) const UNSEARCHED: usize = 6;
+
+/// `?page=` for paged lists, counted from 1.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(crate) struct PageQuery {
+    pub page: Option<u32>,
+}
+
+impl PageQuery {
+    pub(crate) fn number(self) -> u32 {
+        self.page.unwrap_or(1).clamp(1, 10_000)
+    }
 }

@@ -18,11 +18,11 @@ use uptimefish_notify::Network;
 
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::done::said;
 use crate::error::WebError;
 use crate::format;
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 /// What the Tailscale card shows, ready for the template.
@@ -287,10 +287,7 @@ pub(crate) async fn remove_key(
         user = user.user.id.get(),
         "twingate: an owner removed the service key"
     );
-    Ok(said(
-        see_other(&headers, "/settings/networks"),
-        "key-removed",
-    ))
+    Ok(Notice::good("Key removed.").waiting(&state, see_other(&headers, "/settings/networks")))
 }
 
 /// A key error as a sentence for the form.

@@ -267,8 +267,8 @@ impl Drop for TempDir {
 mod tests {
     use super::*;
 
-    /// Both tests look at this process's demo directories and its runtime's
-    /// tasks, so they take turns.
+    /// Tests that run a demo take turns, as some look at this process's demo
+    /// directories.
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn options(listen: SocketAddr) -> DemoOptions {
@@ -347,6 +347,93 @@ mod tests {
         assert!(error.starts_with("cannot listen on"), "{error}");
         assert_eq!(tasks_left().await, 0, "a task outlived the demo");
         assert_eq!(demo_dirs(), Vec::<PathBuf>::new());
+    }
+
+    /// A visitor who has just signed in can have a made-up monitor checked,
+    /// and gets a made-up result: the hosts do not exist, so a real check
+    /// would fail with something other than a 503.
+    #[tokio::test]
+    async fn a_made_up_monitor_can_be_checked_at_once() {
+        use serde_json::Value;
+
+        let _turn = TURN.lock().await;
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let demo = tokio::spawn(run(options(listen), async {
+            let _ = stopped.await;
+        }));
+        let base = format!("http://{listen}");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while http.get(format!("{base}/login")).send().await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let form = format!(
+            "email={}&password={}&next=%2F",
+            uptimefish_web::demo::EMAIL.replace('@', "%40"),
+            uptimefish_web::demo::PASSWORD
+        );
+        let login = http
+            .post(format!("{base}/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("hx-request", "true")
+            .body(form)
+            .send()
+            .await
+            .unwrap();
+        let cookie = login.headers()["set-cookie"].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+
+        let monitors: Value = http
+            .get(format!("{base}/api/v1/monitors"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for (name, state) in [("Orders API", "down"), ("Inventory API", "up")] {
+            let monitor = monitors["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|monitor| monitor["name"] == name)
+                .unwrap_or_else(|| panic!("no {name}: {monitors}"));
+            let check = format!("{base}/api/v1/monitors/{}/check", monitor["id"]);
+            // Only the engine's own start is waited for, far less than the
+            // half minute it takes to find a monitor nobody told it of.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let result = loop {
+                let answer = http
+                    .post(&check)
+                    .header("cookie", &cookie)
+                    .header("x-uptimefish-csrf", "1")
+                    .send()
+                    .await
+                    .unwrap();
+                if answer.status().as_u16() != 503 {
+                    assert_eq!(answer.status().as_u16(), 200);
+                    break answer.json::<Value>().await.unwrap();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "never checked");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(result["outcome"]["state"], state, "{result}");
+            if state == "down" {
+                assert_eq!(result["outcome"]["failure"]["code"], 503, "{result}");
+            }
+        }
+        stop.send(()).unwrap();
+        demo.await.unwrap().unwrap();
     }
 
     #[tokio::test]

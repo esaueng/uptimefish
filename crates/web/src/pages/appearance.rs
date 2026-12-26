@@ -23,9 +23,9 @@ use uptimefish_core::theme::{Color, FontStack, PRESETS, Palette, ThemePack};
 use super::theme_editor::{self, PREVIEW_ROUTE};
 use super::{Confirm, html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::done::said;
 use crate::error::WebError;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::own_themes::{self, FISH, Themes};
 use crate::state::WebState;
 
@@ -396,7 +396,10 @@ pub(crate) async fn choose(
             actions::clear_account_theme(state.api(), &user).await?;
         }
     }
-    Ok(said(see_other(&headers, ROUTE), "theme-chosen"))
+    Ok(
+        Notice::good("Theme saved. Everyone in the account sees it now.")
+            .waiting(&state, see_other(&headers, ROUTE)),
+    )
 }
 
 const NOT_OFFERED: &str =
@@ -461,7 +464,7 @@ pub(crate) async fn delete(
     }
     themes.remove(&id);
     themes.keep(&state, &user).await?;
-    Ok(said(see_other(&headers, ROUTE), "theme-deleted"))
+    Ok(Notice::good("Theme deleted.").waiting(&state, see_other(&headers, ROUTE)))
 }
 
 /// `GET /account/theme/reset`: asks before going back to the Fish theme.

@@ -34,13 +34,13 @@ use uptimefish_core::theme::{
 };
 use url::form_urlencoded;
 
-use super::appearance::Picture;
+use super::appearance::{self, Picture};
 use super::{html, html_with};
 use crate::auth::{SignedIn, is_htmx, see_other};
-use crate::done::{THEME_MADE, said};
 use crate::error::{WebError, sentence};
 use crate::forms::{FieldErrors, SelectOption, options};
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::own_themes::{self, FISH, MAX_OWN, OwnTheme, Themes};
 use crate::state::WebState;
 
@@ -985,7 +985,11 @@ pub(crate) async fn save(
             // The list first: if the second write fails, nothing is lost.
             themes.keep(&state, &user).await?;
             actions::set_account_theme(state.api(), &user, value).await?;
-            Ok(said(see_other(&headers, ROUTE), THEME_MADE))
+            Ok(
+                Notice::good("Theme saved. Everyone in the account sees it now.")
+                    .link("Back to Appearance", appearance::ROUTE.to_owned())
+                    .waiting(&state, see_other(&headers, ROUTE)),
+            )
         }
         _ => html_with(
             StatusCode::UNPROCESSABLE_ENTITY,

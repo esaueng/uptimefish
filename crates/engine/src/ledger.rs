@@ -30,7 +30,9 @@ use crate::clock::Clock;
 /// How long after its slot a check's result is surely stored: the longest
 /// check timeout, 60 s, which the checker enforces, plus 30 s for waiting
 /// for a check permit and for the write. A result stored later still counts
-/// for its slot, but only in the figures read after it arrived.
+/// for its slot, but only in the figures read after it arrived. A slot that
+/// falls due while a slow check on request runs can be that late, as can
+/// those after it until the schedule has caught up.
 pub const SETTLE: Duration = Duration::from_secs(90);
 
 /// The longest window the figures can cover.

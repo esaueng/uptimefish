@@ -4,7 +4,7 @@
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/channels">Notification channels</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ layout.title }}</span></nav>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="card form" novalidate>
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="card form" novalidate>
   <h2>{{ layout.title }}</h2>
   {#- Radio cards that swap in the kind's own fields. The request is the
       group's, so it sends the kind alone, never what was typed below. -#}
@@ -12,7 +12,7 @@
     <legend class="label">Where should alerts go?</legend>
     <div class="picker picker-kinds">
       {% for option in form.kind_choices() %}
-      <label class="pick"><input type="radio" name="kind" value="{{ option.value }}"{% if option.selected %} checked{% endif %}>{% call i::icon(option.icon) %}{% endcall %}<b>{{ option.label }}</b><span class="hint">{{ option.hint }}</span></label>
+      <label class="pick"><input type="radio" name="kind" value="{{ option.value }}"{% if option.selected %} checked{% endif %} autocomplete="off">{% call i::icon(option.icon) %}{% endcall %}<b>{{ option.label }}</b><span class="hint">{{ option.hint }}</span></label>
       {% endfor %}
     </div>
     {% if let Some(message) = errors.get("kind") %}<p class="error" id="e-kind">{{ message }}</p>{% endif %}

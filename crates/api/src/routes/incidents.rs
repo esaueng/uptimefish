@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uptimefish_core::{Incident, MonitorId, Timestamp};
-use uptimefish_storage::{IncidentId, IncidentNote, IncidentRecord, NoteId};
+use uptimefish_storage::{IncidentFilter, IncidentId, IncidentNote, IncidentRecord, NoteId};
 
 use super::{List, Paging};
 use crate::auth::{Admin, CurrentUser, RequireRole};
@@ -54,15 +54,66 @@ impl From<IncidentNote> for NoteView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IncidentStatus {
+    Open,
+    Resolved,
+}
+
+impl IncidentStatus {
+    fn is_open(self) -> bool {
+        self == Self::Open
+    }
+}
+
+/// `?status=open|resolved&monitor_id=&since=&q=&limit=&offset=`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListQuery {
+    status: Option<IncidentStatus>,
+    monitor_id: Option<MonitorId>,
+    /// Unix milliseconds. Keeps incidents still going then or later.
+    since: Option<i64>,
+    /// Text in the monitor's name or the cause's description.
+    q: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u64>,
+}
+
+/// `?status=open|resolved&limit=&offset=`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MonitorListQuery {
+    status: Option<IncidentStatus>,
+    limit: Option<u32>,
+    offset: Option<u64>,
+}
+
 /// `GET /incidents`: newest first.
 pub(super) async fn list(
     State(state): State<ApiState>,
     current: CurrentUser,
-    Query(paging): Query<Paging>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Response, ApiError> {
-    let page = paging.page()?;
+    let page = Paging {
+        limit: query.limit,
+        offset: query.offset,
+    }
+    .page()?;
+    // Another account's monitor selects nothing, like one that is gone.
+    let filter = IncidentFilter {
+        open: query.status.map(IncidentStatus::is_open),
+        monitor: query.monitor_id,
+        since: query.since.map(Timestamp::from_unix_millis),
+        text: query.q,
+        ..IncidentFilter::default()
+    };
     let now = state.now();
-    let incidents = state.storage().incidents(current.account(), page).await?;
+    let incidents = state
+        .storage()
+        .filtered_incidents(current.account(), &filter, page)
+        .await?;
     let views = incidents
         .into_iter()
         .map(|record| IncidentView::new(record, now))
@@ -75,16 +126,25 @@ pub(super) async fn for_monitor(
     State(state): State<ApiState>,
     current: CurrentUser,
     Path(id): Path<u64>,
-    Query(paging): Query<Paging>,
+    Query(query): Query<MonitorListQuery>,
 ) -> Result<Response, ApiError> {
-    let page = paging.page()?;
+    let page = Paging {
+        limit: query.limit,
+        offset: query.offset,
+    }
+    .page()?;
     let account = current.account();
     // 404 for another account's monitor rather than an empty list.
     let monitor = state.storage().monitor(account, MonitorId(id)).await?;
+    let filter = IncidentFilter {
+        open: query.status.map(IncidentStatus::is_open),
+        monitor: Some(monitor.monitor.id),
+        ..IncidentFilter::default()
+    };
     let now = state.now();
     let incidents = state
         .storage()
-        .monitor_incidents(account, monitor.monitor.id, page)
+        .filtered_incidents(account, &filter, page)
         .await?;
     let views = incidents
         .into_iter()

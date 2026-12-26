@@ -1,24 +1,29 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
 {% import "art.html" as art %}
+{% import "lists.html" as l %}
 {% block content %}
 <section class="card flush" aria-labelledby="channels-heading">
   <div class="card-head">
     <div><h2 id="channels-heading">Notification channels</h2><p class="meta">Where alerts go when a monitor goes down or recovers.{% if layout.can_edit() && any_monitors && !channels.is_empty() %} To use a channel for more monitors, tick them on the <a class="link" href="/">Monitors</a> page and pick it under “Alert with”.{% endif %}</p></div>
-    {% if layout.can_edit() && !channels.is_empty() %}<a class="button primary" href="/channels/new">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
+    {% if layout.can_edit() && !channels.is_empty() %}<a class="button primary" href="/channels/new" data-key="n">{% call i::icon("plus") %}{% endcall %}New channel</a>{% endif %}
   </div>
 {% if channels.is_empty() %}
 <div class="empty-state">
   {% call art::lighthouse("spot spot-tall") %}{% endcall %}
   <h3>No channels yet</h3>
   <p>Without one, nobody hears when something goes down. Alerts can go to email, Slack, Discord, Telegram, Microsoft Teams, your phone or a webhook.</p>
-  {% if layout.can_edit() %}<a class="button primary" href="/channels/new">{% call i::icon("plus") %}{% endcall %}Add your first channel</a>
+  {% if layout.can_edit() %}<a class="button primary" href="/channels/new" data-key="n">{% call i::icon("plus") %}{% endcall %}Add your first channel</a>
   {% else %}<p>An owner or admin can add one.</p>{% endif %}
 </div>
 {% else %}
+{% if searched() %}{% call l::search("channel-search", "channel-list", "Find a channel") %}{% endcall %}{% endif %}
+{#- Turning a channel on or off refreshes this part; test results stay. -#}
+<div id="channel-list" hx-get="/channels" hx-select="#channel-list" hx-trigger="uf-refresh from:body" hx-swap="outerHTML" hx-disinherit="*">
+{% if silent > 0 %}<p class="list-note">{% call i::icon("bell-off") %}{% endcall %}<span>{% if silent == 1 %}1 monitor alerts nobody.{% else %}{{ silent }} monitors alert nobody.{% endif %} <a class="link" href="/?alerts=none">Monitors without alerts</a></span></p>{% endif %}
 <ul class="list tiled">
   {% for channel in channels %}
-  <li{% if !channel.enabled %} class="is-off"{% endif %}>
+  <li data-item="{{ channel.name }} {{ channel.kind }}{% if !channel.enabled %} off disabled{% endif %}"{% if !channel.enabled %} class="is-off"{% endif %}>
     <span class="tile">{% call i::icon(channel.icon) %}{% endcall %}</span>
     <div class="grow">
       {% if layout.can_edit() %}<a class="title" href="/channels/{{ channel.id }}/edit">{{ channel.name }}</a>{% else %}<span class="title">{{ channel.name }}</span>{% endif %}
@@ -27,23 +32,35 @@
         {% if channel.enabled %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>On</span>
         {% else %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Off</span><span>Sends no alerts</span>{% endif %}
         {% if channel.monitors > 0 %}<span>Used by {{ channel.monitors }} monitor{% if channel.monitors != 1 %}s{% endif %}</span>
-        {% else if any_monitors %}<span class="badge badge-warn">No monitor uses it, so it never alerts</span>
+        {% else if channel.unused %}<span class="badge badge-warn">No monitor uses it, so it never alerts</span>
+        {% else if any_monitors %}<span>No monitor uses it</span>
         {% else %}<span>No monitors to use it yet</span>{% endif %}
       </div>
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
       <form method="post" action="/channels/{{ channel.id }}/test" hx-post="/channels/{{ channel.id }}/test" hx-target="#test-{{ channel.id }}" hx-swap="innerHTML" hx-sync="this:drop">
-        <button type="submit" class="button small send-test" aria-label="Send test to {{ channel.name }}">{% call i::icon("send") %}{% endcall %}<span class="idle">Send test</span><span class="busy">Sending…</span></button>
+        <button type="submit" class="button small send-test" id="send-{{ channel.id }}" aria-label="Send test to {{ channel.name }}">{% call i::icon("send") %}{% endcall %}<span class="idle">Send test</span><span class="busy">Sending…</span></button>
       </form>
-      <a class="button small" href="/channels/{{ channel.id }}/edit" aria-label="Edit {{ channel.name }}">Edit</a>
-      <a class="button small danger-outline" href="/channels/{{ channel.id }}/delete" aria-label="Delete {{ channel.name }}">Delete</a>
+      <a class="button small" id="edit-{{ channel.id }}" href="/channels/{{ channel.id }}/edit" aria-label="Edit {{ channel.name }}">Edit</a>
+      <details class="menu">
+        <summary class="button small icon-only" id="more-{{ channel.id }}" title="More" aria-label="More for {{ channel.name }}">{% call i::icon("more") %}{% endcall %}</summary>
+        <div class="menu-panel">
+          {% let (verb, words, icon) = channel.switch() %}
+          <form method="post" action="/channels/{{ channel.id }}/{{ verb }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync">
+            <button type="submit" class="menu-item" id="switch-{{ channel.id }}" data-act="/channels/{{ channel.id }}/{{ verb }}" aria-label="{{ words }} {{ channel.name }}">{% call i::icon(icon) %}{% endcall %}{{ words }}</button>
+          </form>
+          <a class="menu-item danger" href="/channels/{{ channel.id }}/delete" aria-label="Delete {{ channel.name }}">{% call i::icon("trash") %}{% endcall %}Delete</a>
+        </div>
+      </details>
     </div>
-    <div class="test-result" id="test-{{ channel.id }}" aria-live="polite"></div>
+    <div class="test-result" id="test-{{ channel.id }}" aria-live="polite" hx-preserve="true"></div>
     {% endif %}
   </li>
   {% endfor %}
 </ul>
+</div>
+{% call l::nothing("channel-list") %}{% endcall %}
 {% endif %}
 </section>
 {% endblock %}

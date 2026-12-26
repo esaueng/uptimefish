@@ -198,6 +198,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
     assert_eq!(store.count_monitors(b.id).await.unwrap(), 0);
     assert!(store.account_states(b.id).await.unwrap().is_empty());
     not_found(store.results(b.id, m, range, Page::first(10)).await);
+    not_found(store.failed_results(b.id, m, range, Page::first(10)).await);
     not_found(store.uptime(b.id, m, range).await);
     not_found(
         store
@@ -242,7 +243,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
     not_found(store.delete_channel(b.id, a_channel.id).await);
     not_found(store.set_monitor_channels(b.id, m, &[]).await);
     not_found(store.monitor_channels(b.id, m).await);
-    assert!(store.channel_monitor_counts(b.id).await.unwrap().is_empty());
+    assert!(store.channel_links(b.id).await.unwrap().is_empty());
     assert!(
         store
             .deliveries(b.id, Page::first(10))

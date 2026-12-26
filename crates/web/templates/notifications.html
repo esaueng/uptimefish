@@ -4,19 +4,19 @@
 {% if ongoing.is_empty() %}
 <p class="notif-calm"><span class="dot dot-sm dot-up" aria-hidden="true"></span>Nothing is down right now.</p>
 {% else %}
-<p class="menu-label micro t-down">Ongoing: {{ open }}</p>
-<ul class="notif-list notif-open">
+<p class="menu-label micro t-down" aria-hidden="true">Ongoing: {{ open }}</p>
+<ul class="notif-list notif-open" aria-label="Ongoing">
   {% for incident in ongoing %}
   <li><a href="/incidents/{{ incident.id }}"><span class="dot dot-sm dot-down" aria-hidden="true"></span><span>{{ incident.monitor }}: {{ incident.cause }}</span><span class="meta">Down for {{ incident.duration }}</span></a></li>
   {% endfor %}
 </ul>
-{% if open > ongoing.len() %}<a class="menu-item" href="/incidents?show=ongoing">Show all {{ open }}</a>{% endif %}
+{% if open > ongoing.len() %}<a class="menu-item" href="/incidents?status=open">See all {{ open }} ongoing</a>{% endif %}
 {% endif %}
 {% if !resolved.is_empty() %}
-<p class="menu-label micro">Resolved</p>
-<ul class="notif-list">
+<p class="menu-label micro" aria-hidden="true">Resolved</p>
+<ul class="notif-list" aria-label="Resolved">
   {% for incident in resolved %}
-  <li><a href="/incidents/{{ incident.id }}"><span class="dot dot-sm dot-up" aria-hidden="true"></span><span>{{ incident.monitor }}: {{ incident.cause }}</span><span class="meta">{{ incident.started }}, for {{ incident.duration }}</span></a></li>
+  <li><a href="/incidents/{{ incident.id }}"><span class="dot dot-sm dot-up" aria-hidden="true"></span><span>{{ incident.monitor }}: {{ incident.cause }}</span><span class="meta">{% if let Some(ended) = incident.ended %}Back up <time datetime="{{ ended.iso }}" data-relative title="{{ ended.exact }}">{{ ended.words }}</time>{% endif %}, lasted {{ incident.duration }}</span></a></li>
   {% endfor %}
 </ul>
 {% endif %}

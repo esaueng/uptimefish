@@ -4,7 +4,7 @@
 {% if form.kind == "keyword" %}
 <fieldset class="group">
   <legend>The page and its words</legend>
-  {% call m::input("url", "Address", form.url, "url", "Such as example.com or https://example.com/pricing.", errors) %}{% endcall %}
+  {% call mm::exact("url", "Address", form.url, "url", "url", "Such as example.com or https://example.com/pricing.", errors) %}{% endcall %}
   {% call m::input("keyword", "Words to look for", form.keyword, "text", "Searched for in what the page sends back, HTML included.", errors) %}{% endcall %}
   <div class="choices">
   {% call m::checkbox("keyword_case_sensitive", "Match capital letters exactly", form.keyword_case_sensitive(), "") %}{% endcall %}
@@ -14,9 +14,9 @@
 {% else if form.kind == "json" %}
 <fieldset class="group">
   <legend>The API and its value</legend>
-  {% call m::input("url", "Address", form.url, "url", "Such as https://api.example.com/health.", errors) %}{% endcall %}
+  {% call mm::exact("url", "Address", form.url, "url", "url", "Such as https://api.example.com/health.", errors) %}{% endcall %}
   <div class="row">
-    {% call m::input("json_pointer", "Where the value is", form.json_pointer, "text", "A JSON Pointer, such as /status or /checks/0/ok. Blank means the whole answer.", errors) %}{% endcall %}
+    {% call mm::exact("json_pointer", "Where the value is", form.json_pointer, "text", "text", "A JSON Pointer, such as /status or /checks/0/ok. Blank means the whole answer.", errors) %}{% endcall %}
     <div class="field">
       <label for="f-json_expect">It should</label>
       <select id="f-json_expect" name="json_expect">
@@ -24,22 +24,22 @@
       </select>
     </div>
   </div>
-  <div class="json-value">{% call m::input("json_value", "Expected value", form.json_value, "text", "As JSON: true, 200, or \"ok\" with its quotes.", errors) %}{% endcall %}</div>
+  <div class="json-value">{% call mm::exact("json_value", "Expected value", form.json_value, "text", "text", "As JSON: true, 200, or \"ok\" with its quotes.", errors) %}{% endcall %}</div>
 </fieldset>
 {% else if form.kind == "tcp" %}
 <fieldset class="group">
   <legend>The server and port</legend>
   <div class="row host-port">
-    {% call m::input("host", "Server", form.host, "text", "A name such as db.example.com, or an IP address.", errors) %}{% endcall %}
-    {% call m::input("port", "Port", form.port, "number", "Such as 5432.", errors) %}{% endcall %}
+    {% call mm::exact("host", "Server", form.host, "text", "url", "A name such as db.example.com, or an IP address.", errors) %}{% endcall %}
+    {% call mm::exact("port", "Port", form.port, "number", "numeric", "Such as 5432.", errors) %}{% endcall %}
   </div>
 </fieldset>
 {% else if form.kind == "tls" %}
 <fieldset class="group">
   <legend>The certificate</legend>
   <div class="row host-port">
-    {% call m::input("host", "Server", form.host, "text", "Such as example.com.", errors) %}{% endcall %}
-    {% call m::input("port", "Port", form.port, "number", "443 for HTTPS.", errors) %}{% endcall %}
+    {% call mm::exact("host", "Server", form.host, "text", "url", "Such as example.com.", errors) %}{% endcall %}
+    {% call mm::exact("port", "Port", form.port, "number", "numeric", "443 for HTTPS.", errors) %}{% endcall %}
   </div>
   {% call mm::counted("min_days", "Warn when it expires within", form.min_days, "days", "It counts as down from then on, so you hear about it in time to renew.", errors) %}{% endcall %}
 </fieldset>
@@ -47,7 +47,7 @@
 <fieldset class="group">
   <legend>The DNS record</legend>
   <div class="row host-port">
-    {% call m::input("dns_name", "Domain", form.dns_name, "text", "Such as example.com.", errors) %}{% endcall %}
+    {% call mm::exact("dns_name", "Domain", form.dns_name, "text", "url", "Such as example.com.", errors) %}{% endcall %}
     <div class="field">
       <label for="f-record_type">Record type</label>
       <select id="f-record_type" name="record_type">
@@ -69,6 +69,6 @@
 {% else %}
 <fieldset class="group">
   <legend>The website or API</legend>
-  {% call m::input("url", "Address", form.url, "url", "Such as example.com or https://example.com/health.", errors) %}{% endcall %}
+  {% call mm::exact("url", "Address", form.url, "url", "url", "Such as example.com or https://example.com/health.", errors) %}{% endcall %}
 </fieldset>
 {% endif %}

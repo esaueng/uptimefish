@@ -425,6 +425,9 @@ pub(super) async fn dashboard(
     Ok(axum::Json(dashboard_view(&state, &current, &query).await?).into_response())
 }
 
+/// Most monitors one bulk action names.
+pub(super) const MAX_BULK: usize = 1000;
+
 /// What `POST /monitors/bulk` does to the selected monitors.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -472,8 +475,10 @@ pub async fn bulk_change(
     let mut ids = input.monitors.clone();
     ids.sort();
     ids.dedup();
-    if ids.len() > 1000 {
-        return Err(ApiError::invalid("at most 1000 monitors at once"));
+    if ids.len() > MAX_BULK {
+        return Err(ApiError::invalid(format!(
+            "at most {MAX_BULK} monitors at once"
+        )));
     }
     let storage = state.storage();
     let now = state.now();

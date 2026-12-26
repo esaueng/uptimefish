@@ -1,62 +1,48 @@
 {% extends "base.html" %}
-{% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/incidents">Incidents</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ incident.monitor }}</span></nav>
+{# While it is ongoing the page keeps itself current, all but the form
+   someone may be typing in. #}
+<div id="incident-now"{% if incident.open %} hx-get="/incidents/{{ incident.id }}/live" hx-trigger="every 60s, uf-refresh from:body" hx-select="#incident-now" hx-select-oob="#timeline,#facts" hx-swap="outerHTML" hx-sync="this:abort" hx-disinherit="*"{% endif %}>
 <div class="page-head">
   <div>
     <h1 class="detail-title"><span class="dot {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>{{ incident.monitor }} {% if incident.open %}is{% else %}was{% endif %} down</h1>
     <p class="subtitle">
       {% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge badge-up">Resolved</span>{% endif %}
-      <span>{{ incident.cause }}</span><span aria-hidden="true">·</span><span>{% if incident.open %}down for {{ incident.duration }} so far{% else %}lasted {{ incident.duration }}{% endif %}</span>
+      <span class="inc-why">{{ incident.cause }}</span><span aria-hidden="true">·</span><span>{% if incident.open %}down for {{ incident.duration }} so far{% else %}lasted {{ incident.duration }}{% endif %}</span>
     </p>
   </div>
-  <div class="actions"><a class="button" href="/monitors/{{ incident.monitor_id }}">{% call i::icon("activity") %}{% endcall %}View monitor</a></div>
+  {% if !incident.gone %}
+  <div class="actions">
+    {% if checkable %}<form method="post" action="/monitors/{{ incident.monitor_id }}/check"><button type="submit" class="button" id="check-now" data-act="/monitors/{{ incident.monitor_id }}/check" data-key="c">{% call i::icon("refresh") %}{% endcall %}Check now</button></form>{% endif %}
+    <a class="button" id="view-monitor" href="/monitors/{{ incident.monitor_id }}">{% call i::icon("activity") %}{% endcall %}View monitor</a>
+  </div>
+  {% endif %}
+</div>
 </div>
 <div class="incident-grid">
-<section class="card" id="notes" aria-labelledby="notes-heading">
-  <h2 id="notes-heading">What happened</h2>
-  {% if layout.can_edit() %}
-  <form class="form update-form" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost">
-    <div class="field{% if errors.has("body") %} has-error{% endif %}">
-      <label for="f-body">Post an update</label>
-      <div class="starters" role="group" aria-label="Start with">
-        {% if incident.open %}
-        <button type="button" class="chip" data-starter="#f-body" data-words="We are looking into this.">Looking into it</button>
-        <button type="button" class="chip" data-starter="#f-body" data-words="We have found the cause and are working on a fix.">Found the cause</button>
-        <button type="button" class="chip" data-starter="#f-body" data-words="A fix is in place and we are watching it.">Fix in place</button>
-        {% else %}
-        <button type="button" class="chip" data-starter="#f-body" data-words="This is fixed. Sorry for the trouble.">It is fixed</button>
-        <button type="button" class="chip" data-starter="#f-body" data-words="What happened: ">What happened</button>
-        {% endif %}
-      </div>
-      <textarea id="f-body" class="prose" name="body" rows="3" placeholder="What people should know"{% if errors.has("body") %} aria-invalid="true" aria-describedby="e-body h-body"{% else %} aria-describedby="h-body"{% endif %}>
-{{ body }}</textarea>
-      {% if let Some(message) = errors.get("body") %}<p class="error" id="e-body">{{ message }}</p>{% endif %}
-      <p class="hint" id="h-body">{% if shown_on.is_empty() %}No published status page lists this monitor, so only people who can log in here see updates.{% else %}Public: anyone can read it on {% for (title, slug) in shown_on %}<a href="/status/{{ slug }}">{{ title }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
-    </div>
-    <div><button type="submit" class="button primary">Post update</button></div>
-  </form>
-  {% endif %}
-  <ol class="notes timeline">
-    {% if let Some(resolved) = incident.resolved %}
-    <li class="note event"><span class="dot dot-up" aria-hidden="true"></span><p><b>Back up</b> after {{ incident.duration }}</p><p class="meta">{{ resolved }}</p></li>
-    {% endif %}
-    {% for note in notes %}
-    <li class="note"><p class="note-body">{{ note.body }}</p><p class="meta">{{ note.at }}</p></li>
+{# The form comes first while there is news to give, and last after that. #}
+<section class="card" id="story" aria-labelledby="story-heading">
+  <h2 id="story-heading">What happened</h2>
+  {% if layout.can_edit() && incident.open %}{% include "incident_update.html" %}{% endif %}
+  <ol class="notes timeline" id="timeline">
+    {% for entry in timeline %}
+    <li class="note{% if entry.status.is_some() %} event{% endif %}">{% if let Some(status) = entry.status %}<span class="dot dot-{{ status }}" aria-hidden="true"></span>{% endif %}<p class="note-body">{{ entry.text }}</p><p class="meta"><time datetime="{{ entry.at.iso }}" data-relative title="{{ entry.at.exact }}">{{ entry.at.words }}</time> · {{ entry.exact }}</p></li>
     {% endfor %}
-    <li class="note event"><span class="dot dot-down" aria-hidden="true"></span><p><b>Went down:</b> {{ incident.cause }}</p><p class="meta">{{ incident.started }}</p></li>
   </ol>
+  {% if layout.can_edit() && !incident.open %}{% include "incident_update.html" %}{% endif %}
 </section>
-<section class="card" aria-labelledby="facts-heading">
+<section class="card" id="facts" aria-labelledby="facts-heading">
   <h2 id="facts-heading">Details</h2>
   <dl class="facts">
-    <dt>Monitor</dt><dd><a href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a></dd>
+    <dt>Monitor</dt><dd>{% if incident.gone %}{{ incident.monitor }}{% else %}<a id="fact-monitor" href="/monitors/{{ incident.monitor_id }}">{{ incident.monitor }}</a>{% endif %}</dd>
     <dt>Cause</dt><dd>{{ incident.cause }}</dd>
-    <dt>Started</dt><dd>{{ incident.started }}</dd>
-    <dt>Recovered</dt><dd>{% if let Some(resolved) = incident.resolved %}{{ resolved }}{% else %}Not yet{% endif %}</dd>
+    <dt>Started</dt><dd>{{ incident.started }} <span class="meta"><time datetime="{{ incident.began.iso }}" data-relative title="{{ incident.began.exact }}">{{ incident.began.words }}</time></span></dd>
+    <dt>Recovered</dt><dd>{% if let Some(resolved) = incident.resolved %}{{ resolved }}{% if let Some(ended) = incident.ended %} <span class="meta"><time datetime="{{ ended.iso }}" data-relative title="{{ ended.exact }}">{{ ended.words }}</time></span>{% endif %}{% else %}Not yet{% if paused %}. The monitor is paused, so it is not being checked.{% endif %}{% endif %}</dd>
     <dt>{% if incident.open %}Down for{% else %}Lasted{% endif %}</dt><dd>{{ incident.duration }}{% if incident.open %} so far{% endif %}</dd>
   </dl>
+  {% if !incident.gone && others > 0 %}<p class="facts-more"><a id="other-incidents" href="/incidents?monitor={{ incident.monitor_id }}">{% if others == 1 %}1 other incident{% else %}{{ others }} other incidents{% endif %} of this monitor</a></p>{% endif %}
 </section>
 </div>
 {% endblock %}

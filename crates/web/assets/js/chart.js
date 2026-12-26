@@ -6,11 +6,15 @@
 //
 // The links beside a chart (data-range, the URL of another period's JSON)
 // change the period in place: the page stays where it is and the old line
-// stays until the new one is there. Without this script, or when the figures
-// cannot be fetched, they are links to the same page with that period.
+// stays until the new one is there. The page's refresh, asked for with that
+// period, brings the figures that depend on it. Without this script, or when
+// the line cannot be fetched, they are links to the same page with that
+// period.
 
 const HEIGHT = 240;
 const DAY = 86400;
+// The least time an axis spans: from one moment alone uPlot makes up years.
+const HOUR = 3600;
 
 /** Each chart on the page, with what it is showing. */
 const charts = new Map();
@@ -51,7 +55,13 @@ function dates(u, splits, axis, space, step) {
   });
 }
 
-function options(width) {
+// Of the times there are: for a single one uPlot offers years.
+function span(u) {
+  const last = u.data[0][u.data[0].length - 1];
+  return [Math.min(u.data[0][0], last - HOUR), last];
+}
+
+function options(width, few) {
   const axis = {
     stroke: color("--muted"),
     grid: { stroke: color("--border"), width: 1 },
@@ -59,13 +69,13 @@ function options(width) {
     font: "13px " + color("--ui"),
   };
   const line = (label, stroke, more) =>
-    Object.assign({ label, stroke: color(stroke), value: (u, v) => ms(v), spanGaps: false, points: { show: false } }, more);
+    Object.assign({ label, stroke: color(stroke), value: (u, v) => ms(v), spanGaps: false, points: { show: few, size: 7 } }, more);
   return {
     width,
     height: HEIGHT,
     cursor: { drag: { x: false, y: false }, y: false, points: { size: 8 } },
     legend: { live: true, markers: { width: 2, dash: (u, i) => (i === 2 ? "dashed" : "solid") } },
-    scales: { x: { time: true }, y: { range: (u, min, max) => [0, Math.max(10, max * 1.15)] } },
+    scales: { x: { time: true, range: span }, y: { range: (u, min, max) => [0, Math.max(10, max * 1.15)] } },
     series: [
       // With the pointer off the chart every value is blank, which leaves
       // the legend as the key to the two lines.
@@ -109,7 +119,7 @@ function render(element) {
   const slowest = Math.max(...max.filter((value) => value != null));
   element.setAttribute("aria-label", chart.label + ": " + ms(usual) + " on average, " + ms(slowest) + " at the slowest");
   element.replaceChildren();
-  chart.plot = new uPlot(options(element.clientWidth || 600), [t, avg, max], element);
+  chart.plot = new uPlot(options(element.clientWidth || 600, t.length < 3), [t, avg, max], element);
 }
 
 async function series(url) {
@@ -155,6 +165,19 @@ async function draw(element) {
   }
 }
 
+// The rest of the page as it is at `href`: the response figure, the links
+// that keep the period, and the address of the page's own refresh. Sent as
+// #monitor-head's, whose attributes say what to swap and which request gives
+// way.
+function refreshPage(href) {
+  const url = new URL(href);
+  const head = document.getElementById("monitor-head");
+  if (head && typeof htmx !== "undefined") {
+    htmx.trigger(head, "htmx:abort");
+    htmx.ajax("GET", url.pathname + "/live" + url.search, { source: head, target: head });
+  }
+}
+
 async function changeRange(link) {
   const card = link.closest("section");
   const element = card.querySelector("[data-series]");
@@ -174,14 +197,24 @@ async function changeRange(link) {
     render(element);
     sizes.observe(element);
     card.querySelector("[data-chart-range]").textContent = "last " + words;
+    // The link may have been replaced meanwhile, by one that keeps what
+    // else has changed.
+    let href = link.href;
     card.querySelectorAll("[data-range]").forEach((other) => {
-      if (other === link) {
+      if (other.dataset.range === url) {
         other.setAttribute("aria-current", "true");
+        href = other.href;
       } else {
         other.removeAttribute("aria-current");
       }
     });
-    history.replaceState(history.state, "", link.href);
+    if (location.href !== href) {
+      // htmx loads a page again on Back only where the entry is marked as
+      // its own.
+      history.replaceState({ htmx: true }, "", location.href);
+      history.pushState({ htmx: true }, "", href);
+    }
+    refreshPage(href);
   } catch {
     location.assign(link.href);
     return;

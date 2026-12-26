@@ -105,7 +105,13 @@ async fn the_monitor_form_sets_its_group_and_tags() {
     // Bulk: move the untagged monitor into the group and tag it.
     let group = groups[0].id.get();
     let prod = app.store.tags(account).await.unwrap()[1].id.get();
-    for action in [format!("group:{group}"), format!("tag:{prod}")] {
+    for (action, said) in [
+        (
+            format!("group:{group}"),
+            "good.Moved%20Untagged%20to%20the%20group.",
+        ),
+        (format!("tag:{prod}"), "good.Tagged%20Untagged."),
+    ] {
         let moved = app
             .post("/monitors/bulk")
             .cookie(&owner)
@@ -113,6 +119,8 @@ async fn the_monitor_form_sets_its_group_and_tags() {
             .send()
             .await;
         assert_eq!(moved.redirect(), Some("/"), "{}", moved.text);
+        let notice = moved.header("set-cookie").unwrap();
+        assert!(notice.contains(said), "{notice}");
     }
     let record = app.store.monitor(account, other).await.unwrap();
     assert_eq!(record.group, Some(groups[0].id));
@@ -374,6 +382,9 @@ async fn the_status_page_editor_arranges_sections() {
     let websites = shown.text.find("value=\"Websites\"").unwrap();
     let services = shown.text.find("value=\"Services\"").unwrap();
     assert!(websites < services, "moved up");
+    // The page stays where it was scrolled, and the button keeps the focus.
+    assert_eq!(shown.header("hx-reswap"), Some("innerHTML show:none"));
+    assert!(shown.text.contains("id=\"section-up-2\""));
     assert!(app.store.status_pages(account).await.unwrap().is_empty());
 
     let saved = fields(None);
@@ -996,4 +1007,59 @@ async fn a_monitor_page_warns_when_its_labels_were_not_applied() {
         "{}",
         flagged.text
     );
+}
+
+/// A section whose monitors are all being worked on is not headed "0 up".
+#[tokio::test]
+async fn a_public_section_in_maintenance_says_so() {
+    let app = app().await;
+    app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut monitors = Vec::new();
+    for name in ["API", "Site"] {
+        let id = app
+            .http_monitor(account, name, "https://api.internal/")
+            .await;
+        let state = MonitorState {
+            status: Status::Up,
+            consecutive_failures: 0,
+            since: Some(app.now()),
+            outage_since: None,
+            last_failure_at: None,
+        };
+        app.store.save_state(id, &state).await.unwrap();
+        monitors.push(StatusPageMonitor {
+            monitor: id,
+            display_name: None,
+        });
+    }
+    let window = MaintenanceInput {
+        title: "Upgrade".into(),
+        description: String::new(),
+        starts_at: Timestamp::from_unix_millis(app.now().as_unix_millis() - 60_000),
+        ends_at: Timestamp::from_unix_millis(app.now().as_unix_millis() + 3_600_000),
+        monitors: vec![monitors[0].monitor],
+    };
+    app.store
+        .create_maintenance(account, &window, app.now())
+        .await
+        .unwrap();
+    for (slug, listed, words) in [
+        ("one", 1, ">1 in maintenance</span>"),
+        ("both", 2, ">1 in maintenance · 1 up</span>"),
+    ] {
+        app.page(account, slug, true, None, &[]).await;
+        let page = app.store.status_page_by_slug(slug).await.unwrap().unwrap();
+        let section = SectionInput {
+            name: "Platform".into(),
+            monitors: monitors[..listed].to_vec(),
+        };
+        app.store
+            .set_status_page_sections(account, page.id, &[section])
+            .await
+            .unwrap();
+        let public = app.get(&format!("/status/{slug}")).send().await;
+        let words = format!("<span class=\"sp-count\"{words}");
+        assert!(public.ok().text.contains(&words), "{slug}: {}", public.text);
+    }
 }

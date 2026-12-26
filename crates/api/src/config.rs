@@ -52,6 +52,10 @@ pub struct ApiConfig {
     /// How long a push agent's batch may take to be stored before the
     /// request answers 503 and the agent sends it again. Default 10 s.
     pub agent_results_timeout: Duration,
+    /// How long a request to check a monitor now waits for the result before
+    /// it is answered as still running. Keep it below `request_timeout`,
+    /// which would answer first with an error. Default 20 s.
+    pub check_now_timeout: Duration,
     /// Whether failed logins are also limited per email address, besides
     /// per client address. On by default. A public demo, whose one login
     /// is published, turns it off: anyone could otherwise lock everyone
@@ -78,6 +82,7 @@ impl ApiConfig {
             subscription_confirm_ttl: Duration::from_secs(48 * 3600),
             agents_enabled: false,
             agent_results_timeout: Duration::from_secs(10),
+            check_now_timeout: Duration::from_secs(20),
             limit_logins_per_account: true,
         }
     }
@@ -103,6 +108,16 @@ impl ApiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_end_before_the_request_does() {
+        let config = ApiConfig::new(Url::parse("https://uptime.example/").unwrap());
+        // With time to spare for the queries around them.
+        let most = config.request_timeout - Duration::from_secs(5);
+        assert!(config.check_now_timeout <= most);
+        assert!(config.agent_results_timeout <= most);
+        assert!(config.test_notification_timeout <= most);
+    }
 
     #[test]
     fn ping_urls_and_origin() {

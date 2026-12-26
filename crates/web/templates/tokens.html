@@ -2,6 +2,7 @@
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% import "art.html" as art %}
+{% import "lists.html" as l %}
 {% block content %}
 {% if let Some((name, secret)) = created %}
 <section class="card secret-card" role="status" aria-labelledby="created-heading">
@@ -16,8 +17,8 @@
     <div><h2 id="tokens-heading">API tokens</h2><p class="meta">A token lets a script or another app use Uptime Fish as you, without your password. It can do what your role can.</p></div>
   </div>
   <details class="adder"{% if !errors.is_empty() %} open{% endif %}>
-    <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
-    <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+    <summary class="button primary" data-key="n">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
+    <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       {% call m::form_error(errors) %}{% endcall %}
       <div class="row">
         {% call m::input("name", "Name", form_name, "text", "What will use it, such as CI deploys.", errors) %}{% endcall %}
@@ -39,27 +40,29 @@
     <p>You only need one to connect a script, a CI job or another tool. Choose New token to make it.</p>
   </div>
   {% else %}
-  <ul class="list tiled">
+  {% if searched() %}{% call l::search("token-search", "token-list", "Find a token") %}{% endcall %}{% endif %}
+  <ul class="list tiled" id="token-list">
     {% for token in tokens %}
-    <li>
+    <li data-item="{{ token.name }} {{ token.user }}{% if token.read_only %} read only{% endif %}{% if token.life == "expired" %} expired{% else if token.life == "soon" %} expires soon{% endif %}">
       <span class="tile">{% call i::icon("key") %}{% endcall %}</span>
       <div class="grow">
         <span class="title">{{ token.name }}</span>
         <div class="sub">
           <span class="badge">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</span>
-          {% if token.expired %}<span class="badge badge-warn">Expired</span>{% endif %}
+          {% if token.life == "expired" %}<span class="badge badge-warn">Expired</span>{% else if token.life == "soon" %}<span class="badge badge-warn">Expires soon</span>{% endif %}
           <span>{{ token.user }}</span>
         </div>
       </div>
       <dl class="row-facts">
         <div><dt>Created</dt><dd>{{ token.created }}</dd></div>
         <div><dt>Last used</dt><dd>{% if let Some(at) = token.last_used %}{{ at }}{% else %}Never{% endif %}</dd></div>
-        <div><dt>{% if token.expired %}Expired{% else %}Expires{% endif %}</dt><dd>{{ token.expires }}</dd></div>
+        <div><dt>{% if token.life == "expired" %}Expired{% else %}Expires{% endif %}</dt><dd{% if !token.life.is_empty() %} class="t-warn"{% endif %}>{% if let Some(at) = token.expires %}{{ at }}{% else %}Never{% endif %}</dd></div>
       </dl>
       <div class="actions"><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete" aria-label="Delete {{ token.name }}">Delete</a></div>
     </li>
     {% endfor %}
   </ul>
+  {% call l::nothing("token-list") %}{% endcall %}
   {% endif %}
 </section>
 <section class="card" aria-labelledby="use-heading">

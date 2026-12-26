@@ -4,9 +4,16 @@
 {% import "monitor_macros.html" as mm %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a>{% call i::icon("chevron-right") %}{% endcall %}{% if let Some(name) = editing %}<a href="{{ cancel }}">{{ name }}</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">Edit</span>{% else %}<span aria-current="page">New</span>{% endif %}</nav>
-<div class="page-head"><div><h1>{{ layout.title }}</h1>{% if editing.is_none() %}<p class="summary">Choose what to watch. We check it around the clock and tell you when it goes down.</p>{% endif %}</div></div>
+<div class="page-head"><div><h1>{{ layout.title }}</h1>{% if editing.is_none() && copied.is_none() %}<p class="summary">Choose what to watch. We check it around the clock and tell you when it goes down.</p>{% endif %}</div></div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" class="card form monitor-form" novalidate>
+{% if let Some(copied) = copied %}
+<div class="notice info copy-note" id="copy-note">
+  <p>These are the settings of <a href="/monitors/{{ copied.id }}">{{ copied.name }}</a>. The copy starts with no history{% if !form.is_active() %} and gets its own ping URL{% endif %}.</p>
+  {% if !form.withheld.is_empty() %}<p><strong>Not copied, as they may be secret:</strong> the request header{% if form.withheld.len() > 1 %}s{% endif %} {% for name in form.withheld %}{% if !loop.first %}, {% endif %}<code>{{ name }}</code>{% endfor %}. If the copy needs {% if form.withheld.len() > 1 %}them, enter them{% else %}it, enter it{% endif %} again under <a href="#f-headers">Request headers</a>.</p>{% endif %}
+</div>
+{% endif %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="card form monitor-form" novalidate>
+  {% if let Some(copied) = copied %}<input type="hidden" name="copy" value="{{ copied.id }}">{% endif %}
   {#- The kind of check. Changing it asks for that kind's fields, for here
       and for the two places further down that depend on it. -#}
   <fieldset class="group first" id="f-type" hx-get="/monitors/check-fields{% if form.has_ping_url %}?ping=1{% endif %}" hx-include="#f-type input:checked" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change" hx-sync="this:replace">
@@ -21,10 +28,15 @@
     {% endif %}
   </fieldset>
   <div class="fields">
-    <div id="check-fields"{% if editing.is_some() || !errors.is_empty() %} data-filled{% endif %}>
+    <div id="check-fields"{% if filled %} data-filled{% if self.is_started() %}="start"{% endif %}{% endif %}>
       {% include "monitor_fields.html" %}
     </div>
-    {% call m::input("name", "Name", form.name, "text", form.name_hint(), errors) %}{% endcall %}
+    <div class="field{% if errors.has("name") %} has-error{% endif %}">
+      <label for="f-name">Name</label>
+      <input id="f-name" name="name" type="text" value="{{ form.name }}" placeholder="{{ form.suggested_name() }}" autocomplete="off"{% if errors.has("name") %} aria-invalid="true" aria-describedby="e-name"{% else %} aria-describedby="h-name"{% endif %}>
+      <p class="hint" id="h-name">{{ form.name_hint() }}</p>
+      {% if let Some(message) = errors.get("name") %}<p class="error" id="e-name">{{ message }}</p>{% endif %}
+    </div>
   </div>
   {% if let Some(channels) = channels %}
   <fieldset class="group" id="alerts">

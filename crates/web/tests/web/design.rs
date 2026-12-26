@@ -224,8 +224,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     let headline = "<h1>1 monitor is down</h1>";
     assert!(down.text.contains(headline));
     assert!(down.text.contains(&format!(
-        "<a class=\"link\" href=\"/monitors/{}\">Website</a> <time",
-        id.get()
+        "<a class=\"link\" id=\"down-{id}\" href=\"/monitors/{id}\">Website</a> <time",
     )));
     assert!(down.text.contains("role=\"img\" aria-label=\"Down\""));
     assert!(down.text.contains("data-status=\"down\""));
@@ -239,7 +238,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     assert_eq!(filtered.text.matches("id=\"incident-banner\"").count(), 1);
     assert!(filtered.text.contains(headline));
     assert!(!filtered.text.contains("hx-swap-oob"));
-    let monitors = filtered.text.find("<div id=\"monitors\">").unwrap();
+    let monitors = filtered.text.find("<div id=\"monitors\" ").unwrap();
     let banner = filtered.text.find("id=\"incident-banner\"").unwrap();
     assert!(
         banner < monitors,
@@ -553,15 +552,12 @@ async fn dashboard_scripts_find_their_elements() {
         "menus.js",
         "theme.js",
         "fish.js",
-        "toasts.js",
+        "toast.js",
         "actions.js",
     ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for part in source.split("getElementById(\"").skip(1) {
             let id = &part[..part.find('"').unwrap()];
-            if id == "done" {
-                continue; // Only on the page a form leads to: done.rs.
-            }
             assert!(
                 page.text.contains(&format!("id=\"{id}\"")),
                 "{script} looks up #{id}, which the dashboard lacks"
@@ -579,7 +575,7 @@ fn list_scripts_keep_no_elements() {
         "bulk.js",
         "groups.js",
         "filters.js",
-        "toasts.js",
+        "toast.js",
         "actions.js",
     ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
@@ -849,6 +845,7 @@ fn chosen_things_look_chosen() {
         ".dot { forced-color-adjust: none; background: CanvasText; }",
         ".dot::after { background: Canvas; }",
         "background: Highlight; color: HighlightText;",
+        ".palette-input:has(input:focus-visible) { outline: 2px solid Highlight;",
     ] {
         assert!(forced.contains(line), "{forced}");
     }
@@ -1335,7 +1332,8 @@ async fn design_review_fixes_hold() {
     );
 }
 
-/// A link inside a boosted form would inherit its boost, and then load its
+/// A form is sent once, however often its button is pressed. And a link
+/// inside a boosted form would inherit its boost, and then load its
 /// page under the form's own address: Cancel after Delete left `/delete`
 /// behind for the next reload.
 #[test]
@@ -1348,7 +1346,8 @@ fn links_in_a_boosted_form_are_plain_links() {
             let tag = form.split_once("\n").map_or(form, |(tag, _)| tag);
             assert!(
                 !tag.contains(r#"hx-push-url="false""#)
-                    || tag.contains(r#"hx-disinherit="hx-boost""#),
+                    || (tag.contains(r#"hx-disinherit="hx-boost hx-push-url hx-sync""#)
+                        && tag.contains("hx-sync=")),
                 "{}: {tag}",
                 path.display()
             );

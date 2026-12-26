@@ -6,12 +6,14 @@ use sqlx::types::Json;
 use sqlx::{Executor, FromRow, QueryBuilder};
 use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Timestamp};
 
+use super::dashboard::MAX_QUERY_BYTES;
 use super::groups::{distinct, push_ids};
 use super::{Conn, Db, LOCK_MONITOR, Pool, id_from, lock_row, ms, one, sql_id, time};
+use crate::dashboard::contains_pattern;
 use crate::error::{Result, StorageError};
 use crate::id::{AccountId, IncidentId, NoteId};
 use crate::incident::check_note;
-use crate::{IncidentNote, IncidentRecord, Page};
+use crate::{IncidentCounts, IncidentFilter, IncidentNote, IncidentRecord, Page};
 
 /// Saves a monitor's state. `NotFound` if the monitor is gone.
 pub(super) async fn save_state(
@@ -74,10 +76,18 @@ pub(super) async fn state(
     Ok(row.map(|(state,)| state.0))
 }
 
+macro_rules! tables {
+    () => {
+        " FROM incidents i JOIN monitors m ON m.id = i.monitor_id"
+    };
+}
+
 macro_rules! columns {
     () => {
-        "i.id, m.account_id, i.monitor_id, i.started_at, i.resolved_at, i.cause \
-         FROM incidents i JOIN monitors m ON m.id = i.monitor_id"
+        concat!(
+            "i.id, m.account_id, i.monitor_id, i.started_at, i.resolved_at, i.cause",
+            tables!()
+        )
     };
 }
 
@@ -191,23 +201,125 @@ pub(super) async fn get<'e>(
     Ok(row.into())
 }
 
+/// See [`Storage::filtered_incidents`](crate::Storage::filtered_incidents).
 pub(super) async fn list(
     pool: &Pool,
     account: AccountId,
+    filter: &IncidentFilter,
     page: Page,
 ) -> Result<Vec<IncidentRecord>> {
     let (limit, offset) = page.sql();
-    let rows: Vec<IncidentRow> = sqlx::query_as(concat!(
-        "SELECT ",
-        columns!(),
-        " WHERE m.account_id = $1 ORDER BY i.started_at DESC, i.id DESC LIMIT $2 OFFSET $3"
-    ))
-    .bind(sql_id(account.get()))
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
+    let mut query = QueryBuilder::<Db>::new(concat!("SELECT ", columns!()));
+    push_scope(&mut query, account, filter)?;
+    match filter.open {
+        None => {}
+        Some(true) => {
+            query.push(" AND i.resolved_at IS NULL");
+        }
+        Some(false) => {
+            query.push(" AND i.resolved_at IS NOT NULL");
+        }
+    }
+    query.push(" ORDER BY i.started_at DESC, i.id DESC LIMIT ");
+    query.push_bind(limit);
+    query.push(" OFFSET ");
+    query.push_bind(offset);
+    let rows: Vec<IncidentRow> = query.build_query_as().fetch_all(pool).await?;
     Ok(rows.into_iter().map(IncidentRecord::from).collect())
+}
+
+/// See [`Storage::incident_counts`](crate::Storage::incident_counts).
+pub(super) async fn counts(
+    pool: &Pool,
+    account: AccountId,
+    filter: &IncidentFilter,
+) -> Result<IncidentCounts> {
+    // COUNT of a column leaves out its NULLs.
+    let mut query = QueryBuilder::<Db>::new(concat!(
+        "SELECT COUNT(*) - COUNT(i.resolved_at), COUNT(i.resolved_at)",
+        tables!()
+    ));
+    push_scope(&mut query, account, filter)?;
+    let (open, resolved): (i64, i64) = query.build_query_as().fetch_one(pool).await?;
+    Ok(IncidentCounts {
+        open: u64::try_from(open).unwrap_or(0),
+        resolved: u64::try_from(resolved).unwrap_or(0),
+    })
+}
+
+/// Appends the `WHERE` clause for the account and everything in `filter`
+/// but `open`.
+fn push_scope(
+    query: &mut QueryBuilder<Db>,
+    account: AccountId,
+    filter: &IncidentFilter,
+) -> Result<()> {
+    query.push(" WHERE m.account_id = ");
+    query.push_bind(sql_id(account.get()));
+    if let Some(monitor) = filter.monitor {
+        query.push(" AND i.monitor_id = ");
+        query.push_bind(sql_id(monitor.get()));
+    }
+    if !filter.monitors.is_empty() {
+        let ids: Vec<i64> = filter.monitors.iter().map(|id| sql_id(id.get())).collect();
+        query.push(" AND i.monitor_id IN ");
+        push_ids(query, &ids);
+    }
+    if let Some(since) = filter.since {
+        query.push(" AND (i.resolved_at IS NULL OR i.resolved_at >= ");
+        query.push_bind(ms(since));
+        query.push(")");
+    }
+    let text = filter.text.as_deref().unwrap_or_default().trim();
+    if !text.is_empty() {
+        push_text(query, text)?;
+    }
+    Ok(())
+}
+
+/// Appends the condition that the monitor's name or the cause contains
+/// `text`.
+///
+/// Both sides of each `LIKE` go through the database's own `LOWER`, which
+/// on SQLite, and on Postgres with the C locale, changes ASCII letters only:
+/// lowercased here instead, a name with a capital outside ASCII would not
+/// match itself.
+fn push_text(query: &mut QueryBuilder<Db>, text: &str) -> Result<()> {
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(StorageError::Invalid("the search is too long"));
+    }
+    // Postgres refuses it in any text, which would look like a failure here.
+    if text.contains('\0') {
+        return Err(StorageError::Invalid("the search contains a NUL"));
+    }
+    let pattern = contains_pattern(text);
+    query.push(" AND (LOWER(m.name) LIKE LOWER(");
+    query.push_bind(pattern.clone());
+    query.push(") ESCAPE '\\'");
+    // The cause is stored as JSON whose words are not the ones shown, so
+    // look for the kinds whose shown words match. A status is shown with
+    // its code, so the database puts those words together.
+    let lower = text.to_lowercase();
+    let kinds: Vec<&str> = Failure::FIXED
+        .into_iter()
+        .filter(|failure| failure.to_string().to_lowercase().contains(&lower))
+        .map(Failure::kind)
+        .collect();
+    if !kinds.is_empty() {
+        query.push(" OR (i.cause ->> 'kind') IN (");
+        let mut list = query.separated(", ");
+        for kind in kinds {
+            list.push_bind(kind);
+        }
+        query.push(")");
+    }
+    query.push(
+        " OR ((i.cause ->> 'kind') = 'status' \
+         AND LOWER('HTTP ' || (i.cause ->> 'code')) LIKE LOWER(",
+    );
+    query.push_bind(pattern);
+    query.push(") ESCAPE '\\'))");
+    Ok(())
 }
 
 pub(super) async fn list_for_monitor(

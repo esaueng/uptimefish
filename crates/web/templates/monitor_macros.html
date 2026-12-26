@@ -16,13 +16,25 @@
 {% endmacro %}
 
 {#- A number with its unit inside the box. -#}
-{% macro number(name, value, unit, errors) %}<span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" min="{% if name == "min_days" || name == "grace" %}0{% else %}1{% endif %}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><span class="unit" aria-hidden="true">{{ unit }}</span></span>{% endmacro %}
+{% macro number(name, value, unit, errors) %}<span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" autocomplete="off" min="{% if name == "interval" %}20{% else if name == "min_days" || name == "grace" %}0{% else %}1{% endif %}" value="{{ value }}"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><span class="unit" aria-hidden="true">{{ unit }}</span></span>{% endmacro %}
 
 {% macro counted(name, label, value, unit, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
   <label for="f-{{ name }}">{{ label }}<span class="visually-hidden">, {{ unit }}</span></label>
   {% call number(name, value, unit, errors) %}{% endcall %}
   <p class="hint" id="h-{{ name }}">{{ hint }}</p>
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{#- A field for text that is typed exactly, such as an address: no
+    capitals, corrections or suggestions, and on a phone the keyboard for
+    it (`mode`). -#}
+{% macro exact(name, label, value, kind, mode, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}</label>
+  <input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}" inputmode="{{ mode }}" autocomplete="off" autocapitalize="none" spellcheck="false"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
 {% endmacro %}

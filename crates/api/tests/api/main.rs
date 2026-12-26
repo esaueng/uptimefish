@@ -5,6 +5,7 @@ mod harness;
 mod agents;
 mod auth;
 mod channels;
+mod checks;
 mod errors;
 mod isolation;
 mod labels;

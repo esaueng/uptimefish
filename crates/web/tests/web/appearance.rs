@@ -299,14 +299,13 @@ async fn a_theme_from_the_gallery_is_saved_for_everyone() {
         stored(&app, account).await,
         Some(json!(Preset::find("sonar").unwrap().pack()))
     );
-    let page = app
-        .get(PAGE)
-        .cookie(&owner)
-        .with_cookie("uf_done=theme-chosen.1")
-        .send()
-        .await;
+    let cookie = saved.header("set-cookie").unwrap();
+    assert!(
+        cookie.starts_with("uf_notice=good.Theme%20saved."),
+        "{cookie}"
+    );
+    let page = app.get(PAGE).cookie(&owner).send().await;
     let html = &page.ok().text;
-    assert!(html.contains("Theme saved. Everyone in the account sees it now."));
     assert!(is_in_use(html, "sonar"));
     let seen = app.get("/").cookie(&viewer).send().await;
     assert!(seen.ok().text.contains(r#"href="/theme/"#));

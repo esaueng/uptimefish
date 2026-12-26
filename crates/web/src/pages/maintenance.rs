@@ -1,13 +1,14 @@
 //! Maintenance windows: planned periods when some monitors are expected to
 //! fail. Their checks still run and are shown, but do not count towards
-//! uptime, change status or alert. The form's times are in UTC, which
-//! `quickfill.js` turns into the reader's own time zone and back.
+//! uptime, change status or alert. Times are in UTC here; the list shows
+//! them in the reader's own time zone (`time.js`), in which they are entered
+//! too (`quickfill.js`).
 
 use std::collections::{BTreeSet, HashMap};
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use uptimefish_api::actions::{self, WindowInput};
@@ -18,13 +19,13 @@ use uptimefish_storage::{
 };
 
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
-use crate::done::said;
 use crate::error::{WebError, sentence};
-use crate::format::{self, Span};
+use crate::format::{self, Relative, Span};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::{self, Notice};
 use crate::state::WebState;
 
 /// Most windows listed in each part of the list.
@@ -33,6 +34,15 @@ const LIST_LIMIT: u32 = 100;
 const NAMED: usize = 3;
 /// Past windows shown before the rest are folded away.
 const PAST_SHOWN: usize = 5;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+/// A monitor a window covers, in the list.
+pub(crate) struct Named {
+    pub id: u64,
+    pub name: String,
+}
 
 /// A window in the list.
 pub(crate) struct WindowRow {
@@ -40,12 +50,16 @@ pub(crate) struct WindowRow {
     pub title: String,
     /// `active`, `upcoming` or `past`.
     pub state: &'static str,
-    pub state_label: &'static str,
-    /// What matters about its time: `Ends in 40m`, `Starts in 1d 2h`,
-    /// `Lasted 2h`.
-    pub timing: String,
-    pub span: Span,
-    pub monitors: String,
+    /// From when to when, exactly.
+    pub times: Span,
+    /// When it ends, starts or ended, whichever its state makes news.
+    pub at: Relative,
+    pub length: String,
+    /// The first [`NAMED`] of its monitors, and the others.
+    pub named: Vec<Named>,
+    pub more: Vec<Named>,
+    /// The words the list's search looks through.
+    pub search: String,
 }
 
 /// One of the account's monitors in the form.
@@ -80,6 +94,12 @@ struct ListPage {
     older: Vec<WindowRow>,
 }
 
+impl ListPage {
+    fn searched(&self) -> bool {
+        self.active.len() + self.upcoming.len() + self.past.len() + self.older.len() > UNSEARCHED
+    }
+}
+
 #[derive(Template)]
 #[template(path = "maintenance_form.html")]
 struct FormPage {
@@ -88,6 +108,22 @@ struct FormPage {
     errors: FieldErrors,
     action: String,
     editing: Option<u64>,
+}
+
+impl FormPage {
+    fn searched(&self) -> bool {
+        self.form.monitors.len() > UNSEARCHED
+    }
+
+    /// The lengths offered under the times, in minutes.
+    fn lengths(&self) -> &'static [(u32, &'static str)] {
+        &[
+            (30, "30 min"),
+            (60, "1 hour"),
+            (120, "2 hours"),
+            (240, "4 hours"),
+        ]
+    }
 }
 
 impl WindowForm {
@@ -114,16 +150,52 @@ impl WindowForm {
             },
             None => {
                 // The next whole hour, for an hour.
-                let hour = 3_600_000;
-                let start = (now.as_unix_millis().div_euclid(hour) + 1) * hour;
-                Self {
-                    starts_at: format::datetime_local(Timestamp::from_unix_millis(start)),
-                    ends_at: format::datetime_local(Timestamp::from_unix_millis(start + hour)),
+                let start = (now.as_unix_millis().div_euclid(HOUR) + 1) * HOUR;
+                let mut form = Self {
                     monitors: choices,
                     ..Self::default()
-                }
+                };
+                form.set_times(start, HOUR);
+                form
             }
         }
+    }
+
+    fn set_times(&mut self, start: i64, length: i64) {
+        let field = |at| format::datetime_local(Timestamp::from_unix_millis(at));
+        self.starts_at = field(start);
+        self.ends_at = field(start + length);
+    }
+
+    /// Ticks `ids` for work that is about to start: from the next five
+    /// minutes on, for an hour.
+    fn starting_soon(&mut self, ids: &BTreeSet<u64>, now: Timestamp) {
+        for choice in &mut self.monitors {
+            choice.checked = ids.contains(&choice.id);
+        }
+        let step = 5 * MINUTE;
+        let start = now.as_unix_millis().saturating_add(step - 1);
+        self.set_times(start.div_euclid(step) * step, HOUR);
+    }
+
+    /// Moves a window's times to the next time the clock (in UTC) shows its
+    /// start, today or tomorrow, for as long as it was. The form counts in
+    /// minutes, so a window ended early gets the minute it was in.
+    fn again(&mut self, window: &MaintenanceWindow, now: Timestamp) {
+        let (start, end) = (
+            window.starts_at.as_unix_millis(),
+            window.ends_at.as_unix_millis(),
+        );
+        let days = (now.as_unix_millis() - start).div_euclid(DAY) + 1;
+        let minutes = (end - start + MINUTE - 1).div_euclid(MINUTE).max(1);
+        self.set_times(start + days.max(0) * DAY, minutes * MINUTE);
+    }
+
+    /// Ticked monitors first, so what is chosen shows at a glance in a long
+    /// list.
+    fn chosen_first(mut self) -> Self {
+        self.monitors.sort_by_key(|choice| !choice.checked);
+        self
     }
 
     /// Reads posted fields: `title`, `description`, `starts_at`, `ends_at`
@@ -223,40 +295,48 @@ impl WindowForm {
 }
 
 fn row(window: &MaintenanceWindow, names: &HashMap<MonitorId, &str>, now: Timestamp) -> WindowRow {
-    let (state, state_label) = if window.is_active(now) {
+    let (state, label) = if window.is_active(now) {
         ("active", "In progress")
     } else if window.is_upcoming(now) {
         ("upcoming", "Scheduled")
     } else {
         ("past", "Completed")
     };
-    let between = |from: Timestamp, to: Timestamp| {
-        format::duration(to.duration_since(from).unwrap_or_default())
-    };
-    let timing = match state {
-        "active" => format!("Ends in {}", between(now, window.ends_at)),
-        "upcoming" => format!("Starts in {}", between(now, window.starts_at)),
-        _ => format!("Lasted {}", between(window.starts_at, window.ends_at)),
-    };
-    let mut listed: Vec<&str> = window
+    let mut named: Vec<Named> = window
         .monitors
         .iter()
-        .filter_map(|id| names.get(id).copied())
+        .filter_map(|id| {
+            Some(Named {
+                id: id.get(),
+                name: (*names.get(id)?).to_owned(),
+            })
+        })
         .collect();
-    listed.sort_unstable_by_key(|name| name.to_lowercase());
-    let monitors = match listed.len() {
-        0 => "No monitors".to_owned(),
-        n if n <= NAMED => listed.join(", "),
-        n => format!("{} and {} more", listed[..NAMED].join(", "), n - NAMED),
-    };
+    named.sort_by_key(|monitor| monitor.name.to_lowercase());
+    let mut search = format!("{} {label}", window.title);
+    for monitor in &named {
+        search.push(' ');
+        search.push_str(&monitor.name);
+    }
+    let more = named.split_off(named.len().min(NAMED));
+    let length = window.ends_at.duration_since(window.starts_at);
     WindowRow {
         id: window.id.get(),
         title: window.title.clone(),
         state,
-        state_label,
-        timing,
-        span: Span(window.starts_at, window.ends_at),
-        monitors,
+        times: Span {
+            from: window.starts_at,
+            to: window.ends_at,
+        },
+        at: match state {
+            "active" => Relative::ahead(now, window.ends_at),
+            "upcoming" => Relative::ahead(now, window.starts_at),
+            _ => Relative::past(now, window.ends_at),
+        },
+        length: format::length_words(length.unwrap_or_default()),
+        named,
+        more,
+        search,
     }
 }
 
@@ -287,8 +367,10 @@ pub(crate) async fn list(
             Page::first(LIST_LIMIT),
         )
         .await?;
-    let (active, mut upcoming): (Vec<_>, Vec<_>) =
+    let (mut active, mut upcoming): (Vec<_>, Vec<_>) =
         current.iter().partition(|window| window.is_active(now));
+    // What ends next and what starts next on top.
+    active.sort_by_key(|window| window.ends_at);
     upcoming.sort_by_key(|window| window.starts_at);
     let rows = |windows: Vec<&MaintenanceWindow>| -> Vec<WindowRow> {
         windows.into_iter().map(|w| row(w, &names, now)).collect()
@@ -315,21 +397,46 @@ fn form_page(
     };
     FormPage {
         layout: Layout::signed_in(title, "maintenance", user),
-        form,
+        form: form.chosen_first(),
         errors,
         action,
         editing,
     }
 }
 
-/// `GET /maintenance/new`.
+/// `GET /maintenance/new`. With `?monitor=ID` (repeated for more), those
+/// monitors are ticked and the window starts soon; with `?copy=ID` it is
+/// like that window, on the next day its time comes round.
 pub(crate) async fn new_form(
     State(state): State<WebState>,
     user: SignedIn,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
-    let records = state.api().storage().monitors(user.account()).await?;
-    let form = WindowForm::new(None, &records, state.api().now());
+    let storage = state.api().storage();
+    let account = user.account();
+    let now = state.api().now();
+    let records = storage.monitors(account).await?;
+    let wanted = |name: &str| {
+        query
+            .iter()
+            .filter(|(key, _)| key == name)
+            .filter_map(|(_, value)| value.parse::<u64>().ok())
+            .collect::<BTreeSet<u64>>()
+    };
+    let form = if let Some(id) = wanted("copy").first() {
+        let window = storage.maintenance(account, MaintenanceId(*id)).await?;
+        let mut form = WindowForm::new(Some(&window), &records, now);
+        form.again(&window, now);
+        form
+    } else {
+        let mut form = WindowForm::new(None, &records, now);
+        let monitors = wanted("monitor");
+        if !monitors.is_empty() {
+            form.starting_soon(&monitors, now);
+        }
+        form
+    };
     html(&form_page(&user, form, FieldErrors::default(), None))
 }
 
@@ -409,14 +516,13 @@ async fn save(
             .map(drop),
     };
     match saved {
-        Ok(()) => Ok(said(
-            see_other(headers, "/maintenance"),
-            if id.is_some() {
-                "window-saved"
-            } else {
-                "window-added"
-            },
-        )),
+        Ok(()) => {
+            let what = match id {
+                Some(_) => "Maintenance saved.",
+                None => "Maintenance scheduled.",
+            };
+            Ok(Notice::good(what).waiting(state, see_other(headers, "/maintenance")))
+        }
         Err(error)
             if error.status() == StatusCode::UNPROCESSABLE_ENTITY
                 || error.code() == "window_too_short" =>
@@ -444,8 +550,20 @@ pub(crate) async fn end(
     Path(id): Path<String>,
 ) -> Result<Response, WebError> {
     let id = path_id(&id)?;
-    actions::end_window(state.api(), &user, MaintenanceId(id)).await?;
-    Ok(said(see_other(&headers, "/maintenance"), "window-ended"))
+    let done = actions::end_window(state.api(), &user, MaintenanceId(id))
+        .await
+        .map(|window| {
+            Notice::good(format!(
+                "{} has ended: its monitors count and alert again.",
+                window.title
+            ))
+        });
+    notice::respond(
+        &state,
+        &headers,
+        "/maintenance",
+        done.map_err(WebError::from),
+    )
 }
 
 /// `GET /maintenance/{id}/delete`.
@@ -482,7 +600,8 @@ pub(crate) async fn delete(
     user.require_admin()?;
     let id = path_id(&id)?;
     actions::delete_window(state.api(), &user, MaintenanceId(id)).await?;
-    Ok(said(see_other(&headers, "/maintenance"), "window-deleted"))
+    let back = see_other(&headers, "/maintenance");
+    Ok(Notice::good("Maintenance window deleted.").waiting(&state, back))
 }
 
 #[cfg(test)]
@@ -575,6 +694,49 @@ mod tests {
         assert_eq!(kept.ends_at, stored.ends_at);
         stored.ends_at = at("2026-12-07T04:00");
         assert!(form.input(Some(&stored), later).is_err());
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_time_of_day_and_length() {
+        let at = Timestamp::from_unix_millis;
+        let window = |start: i64, end: i64| MaintenanceWindow {
+            id: MaintenanceId(1),
+            account: AccountId(1),
+            title: "Backup".into(),
+            description: String::new(),
+            starts_at: at(start),
+            ends_at: at(end),
+            monitors: vec![MonitorId(2)],
+            start_notified: false,
+            created_at: at(0),
+            updated_at: at(0),
+        };
+        // It ran on day 1 from 02:00 to 03:30.
+        let ran = window(DAY + 2 * HOUR, DAY + 3 * HOUR + 30 * MINUTE);
+        let mut form = form();
+        form.again(&ran, at(5 * DAY + HOUR));
+        assert_eq!(form.starts_at, "1970-01-06T02:00");
+        assert_eq!(form.ends_at, "1970-01-06T03:30");
+        form.again(&ran, at(5 * DAY + 2 * HOUR));
+        assert_eq!(form.starts_at, "1970-01-07T02:00");
+        // Ended within a minute: still a window the form takes.
+        form.again(&window(DAY, DAY + 5_000), at(2 * DAY + HOUR));
+        assert_eq!(form.starts_at, "1970-01-04T00:00");
+        assert_eq!(form.ends_at, "1970-01-04T00:01");
+        // One that is yet to come is only copied.
+        form.again(&ran, at(0));
+        assert_eq!(form.starts_at, "1970-01-02T02:00");
+    }
+
+    #[test]
+    fn a_monitor_in_trouble_gets_a_window_from_now() {
+        let mut form = form();
+        let ids = BTreeSet::from([2, 99]);
+        form.starting_soon(&ids, Timestamp::from_unix_millis(HOUR + 61_000));
+        assert_eq!(form.starts_at, "1970-01-01T01:05");
+        assert_eq!(form.ends_at, "1970-01-01T02:05");
+        assert!(!form.monitors[0].checked && form.monitors[1].checked);
+        assert_eq!(form.chosen_first().monitors[0].id, 2);
     }
 
     #[test]

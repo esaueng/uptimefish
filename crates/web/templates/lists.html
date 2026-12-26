@@ -1,0 +1,36 @@
+{#- Parts of the lists under Settings, Status pages and Maintenance. A row
+    is one <li data-item="words to search by">: its name and one line about
+    it, then its buttons. Buttons have ids so that the focus
+    stays on them when a list is refreshed. -#}
+{% import "icons.html" as i %}
+
+{#- Narrows the list `list` as you type (filters.js). -#}
+{% macro search(id, list, label) %}
+<div class="list-tools">
+  <div class="toolbar-search">
+    {% call i::icon("search") %}{% endcall %}
+    <label for="{{ id }}" class="visually-hidden">{{ label }}</label>
+    <input id="{{ id }}" type="search" placeholder="{{ label }}" autocomplete="off" spellcheck="false" data-list-filter="#{{ list }}" data-page-search>
+    <kbd aria-hidden="true">/</kbd>
+  </div>
+</div>
+{% endmacro %}
+
+{% macro nothing(list) %}<p class="menu-empty" role="status" data-list-empty="#{{ list }}" hidden>Nothing matches.</p>{% endmacro %}
+
+{#- The tools over a set of boxes to tick (settings.js), with a search when
+    it is long. -#}
+{% macro chooser(id, list, long) %}
+<div class="chooser-tools">
+  {% if long %}
+  <div class="toolbar-search">
+    {% call i::icon("search") %}{% endcall %}
+    <label for="{{ id }}" class="visually-hidden">Find monitors in this list</label>
+    <input id="{{ id }}" type="search" placeholder="Find monitors" autocomplete="off" spellcheck="false" data-list-filter="#{{ list }}">
+  </div>
+  {% endif %}
+  <span class="chosen" data-chosen aria-live="polite"></span>
+  <button type="button" class="button small subtle" data-choose="shown">Select all{% if long %} shown{% endif %}</button>
+  <button type="button" class="button small subtle" data-choose="none">Select none</button>
+</div>
+{% endmacro %}

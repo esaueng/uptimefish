@@ -186,21 +186,18 @@ pub(super) async fn for_monitor(
     Ok(rows.into_iter().map(Channel::from).collect())
 }
 
-pub(super) async fn monitor_counts(
-    pool: &Pool,
-    account: AccountId,
-) -> Result<Vec<(ChannelId, u64)>> {
+pub(super) async fn links(pool: &Pool, account: AccountId) -> Result<Vec<(MonitorId, ChannelId)>> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT channel_id, COUNT(*) FROM monitor_channels \
-         JOIN channels ON channels.id = channel_id \
-         WHERE account_id = $1 GROUP BY channel_id ORDER BY channel_id",
+        "SELECT mc.monitor_id, mc.channel_id FROM monitor_channels mc \
+         JOIN monitors m ON m.id = mc.monitor_id WHERE m.account_id = $1 \
+         ORDER BY mc.monitor_id, mc.channel_id",
     )
     .bind(sql_id(account.get()))
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, n)| (ChannelId(id_from(id)), count(n)))
+        .map(|(m, c)| (MonitorId(id_from(m)), ChannelId(id_from(c))))
         .collect())
 }
 

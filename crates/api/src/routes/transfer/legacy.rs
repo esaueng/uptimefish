@@ -485,19 +485,23 @@ fn parse_legacy_object(
     let mut status_pages: Vec<ParsedStatusPage> = Vec::new();
     let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
     for key in ["statusPageDetails", "statusPages", "status_pages"] {
-        if let Some(pages) = root.get(key).and_then(Value::as_array) {
-            for entry in pages {
-                let Some(obj) = entry.as_object() else {
-                    continue;
-                };
-                let parsed = parse_legacy_status_page(obj, &monitor_names_by_id, &ambiguous_names);
-                let slug = match &parsed {
-                    ParsedStatusPage::Ready { page, .. } => page.slug.to_lowercase(),
-                    ParsedStatusPage::Failed { name, .. } => name.to_lowercase(),
-                };
-                if seen_slugs.insert(slug) {
-                    status_pages.push(parsed);
-                }
+        // Uptime Worker lists status pages as an object keyed by id.
+        let pages: Vec<&Value> = match root.get(key) {
+            Some(Value::Array(pages)) => pages.iter().collect(),
+            Some(Value::Object(pages)) => pages.values().collect(),
+            _ => Vec::new(),
+        };
+        for entry in pages {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let parsed = parse_legacy_status_page(obj, &monitor_names_by_id, &ambiguous_names);
+            let slug = match &parsed {
+                ParsedStatusPage::Ready { page, .. } => page.slug.to_lowercase(),
+                ParsedStatusPage::Failed { name, .. } => name.to_lowercase(),
+            };
+            if seen_slugs.insert(slug) {
+                status_pages.push(parsed);
             }
         }
     }
@@ -1007,6 +1011,12 @@ fn parse_legacy_monitor(
         warnings.push(format!(
             "HTTP authMethod '{auth}' was not migrated; configure custom headers if needed"
         ));
+    }
+    if bool_field(obj, &["accessSecretEnabled"]).unwrap_or(false) {
+        warnings.push(
+            "Uptime Worker's access secret header (X-Uptime-Worker-Token) was not migrated; add it to this monitor's headers, or the check may be refused"
+                .into(),
+        );
     }
     if let Some(profile) = str_field(obj, &["networkProfileId", "network_profile_id"]) {
         warnings.push(format!(
@@ -2038,6 +2048,45 @@ mod tests {
                 assert!(reason.contains("443, 3389"));
             }
             other => panic!("expected Unsupported ping monitor, got {other:?}"),
+        }
+    }
+    /// The lists as Uptime Worker's API sends them: status pages are an
+    /// object keyed by id, and one page's details may be missing.
+    #[test]
+    fn reads_uptimeworker_status_pages_keyed_by_id_and_warns_of_its_access_secret() {
+        let parsed = parse_import(json!({
+            "monitors": [{
+                "id": 3,
+                "name": "Site",
+                "type": "http",
+                "url": "https://example.com/",
+                "accessSecretEnabled": true
+            }],
+            "statusPages": {
+                "1": { "id": 1, "slug": "default", "title": "Status Page" },
+                "2": { "id": 2, "slug": "main", "title": "Our status" }
+            },
+            "statusPageDetails": [{
+                "config": { "id": 2, "slug": "main", "title": "Our status" },
+                "publicGroupList": [{ "name": "Sites", "monitorList": [{ "id": 3 }] }]
+            }]
+        }))
+        .unwrap();
+
+        let pages: Vec<(&str, usize)> = parsed
+            .status_pages
+            .iter()
+            .map(|page| match page {
+                ParsedStatusPage::Ready { page, .. } => (page.slug.as_str(), page.sections.len()),
+                other => panic!("expected a page, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pages, [("main", 1), ("default", 0)]);
+        match &parsed.monitors[0] {
+            ParsedMonitor::Ready { warnings, .. } => {
+                assert!(warnings.iter().any(|w| w.contains("X-Uptime-Worker-Token")));
+            }
+            other => panic!("expected Ready monitor, got {other:?}"),
         }
     }
 }

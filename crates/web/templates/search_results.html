@@ -1,20 +1,5 @@
 {% import "icons.html" as i -%}
-{% import "palette_items.html" as p -%}
-{% if query.is_empty() %}
-{% include "search_commands.html" %}
-{% else %}
-{% if groups.is_empty() && commands.is_empty() %}
-<p class="palette-empty"><b>Nothing matches “{{ query }}”.</b> Try part of a monitor's name, a status page or a place such as “users”.</p>
+{% if groups.is_empty() %}
+<p class="palette-empty"><b>Nothing matches “{{ query }}”.</b> {% if layout.can_edit() %}Try part of a name or address, or an action such as “pause orders”.{% else %}Try part of a name or address.{% endif %}</p>
 {% endif %}
-<ul class="palette-list" id="palette-list" role="listbox" aria-label="Results for {{ query }}">
-{% for group in groups %}
-  <li role="group" aria-labelledby="palette-found-{{ loop.index }}"><div class="palette-group micro" id="palette-found-{{ loop.index }}">{{ group.label }}</div><ul role="presentation">
-  {% for hit in group.hits %}
-  {% let (before, found, after) = hit.marked(query) %}
-  <li role="presentation"><a id="{{ hit.id }}" role="option" tabindex="-1" href="{{ hit.href }}">{% if let Some(dot) = hit.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% else %}{% call i::icon(hit.icon) %}{% endcall %}{% endif %}<span>{{ before }}{% if !found.is_empty() %}<mark>{{ found }}</mark>{% endif %}{{ after }}</span><span class="meta">{{ hit.detail }}</span></a></li>
-  {% endfor %}
-  </ul></li>
-{% endfor %}
-{% call p::items(commands) %}{% endcall %}
-</ul>
-{% endif %}
+{% include "search_list.html" %}

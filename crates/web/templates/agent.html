@@ -14,7 +14,7 @@
       <span class="status status-{{ agent.class }}"><span class="dot dot-{{ agent.class }}" aria-hidden="true"></span>{{ agent.status }}</span>
     </div>
     <dl class="row-facts">
-      <div><dt>Last seen</dt><dd>{{ agent.last_seen }}</dd></div>
+      <div><dt>Last seen</dt><dd>{% if let Some(at) = agent.last_seen %}{{ at }}{% else %}Never{% endif %}</dd></div>
       <div><dt>Monitors</dt><dd>{{ agent.monitors }}</dd></div>
     </dl>
   </div>
@@ -27,8 +27,8 @@
   </div>
   {% if layout.can_edit() && can_add_token %}
   <details class="adder"{% if errors.has("ranges") %} open{% endif %}>
-    <summary class="button primary">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
-    <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" hx-disinherit="hx-boost" novalidate>
+    <summary class="button primary" data-key="n">{% call i::icon("plus") %}{% endcall %}<span class="when-shut">New token</span><span class="when-open">Close</span></summary>
+    <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       <p>For a new install, or to replace this agent’s token. It is shown once, with the command that installs the agent.</p>
       {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. The local addresses it may check, separated by commas, such as 192.168.1.0/24, 10.0.0.0/8. They only fill in the install command; they are not stored.", errors) %}{% endcall %}
       <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}New token</button></div>
@@ -45,10 +45,10 @@
         <div class="sub">
           {% if let Some(at) = token.revoked %}<span class="status status-paused"><span class="dot dot-sm dot-paused" aria-hidden="true"></span>Revoked {{ at }}</span>
           {% else %}<span class="status status-up"><span class="dot dot-sm dot-up" aria-hidden="true"></span>Works</span>{% endif %}
-          <span>Last used {{ token.last_used }}</span>
+          <span>{% if let Some(at) = token.last_used %}Last used {{ at }}{% else %}Never used{% endif %}</span>
         </div>
       </div>
-      {% if layout.can_edit() && token.revoked.is_none() %}<div class="actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke</a></div>{% endif %}
+      {% if layout.can_edit() && token.revoked.is_none() %}<div class="actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke<span class="visually-hidden"> the token created {{ token.created }}</span></a></div>{% endif %}
     </li>
     {% endfor %}
   </ul>

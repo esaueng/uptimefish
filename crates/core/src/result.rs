@@ -95,6 +95,53 @@ pub enum Failure {
     JsonMismatch,
 }
 
+impl Failure {
+    /// Every failure whose wording is fixed: all but
+    /// [`Status`](Failure::Status), whose wording has the code in it. For
+    /// finding stored failures by the words people see for them.
+    pub const FIXED: [Failure; 16] = [
+        Failure::Timeout,
+        Failure::Dns,
+        Failure::DnsMismatch,
+        Failure::Connect,
+        Failure::Tls,
+        Failure::TlsExpiringSoon,
+        Failure::PassiveCheck,
+        Failure::HeartbeatOverdue,
+        Failure::Protocol,
+        Failure::BlockedAddress,
+        Failure::Redirect,
+        Failure::BodyTooLarge,
+        Failure::Keyword,
+        Failure::InvalidJson,
+        Failure::JsonMissing,
+        Failure::JsonMismatch,
+    ];
+
+    /// The `kind` in the serialized form.
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Failure::Timeout => "timeout",
+            Failure::Dns => "dns",
+            Failure::DnsMismatch => "dns_mismatch",
+            Failure::Connect => "connect",
+            Failure::Tls => "tls",
+            Failure::TlsExpiringSoon => "tls_expiring_soon",
+            Failure::PassiveCheck => "passive_check",
+            Failure::HeartbeatOverdue => "heartbeat_overdue",
+            Failure::Protocol => "protocol",
+            Failure::BlockedAddress => "blocked_address",
+            Failure::Redirect => "redirect",
+            Failure::Status { .. } => "status",
+            Failure::BodyTooLarge => "body_too_large",
+            Failure::Keyword => "keyword",
+            Failure::InvalidJson => "invalid_json",
+            Failure::JsonMissing => "json_missing",
+            Failure::JsonMismatch => "json_mismatch",
+        }
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -147,6 +194,30 @@ mod tests {
             serde_json::from_value::<CheckResult>(value).unwrap(),
             result
         );
+    }
+
+    #[test]
+    fn kinds_match_the_serialized_form() {
+        for failure in Failure::FIXED
+            .into_iter()
+            .chain([Failure::Status { code: 503 }])
+        {
+            let value = serde_json::to_value(failure).unwrap();
+            assert_eq!(value["kind"], failure.kind());
+        }
+    }
+
+    #[test]
+    fn every_failure_but_a_status_is_in_the_fixed_list() {
+        // serde names every kind it knows when it meets one it does not.
+        let error = serde_json::from_str::<Failure>(r#"{"kind": "?"}"#).unwrap_err();
+        let error = error.to_string();
+        let known: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
+        let listed = Failure::FIXED.map(Failure::kind);
+        assert_eq!(known.len(), listed.len() + 1, "{error}");
+        for kind in known {
+            assert!(kind == "status" || listed.contains(&kind), "{kind}");
+        }
     }
 
     #[test]
