@@ -11,6 +11,8 @@ cut.
 
 ## Unreleased
 
+## 0.14.0 - 2026-12-26
+
 - A new design for the whole app, in the harbour style of uptime.fish: a
   slab headline that says in a sentence what is wrong, a boat on the water
   that shows how things are, drawings where a list is empty, and one set of
