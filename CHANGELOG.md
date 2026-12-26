@@ -20,10 +20,10 @@ cut.
   out before anything is saved, and duplicates are skipped or overwritten.
   Check history is not imported, heartbeats get new ping URLs, shown once,
   and Uptime Worker's alert channels must be added again, because it does not
-  export their secrets. Exports leave out channel secrets. The same is available as
-  `GET /api/v1/export`, `POST /api/v1/import`, `uptimefish export` and
-  `uptimefish import`; only `uptimefish export --include-secrets` writes
-  secrets.
+  export their secrets. Exports leave out channel secrets. The same is
+  available as `GET /api/v1/export`, `POST /api/v1/import`,
+  `uptimefish export` and `uptimefish import`; only
+  `uptimefish export --include-secrets` writes secrets.
 
 - **Check now:** a monitor can be checked at once from its row, its page,
   an incident, quick search or, for many, the bulk bar, and through

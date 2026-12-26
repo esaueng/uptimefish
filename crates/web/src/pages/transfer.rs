@@ -27,8 +27,9 @@ pub(crate) const MAX_MULTIPART_BYTES: usize = MAX_IMPORT_BYTES + 256 * 1024;
 const MAX_PREVIEW_ECHO_BYTES: usize = 2 * 1024 * 1024;
 
 /// One-line console snippet for exporting all resources from a signed-in
-/// Uptime Worker (`wgsglobalservices/uptimeworker`) browser session.
-const UPTIME_WORKER_SNIPPET: &str = r#"(async()=>{const g=async u=>(await fetch(u,{credentials:"include"})).json();const[m,t,n,sp,mt]=await Promise.all([g("/api/monitors"),g("/api/tags"),g("/api/notifications"),g("/api/status-pages"),g("/api/maintenances")]);const statusPageDetails=await Promise.all((sp.statusPages||[]).map(p=>g("/api/status-page/"+encodeURIComponent(p.slug)).catch(()=>({config:p}))));const b=new Blob([JSON.stringify({monitors:m.monitors||[],tags:t.tags||[],notifications:n.notifications||[],statusPages:sp.statusPages||[],statusPageDetails,maintenances:mt.maintenances||[]},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="uptimeworker-export.json";a.click();})();"#;
+/// Uptime Worker (`wgsglobalservices/uptimeworker`) browser session. Its
+/// status pages come as an object keyed by id, not as a list.
+const UPTIME_WORKER_SNIPPET: &str = r#"(async()=>{const g=async u=>(await fetch(u,{credentials:"include"})).json();const[m,t,n,sp,mt]=await Promise.all([g("/api/monitors"),g("/api/tags"),g("/api/notifications"),g("/api/status-pages"),g("/api/maintenances")]);const pages=Object.values(sp.statusPages||{});const statusPageDetails=await Promise.all(pages.map(p=>g("/api/status-page/"+encodeURIComponent(p.slug)).then(d=>d.config?d:{config:p}).catch(()=>({config:p}))));const b=new Blob([JSON.stringify({monitors:m.monitors||[],tags:t.tags||[],notifications:n.notifications||[],statusPages:pages,statusPageDetails,maintenances:mt.maintenances||[]},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="uptimeworker-export.json";a.click();})();"#;
 
 struct ReportItemView {
     kind: &'static str,
