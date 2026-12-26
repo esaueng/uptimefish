@@ -292,7 +292,7 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
             .contains("<div id=\"incident-banner\"><p class=\"notice error incident-note\">")
     );
     assert!(!filtered.text.contains("hx-swap-oob"));
-    let monitors = filtered.text.find("<div id=\"monitors\">").unwrap();
+    let monitors = filtered.text.find("<div id=\"monitors\" ").unwrap();
     let banner = filtered.text.find("id=\"incident-banner\"").unwrap();
     assert!(
         monitors < banner,
@@ -664,7 +664,7 @@ async fn dashboard_scripts_find_their_elements() {
         assert!(html.contains(&format!(r#"id="checks-{id}" hidden"#)));
         assert!(html.contains(&format!(r#"id="toggle-{id}""#)));
         assert!(html.contains(&format!(r#"id="view-{id}""#)));
-        assert!(html.contains(r#"aria-label="Recent checks for API""#));
+        assert!(html.contains(r#"aria-label="More about API""#));
         assert!(html.contains(r#"class="check-summary""#));
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
@@ -1361,8 +1361,8 @@ async fn mood_polls_never_keep_an_idle_session_alive() {
 }
 
 /// The fish worries while any monitor is down, however many incidents have
-/// opened and closed since: the mood reads the monitors, not the
-/// notification menu's eight most recent incidents.
+/// opened and closed since: the mood reads the monitors, not the eight most
+/// recent incidents. The notification menu finds the outage as well.
 #[tokio::test]
 async fn an_old_outage_still_worries_the_fish() {
     let app = app().await;
@@ -1410,13 +1410,13 @@ async fn an_old_outage_still_worries_the_fish() {
             .0
             .unwrap();
     }
-    // The bell's recent eight are all resolved, but the old outage is open.
+    // The newest eight are all resolved, but the old outage is open.
     let bell = app
         .get("/fragments/notifications")
         .cookie(&owner)
         .send()
         .await;
-    assert!(!bell.text.contains("Old outage"));
+    assert!(bell.text.contains("Old outage"));
     assert_eq!(fetched_mood(&app, &owner).await, "down");
 }
 

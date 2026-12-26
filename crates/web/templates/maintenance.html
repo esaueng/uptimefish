@@ -1,16 +1,20 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1>Maintenance</h1>
-    <p class="summary">Planned work on your monitors. During a window, checks still run and are shown, but they do not count towards uptime, change status or send alerts. Times are in UTC.</p>
+    <p class="summary">Planned work on your monitors. During a window, checks still run and are shown, but they do not count towards uptime, change status or send alerts.</p>
   </div>
-  {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
+  {% if layout.can_edit() %}<a class="button primary" href="/maintenance/new" data-key="n">{% call i::icon("plus") %}{% endcall %}Schedule maintenance</a>{% endif %}
 </div>
 {% if current.is_empty() && past.is_empty() %}
 <section class="empty-state card">{% call i::empty_art("wrench") %}{% endcall %}<h2>No maintenance planned</h2><p>Schedule a window before planned work so it does not page anyone or dent your uptime.</p></section>
 {% else %}
+{% if searched() %}{% call l::search("window-search", "window-list", "Find a window by title or monitor") %}{% endcall %}{% endif %}
+{#- Refreshed when a window is ended here, or reaches its start or end. -#}
+<div id="window-list" hx-get="/maintenance" hx-select="#window-list" hx-trigger="uf-refresh from:body" hx-swap="outerHTML" hx-disinherit="*">
 <section aria-labelledby="current-heading">
   <h2 id="current-heading" class="section-title">In progress and scheduled</h2>
   {% if current.is_empty() %}
@@ -25,26 +29,41 @@
   {% call windows(past) %}{% endcall %}
 </section>
 {% endif %}
+</div>
+{% call l::nothing("window-list") %}{% endcall %}
 {% endif %}
 {% endblock %}
 
+{% macro links(window, monitors) %}{% for m in monitors.iter() %}<a id="w{{ window }}-m{{ m.id }}" href="/monitors/{{ m.id }}">{{ m.name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% endmacro %}
+
 {% macro windows(rows) %}
-<ul class="card flush list">
+<ul class="card flush list rows">
   {% for w in rows %}
-  <li>
+  <li data-item="{{ w.search }}"{% if w.state == "past" %} class="is-past"{% endif %}>
     <span class="dot dot-sm {% if w.state == "past" %}dot-paused{% else %}dot-maint{% endif %}" aria-hidden="true"></span>
     <div class="grow">
-      <span class="title">{{ w.title }}</span>
+      <div class="row-name"><span class="title">{{ w.title }}</span></div>
       <div class="sub">
-        <span class="badge{% if w.state == "active" %} badge-maint{% endif %}">{{ w.state_label }}</span>
-        <span>{{ w.starts }} to {{ w.ends }}</span><span>· {{ w.monitors }}</span>
+        {% if w.state == "active" %}<strong class="t-maint">{% call i::icon("wrench") %}{% endcall %}In progress, ends {{ w.at }}</strong>
+        {% else if w.state == "upcoming" %}<strong>Starts {{ w.at }}, for {{ w.length }}</strong>
+        {% else %}<span>Completed {{ w.at }}, after {{ w.length }}</span>{% endif %}
+        <span>{{ w.times }}</span>
+      </div>
+      <div class="sub">
+        {% if w.named.is_empty() %}<span>No monitors</span>{% else %}
+        <span class="names">{% call links(w.id, w.named) %}{% endcall %}</span>
+        {% if !w.more.is_empty() %}<details class="names"><summary id="more-{{ w.id }}">{{ w.more.len() }} more<span class="visually-hidden"> monitors</span>{% call i::icon("chevron-down") %}{% endcall %}</summary>{% call links(w.id, w.more) %}{% endcall %}</details>{% endif %}
+        {% endif %}
       </div>
     </div>
     {% if layout.can_edit() %}
     <div class="actions">
-      {% if w.state == "active" %}<form method="post" action="/maintenance/{{ w.id }}/end" hx-boost="true" hx-push-url="false"><button type="submit" class="button small">End now</button></form>{% endif %}
-      <a class="button small" href="/maintenance/{{ w.id }}/edit">Edit</a>
-      <a class="button small danger-outline" href="/maintenance/{{ w.id }}/delete">Delete</a>
+      {#- One id for both: when a window ends, the focus moves from the one to
+          the other. -#}
+      {% if w.state == "active" %}<button type="button" class="button small" id="act-{{ w.id }}" data-act="/maintenance/{{ w.id }}/end">End now<span class="visually-hidden">: {{ w.title }}</span></button>{% endif %}
+      {% if w.state == "past" %}<a class="button small act" id="act-{{ w.id }}" href="/maintenance/new?copy={{ w.id }}" title="Repeat">{% call i::icon("refresh") %}{% endcall %}<span>Repeat<span class="visually-hidden"> {{ w.title }}</span></span></a>{% endif %}
+      {% call l::edit(w.id, "/maintenance/" ~ w.id ~ "/edit", w.title) %}{% endcall %}
+      {% call l::remove(w.id, "/maintenance/" ~ w.id ~ "/delete", "Delete", w.title) %}{% endcall %}
     </div>
     {% endif %}
   </li>

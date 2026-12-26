@@ -1,6 +1,8 @@
 //! The monitor form, for every check type.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use super::{
 
 /// Check types, as the form's `type` values.
 pub(crate) const CHECK_TYPES: &[(&str, &str)] = &[
-    ("http", "HTTP(S)"),
+    ("http", "Website or API (HTTP)"),
     ("keyword", "Keyword on a page"),
     ("json", "JSON value"),
     ("tcp", "TCP port"),
@@ -80,10 +82,40 @@ pub(crate) struct MonitorForm {
     /// Where it runs from: `server`, or an agent's id. Left out (while
     /// agents are disabled) keeps where it runs from.
     pub runs_from: Option<String>,
+    /// The names of a copied monitor's headers whose values were left
+    /// behind, see [`Self::copy_of`].
+    #[serde(skip)]
+    pub withheld: Vec<String>,
     /// Every other posted field: the ticked `channel-{id}` boxes, read with
-    /// [`Self::channels`].
+    /// [`Self::channels`], and the monitor it copies, with
+    /// [`Self::copied_id`].
     #[serde(flatten)]
     pub ticked: BTreeMap<String, String>,
+}
+
+/// A setting folded away under "More settings", for its summary.
+pub(crate) struct Held {
+    /// The field, by which `fields.js` keeps the value current.
+    pub field: &'static str,
+    pub label: &'static str,
+    pub value: String,
+}
+
+/// Request headers whose values say what is wanted, not who asks. Any
+/// other header may hold a password or a token.
+const PLAIN_HEADERS: [&str; 6] = [
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-type",
+    "pragma",
+];
+
+fn is_plain(header: &str) -> bool {
+    PLAIN_HEADERS
+        .iter()
+        .any(|plain| header.trim().eq_ignore_ascii_case(plain))
 }
 
 impl MonitorForm {
@@ -122,6 +154,53 @@ impl MonitorForm {
             .filter_map(|name| name.strip_prefix("channel-")?.parse().ok())
             .map(ChannelId)
             .collect()
+    }
+
+    /// The id of the monitor this one was copied from, as the form posts it.
+    pub(crate) fn copied_id(&self) -> Option<MonitorId> {
+        self.ticked.get("copy")?.parse().ok().map(MonitorId)
+    }
+
+    /// The form for a copy of `monitor`, whose name is the caller's to
+    /// choose. A header that may hold a password or a token is left out
+    /// whole, with its name in [`Self::withheld`]: nothing stands in for it
+    /// that could be saved as if it were the secret.
+    pub(crate) fn copy_of(monitor: &Monitor) -> Self {
+        let mut form = Self::from_monitor(monitor);
+        if let Some(http) = monitor.check.http() {
+            let (plain, secret): (Vec<_>, Vec<_>) = http
+                .headers
+                .iter()
+                .cloned()
+                .partition(|(name, _)| is_plain(name));
+            form.headers = header_text(&plain);
+            form.withheld = secret.into_iter().map(|(name, _)| name).collect();
+        }
+        // The form has whole seconds, and none is not a valid timeout.
+        if form.timeout == "0" {
+            form.timeout = "1".into();
+        }
+        form
+    }
+
+    /// Keeps in [`Self::withheld`] what `copied` left behind and nobody has
+    /// entered since, for a form that comes back with errors.
+    pub(crate) fn still_withheld(&mut self, copied: &Monitor) {
+        if !self.is_http() {
+            // The type was changed to one without headers.
+            self.withheld.clear();
+            return;
+        }
+        let entered = header_lines(&self.headers).unwrap_or_default();
+        self.withheld = Self::copy_of(copied)
+            .withheld
+            .into_iter()
+            .filter(|name| {
+                !entered
+                    .iter()
+                    .any(|(own, _)| own.eq_ignore_ascii_case(name))
+            })
+            .collect();
     }
 
     /// The form for an existing monitor.
@@ -249,14 +328,94 @@ impl MonitorForm {
         options(JSON_EXPECTS, &self.json_expect)
     }
 
-    /// Whether the request differs from a plain GET, so the form shows its
-    /// options unfolded.
-    pub(crate) fn has_request_options(&self) -> bool {
-        let plain = Self::new(&self.kind);
-        self.method != plain.method
-            || self.accepted_status.trim() != plain.accepted_status
-            || !self.headers.trim().is_empty()
-            || !self.follows_redirects()
+    /// The fields under "More settings".
+    const MORE: [&'static str; 6] = [
+        "timeout",
+        "failure_threshold",
+        "method",
+        "accepted_status",
+        "headers",
+        "sni",
+    ];
+
+    /// Whether "More settings" starts open: something in it is not the
+    /// usual value, has an error, or needs entering again.
+    pub(crate) fn opens_more(&self, errors: &FieldErrors) -> bool {
+        let usual = Self::new(&self.kind);
+        let request = || {
+            self.method != usual.method
+                || self.accepted_status.trim() != usual.accepted_status
+                || !self.headers.trim().is_empty()
+                || !self.follows_redirects()
+        };
+        !self.withheld.is_empty()
+            || Self::MORE.iter().any(|field| errors.has(field))
+            || self.failure_threshold.trim() != usual.failure_threshold
+            || (self.is_active() && self.timeout.trim() != usual.timeout)
+            || (self.is_http() && request())
+            || (self.kind == "tls" && !self.sni.trim().is_empty())
+    }
+
+    /// What "More settings" holds, said beside it while it is closed.
+    pub(crate) fn held(&self) -> Vec<Held> {
+        let held = |field, label, value| Held {
+            field,
+            label,
+            value,
+        };
+        let mut all = Vec::new();
+        if self.is_active() {
+            let timeout = format!("{} s", self.timeout.trim());
+            all.push(held("timeout", "Timeout", timeout));
+        }
+        let failures = match self.failure_threshold.trim() {
+            "1" => "1 failure".to_owned(),
+            n => format!("{n} failures"),
+        };
+        all.push(held("failure_threshold", "Down after", failures));
+        if self.is_http() {
+            let redirects = if self.follows_redirects() {
+                "followed"
+            } else {
+                "not followed"
+            };
+            let headers = match lines(&self.headers).len() {
+                0 => "none".to_owned(),
+                n => n.to_string(),
+            };
+            all.push(held("method", "Method", self.method.clone()));
+            let accepted = self.accepted_status.trim().to_owned();
+            all.push(held("accepted_status", "Status codes", accepted));
+            all.push(held("headers", "Headers", headers));
+            all.push(held("follow_redirects", "Redirects", redirects.to_owned()));
+        }
+        if self.kind == "tls" {
+            let sni = match self.sni.trim() {
+                "" => "the host".to_owned(),
+                name => name.to_owned(),
+            };
+            all.push(held("sni", "Server name", sni));
+        }
+        all
+    }
+
+    /// The name it gets when it is saved without one, from the address in
+    /// the form so far.
+    pub(crate) fn suggested_name(&self) -> String {
+        let host = self.host.trim();
+        match self.kind.as_str() {
+            "http" | "keyword" | "json" => parse_url(self.url.trim())
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_default(),
+            "tcp" => match self.port.trim().parse() {
+                Ok(port) if !host.is_empty() => endpoint(host, port),
+                _ => host.to_owned(),
+            },
+            "tls" => host.to_owned(),
+            "dns" => self.dns_name.trim().to_owned(),
+            _ => String::new(),
+        }
     }
 
     pub(crate) fn is_http(&self) -> bool {
@@ -453,7 +612,11 @@ impl MonitorForm {
             Err(_) => {
                 errors.add(
                     "url",
-                    "Enter a full URL, such as https://example.com/health.",
+                    if self.url.trim().is_empty() {
+                        "Enter an address, such as example.com."
+                    } else {
+                        "Enter a full URL, such as https://example.com/health."
+                    },
                 );
                 None
             }
@@ -518,26 +681,156 @@ pub(crate) fn kind_label(check: &Check) -> &'static str {
 /// The URL as typed, or with `https://` when it names no scheme:
 /// "example.com" means the website there. `localhost:3000` would parse as a
 /// URL of the scheme `localhost`, so what counts is how a URL starts.
-fn parse_url(typed: &str) -> Result<Url, url::ParseError> {
-    // "http//example.com" lacks its colon: `http` is not the host.
-    if let Some((start, _)) = typed.split_once("//")
-        && ["http", "https"]
+pub(crate) fn with_scheme(typed: &str) -> Cow<'_, str> {
+    let is_web = |scheme: &str| {
+        ["http", "https"]
             .iter()
-            .any(|s| start.trim_end_matches(';').eq_ignore_ascii_case(s))
-    {
-        return Err(url::ParseError::RelativeUrlWithoutBase);
-    }
+            .any(|web| scheme.eq_ignore_ascii_case(web))
+    };
     let has_scheme = typed.split_once(':').is_some_and(|(scheme, rest)| {
-        rest.starts_with("//") && !scheme.contains(['/', '?', '#'])
-            || ["http", "https"]
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s))
+        rest.starts_with("//") && !scheme.contains(['/', '?', '#']) || is_web(scheme)
     });
-    if typed.is_empty() || has_scheme {
-        Url::parse(typed)
+    // "http//example.com" lacks its colon: `http` is not the host.
+    let lacks_colon = typed
+        .split_once("//")
+        .is_some_and(|(start, _)| is_web(start.trim_end_matches(';')));
+    if typed.is_empty() || has_scheme || lacks_colon {
+        Cow::Borrowed(typed)
     } else {
-        Url::parse(&format!("https://{typed}"))
+        Cow::Owned(format!("https://{typed}"))
     }
+}
+
+fn parse_url(typed: &str) -> Result<Url, url::ParseError> {
+    // Without a scheme still, it lacks only its colon, which
+    // `Url::parse` refuses as a relative URL.
+    Url::parse(&with_scheme(typed))
+}
+
+/// Something typed into quick search that a new monitor could check: a web
+/// address, a host or a host and port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Address {
+    /// A URL, with its scheme.
+    Web(String),
+    Port {
+        host: String,
+        port: u16,
+    },
+}
+
+impl Address {
+    /// The longest one read. With a scheme added it is still short enough
+    /// to be a starting value of the form.
+    const MAX: usize = 2000;
+
+    /// Reads `typed`, if the form for a new monitor would accept it. A
+    /// single word such as "orders" is a search, not a host, unless it has
+    /// a port.
+    pub(crate) fn parse(typed: &str) -> Option<Self> {
+        let typed = typed.trim();
+        if typed.is_empty() || typed.len() > Self::MAX || typed.contains(char::is_whitespace) {
+            return None;
+        }
+        let address = Self::port(typed).or_else(|| Self::web(typed))?;
+        // What the form would say to it.
+        let mut form = MonitorForm::new(address.form_type());
+        match &address {
+            Self::Web(url) => form.url.clone_from(url),
+            Self::Port { host, port } => {
+                form.host.clone_from(host);
+                form.port = port.to_string();
+            }
+        }
+        form.to_monitor(MonitorId(0), false, None).ok()?;
+        Some(address)
+    }
+
+    /// `host:port`, with an IPv6 address in brackets.
+    fn port(typed: &str) -> Option<Self> {
+        let (host, port) = typed.rsplit_once(':')?;
+        let port = port.parse().ok().filter(|port| *port > 0)?;
+        let host = match host.strip_prefix('[') {
+            Some(rest) => {
+                let inner = rest.strip_suffix(']')?;
+                inner.parse::<Ipv6Addr>().ok()?;
+                inner
+            }
+            // "12:30" is a time.
+            None if host.contains(':') || host.chars().all(|c| c.is_ascii_digit()) => return None,
+            None => host,
+        };
+        Some(Self::Port {
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    fn web(typed: &str) -> Option<Self> {
+        if typed.parse::<Ipv6Addr>().is_ok() {
+            return Some(Self::Web(format!("https://[{typed}]")));
+        }
+        let url = with_scheme(typed);
+        let named = match &url {
+            Cow::Borrowed(_) => true,
+            Cow::Owned(_) => {
+                let host = typed.split(['/', '?', '#', ':']).next().unwrap_or(typed);
+                is_host(host)
+            }
+        };
+        named.then(|| Self::Web(url.into_owned()))
+    }
+
+    fn form_type(&self) -> &'static str {
+        match self {
+            Self::Web(_) => "http",
+            Self::Port { .. } => "tcp",
+        }
+    }
+
+    /// What a monitor for it checks, in a word or two.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Web(_) => "Website",
+            Self::Port { .. } => "TCP port",
+        }
+    }
+
+    /// The address to show.
+    pub(crate) fn shown(&self) -> String {
+        match self {
+            Self::Web(url) => url.strip_prefix("https://").unwrap_or(url).to_owned(),
+            Self::Port { host, port } => endpoint(host, *port),
+        }
+    }
+
+    /// The form for a new monitor with the address filled in.
+    pub(crate) fn new_monitor_path(&self) -> String {
+        let path = String::from("/monitors/new?");
+        let end = path.len();
+        let mut query = url::form_urlencoded::Serializer::for_suffix(path, end);
+        match self {
+            Self::Web(url) => query.append_pair("url", url),
+            Self::Port { host, port } => query
+                .append_pair("type", "tcp")
+                .append_pair("host", host)
+                .append_pair("port", &port.to_string()),
+        };
+        query.finish()
+    }
+}
+
+/// Whether a word without a scheme or port is meant as a host: an IPv4
+/// address, `localhost`, or a name with a dot and an ending such as `com`.
+fn is_host(word: &str) -> bool {
+    let ending = word.trim_end_matches('.').rsplit_once('.');
+    word.eq_ignore_ascii_case("localhost")
+        || word.parse::<Ipv4Addr>().is_ok()
+        || ending.is_some_and(|(name, ending)| {
+            !name.is_empty()
+                && ending.chars().count() >= 2
+                && !ending.starts_with(|c: char| c.is_ascii_digit())
+        })
 }
 
 /// The name of a monitor saved without one: the host it checks. Never a
@@ -939,6 +1232,68 @@ mod tests {
         // Hosts and paths that only look like one of those.
         assert_eq!(url("http/a").unwrap(), "https://http/a");
         assert_eq!(url("https.example//a").unwrap(), "https://https.example//a");
+    }
+
+    #[test]
+    fn an_address_is_told_from_words() {
+        for (typed, shown, kind) in [
+            (
+                "https://shop.example/a?b=1",
+                "shop.example/a?b=1",
+                "Website",
+            ),
+            ("http://shop.example", "http://shop.example", "Website"),
+            ("http://nas:8080/x", "http://nas:8080/x", "Website"),
+            ("shop.example/health", "shop.example/health", "Website"),
+            ("münchen.example", "münchen.example", "Website"),
+            ("localhost", "localhost", "Website"),
+            ("192.168.1.4", "192.168.1.4", "Website"),
+            ("fd7a::9", "[fd7a::9]", "Website"),
+            ("nas:22", "nas:22", "TCP port"),
+            ("192.168.1.4:22", "192.168.1.4:22", "TCP port"),
+            ("[fd7a::9]:22", "[fd7a::9]:22", "TCP port"),
+        ] {
+            let address = Address::parse(typed).unwrap_or_else(|| panic!("{typed}"));
+            assert_eq!((&*address.shown(), address.kind()), (shown, kind));
+        }
+        let long = format!("https://shop.example/{}", "a".repeat(Address::MAX));
+        for typed in [
+            "",
+            "orders",
+            "shop.example down",
+            "12:30",
+            "1.2.3",
+            "v1.2",
+            "nas:",
+            ":22",
+            "nas:0",
+            "nas:65536",
+            "[nas]:22",
+            "ftp://shop.example",
+            "http//shop.example",
+            "me@shop.example",
+            "https://me:secret@shop.example",
+            "/monitors",
+            &long,
+        ] {
+            assert_eq!(Address::parse(typed), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_copy_leaves_headers_that_may_be_secret_behind() {
+        let mut check = http();
+        check.headers.push(("X-Token".into(), "s3cret".into()));
+        check.headers.push(("cookie".into(), "id=s3cret".into()));
+        let original = monitor(Check::Http(check));
+        let mut copy = MonitorForm::copy_of(&original);
+        assert_eq!(copy.headers, "Accept: application/json");
+        assert_eq!(copy.withheld, ["X-Token", "cookie"]);
+        assert!(copy.opens_more(&FieldErrors::default()));
+        // One entered again is no longer missing.
+        copy.headers.push_str("\nCookie: id=new");
+        copy.still_withheld(&original);
+        assert_eq!(copy.withheld, ["X-Token"]);
     }
 
     #[test]

@@ -21,7 +21,7 @@
     {% endfor %}
   </ul>
 </section>
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" class="card form" data-preview="{{ preview_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" novalidate>
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form" data-preview="{{ preview_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save theme</button>
   {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
@@ -57,7 +57,7 @@
   <div id="theme-preview-status" role="status"></div>
   <div class="form-actions">
     <button type="submit" class="button primary">Save theme</button>
-    <a class="button" href="/account">Cancel</a>
+    <a class="button" href="/account" hx-boost="false">Cancel</a>
   </div>
 </form>
 {% if let Some(json) = stored_json %}
@@ -66,7 +66,7 @@
   <p class="hint">The same pack the API and the <code>uptimefish theme</code> command read and write. An AI agent can start from it: see the theming guide at <code>/api/v1/theme/guide</code>.</p>
   <pre class="snippet"><code>{{ json }}</code></pre>
 </details>
-<form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false">
+<form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
   <button type="submit" class="button">Reset to the Fish look</button>
 </form>
 {% endif %}

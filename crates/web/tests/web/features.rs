@@ -375,6 +375,9 @@ async fn the_status_page_editor_arranges_sections() {
     let websites = shown.text.find("value=\"Websites\"").unwrap();
     let services = shown.text.find("value=\"Services\"").unwrap();
     assert!(websites < services, "moved up");
+    // The page stays where it was scrolled, and the button keeps the focus.
+    assert_eq!(shown.header("hx-reswap"), Some("innerHTML show:none"));
+    assert!(shown.text.contains("id=\"section-up-2\""));
     assert!(app.store.status_pages(account).await.unwrap().is_empty());
 
     let saved = fields(None);

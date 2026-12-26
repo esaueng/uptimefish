@@ -1,7 +1,8 @@
 //! A local demo of the dashboard and status pages, for screenshots and
 //! design work: the API and web routers on an in-memory store, seeded by
 //! [`uptimefish_web::demo::seed`]. Unlike `uptimefish demo`, it is not
-//! read-only, and emails are printed.
+//! read-only, and emails are printed. It runs no engine, so nothing is
+//! checked, except that a check asked for makes up a result.
 //!
 //! ```text
 //! cargo run -p uptimefish-web --example demo -- 4100
@@ -16,11 +17,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uptimefish_api::{ApiConfig, ApiState};
+use uptimefish_api::{ApiConfig, ApiState, CheckNowFinished, Clock, MonitorEvents, SystemClock};
+use uptimefish_core::{MonitorId, Timestamp};
 use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimefish_storage::{SqliteStore, Storage};
 use uptimefish_web::WebState;
-use uptimefish_web::demo::{EMAIL, PASSWORD};
+use uptimefish_web::demo::{EMAIL, PASSWORD, made_up_check};
 use url::Url;
 
 /// Prints emails instead of sending them.
@@ -39,6 +41,38 @@ impl MailTransport for PrintMail {
 --- end ---"
             );
             Ok(())
+        })
+    }
+}
+
+/// Stands in for the engine: a check asked for takes a moment, sends
+/// nothing, and stores and returns a made-up result.
+struct MadeUpChecks(Arc<dyn Storage>);
+
+impl MonitorEvents for MadeUpChecks {
+    fn monitor_changed(&self, _id: MonitorId) {}
+
+    fn monitor_removed(&self, _id: MonitorId) {}
+
+    fn heartbeat(&self, _id: MonitorId, _at: Timestamp) {}
+
+    fn check_now(&self, id: MonitorId) -> CheckNowFinished {
+        let store = self.0.clone();
+        let at = SystemClock.now();
+        // A task of its own, so the check goes on when nobody waits for it.
+        let check = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            made_up_check(&store, id, at).await
+        });
+        Box::pin(async move {
+            match check.await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    eprintln!("could not make up a check: {error}");
+                    None
+                }
+                Err(_) => None,
+            }
         })
     }
 }
@@ -73,7 +107,8 @@ async fn main() {
         Arc::new(PrintMail),
     )
     .expect("a dispatcher");
-    let state = ApiState::new(store, Arc::new(dispatcher), config);
+    let state = ApiState::new(store.clone(), Arc::new(dispatcher), config)
+        .with_events(Arc::new(MadeUpChecks(store)));
     let app =
         uptimefish_api::router(state.clone()).merge(uptimefish_web::router(WebState::new(state)));
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))

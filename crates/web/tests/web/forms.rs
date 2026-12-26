@@ -397,9 +397,12 @@ async fn a_monitor_that_alerts_nobody_says_so() {
             .await;
         let to = saved.redirect().unwrap().to_owned();
         assert!(!to.contains('#'), "{to}");
+        // The next page shows it in its corner, once.
+        let notice = saved.header("set-cookie").unwrap();
+        assert!(notice.contains("Alerts%20saved."), "{notice}");
         let page = app.get(&to).cookie(&owner).send().await;
-        assert!(page.ok().text.contains("Alerts saved."));
-        page.text
+        page.ok();
+        (notice.contains("Nobody%20is%20told"), page.text)
     };
     let nobody = "nobody is told when this monitor goes down";
     let page = app
@@ -408,13 +411,14 @@ async fn a_monitor_that_alerts_nobody_says_so() {
         .send()
         .await;
     assert!(page.ok().text.contains(nobody));
-    assert!(!page.text.contains("Alerts saved."));
-    assert!(save(off).await.contains(nobody), "it is disabled");
-    assert!(!save(ops).await.contains(nobody));
+    let (warned, page) = save(off).await;
+    assert!(warned && page.contains(nobody), "it is disabled");
+    let (warned, page) = save(ops).await;
+    assert!(!warned && !page.contains(nobody));
 }
 
-/// The page refreshes its figures while there is news to wait for, and is
-/// left alone otherwise.
+/// The page brings its own news: soon while there is some to wait for, and
+/// now and then otherwise.
 #[tokio::test]
 async fn a_monitor_page_waits_for_news() {
     let app = app().await;
@@ -444,7 +448,7 @@ async fn a_monitor_page_waits_for_news() {
     // What the refresh swaps in is there to be found.
     let list = down.split("hx-select-oob=\"").nth(1).unwrap();
     let list = list.split('"').next().unwrap();
-    for part in list.split(',').filter(|part| *part != "#monitor-last-ping") {
+    for part in list.split(',') {
         let id = format!("id=\"{}\"", part.trim_start_matches('#'));
         assert_eq!(down.matches(&id).count(), 1, "{part}");
     }
@@ -458,7 +462,8 @@ async fn a_monitor_page_waits_for_news() {
         last_failure_at: None,
     };
     app.store.resolve_incident(id, at, &up, None).await.unwrap();
-    assert!(!get("").await.contains(&live));
+    let up = get("").await;
+    assert!(up.contains(&live) && up.contains("every 60s"));
 
     // Deleted meanwhile: the page loads again, and says so.
     app.store.delete_monitor(account, id).await.unwrap();

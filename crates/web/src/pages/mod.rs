@@ -103,6 +103,9 @@ pub(crate) struct Confirm {
     pub cancel: String,
 }
 
+/// The most entries a list shows without a search field above it.
+pub(crate) const UNSEARCHED: usize = 6;
+
 /// `?page=` for paged lists, counted from 1.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub(crate) struct PageQuery {

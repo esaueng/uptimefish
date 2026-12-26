@@ -73,21 +73,32 @@ impl FromRequestParts<WebState> for SignedIn {
 /// after login.
 fn to_login(parts: &Parts) -> Response {
     if is_htmx(&parts.headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [("hx-redirect", HeaderValue::from_static("/login"))],
-        )
-            .into_response();
+        // The page it was asked from, not the part of it that was asked for.
+        let page = parts
+            .headers
+            .get("hx-current-url")
+            .and_then(|url| url::Url::parse(url.to_str().ok()?).ok());
+        let next = page.as_ref().map_or("/", |url| {
+            &url[url::Position::BeforePath..url::Position::AfterQuery]
+        });
+        let login =
+            HeaderValue::from_str(&login_path(next)).unwrap_or(HeaderValue::from_static("/login"));
+        return (StatusCode::UNAUTHORIZED, [("hx-redirect", login)]).into_response();
     }
     if parts.method != axum::http::Method::GET {
         return Redirect::to("/login").into_response();
     }
     let next = parts.uri.path_and_query().map_or("/", |path| path.as_str());
-    if next == "/" {
-        return Redirect::to("/login").into_response();
+    Redirect::to(&login_path(next)).into_response()
+}
+
+/// The login page, which leads back to `next`.
+fn login_path(next: &str) -> String {
+    if next == "/" || next == "/login" || next.starts_with("/login?") {
+        return "/login".to_owned();
     }
     let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
-    Redirect::to(&format!("/login?next={next}")).into_response()
+    format!("/login?next={next}")
 }
 
 /// Whether htmx made the request.

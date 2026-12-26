@@ -39,11 +39,11 @@
     </a>
     {% if let Some(user) = layout.user %}
     <nav class="nav" aria-label="Main">
-      <a href="/" aria-current="{{ layout.current("monitors") }}">{% call i::icon("activity") %}{% endcall %}Monitors</a>
-      <a href="/incidents" aria-current="{{ layout.current("incidents") }}">{% call i::icon("incident") %}{% endcall %}Incidents</a>
-      <a href="/status-pages" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status Pages</a>
-      <a href="/maintenance" aria-current="{{ layout.current("maintenance") }}">{% call i::icon("calendar") %}{% endcall %}Maintenance</a>
-      <a href="/settings" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
+      <a href="/" data-key="g m" aria-current="{{ layout.current("monitors") }}">{% call i::icon("activity") %}{% endcall %}Monitors</a>
+      <a href="/incidents" data-key="g i" aria-current="{{ layout.current("incidents") }}">{% call i::icon("incident") %}{% endcall %}Incidents</a>
+      <a href="/status-pages" data-key="g p" aria-current="{{ layout.current("status-pages") }}">{% call i::icon("globe") %}{% endcall %}Status Pages</a>
+      <a href="/maintenance" data-key="g w" aria-current="{{ layout.current("maintenance") }}">{% call i::icon("calendar") %}{% endcall %}Maintenance</a>
+      <a href="/settings" data-key="g s" aria-current="{{ layout.current("settings") }}">{% call i::icon("settings") %}{% endcall %}Settings</a>
       {% if layout.demo() %}<a href="/inbox" aria-current="{{ layout.current("inbox") }}">{% call i::icon("mail") %}{% endcall %}Inbox</a>{% endif %}
     </nav>
     <div class="topbar-tools">
@@ -52,7 +52,7 @@
         {% call i::icon("search") %}{% endcall %}<span>Quick search</span><kbd data-shortcut>Ctrl K</kbd>
       </button>
       <details class="menu notif-menu" hx-get="/fragments/notifications" hx-trigger="load delay:200ms, toggle" hx-target="find .notif-body" hx-swap="innerHTML">
-        <summary class="icon-button" aria-label="Recent incidents">{% call i::icon("bell") %}{% endcall %}<span id="notif-indicator" hidden></span></summary>
+        <summary class="icon-button" aria-label="Recent incidents" aria-describedby="notif-indicator">{% call i::icon("bell") %}{% endcall %}<span id="notif-indicator" hidden></span></summary>
         <div class="menu-panel">
           <div class="menu-head micro">Recent incidents</div>
           <div class="notif-body"><p class="menu-empty" role="status">{% call i::loader() %}{% endcall %}<span class="visually-hidden">Loading</span></p></div>
@@ -67,6 +67,7 @@
           <hr>
           <a class="menu-item" href="/account">{% call i::icon("user") %}{% endcall %}Account</a>
           <a class="menu-item" href="/settings">{% call i::icon("settings") %}{% endcall %}Settings</a>
+          <button type="button" class="menu-item" data-shortcuts-open>{% call i::icon("keyboard") %}{% endcall %}Keyboard shortcuts</button>
           <hr>
           <div class="menu-label micro" id="theme-label">Theme</div>
           <div class="theme-switch" role="radiogroup" aria-labelledby="theme-label">
@@ -80,7 +81,7 @@
             <button type="button" class="menu-item" role="radio" data-look-set="plain" aria-checked="{{ layout.look_is("plain") }}">Basic</button>
           </div>
           <hr>
-          <form method="post" action="/logout" hx-boost="true" hx-push-url="false">
+          <form method="post" action="/logout" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
             <button type="submit" class="menu-item">{% call i::icon("logout") %}{% endcall %}Log out</button>
           </form>
         </div>
@@ -106,19 +107,22 @@
 {% block content %}{% endblock %}
 </main>
 {% call i::aquarium(layout.user.is_some(), layout.sea) %}{% endcall %}
+{#- A live region from the start: toast.js puts each notice in it. -#}
+<div id="toasts" class="toasts" role="status" aria-atomic="false" aria-live="polite" aria-relevant="additions"></div>
 {% if layout.user.is_some() %}
+{% include "shortcuts.html" %}
 <dialog id="palette" class="palette" aria-label="Search and go to">
   <div class="palette-input">
     {% call i::icon("search") %}{% endcall %}
     <label for="palette-q" class="visually-hidden">Search monitors, pages, incidents and maintenance</label>
-    <input id="palette-q" name="q" type="search" placeholder="Search monitors, pages, incidents…" autocomplete="off" spellcheck="false"
+    <input id="palette-q" name="q" type="search" placeholder="{% if layout.can_edit() %}Search, or type what to do…{% else %}Search monitors, pages, incidents…{% endif %}" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go"
       role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list"
       hx-get="/fragments/search" hx-trigger="input changed delay:120ms, search" hx-target="#palette-results" hx-sync="this:replace">
   </div>
   <div id="palette-results" class="palette-results">
     {% include "search_commands.html" %}
   </div>
-  <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
+  <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>↵</kbd> choose</span><span><kbd>esc</kbd> close</span></div>
 </dialog>
 {% endif %}
 <!--/email_off-->

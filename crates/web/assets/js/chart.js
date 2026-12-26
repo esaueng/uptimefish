@@ -5,6 +5,8 @@
 // charts follow the theme and are redrawn when it changes.
 
 const HEIGHT = 220;
+// The least time an axis spans: from one moment alone uPlot makes up years.
+const HOUR = 3600;
 
 function color(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -14,7 +16,7 @@ function ms(value) {
   return value == null ? "" : Math.round(value) + " ms";
 }
 
-function options(width) {
+function options(width, few) {
   // uPlot's default legend time format; options() runs only once uPlot has
   // loaded, see draw().
   const time = uPlot.fmtDate("{YYYY}-{MM}-{DD} {h}:{mm}{aa}");
@@ -24,18 +26,23 @@ function options(width) {
     ticks: { show: false },
     font: "11px " + color("--font"),
   };
+  // Of the times there are: for a single one uPlot offers years.
+  const range = (u) => {
+    const last = u.data[0][u.data[0].length - 1];
+    return [Math.min(u.data[0][0], last - HOUR), last];
+  };
   return {
     width,
     height: HEIGHT,
     cursor: { drag: { x: false, y: false }, points: { size: 6 } },
     legend: { live: true },
-    scales: { x: { time: true }, y: { range: (u, min, max) => [0, Math.max(10, max * 1.15)] } },
+    scales: { x: { time: true, range }, y: { range: (u, min, max) => [0, Math.max(10, max * 1.15)] } },
     series: [
       // uPlot's own time label. With the cursor off the chart every value is
       // blank, which leaves the legend as the key to the two lines.
       { label: "Time", value: (u, v) => (v == null ? "" : time(new Date(v * 1000))) },
-      { label: "Average", stroke: color("--chart-line"), fill: color("--chart-fill"), width: 1.5, value: (u, v) => ms(v), spanGaps: false, points: { show: false } },
-      { label: "Slowest", stroke: color("--chart-line-2"), width: 1, dash: [3, 3], value: (u, v) => ms(v), spanGaps: false, points: { show: false } },
+      { label: "Average", stroke: color("--chart-line"), fill: color("--chart-fill"), width: 1.5, value: (u, v) => ms(v), spanGaps: false, points: { show: few, size: 6 } },
+      { label: "Slowest", stroke: color("--chart-line-2"), width: 1, dash: [3, 3], value: (u, v) => ms(v), spanGaps: false, points: { show: few, size: 6 } },
     ],
     axes: [axis, Object.assign({}, axis, { size: 56, values: (u, values) => values.map(ms) })],
   };
@@ -66,7 +73,7 @@ function draw(element) {
       let chart = null;
       const render = () => {
         chart?.destroy();
-        chart = new uPlot(options(element.clientWidth || 600), series, element);
+        chart = new uPlot(options(element.clientWidth || 600, data.t.length < 3), series, element);
       };
       render();
       new ResizeObserver(() => chart.setSize({ width: element.clientWidth, height: HEIGHT })).observe(element);

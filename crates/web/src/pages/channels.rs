@@ -1,5 +1,7 @@
 //! Notification channels: list, create, edit, delete and send a test.
 
+use std::collections::{HashMap, HashSet};
+
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
@@ -10,12 +12,13 @@ use uptimefish_api::actions::{self, ChannelChange};
 use uptimefish_storage::ChannelId;
 
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::forms::channel::{ChannelForm, Stored, kind_label};
 use crate::layout::Layout;
+use crate::notice::{self, Notice};
 use crate::state::WebState;
 
 /// A channel in the list. Never its settings.
@@ -24,6 +27,10 @@ pub(crate) struct ChannelRow {
     pub name: String,
     pub kind: &'static str,
     pub enabled: bool,
+    /// How many monitors alert through it.
+    pub monitors: usize,
+    /// It is on, but nothing alerts through it though there are monitors.
+    pub unused: bool,
 }
 
 #[derive(Template)]
@@ -31,6 +38,15 @@ pub(crate) struct ChannelRow {
 struct ListPage {
     layout: Layout,
     channels: Vec<ChannelRow>,
+    /// Monitors without any channel that is on, as `/?alerts=none` lists
+    /// them.
+    silent: usize,
+}
+
+impl ListPage {
+    fn searched(&self) -> bool {
+        self.channels.len() > UNSEARCHED
+    }
 }
 
 #[derive(Template)]
@@ -89,22 +105,41 @@ pub(crate) async fn list(
     State(state): State<WebState>,
     user: SignedIn,
 ) -> Result<Response, WebError> {
-    let channels = state
-        .api()
-        .storage()
-        .channels(user.account())
-        .await?
+    let storage = state.api().storage();
+    let account = user.account();
+    let channels = storage.channels(account).await?;
+    let total = storage.monitors(account).await?.len();
+    let on: HashSet<ChannelId> = channels
+        .iter()
+        .filter(|channel| channel.enabled)
+        .map(|channel| channel.id)
+        .collect();
+    let mut uses: HashMap<ChannelId, usize> = HashMap::new();
+    let mut alerting = HashSet::new();
+    for (monitor, channel) in storage.channel_links(account).await? {
+        *uses.entry(channel).or_default() += 1;
+        if on.contains(&channel) {
+            alerting.insert(monitor);
+        }
+    }
+    let channels = channels
         .into_iter()
-        .map(|channel| ChannelRow {
-            id: channel.id.get(),
-            kind: kind_label(&channel.kind),
-            name: channel.name,
-            enabled: channel.enabled,
+        .map(|channel| {
+            let monitors = uses.get(&channel.id).copied().unwrap_or_default();
+            ChannelRow {
+                id: channel.id.get(),
+                kind: kind_label(&channel.kind),
+                name: channel.name,
+                enabled: channel.enabled,
+                monitors,
+                unused: channel.enabled && monitors == 0 && total > 0,
+            }
         })
         .collect();
     html(&ListPage {
         layout: Layout::signed_in("Notification channels", "channels", &user),
         channels,
+        silent: total.saturating_sub(alerting.len()),
     })
 }
 
@@ -187,7 +222,10 @@ pub(crate) async fn create(
     let created =
         actions::create_channel(state.api(), &user, &form.name, form.is_enabled(), config).await;
     match created {
-        Ok(_) => Ok(see_other(&headers, "/channels")),
+        Ok(_) => Ok(
+            Notice::good("Channel added. Choose it on the monitors that should use it.")
+                .waiting(&state, see_other(&headers, "/channels")),
+        ),
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             invalid(form, FieldErrors::form(sentence(error.message())))
         }
@@ -258,12 +296,65 @@ pub(crate) async fn update(
         config: Some(config),
     };
     match actions::update_channel(state.api(), &user, ChannelId(id), change).await {
-        Ok(_) => Ok(see_other(&headers, "/channels")),
+        Ok(_) => {
+            Ok(Notice::good("Channel saved.").waiting(&state, see_other(&headers, "/channels")))
+        }
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             invalid(form, FieldErrors::form(sentence(error.message())), stored)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// `POST /channels/{id}/enable`.
+pub(crate) async fn enable(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    switch(&state, &user, &headers, &id, true).await
+}
+
+/// `POST /channels/{id}/disable`.
+pub(crate) async fn disable(
+    State(state): State<WebState>,
+    user: SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    switch(&state, &user, &headers, &id, false).await
+}
+
+/// Turns a channel on or off. Its settings stay as they are stored.
+async fn switch(
+    state: &WebState,
+    user: &SignedIn,
+    headers: &HeaderMap,
+    id: &str,
+    on: bool,
+) -> Result<Response, WebError> {
+    let id = path_id(id)?;
+    if let Err(refused) = user.require_admin() {
+        return notice::respond(state, headers, "/channels", Err(refused));
+    }
+    let change = ChannelChange {
+        name: None,
+        enabled: Some(on),
+        config: None,
+    };
+    let done = actions::update_channel(state.api(), user, ChannelId(id), change)
+        .await
+        .map(|channel| {
+            if on {
+                Notice::good(format!("{} is on again.", channel.name))
+                    .undo("Undo", format!("/channels/{id}/disable"))
+            } else {
+                Notice::good(format!("{} is off: nothing is sent to it.", channel.name))
+                    .undo("Undo", format!("/channels/{id}/enable"))
+            }
+        });
+    notice::respond(state, headers, "/channels", done.map_err(WebError::from))
 }
 
 /// `GET /channels/{id}/delete`.
@@ -305,7 +396,7 @@ pub(crate) async fn delete(
         .storage()
         .delete_channel(user.account(), ChannelId(id))
         .await?;
-    Ok(see_other(&headers, "/channels"))
+    Ok(Notice::good("Channel deleted.").waiting(&state, see_other(&headers, "/channels")))
 }
 
 /// `POST /channels/{id}/test`: sends a test notification and shows how it

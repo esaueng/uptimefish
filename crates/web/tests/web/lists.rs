@@ -145,7 +145,12 @@ async fn filters_search_and_sort() {
         .await;
     fragment.ok();
     assert_eq!(names(&fragment.text), ["Bravo"]);
-    assert!(fragment.text.contains("hx-trigger=\"every 30s\""));
+    // By itself, and at once after a button such as "Check now".
+    assert!(
+        fragment
+            .text
+            .contains("hx-trigger=\"every 30s, uf-refresh from:body\"")
+    );
     assert!(!fragment.text.contains("<html"));
     // Unknown values fall back to the defaults.
     assert_eq!(names(&get("/?status=nope&sort=nope").await).len(), 5);

@@ -57,7 +57,7 @@
     {% endif %}
     {% endif %}
 
-    <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" novalidate>
+    <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
       <div class="field{% if errors.has("file") %} has-error{% endif %}">
         <label for="f-file">JSON file</label>
         <p class="hint" id="h-file">Upload an Uptime Fish export, an Uptime Worker JSON export (<code>/api/monitors</code>, <code>/api/dashboard/bootstrap</code> or combined bundle), or an Uptime Kuma backup (up to 10 MiB).</p>

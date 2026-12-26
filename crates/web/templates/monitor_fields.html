@@ -1,19 +1,68 @@
+{#- The fields that depend on what is checked: the address and the name
+    first, then what counts as up, and what few people change under "More
+    settings". `form`, `errors` and `issues_ping` are in scope. -#}
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
-{#- A whole number of seconds, with its unit beside it and common choices
-    offered as suggestions. -#}
-{% macro seconds(name, label, value, hint, errors) %}
+{#- A field for text that is typed exactly, such as an address: no
+    capitals, corrections or suggestions. -#}
+{% macro exact(name, label, value, kind, mode, hint, errors) %}
 <div class="field{% if errors.has(name) %} has-error{% endif %}">
-  <label for="f-{{ name }}">{{ label }}<span class="visually-hidden">, in seconds</span></label>
-  <span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" min="1" value="{{ value }}"{% if name == "interval" %} list="interval-choices"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %} aria-describedby="h-{{ name }}"{% endif %}><span class="unit" aria-hidden="true">seconds</span></span>
-  <p class="hint" id="h-{{ name }}">{{ hint }}</p>
+  <label for="f-{{ name }}">{{ label }}</label>
+  <input id="f-{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ value }}" inputmode="{{ mode }}" autocomplete="off" autocapitalize="none" spellcheck="false"{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
+  {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
+</div>
+{% endmacro %}
+{#- A whole number, with its unit beside it if it has one. -#}
+{% macro count(name, label, value, unit, min, hint, errors) %}
+<div class="field{% if errors.has(name) %} has-error{% endif %}">
+  <label for="f-{{ name }}">{{ label }}{% if !unit.is_empty() %}<span class="visually-hidden">, in {{ unit }}</span>{% endif %}</label>
+  <span class="with-unit"><input id="f-{{ name }}" name="{{ name }}" type="number" inputmode="numeric" autocomplete="off" min="{{ min }}" value="{{ value }}"{% if name == "interval" %} list="interval-choices"{% endif %}{% if errors.has(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% else %}{% if !hint.is_empty() %} aria-describedby="h-{{ name }}"{% endif %}{% endif %}>{% if !unit.is_empty() %}<span class="unit" aria-hidden="true">{{ unit }}</span>{% endif %}</span>
+  {% if !hint.is_empty() %}<p class="hint" id="h-{{ name }}">{{ hint }}</p>{% endif %}
   {% if let Some(message) = errors.get(name) %}<p class="error" id="e-{{ name }}">{{ message }}</p>{% endif %}
 </div>
 {% endmacro %}
 <datalist id="interval-choices"><option value="30">30 seconds</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="900">15 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option></datalist>
 {% if form.is_http() %}
-{% call m::input("url", "URL", form.url, "url", "Such as example.com or https://example.com/health.", errors) %}{% endcall %}
+{% call exact("url", "URL", form.url, "url", "url", "Such as example.com or https://example.com/health.", errors) %}{% endcall %}
 {% endif %}
+{% if form.kind == "tcp" || form.kind == "tls" %}
+<div class="row host-port">
+  {% call exact("host", "Host", form.host, "text", "url", "A DNS name or IP address.", errors) %}{% endcall %}
+  {% call count("port", "Port", form.port, "", "1", "", errors) %}{% endcall %}
+</div>
+{% endif %}
+{% if form.kind == "dns" %}
+<div class="row host-port">
+  {% call exact("dns_name", "DNS name", form.dns_name, "text", "url", "Such as example.com.", errors) %}{% endcall %}
+  <div class="field">
+    <label for="f-record_type">Record type</label>
+    <select id="f-record_type" name="record_type">
+      {% for option in form.record_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+    </select>
+  </div>
+</div>
+{% endif %}
+<div class="field{% if errors.has("name") %} has-error{% endif %}">
+  <label for="f-name">Name</label>
+  <input id="f-name" name="name" type="text" value="{{ form.name }}" placeholder="{{ form.suggested_name() }}" autocomplete="off"{% if errors.has("name") %} aria-invalid="true" aria-describedby="e-name"{% else %} aria-describedby="h-name"{% endif %}>
+  <p class="hint" id="h-name">Shown in alerts and on status pages.{% if form.is_active() %} If you leave it empty, the address is used.{% else %} A heartbeat has no address, so it needs one.{% endif %}</p>
+  {% if let Some(message) = errors.get("name") %}<p class="error" id="e-name">{{ message }}</p>{% endif %}
+</div>
+{% if form.kind == "dns" %}
+{% call m::textarea("expected_values", "Expected values", form.expected_values, "Optional, one per line. Each must be in the answer.", errors) %}{% endcall %}
+{% endif %}
+<div class="row">
+  {% if form.is_active() %}
+  {% call count("interval", "Check every", form.interval, "seconds", "20", "20 seconds to a day.", errors) %}{% endcall %}
+  {% else %}
+  {% call count("interval", "Ping expected every", form.interval, "seconds", "20", "How often your job runs.", errors) %}{% endcall %}
+  {% call count("grace", "Grace period", form.grace, "seconds", "0", "How late a ping may be, up to a day.", errors) %}{% endcall %}
+  {% endif %}
+  {% if form.kind == "tls" %}
+  {% call count("min_days", "Certificate valid for at least", form.min_days, "days", "0", "Down when it expires sooner.", errors) %}{% endcall %}
+  {% endif %}
+</div>
 {% if form.kind == "keyword" %}
 <fieldset class="group">
   <legend>Keyword</legend>
@@ -25,77 +74,45 @@
 {% if form.kind == "json" %}
 <fieldset class="group">
   <legend>JSON value</legend>
-  {% call m::input("json_pointer", "JSON Pointer", form.json_pointer, "text", "Such as /status or /checks/0/ok. Empty means the whole document.", errors) %}{% endcall %}
-  <div class="field">
-    <label for="f-json_expect">The value</label>
-    <select id="f-json_expect" name="json_expect">
-      {% for option in form.json_expect_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-    </select>
-  </div>
-  {% call m::input("json_value", "Expected value", form.json_value, "text", "JSON, such as true, 200 or \"ok\". Used when the value must equal it.", errors) %}{% endcall %}
-</fieldset>
-{% endif %}
-{% if form.kind == "tcp" || form.kind == "tls" %}
-<fieldset class="group">
-  <legend>{% if form.kind == "tls" %}Certificate{% else %}Endpoint{% endif %}</legend>
+  {% call exact("json_pointer", "JSON Pointer", form.json_pointer, "text", "text", "Such as /status or /checks/0/ok. Empty means the whole document.", errors) %}{% endcall %}
   <div class="row">
-    {% call m::input("host", "Host", form.host, "text", "A DNS name or IP address.", errors) %}{% endcall %}
-    {% call m::input("port", "Port", form.port, "number", "", errors) %}{% endcall %}
-  </div>
-  {% if form.kind == "tls" %}
-  <div class="row">
-    {% call m::input("sni", "Server name (SNI)", form.sni, "text", "Optional. The name the certificate must match, if not the host.", errors) %}{% endcall %}
-    {% call m::input("min_days", "Minimum days remaining", form.min_days, "number", "Down when the certificate expires sooner.", errors) %}{% endcall %}
-  </div>
-  {% endif %}
-</fieldset>
-{% endif %}
-{% if form.kind == "dns" %}
-<fieldset class="group">
-  <legend>DNS record</legend>
-  <div class="row">
-    {% call m::input("dns_name", "Name", form.dns_name, "text", "Such as example.com.", errors) %}{% endcall %}
     <div class="field">
-      <label for="f-record_type">Record type</label>
-      <select id="f-record_type" name="record_type">
-        {% for option in form.record_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+      <label for="f-json_expect">The value</label>
+      <select id="f-json_expect" name="json_expect">
+        {% for option in form.json_expect_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
       </select>
     </div>
+    {% call exact("json_value", "Expected value", form.json_value, "text", "text", "JSON, such as true, 200 or \"ok\". Used when the value must equal it.", errors) %}{% endcall %}
   </div>
-  {% call m::textarea("expected_values", "Expected values", form.expected_values, "Optional, one per line. Each must be in the answer.", errors) %}{% endcall %}
 </fieldset>
 {% endif %}
-<fieldset class="group">
-  <legend>{% if form.is_active() %}Schedule{% else %}Expected pings{% endif %}</legend>
+{% if form.kind == "heartbeat" && issues_ping %}
+<p class="notice info">After saving, you get a ping URL for your job to call. It is shown once.</p>
+{% endif %}
+<details class="group more" id="more-settings"{% if form.opens_more(errors) %} open{% endif %}>
+  <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>More settings</span> <span class="held">{% for held in form.held() %}<span>{{ held.label }} <span data-holds="{{ held.field }}">{{ held.value }}</span></span> {% endfor %}</span></summary>
   <div class="row">
     {% if form.is_active() %}
-    {% call seconds("interval", "Check every", form.interval, "20 seconds to a day.", errors) %}{% endcall %}
-    {% call seconds("timeout", "Give up after", form.timeout, "Up to 60, and less than the interval.", errors) %}{% endcall %}
-    {% else %}
-    {% call seconds("interval", "Ping expected every", form.interval, "How often your job runs.", errors) %}{% endcall %}
-    {% call seconds("grace", "Grace period", form.grace, "How late a ping may be, up to a day.", errors) %}{% endcall %}
+    {% call count("timeout", "Timeout", form.timeout, "seconds", "1", "Up to 60, and less than the interval.", errors) %}{% endcall %}
     {% endif %}
-    {% call m::input("failure_threshold", "Failures before down", form.failure_threshold, "number", "In a row. 2 ignores a single failed check.", errors) %}{% endcall %}
+    {% call count("failure_threshold", "Down after", form.failure_threshold, "failed in a row", "1", "2 ignores a single failed check.", errors) %}{% endcall %}
   </div>
-</fieldset>
-{% if form.is_http() %}
-<details class="group more"{% if form.has_request_options() || errors.has("method") || errors.has("accepted_status") || errors.has("headers") %} open{% endif %}>
-  <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Request options</span><span class="hint">Method, status codes, headers and redirects</span></summary>
+  {% if form.is_http() %}
   <div class="row">
     <div class="field{% if errors.has("method") %} has-error{% endif %}">
       <label for="f-method">Method</label>
-      <select id="f-method" name="method"{% if errors.has("method") %} aria-invalid="true" aria-describedby="e-method"{% endif %}>
+      <select id="f-method" name="method"{% if errors.has("method") %} aria-invalid="true" aria-describedby="e-method"{% else %} aria-describedby="h-method"{% endif %}>
         {% for option in form.method_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
       </select>
-      <p class="hint">HEAD skips the response body.</p>
+      <p class="hint" id="h-method">HEAD skips the response body.</p>
       {% if let Some(message) = errors.get("method") %}<p class="error" id="e-method">{{ message }}</p>{% endif %}
     </div>
-    {% call m::input("accepted_status", "Accepted status codes", form.accepted_status, "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
+    {% call exact("accepted_status", "Accepted status codes", form.accepted_status, "text", "text", "Codes or ranges, such as 200-299, 301.", errors) %}{% endcall %}
   </div>
   {% call m::textarea("headers", "Request headers", form.headers, "One per line, as Name: value.", errors) %}{% endcall %}
   {% call m::checkbox("follow_redirects", "Follow redirects", form.follows_redirects(), "") %}{% endcall %}
+  {% endif %}
+  {% if form.kind == "tls" %}
+  {% call exact("sni", "Server name (SNI)", form.sni, "text", "url", "Optional. The name the certificate must match, if not the host.", errors) %}{% endcall %}
+  {% endif %}
 </details>
-{% endif %}
-{% if form.kind == "heartbeat" %}
-<p class="notice info">After saving, you get a ping URL for your job to call. It is shown once.</p>
-{% endif %}

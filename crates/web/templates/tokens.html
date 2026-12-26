@@ -1,19 +1,20 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 {% if let Some((name, secret)) = created %}
 <section class="card notice success" role="status" aria-labelledby="created-heading">
   <h2 id="created-heading">Token “{{ name }}” created</h2>
   <p><strong>Copy it now.</strong> It is shown only once; only a hash of it is stored.</p>
-  <p><code class="secret" tabindex="0">{{ secret }}</code></p>
+  <p class="copy-row"><code class="secret" tabindex="0">{{ secret }}</code> <button type="button" class="button small" data-copy="{{ secret }}" data-copied="Token copied.">{% call i::icon("copy") %}{% endcall %}Copy token</button></p>
 </section>
 {% endif %}
 <section class="card form-grid">
   <header><h2>New token</h2><p>Tokens let scripts use the REST API as you, with your role. Send them as <code>Authorization: Bearer uw_…</code>.</p></header>
   <div class="fields">
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" novalidate>
+  <form class="form" method="post" action="/tokens" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
     <div class="row">
       {% call m::input("name", "Name", form_name, "text", "What uses it, such as CI deploys.", errors) %}{% endcall %}
       {% call m::input("expires_in_days", "Expires after (days)", form_days, "number", "1 to 3650. Blank never expires.", errors) %}{% endcall %}
@@ -26,24 +27,28 @@
 <section class="card flush">
   <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
   {% if tokens.is_empty() %}<p class="menu-empty">No tokens yet.</p>{% else %}
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Name</th><th scope="col">User</th><th scope="col">Access</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Expires</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-    <tbody>
+  {% if searched() %}{% call l::search("token-search", "token-list", "Find a token") %}{% endcall %}{% endif %}
+  <ul class="list rows" id="token-list">
     {% for token in tokens %}
-    <tr>
-      <td data-label="Name">{{ token.name }}</td>
-      <td data-label="User">{{ token.user }}</td>
-      <td data-label="Access">{% if token.read_only %}Read only{% else %}Read and write{% endif %}</td>
-      <td data-label="Created" class="meta">{{ token.created }}</td>
-      <td data-label="Last used" class="meta">{% if let Some(at) = token.last_used %}{{ at }}{% else %}never{% endif %}</td>
-      <td data-label="Expires" class="meta">{{ token.expires }}</td>
-      <td><a class="button small danger-outline" href="/tokens/{{ token.id }}/delete">Delete</a></td>
-    </tr>
+    <li data-item="{{ token.name }} {{ token.user }}{% if token.read_only %} read only{% endif %}{% if token.life == "expired" %} expired{% endif %}">
+      <div class="grow">
+        <div class="row-name"><span class="title" title="Created {{ token.created }}">{{ token.name }}</span></div>
+        <div class="sub">
+          {% if let Some(at) = token.expires %}
+          {% if token.life == "expired" %}<strong class="t-down">{% call i::icon("x") %}{% endcall %}Expired {{ at }}</strong>
+          {% else if token.life == "soon" %}<strong class="t-warn">{% call i::icon("alert") %}{% endcall %}Expires {{ at }}</strong>
+          {% else %}<span>Expires {{ at }}</span>{% endif %}
+          {% else %}<span>Never expires</span>{% endif %}
+          <span>{% if let Some(at) = token.last_used %}Last used {{ at }}{% else %}Never used, created {{ token.created }}{% endif %}</span>
+          <span>{% if token.read_only %}Read only{% else %}Read and write{% endif %}</span>
+          <span>{{ token.user }}</span>
+        </div>
+      </div>
+      <div class="actions">{% call l::remove(token.id, "/tokens/" ~ token.id ~ "/delete", "Delete", token.name) %}{% endcall %}</div>
+    </li>
     {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  </ul>
+  {% call l::nothing("token-list") %}{% endcall %}
   {% endif %}
 </section>
 {% endblock %}

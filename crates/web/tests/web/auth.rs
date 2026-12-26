@@ -219,3 +219,32 @@ async fn form_posts_need_the_csrf_header_and_origin() {
         accepted.text
     );
 }
+
+/// Most sessions end on an open page. Signing in leads back to that page,
+/// and never off the site.
+#[tokio::test]
+async fn a_page_left_open_leads_back_after_signing_in() {
+    let app = app().await;
+    app.setup().await;
+    for (page, login) in [
+        (
+            "https://up.example/monitors/3?range=7d",
+            "/login?next=%2Fmonitors%2F3%3Frange%3D7d",
+        ),
+        ("https://up.example/", "/login"),
+        ("https://up.example/login?next=%2F", "/login"),
+        (
+            "https://up.example//evil.example/x",
+            "/login?next=%2F%2Fevil.example%2Fx",
+        ),
+        ("nonsense", "/login"),
+    ] {
+        let answer = app
+            .get("/fragments/monitors")
+            .header("hx-request", "true")
+            .header("hx-current-url", page)
+            .send()
+            .await;
+        assert_eq!(answer.header("hx-redirect"), Some(login), "{page}");
+    }
+}

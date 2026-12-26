@@ -1,0 +1,20 @@
+{#- The entries of quick search, by heading: `groups` is in scope. Focus
+    stays in the search field, which names the current option, so none is a
+    tab stop. palette.js presses them, and closes the dialog. -#}
+<ul class="palette-list" id="palette-list" role="listbox" aria-label="Results">
+{% for group in groups %}
+  <li role="group" aria-labelledby="pg-{{ group.key }}">
+    <div class="palette-group micro" id="pg-{{ group.key }}" role="presentation">{{ group.label }}</div>
+    {% for entry in group.entries %}
+    {% match &entry.does %}
+    {% when crate::pages::shell::Does::Open with (path) %}<a id="{{ entry.id }}" role="option" tabindex="-1" aria-selected="false" href="{{ path }}">{% call body(entry) %}{% endcall %}</a>
+    {% when crate::pages::shell::Does::Act with (path) %}<button type="button" id="{{ entry.id }}" role="option" tabindex="-1" aria-selected="false" data-act="{{ path }}">{% call body(entry) %}{% endcall %}</button>
+    {% when crate::pages::shell::Does::Press with (control) %}<button type="button" id="{{ entry.id }}" role="option" tabindex="-1" aria-selected="false" data-press="{{ control }}">{% call body(entry) %}{% endcall %}</button>
+    {% endmatch %}
+    {% endfor %}
+  </li>
+{% endfor %}
+</ul>
+{% macro body(entry) -%}
+{% if let Some(dot) = entry.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% else %}{% call i::icon(entry.icon) %}{% endcall %}{% endif %}<span class="title">{{ entry.title }}</span>{% if !entry.about.is_empty() %}<span class="about">{{ entry.about }}</span>{% endif %}{% if !entry.detail.is_empty() %}<span class="meta"{% if let Some(exact) = entry.exact %} title="{{ exact }}"{% endif %}>{{ entry.detail }}</span>{% endif %}
+{%- endmacro %}

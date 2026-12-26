@@ -67,7 +67,6 @@ pub(crate) struct PublicIncident {
     pub cause: String,
     pub open: bool,
     pub started: Stamp,
-    pub resolved: Option<Stamp>,
     pub duration: String,
     pub notes: Vec<(Stamp, String)>,
 }
@@ -323,7 +322,6 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
             cause: headline(&incident.cause.to_string()),
             open: incident.is_open(),
             started: Stamp(incident.started_at),
-            resolved: incident.resolved_at.map(Stamp),
             duration: format::duration(incident.duration(now)),
             notes: notes
                 .into_iter()

@@ -16,12 +16,14 @@ use uptimefish_storage::{
     StatusPageId, StatusPageSection,
 };
 
+use super::dashboard::in_maintenance;
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, StatusView, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 /// A status page in the list.
@@ -31,7 +33,45 @@ pub(crate) struct PageRow {
     pub slug: String,
     pub published: bool,
     pub custom_hostname: Option<String>,
+    /// What to open or copy: the page at its own hostname if it has one,
+    /// otherwise its path here.
+    pub address: String,
+    /// The address as the list shows it.
+    pub shown: String,
     pub monitors: usize,
+    pub state: PageState,
+}
+
+/// How a page's monitors are doing, in words and with a colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageState {
+    pub class: &'static str,
+    pub words: String,
+}
+
+impl PageState {
+    /// The worst news first, from each monitor's status class.
+    fn of(monitors: &[&'static str]) -> Self {
+        let count = |class| monitors.iter().filter(|other| **other == class).count();
+        let all = |class| count(class) == monitors.len();
+        let (class, words) = if monitors.is_empty() {
+            ("paused", "No monitors yet".to_owned())
+        } else if count("down") > 0 {
+            ("down", format!("{} down", count("down")))
+        } else if count("maint") > 0 {
+            ("maint", format!("{} in maintenance", count("maint")))
+        } else if all("paused") {
+            ("paused", "All paused".to_owned())
+        } else if count("up") == 0 {
+            ("pending", "Not checked yet".to_owned())
+        } else if count("pending") > 0 {
+            // As visitors see it: not all well until each was checked.
+            ("pending", format!("{} not checked yet", count("pending")))
+        } else {
+            ("up", "All up".to_owned())
+        };
+        Self { class, words }
+    }
 }
 
 /// One of the account's monitors in the form, listed on the page or not.
@@ -91,6 +131,12 @@ struct ListPage {
     pages: Vec<PageRow>,
 }
 
+impl ListPage {
+    fn searched(&self) -> bool {
+        self.pages.len() > UNSEARCHED
+    }
+}
+
 #[derive(Template)]
 #[template(path = "status_page_form.html")]
 struct FormPage {
@@ -100,6 +146,12 @@ struct FormPage {
     action: String,
     /// Whether the server can send email, which subscriptions need.
     email: bool,
+}
+
+impl FormPage {
+    fn searched(&self) -> bool {
+        self.form.monitors.len() > UNSEARCHED
+    }
 }
 
 /// A change to the form's layout that re-shows it instead of saving: a
@@ -457,19 +509,51 @@ pub(crate) async fn list(
     user: SignedIn,
 ) -> Result<Response, WebError> {
     let storage = state.api().storage();
+    let account = user.account();
+    let states = super::states(storage.as_ref(), account).await?;
+    let maintenance = in_maintenance(&state, account, state.api().now()).await?;
+    let classes: HashMap<MonitorId, &'static str> = storage
+        .monitors(account)
+        .await?
+        .iter()
+        .map(|record| {
+            let id = record.monitor.id;
+            let class = if maintenance.contains(&id) && !record.monitor.paused {
+                StatusView::MAINTENANCE.class
+            } else {
+                StatusView::of(super::status_of(record, states.get(&id))).class
+            };
+            (id, class)
+        })
+        .collect();
+    let scheme = if state.api().config().is_https() {
+        "https"
+    } else {
+        "http"
+    };
     let mut pages = Vec::new();
-    for page in storage.status_pages(user.account()).await? {
-        let monitors = storage
-            .status_page_monitors(user.account(), page.id)
+    for page in storage.status_pages(account).await? {
+        let listed: Vec<&'static str> = storage
+            .status_page_monitors(account, page.id)
             .await?
-            .len();
+            .iter()
+            .filter_map(|listed| classes.get(&listed.monitor).copied())
+            .collect();
+        let path = format!("/status/{}", page.slug);
+        let (address, shown) = match &page.custom_hostname {
+            Some(host) => (format!("{scheme}://{host}/"), host.clone()),
+            None => (path.clone(), path),
+        };
         pages.push(PageRow {
             id: page.id.get(),
             title: page.title,
             slug: page.slug,
             published: page.published,
             custom_hostname: page.custom_hostname,
-            monitors,
+            address,
+            shown,
+            monitors: listed.len(),
+            state: PageState::of(&listed),
         });
     }
     html(&ListPage {
@@ -514,16 +598,35 @@ pub(crate) async fn create(
     if let Some(op) = form.read(fields) {
         form.apply(op);
         let errors = form.layout_errors();
-        return html(&page(form, errors));
+        return Ok(in_place(html(&page(form, errors))?));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::create_status_page(state.api(), &user, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(see_other(&headers, "/status-pages")),
+        Ok(()) => Ok(saved_notice(&state, &headers, form.published)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &page(form, errors)),
     }
+}
+
+/// The form again after one of its section buttons, scrolled where it was.
+fn in_place(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "hx-reswap",
+        axum::http::HeaderValue::from_static("innerHTML show:none"),
+    );
+    response
+}
+
+/// Back to the list, which says the page is saved and who can see it.
+fn saved_notice(state: &WebState, headers: &HeaderMap, published: bool) -> Response {
+    let what = if published {
+        "Status page saved."
+    } else {
+        "Status page saved as a draft. Visitors cannot see it until you publish it."
+    };
+    Notice::good(what).waiting(state, see_other(headers, "/status-pages"))
 }
 
 /// Whether a save worked, with the API's refusal as a form error.
@@ -587,14 +690,14 @@ pub(crate) async fn update(
     if let Some(op) = form.read(fields) {
         form.apply(op);
         let errors = form.layout_errors();
-        return html(&shown(form, errors));
+        return Ok(in_place(html(&shown(form, errors))?));
     }
     let saved = match form.input() {
         Ok(input) => outcome(actions::update_status_page(state.api(), &user, id, input).await)?,
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(see_other(&headers, "/status-pages")),
+        Ok(()) => Ok(saved_notice(&state, &headers, form.published)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &shown(form, errors)),
     }
 }
@@ -638,12 +741,25 @@ pub(crate) async fn delete(
         .storage()
         .delete_status_page(user.account(), StatusPageId(id))
         .await?;
-    Ok(see_other(&headers, "/status-pages"))
+    let back = see_other(&headers, "/status-pages");
+    Ok(Notice::good("Status page deleted.").waiting(&state, back))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_says_its_worst_news() {
+        let words = |classes: &[&'static str]| PageState::of(classes).words;
+        assert_eq!(words(&[]), "No monitors yet");
+        assert_eq!(words(&["up", "down", "maint", "down"]), "2 down");
+        assert_eq!(words(&["up", "maint", "paused"]), "1 in maintenance");
+        assert_eq!(words(&["paused", "paused"]), "All paused");
+        assert_eq!(words(&["pending", "paused"]), "Not checked yet");
+        assert_eq!(words(&["up", "paused", "pending"]), "1 not checked yet");
+        assert_eq!(words(&["up", "paused"]), "All up");
+    }
 
     fn choice(id: u64) -> MonitorChoice {
         MonitorChoice {

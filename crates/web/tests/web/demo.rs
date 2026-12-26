@@ -2,14 +2,16 @@
 //! sandbox of their own to change, and nothing is ever sent: alerts and
 //! emails land in the sandbox's inbox.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use uptimefish_api::{AgentResultsHandled, MonitorEvents};
-use uptimefish_core::{Check, CheckResult, HttpCheck, MonitorId, Outcome, Timestamp};
-use uptimefish_storage::{AccountId, Page};
-use uptimefish_web::demo::{DemoSettings, EMAIL, PASSWORD};
+use uptimefish_core::{
+    Check, CheckResult, Failure, HttpCheck, MonitorId, Outcome, Status, Timestamp,
+};
+use uptimefish_storage::{AccountId, Page, SqliteStore, Storage, TimeRange};
+use uptimefish_web::demo::{DemoSettings, EMAIL, PASSWORD, made_up_check};
 use url::Url;
 
 use crate::harness::{App, BASE, START, app, demo_app, demo_app_with};
@@ -411,6 +413,92 @@ async fn made_up_monitors_get_made_up_results_until_their_check_changes() {
     let mut theirs = changed;
     theirs.id = MonitorId(u64::MAX);
     assert!(demo.simulate(&theirs, at(1)).is_none());
+}
+
+/// Two checks in the same minute, a scheduled one and one asked for, do not
+/// look like one result shown twice.
+#[tokio::test]
+async fn made_up_results_differ_within_a_minute() {
+    let app = demo_app().await;
+    let demo = app.demo.clone().unwrap();
+    let session = sign_in(&app).await;
+    let account = account_of_session(&app, &session).await;
+    let monitors = app.store.monitors(account).await.unwrap();
+    let steady = &monitors
+        .iter()
+        .find(|r| r.monitor.name == "Inventory API")
+        .unwrap()
+        .monitor;
+    let elapsed: std::collections::HashSet<Duration> = (0..10)
+        .map(|second| {
+            let at = Timestamp::from_unix_millis(START + second * 1000);
+            demo.simulate(steady, at).unwrap().elapsed
+        })
+        .collect();
+    assert!(elapsed.len() > 5, "{elapsed:?}");
+}
+
+/// What `examples/demo.rs` answers a check asked for with.
+#[tokio::test]
+async fn a_made_up_check_agrees_with_the_monitors_state_and_is_stored() {
+    let store: Arc<dyn Storage> = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+    uptimefish_web::demo::seed(&store, START).await.unwrap();
+    let account = store.default_account().await.unwrap().unwrap().id;
+    let records = store.monitors(account).await.unwrap();
+    let at = Timestamp::from_unix_millis(START + 5_000);
+    let day = TimeRange::new(
+        Timestamp::from_unix_millis(START - 86_400_000),
+        Timestamp::from_unix_millis(START + 60_000),
+    );
+    let incidents = store.incidents(account, Page::first(100)).await.unwrap();
+    let (mut down, mut up, mut none) = (0, 0, 0);
+    for record in &records {
+        let monitor = &record.monitor;
+        let before = store.monitor_state(account, monitor.id).await.unwrap();
+        let recent = store
+            .results(account, monitor.id, day, Page::first(15))
+            .await
+            .unwrap();
+        let result = made_up_check(&store, monitor.id, at).await.unwrap();
+        let after = store.monitor_state(account, monitor.id).await.unwrap();
+        if monitor.paused || matches!(monitor.check, Check::Heartbeat(_)) {
+            assert_eq!(result, None, "{}", monitor.name);
+            assert_eq!(after, before);
+            none += 1;
+            continue;
+        }
+        let result = result.unwrap_or_else(|| panic!("{} was not checked", monitor.name));
+        let latest = store.results(account, monitor.id, day, Page::first(1));
+        assert_eq!(latest.await.unwrap(), std::slice::from_ref(&result));
+        let after = after.expect("a state");
+        if before.is_some_and(|state| state.status == Status::Down) {
+            if monitor.check.http().is_some() {
+                let failure = Failure::Status { code: 503 };
+                assert_eq!(result.outcome, Outcome::Down { failure });
+            }
+            assert_eq!(after.status, Status::Down);
+            down += 1;
+        } else {
+            assert!(result.outcome.is_up(), "{}: {result:?}", monitor.name);
+            assert_eq!(after.status, Status::Up);
+            let times = || {
+                recent
+                    .iter()
+                    .filter(|r| r.outcome.is_up())
+                    .map(|r| r.elapsed)
+            };
+            if let (Some(least), Some(most)) = (times().min(), times().max()) {
+                assert!(result.elapsed >= least.mul_f64(0.8), "{}", monitor.name);
+                assert!(result.elapsed <= most.mul_f64(1.2), "{}", monitor.name);
+            }
+            up += 1;
+        }
+    }
+    assert!(down > 0 && up > 0 && none > 0, "{down} {up} {none}");
+    let unchanged = store.incidents(account, Page::first(100)).await.unwrap();
+    assert_eq!(unchanged, incidents);
+    let unknown = made_up_check(&store, MonitorId(u64::MAX >> 1), at).await;
+    assert_eq!(unknown.unwrap(), None);
 }
 
 #[tokio::test]

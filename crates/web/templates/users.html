@@ -1,28 +1,27 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 <div class="card flush">
   <div class="card-head">
     <div><h2>Users</h2><p class="meta">Owners and admins can change everything; viewers can only look.</p></div>
-    <a class="button primary small" href="/users/new">{% call i::icon("plus") %}{% endcall %}Add user</a>
+    <a class="button primary small" href="/users/new" data-key="n">{% call i::icon("plus") %}{% endcall %}Add user</a>
   </div>
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Added</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-    <tbody>
+  {% if searched() %}{% call l::search("user-search", "user-list", "Find a user") %}{% endcall %}{% endif %}
+  <ul class="list rows" id="user-list">
     {% for user in users %}
-    <tr>
-      <td data-label="Email">{{ user.email }}{% if user.is_me %} <span class="badge">You</span>{% endif %}</td>
-      <td data-label="Role">{{ user.role }}</td>
-      <td data-label="Added" class="meta">{{ user.created }}</td>
-      <td><div class="actions right">
-        <a class="button small" href="/users/{{ user.id }}/edit">Edit</a>
-        {% if !user.is_me %}<a class="button small danger-outline" href="/users/{{ user.id }}/delete">Remove</a>{% endif %}
-      </div></td>
-    </tr>
+    <li data-item="{{ user.email }} {{ user.role }}">
+      <div class="grow">
+        <div class="row-name"><span class="title">{{ user.email }}</span>{% if user.is_me %} <span class="badge">You</span>{% endif %}</div>
+        <div class="sub"><span class="role">{{ user.role }}</span><span>Added {{ user.created }}</span></div>
+      </div>
+      <div class="actions">
+        {% call l::edit(user.id, "/users/" ~ user.id ~ "/edit", user.email) %}{% endcall %}
+        {% if !user.is_me %}{% call l::remove(user.id, "/users/" ~ user.id ~ "/delete", "Remove", user.email) %}{% endcall %}{% endif %}
+      </div>
+    </li>
     {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  </ul>
+  {% call l::nothing("user-list") %}{% endcall %}
 </div>
 {% endblock %}

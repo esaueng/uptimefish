@@ -1,127 +1,38 @@
 {% extends "base.html" %}
-{% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% import "strip.html" as s %}
-{% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ name }}</span></nav>
-<div class="page-head">
-  {#- Only until it is up: a page waiting for news brings it by itself. The
-      parts someone may be using (the chart, Alerts) are left alone, and the
-      links in the others have ids, which htmx gives the focus back by. -#}
-  <div id="monitor-head"{% if let Some(seconds) = refresh_seconds() %} hx-get="/monitors/{{ id }}/live" hx-trigger="every {{ seconds }}s" hx-select="#monitor-head" hx-select-oob="#monitor-figures,#monitor-strip,#monitor-incidents,#monitor-results,#monitor-last-ping" hx-swap="outerHTML"{% endif %}>
-    <h1 class="detail-title"><span class="dot dot-{{ status.class }}" aria-hidden="true"></span>{{ name }}</h1>
-    <p class="subtitle">
-      <span class="status status-{{ status.class }}">{{ status.label }}</span>{% if let Some(since) = since %}<span>for <time datetime="{{ since.iso }}" title="since {{ since.exact }}">{{ since.span }}</time></span>{% endif %}
-      {% if let Some(open) = open_incident() %}<span aria-hidden="true">·</span><a id="open-incident" href="/incidents/{{ open.id }}">{{ open.cause }}</a>{% endif %}
-      <span aria-hidden="true">·</span><span class="kind">{{ kind }}</span><span class="target">{{ target }}</span>
-      {% if let Some(group) = group %}<span aria-hidden="true">·</span><span class="meta-group">{% call i::icon("folder") %}{% endcall %}<span class="visually-hidden">Group: </span>{{ group }}</span>{% endif %}
-      {% for tag in tags %}<span class="tag">{{ tag }}</span>{% endfor %}
-    </p>
-  </div>
-  {% if layout.can_edit() %}
-  <div class="actions">
-    <a class="button" href="/monitors/{{ id }}/edit">{% call i::icon("edit") %}{% endcall %}Edit</a>
-    {% if paused %}
-    <form method="post" action="/monitors/{{ id }}/resume" hx-boost="true" hx-push-url="false"><button type="submit" class="button">{% call i::icon("play") %}{% endcall %}Resume</button></form>
-    {% else %}
-    <form method="post" action="/monitors/{{ id }}/pause" hx-boost="true" hx-push-url="false"><button type="submit" class="button">{% call i::icon("pause") %}{% endcall %}Pause</button></form>
-    {% endif %}
-    <a class="button danger-outline" href="/monitors/{{ id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete</a>
-  </div>
-  {% endif %}
-</div>
-
-{% if let Some(note) = maintenance %}
-<div class="notice maint" role="status">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} <a href="/maintenance/{{ note.id }}/edit">{{ note.title }}</a></p></div>
-{% endif %}
-
-{% if labels_failed %}
-<div class="notice warn" role="alert"><p><strong>Saved, but its group, tags or alerts could not be applied.</strong> Edit the monitor to set its group and tags. Its alerts are on this page.</p></div>
-{% endif %}
-
-{% if alerts_saved %}
-<div class="notice success" role="status">Alerts saved.</div>
-{% endif %}
-
-{% if alerts_nobody() %}
-<div class="notice warn"><p><strong>No alerts:</strong> nobody is told when this monitor goes down.{% if layout.can_edit() %} <a href="{% if channels.is_empty() %}/channels/new{% else %}#alerts{% endif %}">{% if channels.is_empty() %}Add a channel{% else %}Choose who to tell{% endif %}</a>{% endif %}</p></div>
-{% endif %}
-
-{% if let Some(ping) = ping %}
-<section class="card" aria-labelledby="ping-heading">
+{#- A heartbeat's ping URL. At the top right after it was issued, as it is
+    shown only then, and among the settings later. -#}
+{% macro ping_card(ping, id, can_edit) %}
+<section class="card ping-card" aria-labelledby="ping-heading">
   <h2 id="ping-heading">Ping URL</h2>
   {% if ping.fresh %}
-  <div class="notice success" role="status"><strong>Copy this URL now.</strong> It is shown only once; only a hash of it is stored.</div>
-  <p><code class="secret" tabindex="0">{{ ping.url }}</code></p>
+  <p><strong>Copy it now.</strong> It is shown only this once.</p>
+  <div class="copy-line"><code class="secret" tabindex="0">{{ ping.url }}</code><button type="button" class="button small" id="copy-ping" data-copy="{{ ping.url }}">{% call i::icon("copy") %}{% endcall %}Copy<span class="visually-hidden"> the ping URL</span></button></div>
+  <p>Your job calls it each time it has run. For a cron job, add this to the end of its line, after <code>&amp;&amp;</code>:</p>
+  <div class="copy-line"><code tabindex="0">{{ ping.command() }}</code><button type="button" class="button small" id="copy-command" data-copy="{{ ping.command() }}">{% call i::icon("copy") %}{% endcall %}Copy<span class="visually-hidden"> the command</span></button></div>
   {% else %}
+  {% if ping.has_token %}
   <p><code>{{ ping.url }}</code></p>
-  <p class="hint">{% if ping.has_token %}The full URL was shown when it was issued. Issue a new one if it was lost; the old one then stops working.{% else %}No ping URL is set.{% endif %}</p>
+  <p class="hint">Your job calls it with GET, HEAD or POST each time it has run. The full URL was shown when it was issued.{% if can_edit %} If it was lost, issue a new one; the old one then stops working.{% endif %}</p>
+  {% else %}
+  <p class="hint">No ping URL is set, so nothing can tell this monitor that the job ran.</p>
   {% endif %}
-  <p>Your job calls it with GET, HEAD or POST each time it runs. Last ping: <span id="monitor-last-ping">{% if let Some(at) = ping.last_ping %}{{ at }}{% else %}never{% endif %}</span>.</p>
-  {% if layout.can_edit() %}
-  <form method="post" action="/monitors/{{ id }}/ping-token" hx-boost="true" hx-push-url="false">
-    <button type="submit" class="button small">Issue a new ping URL</button>
+  {% if can_edit %}
+  <form method="post" action="/monitors/{{ id }}/ping-token" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
+    <button type="submit" class="button small">{% if ping.has_token %}Issue a new ping URL{% else %}Create a ping URL{% endif %}</button>
   </form>
   {% endif %}
-</section>
-{% endif %}
-
-<section class="stats" id="monitor-figures" aria-label="Figures">
-  {% for figure in uptimes %}
-  <div class="stat"><span class="micro">Uptime {{ figure.label }}</span><span class="v">{{ figure.value }}</span></div>
-  {% endfor %}
-  {% if let Some(avg) = avg %}<div class="stat"><span class="micro">Avg response</span><span class="v">{{ avg }}</span></div>{% endif %}
-  {% if let Some(days) = tls_days %}
-  <div class="stat"><span class="micro">Certificate expires</span><span class="v">{{ days }} <small>days</small></span></div>
   {% endif %}
 </section>
-
-<section class="card strip-card" id="monitor-strip" aria-labelledby="strip-heading">
-  <div class="card-head"><h2 id="strip-heading">Recent checks</h2><span class="meta">{{ strip.label }}</span></div>
-  {% call s::strip(strip, id) %}{% endcall %}
-  {% if !strip.empty %}<div class="strip-axis" aria-hidden="true"><span>older</span><span>now</span></div>{% endif %}
-</section>
-
-<section class="card" aria-labelledby="chart-heading">
-  <div class="card-head">
-    <h2 id="chart-heading">Response time <span class="meta">· last {{ range_label }}</span></h2>
-    <nav class="segmented" aria-label="Chart range">
-      {% for link in ranges %}<a href="{{ link.href }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>{% endfor %}
-    </nav>
-  </div>
-  <div class="chart" data-series="{{ series_url }}" role="img" aria-label="Average and slowest response time per interval over the last {{ range_label }}">
-    <p class="chart-fallback meta" role="status">{% call i::loader() %}{% endcall %}Loading chart…</p>
-  </div>
-</section>
-
-<div class="columns">
-<div class="stack">
-<section class="card flush" id="monitor-incidents" aria-labelledby="incidents-heading">
-  <div class="card-head"><h2 id="incidents-heading">Incidents</h2><a id="all-incidents" href="/incidents" class="meta">All incidents</a></div>
-  {% if incidents.is_empty() %}
-  <p class="menu-empty">No incidents so far.</p>
-  {% else %}
-  <ul class="list">
-    {% for incident in incidents %}
-    <li>
-      <span class="dot dot-sm {% if incident.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>
-      <div class="grow">
-        <a id="incident-{{ incident.id }}" href="/incidents/{{ incident.id }}" class="title">{{ incident.cause }}</a>
-        <div class="sub">{% if incident.open %}<span class="badge badge-down">Ongoing</span>{% else %}<span class="badge">Resolved</span>{% endif %}<span>{{ incident.started }}</span><span>· {{ incident.duration }}</span></div>
-      </div>
-    </li>
-    {% endfor %}
-  </ul>
-  {% endif %}
-</section>
-
+{% endmacro %}
+{% macro alerts_card(channels, id, can_edit, someone) %}
 <section class="card" id="alerts" aria-labelledby="alerts-heading">
   <h2 id="alerts-heading">Alerts</h2>
   {% if channels.is_empty() %}
-  <p class="meta">No notification channels yet.{% if layout.can_edit() %} <a href="/channels/new">Add one</a>.{% endif %}</p>
-  {% else %}
-  {% if layout.can_edit() %}
-  <form method="post" action="/monitors/{{ id }}/channels" hx-boost="true" hx-push-url="false">
+  <p class="meta">No notification channels yet.{% if can_edit %} <a href="/channels/new">Add one</a>{% endif %}</p>
+  {% else if can_edit %}
+  <form method="post" action="/monitors/{{ id }}/channels" data-act-form>
     <fieldset class="plain">
       <legend class="visually-hidden">Channels that alert for this monitor</legend>
       {% for channel in channels %}
@@ -131,45 +42,184 @@
       </div>
       {% endfor %}
     </fieldset>
-    <button type="submit" class="button small">Save alerts</button>
+    <button type="submit" class="button small" data-busy="/monitors/{{ id }}/channels">Save alerts</button>
   </form>
+  {% else if !someone %}
+  <p class="meta">Nobody is told when it goes down.</p>
   {% else %}
   <ul class="plain-list">
-    {% for channel in channels %}{% if channel.linked %}<li>{{ channel.name }} <span class="meta">{{ channel.kind }}</span></li>{% endif %}{% endfor %}
+    {% for channel in channels %}{% if channel.linked %}<li>{{ channel.name }} <span class="meta">{{ channel.kind }}{% if !channel.enabled %}, disabled{% endif %}</span></li>{% endif %}{% endfor %}
   </ul>
   {% endif %}
+</section>
+{% endmacro %}
+{% block content %}
+{#- What the page's refresh brings, and each link to another view of it with
+    its own part. Such a link takes the refresh's place while one is on its
+    way (hx-sync), or a late answer would undo what the link did. -#}
+{% let parts = "#monitor-check,#monitor-pause,#monitor-notices,#monitor-figures,#monitor-strip,#monitor-incidents" %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/">Monitors</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ name }}</span></nav>
+<div class="page-head monitor-head">
+  {#- The page brings its own news, and at once after a button did something.
+      The parts someone may be using (the chart, an open menu, Alerts) are
+      left alone, and the controls in the others have ids, which htmx gives
+      the focus back by. -#}
+  <div id="monitor-head" hx-get="{{ live }}" hx-trigger="{{ refresh }}" hx-select="#monitor-head" hx-select-oob="{{ parts }},#monitor-results" hx-swap="outerHTML">
+    <h1 class="detail-title"><span class="dot dot-{{ status.class }}" aria-hidden="true"></span>{{ name }}</h1>
+    <p class="subtitle">
+      <span class="state"><span class="status status-{{ status.class }}">{{ status.label }}</span>{% if let Some(since) = since %} for <time datetime="{{ since.iso }}" title="since {{ since.exact }}">{{ since.span }}</time>{% endif %}</span>
+      <span class="kind">{{ kind }}</span>{% if let Some(target) = target %}<span class="target">{{ target }}</span>{% endif %}
+      {% if let Some(group) = group %}<a class="meta-group" id="group-link" href="{{ group.href }}">{% call i::icon("folder") %}{% endcall %}<span class="visually-hidden">Group: </span>{{ group.name }}</a>{% endif %}
+      {% for tag in tags %}<a class="tag" id="tag-{{ loop.index }}" href="{{ tag.href }}"><span class="visually-hidden">Tag: </span>{{ tag.name }}</a>{% endfor %}
+    </p>
+    <p class="timing">{{ timing.words }}{% if let Some(last) = timing.last %} <time datetime="{{ last.iso }}" data-relative title="{{ last.exact }}">{{ last.words }}</time>{% endif %}{{ timing.by }}{% if let Some(next) = timing.next %}, {{ next.words }} <time datetime="{{ next.at.iso }}" {% if next.ahead %}data-soon{% else %}data-relative{% endif %} title="{{ next.at.exact }}">{{ next.at.words }}</time>{% endif %}</p>
+  </div>
+  <div class="actions">
+    {% if layout.can_edit() %}
+    <div class="slot" id="monitor-check">{% if checkable %}<form method="post" action="/monitors/{{ id }}/check"><button type="submit" class="button primary" id="check-now" data-act="/monitors/{{ id }}/check" data-key="c">{% call i::icon("refresh") %}{% endcall %}Check now</button></form>{% endif %}</div>
+    <a class="button" href="/monitors/{{ id }}/edit" data-key="e">{% call i::icon("edit") %}{% endcall %}Edit</a>
+    <div class="slot" id="monitor-pause">
+      {%- if paused %}<form method="post" action="/monitors/{{ id }}/resume"><button type="submit" class="button" id="pause" data-act="/monitors/{{ id }}/resume" data-key="p">{% call i::icon("play") %}{% endcall %}Resume</button></form>
+      {%- else %}<form method="post" action="/monitors/{{ id }}/pause"><button type="submit" class="button" id="pause" data-act="/monitors/{{ id }}/pause" data-key="p">{% call i::icon("pause") %}{% endcall %}Pause</button></form>{% endif -%}
+    </div>
+    {% endif %}
+    <details class="menu more-menu">
+      <summary class="button" aria-label="More actions"><span class="only-wide">More {% call i::icon("chevron-down") %}{% endcall %}</span><span class="only-narrow">{% call i::icon("more") %}{% endcall %}</span></summary>
+      <div class="menu-panel">
+        {% if let Some(open) = open %}<a class="menu-item" href="{{ open }}" target="_blank" rel="noopener noreferrer">{% call i::icon("external") %}{% endcall %}Open the address<span class="visually-hidden"> (opens in a new tab)</span></a>{% endif %}
+        {% if let Some(address) = address %}<button type="button" class="menu-item" data-copy="{{ address }}">{% call i::icon("link") %}{% endcall %}Copy the address</button>{% endif %}
+        <a class="menu-item" href="/incidents?monitor={{ id }}">{% call i::icon("incident") %}{% endcall %}View its incidents</a>
+        {% if layout.can_edit() %}
+        <hr>
+        <a class="menu-item" href="/monitors/new?copy={{ id }}">{% call i::icon("copy") %}{% endcall %}Duplicate</a>
+        <a class="menu-item" href="/maintenance/new?monitor={{ id }}">{% call i::icon("calendar") %}{% endcall %}Schedule maintenance</a>
+        <hr>
+        <a class="menu-item danger" href="/monitors/{{ id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete</a>
+        {% endif %}
+      </div>
+    </details>
+  </div>
+</div>
+
+{% if labels_failed %}
+<div class="notice warn" role="alert"><p><strong>Saved, but its group, tags or alerts could not be applied.</strong> Edit the monitor to set its group and tags. Its alerts are on this page.</p></div>
+{% endif %}
+<div id="monitor-notices" class="monitor-notices">
+{% if let Some(down) = down %}
+<div class="notice error">{% call i::icon("incident") %}{% endcall %}<p><strong>{% if let Some((since, ago)) = down.since %}Down since {{ since }}</strong>, for {{ ago.span }}{% else %}Down</strong>{% endif %}{% if let Some((incident, cause)) = down.incident %}: {{ cause }}. <a id="open-incident" href="/incidents/{{ incident }}">View the incident</a>{% else %}.{% endif %}</p></div>
+{% endif %}
+{% if let Some(why) = failing %}
+<div class="notice warn">{% call i::icon("alert") %}{% endcall %}<p><strong>The latest check failed:</strong> {{ why }}. It counts as down once {{ threshold }} scheduled checks in a row have failed.</p></div>
+{% endif %}
+{% if let Some(note) = maintenance %}
+<div class="notice maint">{% call i::icon("wrench") %}{% endcall %}<p>{% if note.active %}<strong>In maintenance</strong> until {{ note.at }}: checks still run but do not count or alert.{% else %}<strong>Maintenance planned</strong> from {{ note.at }}.{% endif %} {% if layout.can_edit() %}<a id="maintenance-link" href="/maintenance/{{ note.id }}/edit">{{ note.title }}</a>{% else %}{{ note.title }}{% endif %}</p></div>
+{% endif %}
+{% if alerts_nobody() %}
+<div class="notice warn">{% call i::icon("bell-off") %}{% endcall %}<p><strong>No alerts:</strong> nobody is told when this monitor goes down.{% if layout.can_edit() %} <a id="alerts-link" href="{% if channels.is_empty() %}/channels/new{% else %}#alerts{% endif %}">{% if channels.is_empty() %}Add a channel{% else %}Choose who to tell{% endif %}</a>{% endif %}</p></div>
+{% endif %}
+</div>
+{% if let Some(ping) = ping %}{% if ping.fresh %}{% call ping_card(ping, id, layout.can_edit()) %}{% endcall %}{% endif %}{% endif %}
+
+<div class="monitor-grid">
+<div class="stack">
+<section class="stats" id="monitor-figures" aria-label="Figures">
+  {% for figure in uptimes %}
+  <div class="stat"><span class="micro">Uptime {{ figure.label }}</span><span class="v">{{ figure.value }}</span>{% if !figure.note.is_empty() %}<span class="about {{ figure.class }}">{{ figure.note }}</span>{% endif %}</div>
+  {% endfor %}
+  {% if let Some(response) = response %}
+  <div class="stat"><span class="micro">Response {{ range.key }}</span><span class="v">{{ response.average }}</span><span class="about">average, slowest {{ response.slowest }}</span></div>
+  {% endif %}
+  {% if let Some(certificate) = certificate %}
+  <div class="stat"><span class="micro">Certificate</span><span class="v">{{ certificate.days }} <small>days left</small></span><span class="about {{ certificate.class }}">{% if certificate.least == 0 %}fails once it expires{% else %}fails at {{ certificate.least }} days{% endif %}</span></div>
   {% endif %}
 </section>
 
-<section class="card" aria-labelledby="settings-heading">
-  <h2 id="settings-heading">Settings</h2>
-  <dl class="pairs">
-    {% for figure in settings %}<dt>{{ figure.label }}</dt><dd>{{ figure.value }}</dd>{% endfor %}
-  </dl>
+{% if strip_shown %}
+<section class="card strip-card" id="monitor-strip" aria-labelledby="strip-heading">
+  <div class="card-head"><h2 id="strip-heading">Recent checks</h2><span class="meta">{{ strip.label }}</span></div>
+  {% call s::strip(strip, id) %}{% endcall %}
+  {% if !strip.empty %}<div class="strip-axis" aria-hidden="true"><span>older</span><span>now</span></div>{% endif %}
 </section>
-</div>
+{% else %}
+<div id="monitor-strip" hidden></div>
+{% endif %}
+
+{% if active %}
+<section class="card" id="monitor-chart" aria-labelledby="chart-heading">
+  <div class="card-head">
+    <h2 id="chart-heading">Response time <span class="meta">· last {{ range.label }}</span></h2>
+    <nav class="segmented" id="chart-range" aria-label="Chart range" hx-boost="true" hx-target="#monitor-chart" hx-select="#monitor-chart" hx-select-oob="#monitor-head,{{ parts }},#monitor-results" hx-swap="outerHTML show:none" hx-sync="#monitor-head:replace">
+      {% for link in ranges %}<a id="range-{{ link.key }}" href="{{ link.href }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>{% endfor %}
+    </nav>
+  </div>
+  <div class="chart" data-series="{{ series_url }}" role="img" aria-label="Average and slowest response time per interval over the last {{ range.label }}">
+    <p class="chart-fallback meta" role="status">{% call i::loader() %}{% endcall %}Loading chart…</p>
+  </div>
+</section>
+{% endif %}
 
 <section class="card flush" id="monitor-results" aria-labelledby="checks-heading">
-  <div class="card-head"><h2 id="checks-heading">Latest results</h2></div>
+  <div class="card-head" hx-boost="true" hx-target="#monitor-results" hx-select="#monitor-results" hx-select-oob="#monitor-head,{{ parts }},#chart-range" hx-swap="outerHTML show:none" hx-sync="#monitor-head:replace">
+    <h2 id="checks-heading">{% if !strip_shown %}Missed pings{% else if failed %}Failed checks <span class="meta"><span class="sep" aria-hidden="true">· </span>last 30 days</span>{% else %}Latest results{% endif %}</h2>
+    {% if strip_shown %}
+    <nav class="segmented" aria-label="Which results">
+      {% for link in filters %}<a id="results-{{ link.key }}" href="{{ link.href }}"{% if link.current %} aria-current="true"{% endif %}>{{ link.label }}</a>{% endfor %}
+    </nav>
+    {% endif %}
+  </div>
   {% if checks.is_empty() %}
-  <p class="menu-empty">{% if let Some(within) = first_check_within %}The first check runs within {{ within }}. It will show up here by itself.{% else %}{{ first_check }}{% endif %}</p>
+  <p class="menu-empty">{% if failed %}No failed checks in the last 30 days.{% else %}{{ first_check }}{% endif %}</p>
   {% else %}
   <div class="table-wrap">
-  <table class="compact">
-    <thead><tr><th scope="col">Time</th><th scope="col">Result</th><th scope="col" class="num">Took</th>{% if tls_days.is_some() %}<th scope="col" class="num">Cert days</th>{% endif %}</tr></thead>
+  <table class="compact results">
+    <thead><tr><th scope="col">Time</th><th scope="col">Result</th>{% if active %}<th scope="col" class="num">Took</th>{% endif %}{% if certificate.is_some() %}<th scope="col" class="num">Cert days</th>{% endif %}</tr></thead>
     <tbody>
     {% for check in checks %}
     <tr>
-      <td class="nowrap check-time">{{ check.at }}</td>
-      <td><span class="result"><span class="dot dot-sm {% if check.up %}dot-up{% else %}dot-down{% endif %}" aria-hidden="true"></span>{{ check.outcome }}</span></td>
-      <td class="num">{{ check.elapsed }}</td>
-      {% if tls_days.is_some() %}<td class="num">{% if let Some(days) = check.tls_days %}{{ days }}{% else %}–{% endif %}</td>{% endif %}
+      <td class="check-time">{{ check.at }}</td>
+      <td><span class="result"><span class="dot dot-sm {% if check.up %}dot-up{% else %}dot-down{% endif %}" aria-hidden="true"></span><span>{{ check.outcome }}{% if check.maintenance %} <span class="meta">during maintenance</span>{% endif %}</span></span></td>
+      {% if active %}<td class="num">{{ check.elapsed }}</td>{% endif %}
+      {% if certificate.is_some() %}<td class="num">{% if let Some(days) = check.tls_days %}{{ days }}{% else %}–{% endif %}</td>{% endif %}
     </tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
+  {% if let Some(more) = more %}
+  <p class="more-results" hx-boost="true" hx-target="#monitor-results" hx-select="#monitor-results" hx-select-oob="#monitor-head,{{ parts }},#chart-range" hx-swap="outerHTML show:none" hx-sync="#monitor-head:replace">{% if let Some(href) = more %}<a class="button small" id="more-results" href="{{ href }}">Show more</a>{% else %}<span class="meta" id="more-results" tabindex="-1">These are the newest {{ checks.len() }}.</span>{% endif %}</p>
+  {% endif %}
   {% endif %}
 </section>
+</div>
+
+<div class="stack">
+{% if alerts_nobody() %}{% call alerts_card(channels, id, layout.can_edit(), someone()) %}{% endcall %}{% endif %}
+<section class="card flush" id="monitor-incidents" aria-labelledby="incidents-heading">
+  <div class="card-head"><h2 id="incidents-heading">Incidents</h2>{% if !outages.is_empty() %}<a id="all-incidents" href="/incidents?monitor={{ id }}" class="meta">See all</a>{% endif %}</div>
+  {% if outages.is_empty() %}
+  <p class="menu-empty">No incidents so far.</p>
+  {% else %}
+  <ul class="list">
+    {% for outage in outages %}
+    <li>
+      <span class="dot dot-sm {% if outage.open %}dot-down{% else %}dot-up{% endif %}" aria-hidden="true"></span>
+      <div class="grow">
+        <a id="incident-{{ outage.id }}" href="/incidents/{{ outage.id }}" class="title">{{ outage.cause }}</a>
+        <div class="sub"><span>{{ outage.started }}</span><span>{% if outage.open %}ongoing, {{ outage.duration }} so far{% else %}lasted {{ outage.duration }}{% endif %}</span></div>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% if !alerts_nobody() %}{% call alerts_card(channels, id, layout.can_edit(), someone()) %}{% endcall %}{% endif %}
+{% if let Some(ping) = ping %}{% if !ping.fresh %}{% call ping_card(ping, id, layout.can_edit()) %}{% endcall %}{% endif %}{% endif %}
+<section class="card" aria-labelledby="settings-heading">
+  <div class="card-head"><h2 id="settings-heading">Settings</h2>{% if layout.can_edit() %}<a class="meta" href="/monitors/{{ id }}/edit">Edit<span class="visually-hidden"> the settings</span></a>{% endif %}</div>
+  <dl class="pairs">
+    {% for figure in settings %}<dt>{{ figure.label }}</dt><dd>{{ figure.value }}</dd>{% endfor %}
+  </dl>
+</section>
+</div>
 </div>
 {% endblock %}

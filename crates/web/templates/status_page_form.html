@@ -1,11 +1,12 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% import "icons.html" as i %}
+{% import "lists.html" as l %}
 {% block content %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/status-pages">Status pages</a></nav>
 <div class="page-head"><h1>{{ layout.title }}</h1></div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form" novalidate>
   {#- Enter in a text field presses the first submit button: make that Save,
       not a section's move button. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save status page</button>
@@ -53,14 +54,14 @@
         <label class="visually-hidden" for="section-name-{{ n }}">Section {{ n }} name</label>
         <input id="section-name-{{ n }}" type="text" name="section_name_{{ n }}" value="{{ section.name }}" placeholder="No heading">
         <span class="section-tools">
-          <button type="submit" class="icon-button" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>
-          <button type="submit" class="icon-button" name="op" value="down:{{ n }}"{% if loop.last %} disabled{% endif %} aria-label="Move section {{ n }} down" title="Move down">{% call i::icon("arrow-down") %}{% endcall %}</button>
-          <button type="submit" class="icon-button" name="op" value="remove:{{ n }}"{% if form.sections.len() == 1 %} disabled{% endif %} aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-up-{{ n }}" name="op" value="up:{{ n }}"{% if loop.first %} disabled{% endif %} aria-label="Move section {{ n }} up" title="Move up">{% call i::icon("arrow-up") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-down-{{ n }}" name="op" value="down:{{ n }}"{% if loop.last %} disabled{% endif %} aria-label="Move section {{ n }} down" title="Move down">{% call i::icon("arrow-down") %}{% endcall %}</button>
+          <button type="submit" class="icon-button" id="section-remove-{{ n }}" name="op" value="remove:{{ n }}"{% if form.sections.len() == 1 %} disabled{% endif %} aria-label="Remove section {{ n }}" title="Remove; its monitors move to the section above">{% call i::icon("trash") %}{% endcall %}</button>
         </span>
       </li>
       {% endfor %}
     </ol>
-    <p><button type="submit" class="button small" name="op" value="add">{% call i::icon("plus") %}{% endcall %}Add section</button></p>
+    <p><button type="submit" class="button small" id="section-add" name="op" value="add">{% call i::icon("plus") %}{% endcall %}Add section</button></p>
   </fieldset>
 
   <fieldset class="group">
@@ -70,12 +71,14 @@
     <p class="meta">Create monitors first, then list them here.</p>
     {% else %}
     <p class="hint">Tick the monitors to show and pick their section. Lower positions come first. The display name replaces the monitor's name on the page.</p>
+    <div data-chooser>
+    {% if searched() %}{% call l::chooser("page-monitor-search", "page-monitors") %}{% endcall %}{% endif %}
     <div class="table-wrap">
-    <table class="compact page-monitors">
+    <table class="compact page-monitors" id="page-monitors">
       <thead><tr><th scope="col">Show</th><th scope="col">Monitor</th><th scope="col">Section</th><th scope="col">Position</th><th scope="col">Display name</th></tr></thead>
       <tbody>
       {% for choice in form.monitors %}
-      <tr>
+      <tr data-item="{{ choice.name }} {{ choice.display_name }}">
         <td><input type="checkbox" id="listed-{{ choice.id }}" name="listed_{{ choice.id }}" value="on"{% if choice.listed %} checked{% endif %}></td>
         <td><label for="listed-{{ choice.id }}">{{ choice.name }}</label></td>
         <td><select name="section_{{ choice.id }}" aria-label="Section of {{ choice.name }}">
@@ -87,6 +90,8 @@
       {% endfor %}
       </tbody>
     </table>
+    </div>
+    {% call l::nothing("page-monitors") %}{% endcall %}
     </div>
     {% endif %}
   </fieldset>

@@ -1,6 +1,7 @@
 //! API tokens: list, create (the secret is shown once) and delete.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use askama::Template;
 use axum::Form;
@@ -9,16 +10,22 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 use uptimefish_api::actions;
+use uptimefish_core::Timestamp;
 use uptimefish_storage::ApiTokenId;
 
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
-use crate::format::{self, Stamp};
+use crate::format::{self, Relative};
 use crate::forms::{FieldErrors, checked};
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
+
+/// How long before a token expires the list starts to warn: time enough to
+/// put a new one in place.
+const SOON: Duration = Duration::from_secs(7 * 86_400);
 
 pub(crate) struct TokenRow {
     pub id: u64,
@@ -26,8 +33,19 @@ pub(crate) struct TokenRow {
     pub user: String,
     pub read_only: bool,
     pub created: String,
-    pub last_used: Option<Stamp>,
-    pub expires: String,
+    pub last_used: Option<Relative>,
+    pub expires: Option<Relative>,
+    /// `expired`, `soon` or nothing to say.
+    pub life: &'static str,
+}
+
+/// What to say about when a token expires, if it does.
+fn life(now: Timestamp, expires: Option<Timestamp>) -> &'static str {
+    match expires.map(|at| at.duration_since(now)) {
+        Some(None | Some(Duration::ZERO)) => "expired",
+        Some(Some(left)) if left <= SOON => "soon",
+        _ => "",
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +69,12 @@ struct TokensPage {
     created: Option<(String, String)>,
 }
 
+impl TokensPage {
+    fn searched(&self) -> bool {
+        self.tokens.len() > UNSEARCHED
+    }
+}
+
 async fn page(
     state: &WebState,
     user: &SignedIn,
@@ -60,6 +84,7 @@ async fn page(
 ) -> Result<TokensPage, WebError> {
     let storage = state.api().storage();
     let account = user.account();
+    let now = state.api().now();
     let emails: HashMap<_, _> = storage
         .users(account)
         .await?
@@ -76,10 +101,15 @@ async fn page(
             name: token.name,
             read_only: token.read_only,
             created: format::date(token.created_at),
-            last_used: token.last_used_at.map(Stamp),
-            expires: token
-                .expires_at
-                .map_or_else(|| "never".to_owned(), format::date),
+            last_used: token.last_used_at.map(|at| Relative::past(now, at)),
+            life: life(now, token.expires_at),
+            expires: token.expires_at.map(|at| {
+                if at > now {
+                    Relative::ahead(now, at)
+                } else {
+                    Relative::past(now, at)
+                }
+            }),
         })
         .collect();
     Ok(TokensPage {
@@ -200,5 +230,22 @@ pub(crate) async fn delete(
         .storage()
         .delete_api_token(user.account(), ApiTokenId(id))
         .await?;
-    Ok(see_other(&headers, "/tokens"))
+    Ok(Notice::good("Token deleted.").waiting(&state, see_other(&headers, "/tokens")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_warn_a_week_before_they_expire() {
+        let day = 86_400_000;
+        let now = Timestamp::from_unix_millis(100 * day);
+        let at = |ms: i64| Some(Timestamp::from_unix_millis(ms));
+        assert_eq!(life(now, None), "");
+        assert_eq!(life(now, at(99 * day)), "expired");
+        assert_eq!(life(now, at(100 * day)), "expired");
+        assert_eq!(life(now, at(107 * day)), "soon");
+        assert_eq!(life(now, at(107 * day + 1)), "");
+    }
 }
