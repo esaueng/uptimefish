@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use uptimefish_core::{Failure, Incident, MonitorId, MonitorState, Status};
-use uptimefish_storage::{ConflictKind, Page, Storage, StorageError};
+use uptimefish_storage::{
+    AccountId, ConflictKind, IncidentCounts, IncidentFilter, IncidentId, Page, Storage,
+    StorageError,
+};
 
 use crate::harness::{account, monitor, now, suite, ts};
 
@@ -13,6 +16,10 @@ suite!(
     incidents_are_listed_newest_first,
     notes,
     recent_incidents_come_with_their_notes,
+    filters_select_incidents_and_count_them,
+    text_matches_names_and_shown_causes_literally,
+    filtered_incidents_page_in_the_same_order,
+    filters_stay_in_the_account,
 );
 
 fn incident(monitor: MonitorId, at: i64) -> Incident {
@@ -325,4 +332,333 @@ async fn recent_incidents_come_with_their_notes(store: Arc<dyn Storage>) {
     assert_eq!(recent(&[a, b, c], 2).await, shown[..2]);
     assert_eq!(recent(&[a], 20).await, shown[2..3]);
     assert!(recent(&[], 20).await.is_empty());
+}
+
+/// Creates a monitor and gives it incidents of `cause`, each from its start
+/// to its end, or still open.
+async fn with_incidents(
+    store: &dyn Storage,
+    account: AccountId,
+    name: &str,
+    cause: Failure,
+    spans: &[(i64, Option<i64>)],
+) -> (MonitorId, Vec<IncidentId>) {
+    let created = store
+        .create_monitor(account, &monitor(name), None, now())
+        .await;
+    let id = created.unwrap().monitor.id;
+    let mut ids = Vec::new();
+    for &(start, end) in spans {
+        let opened = Incident {
+            cause,
+            ..incident(id, start)
+        };
+        let opened = store
+            .open_incident(&opened, &MonitorState::new(), None)
+            .await;
+        ids.push(opened.unwrap().0.id);
+        if let Some(end) = end {
+            store
+                .resolve_incident(id, ts(end), &MonitorState::new(), None)
+                .await
+                .unwrap();
+        }
+    }
+    (id, ids)
+}
+
+async fn select(
+    store: &dyn Storage,
+    account: AccountId,
+    filter: &IncidentFilter,
+) -> Vec<IncidentId> {
+    let found = store
+        .filtered_incidents(account, filter, Page::first(u32::MAX))
+        .await
+        .unwrap();
+    assert!(found.iter().all(|record| record.account == account));
+    found.into_iter().map(|record| record.id).collect()
+}
+
+fn text(text: &str) -> IncidentFilter {
+    IncidentFilter {
+        text: Some(text.into()),
+        ..IncidentFilter::default()
+    }
+}
+
+async fn filters_select_incidents_and_count_them(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let (a, a_ids) = with_incidents(
+        &*store,
+        acme,
+        "a",
+        Failure::Timeout,
+        &[
+            (1_000, Some(2_000)),
+            (3_000, Some(6_000)),
+            (7_000, Some(8_000)),
+        ],
+    )
+    .await;
+    let (b, b_ids) = with_incidents(&*store, acme, "b", Failure::Dns, &[(500, None)]).await;
+    let ([early, across, late], [ongoing]) =
+        (a_ids[..].try_into().unwrap(), b_ids[..].try_into().unwrap());
+
+    let all = IncidentFilter::default();
+    assert_eq!(
+        select(&*store, acme, &all).await,
+        [late, across, early, ongoing]
+    );
+    let unresolved = IncidentFilter {
+        open: Some(true),
+        ..all.clone()
+    };
+    assert_eq!(select(&*store, acme, &unresolved).await, [ongoing]);
+    let resolved = IncidentFilter {
+        open: Some(false),
+        ..all.clone()
+    };
+    assert_eq!(
+        select(&*store, acme, &resolved).await,
+        [late, across, early]
+    );
+    let of_a = IncidentFilter {
+        monitor: Some(a),
+        ..all.clone()
+    };
+    assert_eq!(select(&*store, acme, &of_a).await, [late, across, early]);
+    let nobody = IncidentFilter {
+        monitor: Some(MonitorId(u64::MAX)),
+        ..all.clone()
+    };
+    assert_eq!(select(&*store, acme, &nobody).await, []);
+
+    // An incident that began before the period counts if it ran into it, to
+    // the millisecond, and an unresolved one always does.
+    let since = |at| IncidentFilter {
+        since: Some(ts(at)),
+        ..IncidentFilter::default()
+    };
+    for (at, expected) in [
+        (2_000, vec![late, across, early, ongoing]),
+        (2_001, vec![late, across, ongoing]),
+        (6_000, vec![late, across, ongoing]),
+        (6_001, vec![late, ongoing]),
+        (8_001, vec![ongoing]),
+        (i64::MAX, vec![ongoing]),
+        (i64::MIN, vec![late, across, early, ongoing]),
+    ] {
+        assert_eq!(select(&*store, acme, &since(at)).await, expected, "{at}");
+    }
+
+    // Every field narrows the list.
+    let combined = IncidentFilter {
+        open: Some(false),
+        monitor: Some(a),
+        since: Some(ts(5_000)),
+        text: Some("timed".into()),
+        monitors: vec![b, a],
+    };
+    assert_eq!(select(&*store, acme, &combined).await, [late, across]);
+    let others = IncidentFilter {
+        monitor: None,
+        monitors: vec![b],
+        ..combined.clone()
+    };
+    assert_ne!(select(&*store, acme, &others).await, [late, across]);
+    let conflicting = IncidentFilter {
+        monitor: Some(b),
+        ..combined.clone()
+    };
+    assert_eq!(select(&*store, acme, &conflicting).await, []);
+
+    // Counts ignore `open` and nothing else.
+    let counts = async |filter: IncidentFilter| store.incident_counts(acme, &filter).await.unwrap();
+    let everything = IncidentCounts {
+        open: 1,
+        resolved: 3,
+    };
+    assert_eq!(counts(all).await, everything);
+    assert_eq!(counts(unresolved).await, everything);
+    assert_eq!(counts(resolved).await, everything);
+    assert_eq!(
+        counts(since(6_001)).await,
+        IncidentCounts {
+            open: 1,
+            resolved: 1
+        }
+    );
+    assert_eq!(
+        counts(combined).await,
+        IncidentCounts {
+            open: 0,
+            resolved: 2
+        }
+    );
+    assert_eq!(counts(conflicting).await, IncidentCounts::default());
+    assert_eq!(
+        counts(text("dns")).await,
+        IncidentCounts {
+            open: 1,
+            resolved: 0
+        }
+    );
+}
+
+async fn text_matches_names_and_shown_causes_literally(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let mut ids = Vec::new();
+    for (at, (name, cause)) in [
+        ("100% API", Failure::Timeout),
+        ("db_main", Failure::DnsMismatch),
+        (r"C:\share", Failure::Status { code: 503 }),
+        ("Österreich", Failure::Status { code: 500 }),
+        ("dbXmain", Failure::TlsExpiringSoon),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let span = [(at as i64, None)];
+        let (_, opened) = with_incidents(&*store, acme, name, cause, &span).await;
+        ids.push(opened[0]);
+    }
+    let [percent, underscore, backslash, umlaut, plain] = ids[..].try_into().unwrap();
+    for (query, expected) in [
+        // Names, whatever the case and the space around the text.
+        ("api", vec![percent]),
+        ("  Api ", vec![percent]),
+        ("MAIN", vec![plain, underscore]),
+        // A name matches itself, also where LOWER leaves a letter alone.
+        ("Österreich", vec![umlaut]),
+        ("ÖSTERREICH", vec![umlaut]),
+        // LIKE's wildcards and its escape stand for themselves.
+        ("%", vec![percent]),
+        ("0% a", vec![percent]),
+        ("_", vec![underscore]),
+        ("db_main", vec![underscore]),
+        ("\\", vec![backslash]),
+        (r"c:\s", vec![backslash]),
+        ("a%i", vec![]),
+        // Causes, as people see them.
+        ("timed OUT", vec![percent]),
+        ("DNS answer", vec![underscore]),
+        ("tls certificate", vec![plain]),
+        ("http", vec![umlaut, backslash]),
+        ("HTTP 503", vec![backslash]),
+        ("p 50", vec![umlaut, backslash]),
+        ("HTTP_503", vec![]),
+        ("50%", vec![]),
+        // Not the words they are stored with.
+        ("dns_mismatch", vec![]),
+        ("status", vec![]),
+        ("kind", vec![]),
+        ("'", vec![]),
+        // Blank text is no filter.
+        ("", vec![plain, umlaut, backslash, underscore, percent]),
+        ("  ", vec![plain, umlaut, backslash, underscore, percent]),
+    ] {
+        assert_eq!(
+            select(&*store, acme, &text(query)).await,
+            expected,
+            "{query:?}"
+        );
+        let counts = store.incident_counts(acme, &text(query)).await.unwrap();
+        assert_eq!(counts.open, expected.len() as u64, "{query:?}");
+    }
+
+    assert_eq!(select(&*store, acme, &text(&"é".repeat(100))).await, []);
+    for refused in ["é".repeat(101), "a\0b".to_owned()] {
+        let refused = text(&refused);
+        assert!(matches!(
+            store
+                .filtered_incidents(acme, &refused, Page::first(1))
+                .await,
+            Err(StorageError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.incident_counts(acme, &refused).await,
+            Err(StorageError::Invalid(_))
+        ));
+    }
+
+    // Every cause can be found by the words shown for it.
+    for cause in Failure::FIXED {
+        let (monitor, opened) = with_incidents(&*store, acme, "x", cause, &[(9_000, None)]).await;
+        let filter = IncidentFilter {
+            monitor: Some(monitor),
+            ..text(&cause.to_string())
+        };
+        assert_eq!(select(&*store, acme, &filter).await, opened, "{cause}");
+    }
+}
+
+async fn filtered_incidents_page_in_the_same_order(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    // Three monitors whose incidents start together, so ids break the ties.
+    for name in ["a", "b", "c"] {
+        let spans: Vec<_> = (0..4).map(|i| (i * 100, Some(i * 100 + 50))).collect();
+        with_incidents(&*store, acme, name, Failure::Timeout, &spans).await;
+    }
+    let everything = store.incidents(acme, Page::first(100)).await.unwrap();
+    assert_eq!(everything.len(), 12);
+    let resolved = IncidentFilter {
+        open: Some(false),
+        text: Some("timed out".into()),
+        ..IncidentFilter::default()
+    };
+    for filter in [IncidentFilter::default(), resolved] {
+        let mut paged = Vec::new();
+        for offset in (0..15).step_by(5) {
+            let page = Page::new(5, offset);
+            let page = store.filtered_incidents(acme, &filter, page).await.unwrap();
+            paged.extend(page);
+        }
+        assert_eq!(paged, everything);
+    }
+    assert!(everything.is_sorted_by_key(|r| { std::cmp::Reverse((r.incident.started_at, r.id)) }));
+}
+
+async fn filters_stay_in_the_account(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await.id;
+    let other = account(&*store, "Other").await.id;
+    let spans = [(1_000, Some(2_000)), (3_000, None)];
+    let (ours, our_ids) = with_incidents(&*store, acme, "api", Failure::Timeout, &spans).await;
+    let (theirs, _) = with_incidents(&*store, other, "api", Failure::Timeout, &spans).await;
+    let of_theirs = IncidentFilter {
+        monitor: Some(theirs),
+        ..IncidentFilter::default()
+    };
+    assert_eq!(select(&*store, acme, &of_theirs).await, []);
+    assert_eq!(
+        store.incident_counts(acme, &of_theirs).await.unwrap(),
+        IncidentCounts::default()
+    );
+    // A condition with alternatives must not let another account's through.
+    for filter in [
+        text("api"),
+        text("timed out"),
+        IncidentFilter {
+            since: Some(ts(0)),
+            ..text("api")
+        },
+    ] {
+        let selected = select(&*store, acme, &filter).await;
+        assert_eq!(selected, [our_ids[1], our_ids[0]]);
+        assert_eq!(
+            store.incident_counts(acme, &filter).await.unwrap(),
+            IncidentCounts {
+                open: 1,
+                resolved: 1
+            }
+        );
+    }
+    let down = IncidentFilter {
+        open: Some(true),
+        ..IncidentFilter::default()
+    };
+    let down = store.filtered_incidents(acme, &down, Page::first(u32::MAX));
+    let down = down.await.unwrap();
+    assert_eq!(down.len(), 1);
+    assert_eq!(down[0].incident, incident(ours, 3_000));
 }

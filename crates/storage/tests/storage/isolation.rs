@@ -199,6 +199,7 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
     assert_eq!(store.count_monitors(b.id).await.unwrap(), 0);
     assert!(store.account_states(b.id).await.unwrap().is_empty());
     not_found(store.results(b.id, m, range, Page::first(10)).await);
+    not_found(store.failed_results(b.id, m, range, Page::first(10)).await);
     not_found(store.uptime(b.id, m, range).await);
     not_found(
         store

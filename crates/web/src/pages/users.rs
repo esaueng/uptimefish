@@ -12,12 +12,13 @@ use uptimefish_api::actions::{self, UserChange};
 use uptimefish_storage::{Role, User, UserId};
 
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::format;
 use crate::forms::{FieldErrors, SelectOption, options};
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 const ROLES: &[(&str, &str)] = &[
@@ -50,6 +51,12 @@ pub(crate) struct UserForm {
 struct ListPage {
     layout: Layout,
     users: Vec<UserRow>,
+}
+
+impl ListPage {
+    fn searched(&self) -> bool {
+        self.users.len() > UNSEARCHED
+    }
 }
 
 #[derive(Template)]
@@ -125,6 +132,11 @@ pub(crate) async fn new_form(user: SignedIn) -> Result<Response, WebError> {
     })
 }
 
+/// Back to the list, which says what was done.
+fn done(state: &WebState, headers: &HeaderMap, what: &str) -> Response {
+    Notice::good(what).waiting(state, see_other(headers, "/users"))
+}
+
 /// A refused change as a form error, or the error itself.
 fn refusal(error: ApiError) -> Result<FieldErrors, WebError> {
     match error.status() {
@@ -147,7 +159,7 @@ pub(crate) async fn create(
         None => Err(FieldErrors::form("Choose a role.")),
         Some(role) => {
             match actions::create_user(state.api(), &user, &form.email, form.password, role).await {
-                Ok(_) => return Ok(see_other(&headers, "/users")),
+                Ok(_) => return Ok(done(&state, &headers, "User added.")),
                 Err(error) => Err(refusal(error)?),
             }
         }
@@ -214,7 +226,7 @@ pub(crate) async fn update(
             password: Some(form.password.clone()).filter(|password| !password.is_empty()),
         };
         match actions::update_user(state.api(), &user, other.id, change).await {
-            Ok(_) => return Ok(see_other(&headers, "/users")),
+            Ok(_) => return Ok(done(&state, &headers, "User saved.")),
             Err(error) => refusal(error)?,
         }
     };
@@ -261,5 +273,5 @@ pub(crate) async fn delete(
 ) -> Result<Response, WebError> {
     let id = UserId(path_id(&id)?);
     actions::delete_user(state.api(), &user, id).await?;
-    Ok(see_other(&headers, "/users"))
+    Ok(done(&state, &headers, "User removed."))
 }

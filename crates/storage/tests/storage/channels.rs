@@ -119,6 +119,14 @@ async fn monitor_links_replace_atomically(store: Arc<dyn Storage>) {
         [mail.clone(), chat.clone()]
     );
 
+    // The account's links, whether or not a channel is enabled, and none
+    // of another account's.
+    assert_eq!(
+        store.channel_links(acme.id).await.unwrap(),
+        [(id, mail.id), (id, chat.id)]
+    );
+    assert!(store.channel_links(other.id).await.unwrap().is_empty());
+
     // A channel from another account fails the whole change.
     assert!(matches!(
         store

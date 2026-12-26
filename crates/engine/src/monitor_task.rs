@@ -2,10 +2,11 @@
 //!
 //! It sleeps until the monitor's next slot or heartbeat deadline, runs the
 //! check, and feeds the result through the pipeline. Reloads, heartbeats,
-//! agents' results, the settings the engine's reconcile read, and removal
-//! arrive as messages and are handled between checks, so nothing about one
-//! monitor ever runs concurrently. A monitor assigned to an agent has no
-//! slot or deadline: only its agent's results move it.
+//! agents' results, requests for a check now, the settings the engine's
+//! reconcile read, and removal arrive as messages and are handled between
+//! checks, so nothing about one monitor ever runs concurrently. A monitor
+//! assigned to an agent has no slot or deadline: only its agent's results
+//! move it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,13 +17,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uptimefish_core::schedule::{first_due, next_due, slot_start};
 use uptimefish_core::{
-    Check, CheckResult, Failure, MonitorId, MonitorState, Outcome, Status, Timestamp,
+    Check, CheckResult, Failure, Interval, MonitorId, MonitorState, Outcome, Status, Timestamp,
 };
 use uptimefish_storage::{ACQUIRE_TIMEOUT, AccountId, MonitorRecord};
 
 use crate::clock::instant_at;
 use crate::engine::Shared;
-use crate::handle::{AgentAck, Counters, InFlight};
+use crate::handle::{AgentAck, CheckRequest, Counters, InFlight};
 use crate::ledger::{Booking, End};
 use crate::pipeline;
 
@@ -44,6 +45,7 @@ pub(crate) enum Msg {
     Reload,
     Heartbeat(Timestamp),
     AgentResult(Box<CheckResult>, AgentAck),
+    CheckNow(CheckRequest),
     /// The engine's reconcile read the monitor last updated at this time:
     /// unless that is the update the task holds, it reloads the monitor
     /// and its state.
@@ -154,6 +156,17 @@ pub(crate) struct MonitorTask {
     /// A message that arrived while a check waited for a permit. It is
     /// handled before the check is tried again.
     deferred: Option<Option<Msg>>,
+    /// Requests for a check now, answered together by the next check to
+    /// start. Dropping one answers that no check was run.
+    requests: Vec<CheckRequest>,
+    /// When the last check this task ran ended. It is later than the slot
+    /// booked only if that fell due while a check on request ran, or while
+    /// a slot's did that one had made late. See [`MonitorTask::slot_after`].
+    check_ended: Option<Timestamp>,
+    /// When the last check that counts toward uptime began: every slot's
+    /// outside maintenance, and one on request as [`MonitorTask::is_extra`]
+    /// has it.
+    counted_at: Option<Timestamp>,
     /// Whether this task counts in `monitors_scheduled`.
     counted: bool,
     /// The active check booked in the ledger, if any.
@@ -192,6 +205,9 @@ impl MonitorTask {
             missed_at: None,
             retry_reload: None,
             deferred: None,
+            requests: Vec::new(),
+            check_ended: None,
+            counted_at: None,
             counted: false,
             booking: None,
             active,
@@ -226,6 +242,13 @@ impl MonitorTask {
                 }
                 continue;
             }
+            // Exactly the monitors this task checks have a check booked, so
+            // without one the requests cannot be met: the monitor is
+            // paused, a heartbeat, on an agent or gone. While a failed
+            // reload waits to be retried, that is not known yet.
+            if self.retry_reload.is_none() && !matches!(self.next, Some(Next::Check(_))) {
+                self.requests.clear();
+            }
             // Finish any probe and process edits queued while storing its
             // result before retiring. A later edit can spawn a fresh task.
             if self.suspended_account.is_some()
@@ -259,6 +282,9 @@ impl MonitorTask {
                 let handled = !ack.monitor_failed() && self.agent_result(*result).await;
                 ack.done(handled);
             }
+            // Only noted here, so that requests queued together, and any
+            // change queued with them, are all seen before the check starts.
+            Some(Msg::CheckNow(request)) => self.requests.push(request),
             Some(Msg::Updated(at)) => {
                 if self.record.as_ref().map(|r| r.updated_at) != Some(at) {
                     tracing::debug!("monitor updated in storage; reloading it");
@@ -294,6 +320,9 @@ impl MonitorTask {
     fn wake_at(&self) -> Option<Instant> {
         if self.retry_reload.is_some() {
             return self.retry_reload;
+        }
+        if !self.requests.is_empty() {
+            return Some(Instant::now());
         }
         self.next.map(|next| match next {
             Next::Check(at) | Next::Deadline(at) => instant_at(&*self.shared.clock, at),
@@ -551,10 +580,23 @@ impl MonitorTask {
         }
     }
 
-    /// Runs the check booked for slot `due`, then books the next slot.
+    /// Runs the check booked for slot `due`, then books the next slot. Or,
+    /// when a request for a check brought it on before `due`, runs one that
+    /// belongs to no slot and leaves `due` booked: the ledger gets no
+    /// credit for it, and a slot that falls due while it runs is run right
+    /// after, and costs no later slot (see [`MonitorTask::slot_after`]).
+    ///
+    /// Either way the check answers every request waiting as it starts. One
+    /// that arrives later asked for a check newer than this one, and gets
+    /// the next.
     ///
     /// A message that arrives while waiting for a permit, such as a pause,
-    /// abandons the wait: it is handled first, and the slot is retried after.
+    /// abandons the wait: it is handled first, and the slot or the requests
+    /// are tried again after. Ahead of its slot, a check first waits for one
+    /// of the few permits for that, until the slot falls due, so that however
+    /// many are asked for at once, checks on the schedule wait behind few. A request for a check does not, as the check
+    /// about to run answers it: were it to give up the place in the queue for
+    /// permits, requests that kept coming could hold the check off for good.
     ///
     /// Messages that arrive while the check runs are handled once it ends,
     /// before its result, after the next slot is booked, so the slot that
@@ -572,27 +614,50 @@ impl MonitorTask {
             return;
         };
         let shared = self.shared.clone();
-        let permit = tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            msg = messages.recv() => {
-                self.deferred = Some(msg);
-                return;
+        let slot_due = instant_at(&*shared.clock, due);
+        let acquire = async {
+            let ahead = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(slot_due) => None,
+                permit = shared.request_permits.clone().acquire_owned() => Some(permit?),
+            };
+            Ok::<_, tokio::sync::AcquireError>((
+                shared.permits.clone().acquire_owned().await?,
+                ahead,
+            ))
+        };
+        tokio::pin!(acquire);
+        let permits = loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                msg = messages.recv() => match msg {
+                    Some(Msg::CheckNow(request)) => self.requests.push(request),
+                    msg => {
+                        self.deferred = Some(msg);
+                        return;
+                    }
+                },
+                permits = &mut acquire => match permits {
+                    Ok(permits) => break permits,
+                    Err(_) => return,
+                },
             }
-            permit = shared.permits.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return,
-            },
         };
         let started_at = shared.clock.now();
         if shared.clock.interrupted() {
             return;
         }
+        // The requests this check answers. An early return drops them, which
+        // answers that no check was run.
+        let requests = std::mem::take(&mut self.requests);
+        let slot = (requests.is_empty() || due <= started_at).then_some(due);
         if !shared.config.limits.admit_check(&record.monitor.check) {
-            let interval = record.monitor.interval;
-            let next = next_due(self.id, interval, due, started_at);
+            let Some(due) = slot else {
+                return;
+            };
+            let (next, missed) = self.slot_after(due, record.monitor.interval, started_at);
             self.booking = self.booking.map(|b| shared.ledger.exclude(b, self.id, due));
-            let missed = slots_skipped(due, next, interval.duration());
             Counters::add(&shared.counters.skipped_slots, missed.saturating_add(1));
             self.set_next(Some(Next::Check(next)));
             return;
@@ -601,23 +666,26 @@ impl MonitorTask {
             let _in_flight = InFlight::start(&shared.counters);
             shared.probe.check(&record.monitor, started_at).await
         };
-        drop(permit);
+        drop(permits);
+        let ended_at = shared.clock.now();
         Counters::add(&shared.counters.checks_completed, 1);
-        Counters::stamp(&shared.counters.last_check_at, shared.clock.now());
+        Counters::stamp(&shared.counters.last_check_at, ended_at);
         tracing::debug!(
             up = result.outcome.is_up(),
             elapsed_ms = result.elapsed.as_millis(),
             "check finished"
         );
 
-        let interval = record.monitor.interval;
-        let next = next_due(self.id, interval, due, shared.clock.now());
-        let skipped = slots_skipped(due, next, interval.duration());
-        if skipped > 0 {
-            Counters::add(&shared.counters.skipped_slots, skipped);
-            tracing::warn!(skipped, "monitor fell behind; skipped slots");
+        if let Some(due) = slot {
+            let (next, skipped) = self.slot_after(due, record.monitor.interval, ended_at);
+            if skipped > 0 {
+                Counters::add(&shared.counters.skipped_slots, skipped);
+                tracing::warn!(skipped, "monitor fell behind; skipped slots");
+            }
+            self.set_next(Some(Next::Check(next)));
         }
-        self.set_next(Some(Next::Check(next)));
+        self.check_ended = Some(ended_at);
+        let extra = slot.is_none() && self.is_extra(record.monitor.interval, started_at);
 
         while let Ok(msg) = messages.try_recv() {
             if msg == Msg::Remove {
@@ -641,26 +709,102 @@ impl MonitorTask {
                     && self.retry_reload.is_none()
                     && !switched_kind(&record, current) =>
             {
-                self.process(&record, Some(&result), &result.outcome, started_at)
-                    .await
-                    .stored
+                // Asking again and again must not turn a short blip into the
+                // outage the threshold is there to ride out, nor a check
+                // asked for just before a slot. So only the schedule counts
+                // toward one that takes more than a single failure.
+                let threshold = record.monitor.failure_threshold.get();
+                if slot.is_none() && !result.outcome.is_up() && threshold > 1 {
+                    self.store_unapplied(&result, extra).await
+                } else if extra {
+                    self.process_extra(&record, &result).await
+                } else {
+                    self.process(&record, Some(&result), &result.outcome, started_at)
+                        .await
+                        .stored
+                }
             }
             _ => {
                 tracing::debug!("check finished with stale or suspended settings; not applied");
-                self.store_unapplied(&result).await
+                self.store_unapplied(&result, extra).await
             }
         };
-        if stored {
+        if stored && let Some(due) = slot {
             shared.ledger.credit(self.id, due);
         }
+        if stored && !extra && !shared.windows.covers(self.id, started_at) {
+            self.counted_at = Some(started_at);
+        }
+        for request in requests {
+            request.answer(result.clone());
+        }
+    }
+
+    /// The slot to book after `due`, whose check ended, or was refused, at
+    /// `now`, and how many slots that passes over: those that went by while
+    /// the check waited for its turn and ran.
+    ///
+    /// Time spent on the check before it, past `due`, does not count, as only
+    /// a check on request can take that long, and one must not cost the
+    /// schedule a slot. Unless it is more than an interval, which no check
+    /// takes: then the process was stopped meanwhile, and the slots gone by
+    /// are passed over as for any other monitor, not run one after another.
+    ///
+    /// The slot returned may then be past already, and is run at once, until the schedule has caught up. It does: a timeout is
+    /// shorter than the interval, so each check gains some time, and no
+    /// request loses it again, as one made while a slot is due is answered
+    /// by that slot's check.
+    fn slot_after(&self, due: Timestamp, interval: Interval, now: Timestamp) -> (Timestamp, u64) {
+        let could_start = self
+            .check_ended
+            .filter(|&ended| ended <= due.saturating_add(interval.duration()))
+            .map_or(due, |ended| due.max(ended));
+        let took = now.duration_since(could_start).unwrap_or_default();
+        let next = next_due(self.id, interval, due, due.saturating_add(took));
+        (next, slots_skipped(due, next, interval.duration()))
+    }
+
+    /// Whether a check on request that began at `at` is one too many for the
+    /// uptime, which is the share of checks that were up: people ask most
+    /// while a monitor is down, and each time would add the weight of a whole
+    /// interval. So one counts only when no check has for an interval, as
+    /// for a monitor just created or resumed, or when it is the one that finds
+    /// it down (see [`MonitorTask::process_extra`]). After a restart, the first may
+    /// count too.
+    fn is_extra(&self, interval: Interval, at: Timestamp) -> bool {
+        self.counted_at
+            .is_some_and(|counted| at < counted.saturating_add(interval.duration()))
+    }
+
+    /// Applies the result of a check that [is extra](Self::is_extra), and
+    /// stores it as such. Returns whether it was stored. As for a result
+    /// that opens an incident, the state is saved first.
+    ///
+    /// The one that opens an incident counts all the same, or the uptime
+    /// would say 100% beside an outage that ended before the next slot. Those
+    /// that follow while it is down are extra again.
+    async fn process_extra(&mut self, record: &MonitorRecord, result: &CheckResult) -> bool {
+        let was_down = self.state.status == Status::Down;
+        if !self.shared.windows.covers(self.id, result.started_at) {
+            self.process(record, None, &result.outcome, result.started_at)
+                .await;
+        }
+        let opened = !was_down && self.state.status == Status::Down;
+        let stored = self.store_unapplied(result, !opened).await;
+        if stored && opened {
+            self.counted_at = Some(result.started_at);
+        }
+        stored
     }
 
     /// Stores a result without applying it to the state. Returns whether it
     /// was stored.
-    async fn store_unapplied(&self, result: &CheckResult) -> bool {
+    async fn store_unapplied(&self, result: &CheckResult, extra: bool) -> bool {
         let store = &*self.shared.store;
         let stored = if self.shared.windows.covers(self.id, result.started_at) {
             store.append_maintenance_result(result).await
+        } else if extra {
+            store.append_extra_result(result).await
         } else {
             store.append_result(result).await
         };

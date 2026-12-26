@@ -4,7 +4,7 @@
 <section class="card narrow">
   <h1>{{ layout.title }}</h1>
   <p class="meta">{{ message }}</p>
-  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="form-actions">
+  <form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="form-actions">
     <button type="submit" class="button danger">{% call i::icon("trash") %}{% endcall %}{{ button }}</button>
     <a class="button subtle" href="{{ cancel }}">Cancel</a>
   </form>

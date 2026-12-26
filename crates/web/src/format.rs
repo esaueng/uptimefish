@@ -36,6 +36,108 @@ impl fmt::Display for Stamp {
 /// Only digits, punctuation and the markup above.
 impl askama::filters::HtmlSafe for Stamp {}
 
+/// A moment in a list, short enough for a phone: a `<time>` with the text of
+/// [`short_time`] and the whole time in its tooltip. `time.js` rewrites both
+/// in the reader's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortStamp {
+    pub now: Timestamp,
+    pub at: Timestamp,
+}
+
+impl fmt::Display for ShortStamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "<time datetime=\"{}\" data-local=\"short\" title=\"{}\">{}</time>",
+            iso(self.at),
+            time(self.at),
+            short_time(self.now, self.at)
+        )
+    }
+}
+
+/// Only digits, letters, punctuation and the markup above.
+impl askama::filters::HtmlSafe for ShortStamp {}
+
+/// A stretch of time in a page's text, `2026-01-31 14:05 to 15:30 UTC`,
+/// with the end's date where it is another day. `time.js` rewrites it in
+/// the reader's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub from: Timestamp,
+    pub to: Timestamp,
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let day = date(self.from);
+        write!(
+            f,
+            "<time datetime=\"{}\" data-until=\"{}\">{day} {} to ",
+            iso(self.from),
+            iso(self.to),
+            clock(self.from)
+        )?;
+        let last = date(self.to);
+        if last != day {
+            write!(f, "{last} ")?;
+        }
+        write!(f, "{}\u{a0}UTC</time>", clock(self.to))
+    }
+}
+
+/// Only digits, punctuation and the markup above.
+impl askama::filters::HtmlSafe for Span {}
+
+/// A moment as words, "3 hours ago" or "in 5 days", with the exact time in
+/// its tooltip. `time.js` keeps the words current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Relative {
+    now: Timestamp,
+    at: Timestamp,
+    ahead: bool,
+}
+
+impl Relative {
+    /// A moment gone by: "3 hours ago".
+    pub(crate) fn past(now: Timestamp, at: Timestamp) -> Self {
+        Self {
+            now,
+            at,
+            ahead: false,
+        }
+    }
+
+    /// A moment to come: "in 5 days".
+    pub(crate) fn ahead(now: Timestamp, at: Timestamp) -> Self {
+        Self {
+            now,
+            at,
+            ahead: true,
+        }
+    }
+}
+
+impl fmt::Display for Relative {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, words) = if self.ahead {
+            ("=\"ahead\"", ahead_words(self.now, self.at))
+        } else {
+            ("", ago_words(self.now, self.at))
+        };
+        write!(
+            f,
+            "<time datetime=\"{}\" title=\"{}\" data-relative{kind}>{words}</time>",
+            iso(self.at),
+            time(self.at)
+        )
+    }
+}
+
+/// Only digits, words from this file and the markup above.
+impl askama::filters::HtmlSafe for Relative {}
+
 /// An ISO 8601 time in UTC to the second, for `<time datetime>`:
 /// `2026-01-31T14:05:09Z`.
 pub(crate) fn iso(at: Timestamp) -> String {
@@ -48,6 +150,32 @@ pub(crate) fn iso(at: Timestamp) -> String {
 pub(crate) fn clock(at: Timestamp) -> String {
     let (_, hour, minute) = parts(at);
     format!("{hour:02}:{minute:02}")
+}
+
+/// The hour and minute today, with the day on any other, and the year in
+/// another year: `14:05`, `31 Jan 14:05`, `31 Jan 2025 14:05`. In UTC, as
+/// `time.js` writes it in the reader's time zone.
+pub(crate) fn short_time(now: Timestamp, at: Timestamp) -> String {
+    const DAY: i64 = 86_400_000;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = |at: Timestamp| at.as_unix_millis().div_euclid(DAY);
+    let clock = clock(at);
+    if days(now) == days(at) {
+        return clock;
+    }
+    let (this_year, _, _) = civil_from_days(days(now));
+    let (year, month, day) = civil_from_days(days(at));
+    let month = usize::try_from(month - 1)
+        .ok()
+        .and_then(|month| MONTHS.get(month))
+        .unwrap_or(&"");
+    if year == this_year {
+        format!("{day} {month} {clock}")
+    } else {
+        format!("{day} {month} {year} {clock}")
+    }
 }
 
 /// `2026-01-31`.
@@ -159,26 +287,94 @@ pub(crate) fn duration(length: Duration) -> String {
 /// `a minute ago`, `5 minutes ago`, `an hour ago`, `3 hours ago`,
 /// `a day ago`, `4 days ago`.
 pub(crate) fn ago_words(now: Timestamp, at: Timestamp) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 86_400;
+    let seconds = now.duration_since(at).unwrap_or_default().as_secs();
+    // Rounded down, as [`duration`] does: the two stand side by side.
+    let unit = |size: u64, one: &str, many: &str| match seconds / size {
+        1 => one.to_owned(),
+        n => format!("{n} {many}"),
+    };
+    if seconds < MINUTE {
+        "just now".to_owned()
+    } else if seconds < HOUR {
+        unit(MINUTE, "a minute ago", "minutes ago")
+    } else if seconds < DAY {
+        unit(HOUR, "an hour ago", "hours ago")
+    } else {
+        unit(DAY, "a day ago", "days ago")
+    }
+}
+
+/// How soon, in words, as `time.js` writes and counts it down: `any moment
+/// now`, `in 40 seconds`, `in a minute`, `in 5 minutes`, `in an hour`,
+/// `in 3 hours`, `in a day`, `in 4 days`.
+pub(crate) fn soon_words(now: Timestamp, at: Timestamp) -> String {
     const MINUTE: f64 = 60.0;
     const HOUR: f64 = 3600.0;
     const DAY: f64 = 86_400.0;
-    let seconds = now.duration_since(at).unwrap_or_default().as_secs_f64();
+    let seconds = at.duration_since(now).unwrap_or_default().as_secs_f64();
     let unit = |size: f64, one: &str, many: &str| {
         let n = (seconds / size).round();
         if n <= 1.0 {
             one.to_owned()
         } else {
-            format!("{n} {many}")
+            format!("in {n} {many}")
         }
     };
-    if seconds < 45.0 {
-        "just now".to_owned()
+    if seconds < 5.0 {
+        "any moment now".to_owned()
+    } else if seconds <= 55.0 {
+        // In steps of five, so the count down stays calm.
+        format!("in {} seconds", (seconds / 5.0).ceil() * 5.0)
     } else if seconds < 45.0 * MINUTE {
-        unit(MINUTE, "a minute ago", "minutes ago")
+        unit(MINUTE, "in a minute", "minutes")
     } else if seconds < 22.0 * HOUR {
-        unit(HOUR, "an hour ago", "hours ago")
+        unit(HOUR, "in an hour", "hours")
     } else {
-        unit(DAY, "a day ago", "days ago")
+        unit(DAY, "in a day", "days")
+    }
+}
+
+/// How far ahead, in words, as `time.js` writes it: `in under a minute`,
+/// `in 40 minutes`, `in 1 hour 20 minutes`, `in 1 day 4 hours`, `in 5 days`.
+pub(crate) fn ahead_words(now: Timestamp, at: Timestamp) -> String {
+    let minutes = whole_minutes(at.duration_since(now).unwrap_or_default());
+    // Two days or more ahead, the hours no longer matter.
+    let minutes = if minutes >= 2 * 1440 {
+        minutes - minutes % 1440
+    } else {
+        minutes
+    };
+    format!("in {}", minutes_words(minutes))
+}
+
+/// A length of time in words, to the minute, or to the hour from a day on:
+/// `30 minutes`, `2 hours`, `1 hour 30 minutes`, `2 days 4 hours`.
+pub(crate) fn length_words(length: Duration) -> String {
+    minutes_words(whole_minutes(length))
+}
+
+/// To the nearest minute.
+fn whole_minutes(length: Duration) -> u64 {
+    length.as_secs().saturating_add(30) / 60
+}
+
+fn minutes_words(minutes: u64) -> String {
+    let count = |n: u64, one: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    };
+    let two = |large: String, small: u64, one: &str| match small {
+        0 => large,
+        n => format!("{large} {}", count(n, one)),
+    };
+    match minutes {
+        0 => "under a minute".to_owned(),
+        1..60 => count(minutes, "minute"),
+        60..1440 => two(count(minutes / 60, "hour"), minutes % 60, "minute"),
+        _ => two(count(minutes / 1440, "day"), minutes % 1440 / 60, "hour"),
     }
 }
 
@@ -288,16 +484,86 @@ mod tests {
         assert_eq!(words(10), "just now");
         assert_eq!(words(60), "a minute ago");
         assert_eq!(words(5 * 60), "5 minutes ago");
-        assert_eq!(words(50 * 60), "an hour ago");
+        assert_eq!(words(5 * 60 + 59), "5 minutes ago");
+        assert_eq!(words(50 * 60), "50 minutes ago");
+        assert_eq!(words(119 * 60), "an hour ago");
         assert_eq!(words(12 * 3600), "12 hours ago");
-        assert_eq!(words(23 * 3600), "a day ago");
+        assert_eq!(words(24 * 3600), "a day ago");
         assert_eq!(words(4 * 86_400), "4 days ago");
+        let ahead = |secs: i64| ahead_words(ts(0), ts(secs * 1000));
+        assert_eq!(ahead(-5), "in under a minute");
+        assert_eq!(ahead(20), "in under a minute");
+        assert_eq!(ahead(60), "in 1 minute");
+        assert_eq!(ahead(40 * 60 - 10), "in 40 minutes");
+        assert_eq!(ahead(80 * 60), "in 1 hour 20 minutes");
+        assert_eq!(ahead(28 * 3600), "in 1 day 4 hours");
+        assert_eq!(ahead(5 * 86_400 + 9 * 3600), "in 5 days");
+        let span = |to: i64| Span {
+            from: ts(50_400_000),
+            to: ts(to),
+        };
+        assert_eq!(
+            span(55_800_000).to_string(),
+            "<time datetime=\"1970-01-01T14:00:00Z\" data-until=\"1970-01-01T15:30:00Z\">\
+             1970-01-01 14:00 to 15:30\u{a0}UTC</time>"
+        );
+        assert!(
+            span(86_400_000)
+                .to_string()
+                .contains("14:00 to 1970-01-02 00:00")
+        );
+        assert_eq!(
+            Relative::ahead(ts(0), ts(86_400_000)).to_string(),
+            "<time datetime=\"1970-01-02T00:00:00Z\" title=\"1970-01-02 00:00 UTC\" \
+             data-relative=\"ahead\">in 1 day</time>"
+        );
+        assert!(
+            Relative::past(ts(3_600_000), ts(0))
+                .to_string()
+                .ends_with("data-relative>an hour ago</time>")
+        );
+        let length = |secs: u64| length_words(Duration::from_secs(secs));
+        assert_eq!(length(5), "under a minute");
+        assert_eq!(length(30 * 60), "30 minutes");
+        assert_eq!(length(2 * 3600), "2 hours");
+        assert_eq!(length(86_400), "1 day");
+        assert_eq!(length(2 * 86_400 + 4 * 3600), "2 days 4 hours");
         assert_eq!(short_percent(1.0, 2), "100%");
         assert_eq!(short_percent(0.98756, 2), "98.75%");
         assert_eq!(short_percent(0.9999999, 2), "99.99%");
         assert_eq!(short_percent(0.987, 1), "98.7%");
         assert_eq!(short_percent(0.5, 2), "50%");
         assert_eq!(ms_number(Duration::from_millis(347)), "347");
+    }
+
+    #[test]
+    fn a_count_down_in_words() {
+        let words = |secs: i64| soon_words(ts(0), ts(secs * 1000));
+        assert_eq!(words(-60), "any moment now");
+        assert_eq!(words(4), "any moment now");
+        assert_eq!(words(38), "in 40 seconds");
+        assert_eq!(words(55), "in 55 seconds");
+        assert_eq!(words(56), "in a minute");
+        assert_eq!(words(5 * 60), "in 5 minutes");
+        assert_eq!(words(60 * 60), "in an hour");
+        assert_eq!(words(3 * 3600), "in 3 hours");
+        assert_eq!(words(24 * 3600), "in a day");
+        assert_eq!(words(4 * 86_400), "in 4 days");
+    }
+
+    #[test]
+    fn short_times() {
+        // 2026-01-01T14:05:09Z.
+        let now = ts(1_767_225_600_000 + (14 * 60 + 5) * 60_000 + 9_000);
+        let before = |hours: i64| ts(now.as_unix_millis() - hours * 3_600_000);
+        assert_eq!(short_time(now, before(1)), "13:05");
+        assert_eq!(short_time(now, before(15)), "31 Dec 2025 23:05");
+        assert_eq!(short_time(before(15), before(48)), "30 Dec 14:05");
+        assert_eq!(
+            ShortStamp { now, at: before(1) }.to_string(),
+            "<time datetime=\"2026-01-01T13:05:09Z\" data-local=\"short\" \
+             title=\"2026-01-01 13:05 UTC\">13:05</time>"
+        );
     }
 
     #[test]

@@ -15,17 +15,23 @@ There is no npm, Vite or other front-end build step.
 | `app.css` | Hand-written styles: design tokens as CSS variables, the Fish and Basic (`plain`) looks in dark and light themes, system fonts. |
 | `favicon.svg`, `favicon-plain.svg` | The tab's mark: the woodcut mackerel's head on a navy tile, from the Uptime Fish logo pack, and the Basic look's pixel-art fish on a navy square, which Basic also shows in the top bar and on its status pages. The Fish wordmark itself is inline SVG (`templates/icons.html`), coloured by app.css. |
 | `favicon-down.svg`, `favicon-plain-down.svg` | Shown while a monitor is down: the mackerel's bones on a red tile, and the pixel fish with a red badge. |
-| `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages. |
+| `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages, and marks the page as one where scripts run (`data-scripts`). |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
 | `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
 | `js/look.js` | Look toggle and menu choice (fish or plain), saved in the `uf_look` cookie. |
 | `js/fish.js` | The aquarium's extras: keeping the favicon's down badge current, resting the monitor table's refresh and pausing the rocking boat in a hidden tab. |
 | `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
-| `js/time.js` | Shows `<time data-local>` in the browser's time zone and keeps `<time data-relative>` text such as "5 minutes ago" current. |
-| `js/palette.js` | The Ctrl-K command palette dialog and its keyboard navigation. |
+| `js/time.js` | Shows `<time data-local>` in the browser's time zone and keeps `<time data-relative>` text such as "5 minutes ago" or "in 5 days" current. `data-local="short"` is "31 Jan 14:05" for lists, `data-until` a stretch of time, and `<time data-soon>` counts down, "in 40 seconds". |
+| `js/toast.js` | Notices in the page's corner: what a button did, or what went wrong (`src/notice.rs`). |
+| `js/actions.js` | Buttons that act and keep the page (`data-act`): check now, pause, resume. |
+| `js/copy.js` | Copy buttons (`data-copy`). |
+| `js/shortcuts.js` | Keyboard shortcuts (`data-key`), and the list of them that `?` opens. |
+| `js/filters.js` | Keeps the Filter menu open between choices, and filters the short lists in Settings as you type (`data-list-filter`). |
+| `js/settings.js` | The forms and lists under Settings, Status pages and Maintenance: choosing among many monitors (`data-chooser`), and a maintenance window's times in the reader's own zone. |
+| `js/palette.js` | Quick search (Ctrl-K): the dialog, its keyboard navigation and choosing what it found. |
 | `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
 | `js/theme_editor.js` | The theme editor's live preview: points the page's theme stylesheet at a preview of the draft as fields change. |
-| `js/fields.js` | Swaps the monitor form's fields when the kind of check changes, keeping what was typed. |
+| `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, adds `https://`, suggests the name and sums up the closed settings. |
 | `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones. |
 | `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors. |
 | `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |

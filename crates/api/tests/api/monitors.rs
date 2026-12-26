@@ -366,6 +366,187 @@ async fn incidents_and_notes() {
     assert_eq!(monitor.body["state"]["status"], "down");
 }
 
+#[tokio::test]
+async fn incidents_are_filtered() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let shop = app.monitor(&owner, "Shop 100%").await;
+    let blog = app.monitor(&owner, "blog_main").await;
+    let mut ids = Vec::new();
+    // Minutes before START, from the oldest start to the newest.
+    for (monitor, from, to, cause) in [
+        (blog, 90, None, Failure::Timeout),
+        (shop, 60, Some(20), Failure::Status { code: 503 }),
+        (shop, 10, Some(5), Failure::Dns),
+        (shop, 3, None, Failure::Status { code: 500 }),
+    ] {
+        let at = |minutes: i64| Timestamp::from_unix_millis(START - minutes * 60_000);
+        let monitor = MonitorId(monitor);
+        let incident = Incident {
+            monitor,
+            started_at: at(from),
+            resolved_at: None,
+            cause,
+        };
+        let opened = app
+            .store
+            .open_incident(&incident, &MonitorState::new(), None)
+            .await;
+        ids.push(opened.unwrap().0.id.get());
+        if let Some(to) = to {
+            app.store
+                .resolve_incident(monitor, at(to), &MonitorState::new(), None)
+                .await
+                .unwrap();
+        }
+    }
+    let [timeout, unavailable, dns, latest] = ids[..].try_into().unwrap();
+
+    let get = async |path: &str| app.get(path).auth(&owner).send().await;
+    let minutes_ago = |minutes: i64| START - minutes * 60_000;
+    let all = vec![latest, dns, unavailable, timeout];
+    for (query, expected) in [
+        (String::new(), all.clone()),
+        ("status=open".into(), vec![latest, timeout]),
+        ("status=resolved".into(), vec![dns, unavailable]),
+        (format!("monitor_id={blog}"), vec![timeout]),
+        (
+            format!("monitor_id={shop}&status=resolved"),
+            vec![dns, unavailable],
+        ),
+        ("monitor_id=999999".into(), vec![]),
+        // The one from 60 to 20 minutes ago was still going 20 minutes ago.
+        (format!("since={}", minutes_ago(20)), all.clone()),
+        (
+            format!("since={}", minutes_ago(20) + 1),
+            vec![latest, dns, timeout],
+        ),
+        (format!("since={START}"), vec![latest, timeout]),
+        ("q=SHOP".into(), vec![latest, dns, unavailable]),
+        ("q=http%20503".into(), vec![unavailable]),
+        ("q=timed+out".into(), vec![timeout]),
+        ("q=%25".into(), vec![latest, dns, unavailable]),
+        ("q=_".into(), vec![timeout]),
+        ("q=".into(), all.clone()),
+        (
+            format!("status=resolved&q=shop&since={}", minutes_ago(9)),
+            vec![dns],
+        ),
+        ("status=open&limit=1&offset=1".into(), vec![timeout]),
+    ] {
+        let list = get(&format!("/api/v1/incidents?{query}")).await;
+        list.expect(StatusCode::OK, "");
+        let items = list.body["items"].as_array().unwrap();
+        let found: Vec<_> = items.iter().map(|i| i["id"].as_u64().unwrap()).collect();
+        assert_eq!(found, expected, "{query}");
+    }
+    let paged = get("/api/v1/incidents?status=open&limit=1&offset=1").await;
+    assert_eq!(paged.body["limit"], 1);
+    assert_eq!(paged.body["offset"], 1);
+
+    let of_shop = format!("/api/v1/monitors/{shop}/incidents");
+    for (query, expected) in [
+        ("", vec![latest, dns, unavailable]),
+        ("?status=open", vec![latest]),
+        ("?status=resolved", vec![dns, unavailable]),
+        ("?status=resolved&limit=1&offset=1", vec![unavailable]),
+    ] {
+        let list = get(&format!("{of_shop}{query}")).await;
+        list.expect(StatusCode::OK, "");
+        let items = list.body["items"].as_array().unwrap();
+        let found: Vec<_> = items.iter().map(|i| i["id"].as_u64().unwrap()).collect();
+        assert_eq!(found, expected, "{query}");
+    }
+
+    for path in [
+        "/api/v1/incidents?status=closed".to_owned(),
+        "/api/v1/incidents?status=".to_owned(),
+        "/api/v1/incidents?monitor_id=shop".to_owned(),
+        "/api/v1/incidents?since=yesterday".to_owned(),
+        "/api/v1/incidents?state=open".to_owned(),
+        format!("{of_shop}?status=closed"),
+        format!("{of_shop}?q=dns"),
+    ] {
+        let refused = get(&path).await;
+        refused.expect(StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    for query in [
+        "limit=0".to_owned(),
+        format!("q={}", "x".repeat(201)),
+        "q=%00".to_owned(),
+    ] {
+        let refused = get(&format!("/api/v1/incidents?{query}")).await;
+        refused.expect(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    }
+}
+
+#[tokio::test]
+async fn results_are_filtered_by_outcome() {
+    let app = app().await;
+    let owner = app.setup_owner().await;
+    let id = app.monitor(&owner, "Site").await;
+    let minute = 60_000;
+    let at = |minutes: i64| START - minutes * minute;
+    // One a minute for five hours, down every 50 minutes, and one down
+    // before the default range.
+    let mut results: Vec<_> = (1..=300)
+        .map(|i| result(id, at(i), i % 50 != 0, 100))
+        .collect();
+    results.push(result(id, at(2 * 1_440), false, 100));
+    app.store.append_results(&results).await.unwrap();
+
+    let path = format!("/api/v1/monitors/{id}/results");
+    for (query, expected) in [
+        ("outcome=down".to_owned(), vec![50, 100, 150, 200, 250, 300]),
+        ("outcome=down&limit=2&offset=1".into(), vec![100, 150]),
+        (
+            format!("outcome=down&from={}&to={}", at(150), at(50)),
+            vec![100, 150],
+        ),
+        (
+            format!("outcome=down&from={}&to={}", at(3 * 1_440), at(300)),
+            vec![2 * 1_440],
+        ),
+        ("limit=3".into(), vec![1, 2, 3]),
+    ] {
+        let list = app
+            .get(&format!("{path}?{query}"))
+            .auth(&owner)
+            .send()
+            .await;
+        list.expect(StatusCode::OK, "");
+        let items = list.body["items"].as_array().unwrap();
+        let found: Vec<_> = items
+            .iter()
+            .map(|item| (START - item["started_at"].as_i64().unwrap()) / minute)
+            .collect();
+        assert_eq!(found, expected, "{query}");
+        if query.contains("down") {
+            assert!(items.iter().all(|i| i["outcome"]["state"] == "down"));
+        }
+    }
+    for (query, status, code) in [
+        ("outcome=up", StatusCode::BAD_REQUEST, "invalid_query"),
+        ("outcome=", StatusCode::BAD_REQUEST, "invalid_query"),
+        (
+            "outcome=down&from=2&to=1",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+        ),
+        (
+            "outcome=down&limit=1001",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+        ),
+    ] {
+        app.get(&format!("{path}?{query}"))
+            .auth(&owner)
+            .send()
+            .await
+            .expect(status, code);
+    }
+}
+
 /// Regression for #87: a monitor that fails an HTTP check at 3,599 s and
 /// becomes a one-hour heartbeat monitor before an engine starts. The saved
 /// state starts over, so the engine does not take the HTTP failure for a

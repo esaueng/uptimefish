@@ -110,6 +110,23 @@ macro_rules! skip_locked {
     };
 }
 
+/// Joins each hour `h` to the results `r` that meet `$results`, up to and
+/// including the `WHERE` or `AND` before the conditions on the hours.
+///
+/// In a plain join the planner cannot tell how few results an hour has, and
+/// finds it cheaper to read all the monitor's results once, however short
+/// the range. The `OFFSET` keeps the subquery apart from the query around
+/// it, so it runs for one hour after another.
+macro_rules! for_each_hour {
+    ($results:literal) => {
+        concat!(
+            "CROSS JOIN LATERAL (SELECT * FROM check_results r WHERE ",
+            $results,
+            " OFFSET 0) r WHERE"
+        )
+    };
+}
+
 // The shared SQL implementation, compiled once per backend on purpose.
 #[allow(clippy::duplicate_mod)]
 #[path = "sql/mod.rs"]

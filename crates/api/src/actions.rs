@@ -15,6 +15,7 @@ pub use crate::routes::auth::setup_owner;
 pub use crate::routes::channels::{
     ChannelChange, create_channel, set_monitor_channels, test_channel, update_channel,
 };
+pub use crate::routes::checks::{CheckNow, check_now, request_checks};
 pub use crate::routes::groups::create_monitor_group;
 pub use crate::routes::maintenance::{
     MIN_WINDOW_LENGTH, WindowInput, WindowState, create_window, delete_window, end_window,

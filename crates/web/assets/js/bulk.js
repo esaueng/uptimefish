@@ -3,8 +3,13 @@
 // select-all box and count in step, and keeps the selection across the
 // table's periodic refresh.
 //
+// Check now, Pause and Resume keep the page and the selection, so one can
+// follow another; the rest load the list again.
+//
 // Filtering swaps the whole list, bulk form included, so elements are
 // looked up when used, never kept, and listeners are on the document.
+
+import { act } from "./actions.js";
 
 function form() {
   return document.getElementById("bulk");
@@ -76,9 +81,30 @@ document.addEventListener("htmx:afterSwap", (event) => {
   // After a refresh or a filter, which replaces the bulk form too.
   update();
 });
+// And once settled, as htmx then puts back the server's own classes.
+document.addEventListener("htmx:afterSettle", update);
+
+// Enter on a row's box ticks it. It would press the form's first button,
+// and check every monitor chosen.
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target.matches?.("input.select-box, #select-all")) {
+    event.preventDefault();
+    event.target.click();
+  }
+});
 
 document.addEventListener("submit", (event) => {
-  if (event.target.id !== "bulk") {
+  // Not `event.target.id`: the rows' checkboxes are named "id" and belong to
+  // the form, so that is the checkboxes.
+  if (event.target !== form()) {
+    return;
+  }
+  if (event.submitter?.name === "do") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const data = new FormData(event.target);
+    data.append("do", event.submitter.value);
+    act("/monitors/bulk", data, event.submitter.dataset.busy);
     return;
   }
   const action = event.target.querySelector("select[name=action]")?.value;

@@ -15,6 +15,10 @@ use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 /// when any was not, so the agent must send the batch again.
 pub type AgentResultsHandled = Pin<Box<dyn Future<Output = bool> + Send>>;
 
+/// Resolves once a check asked for with [`MonitorEvents::check_now`] has
+/// finished: to its result, or to `None` if no check was run.
+pub type CheckNowFinished = Pin<Box<dyn Future<Output = Option<CheckResult>> + Send>>;
+
 /// Receives changes the API has already committed to storage. Calls must
 /// return quickly; an implementation that needs to do work queues it.
 pub trait MonitorEvents: Send + Sync + 'static {
@@ -43,6 +47,17 @@ pub trait MonitorEvents: Send + Sync + 'static {
     fn agent_results(&self, results: Vec<CheckResult>) -> AgentResultsHandled {
         let _ = results;
         Box::pin(std::future::ready(false))
+    }
+
+    /// Check a monitor now, besides its schedule. The API has made sure that
+    /// it is active and checked by the server itself. The call asks for the
+    /// check, so dropping the returned future, or never polling it, must not
+    /// call it off. Resolve it once the check's result is stored and applied
+    /// to the monitor's state, or to `None` if none was run, at once where
+    /// no engine runs. The default runs nothing, for tools without an engine.
+    fn check_now(&self, id: MonitorId) -> CheckNowFinished {
+        let _ = id;
+        Box::pin(std::future::ready(None))
     }
 }
 

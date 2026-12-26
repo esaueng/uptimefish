@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -146,6 +146,9 @@ struct Inner {
     /// Seeding writes many rows; a few at a time keeps the database
     /// responsive for everyone else.
     seeding: tokio::sync::Semaphore,
+    /// The engine, which hears of each new sandbox's monitors. Set by
+    /// [`Demo::layer`].
+    events: OnceLock<Arc<dyn MonitorEvents>>,
 }
 
 #[derive(Default)]
@@ -319,6 +322,7 @@ impl Demo {
                 clock,
                 state: Arc::default(),
                 seeding: tokio::sync::Semaphore::new(2),
+                events: OnceLock::new(),
             }),
         })
     }
@@ -331,9 +335,11 @@ impl Demo {
     /// sandboxes, and the inbox page shows their messages.
     ///
     /// A sandbox's writes, as `api` authenticates them, are made one at a
-    /// time and limited to [`DemoSettings::writes_per_hour`].
+    /// time and limited to [`DemoSettings::writes_per_hour`]. `api`'s engine
+    /// is told of each new sandbox's monitors.
     pub fn layer(&self, app: Router, api: ApiState) -> Router {
         let demo = self.clone();
+        let _ = self.inner.events.set(api.events().clone());
         app.layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {
                 let demo = demo.clone();
@@ -523,6 +529,12 @@ impl Demo {
         let expires_at = Timestamp::from_unix_millis(
             now.as_unix_millis() + self.inner.settings.lifetime.as_millis() as i64,
         );
+        let running: Vec<MonitorId> = seeded
+            .monitors
+            .iter()
+            .filter(|m| m.pattern != Pattern::Paused)
+            .map(|m| m.id)
+            .collect();
         let mut state = self.state();
         for monitor in seeded.monitors {
             state.simulated.insert(
@@ -548,6 +560,15 @@ impl Demo {
             sandboxes = state.sandboxes.len(),
             "started a demo sandbox"
         );
+        drop(state);
+        // Only now, when their results are sure to be made up. Without this
+        // the engine finds them up to half a minute later, and until then
+        // has no monitor to check when the visitor asks for a check.
+        if let Some(events) = self.inner.events.get() {
+            for id in running {
+                events.monitor_changed(id);
+            }
+        }
         Ok(seeded.owner)
     }
 
@@ -687,8 +708,10 @@ impl Simulated {
     fn result(&self, at: Timestamp) -> CheckResult {
         let id = self.seeded.id;
         let age = at.as_unix_millis() - self.since.as_unix_millis();
-        let minute = at.as_unix_millis().div_euclid(MINUTE) as u64;
-        let noise = |salt: u64| unit(id.get() ^ minute.rotate_left(17) ^ salt);
+        // By the moment, not the minute, so a check the visitor asks for
+        // differs from the scheduled one beside it.
+        let moment = at.as_unix_millis() as u64;
+        let noise = |salt: u64| unit(id.get() ^ moment.rotate_left(17) ^ salt);
         let mut ms = self.seeded.base_ms.max(1) as f64 * (0.85 + noise(1) * 0.3);
         let up = match self.seeded.pattern {
             Pattern::Down => age >= 12 * MINUTE,
@@ -726,7 +749,7 @@ fn random_hex<const N: usize>() -> Result<String, SeedError> {
 }
 
 /// A number in `0..1` that looks random, from `seed`.
-fn unit(seed: u64) -> f64 {
+pub(super) fn unit(seed: u64) -> f64 {
     // SplitMix64's finalizer.
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

@@ -234,6 +234,10 @@ mod tests {
                     version: 10,
                     description: "indexes".into(),
                 },
+                MigrationName {
+                    version: 11,
+                    description: "extra checks".into(),
+                },
             ]
         };
         for full in [

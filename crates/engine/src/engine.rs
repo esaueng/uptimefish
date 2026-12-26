@@ -51,6 +51,10 @@ use crate::windows::{self, Windows};
 /// if that start comes more than an hour later.
 pub const HAND_OVER_DRAIN: Duration = Duration::from_secs(120);
 
+/// One in this many of the checks that may run at once may be on request,
+/// ahead of its slot.
+const REQUEST_SHARE: usize = 4;
+
 /// The engine could not run.
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -69,6 +73,9 @@ pub(crate) struct Shared {
     pub counters: Arc<Counters>,
     pub ledger: Arc<Ledger>,
     pub permits: Arc<Semaphore>,
+    /// Held besides one of `permits` by a check on request that runs ahead
+    /// of its slot, so that many at once leave room for the schedule.
+    pub request_permits: Arc<Semaphore>,
     pub alerts: Arc<Alerts>,
     pub windows: Arc<Windows>,
     /// Who this engine's alerts are written to the outbox as; `None` sends
@@ -161,6 +168,9 @@ impl Engine {
         let shared = Arc::new(Shared {
             heartbeats_resume_at: std::sync::OnceLock::new(),
             permits: Arc::new(Semaphore::new(config.max_concurrent_checks)),
+            request_permits: Arc::new(Semaphore::new(
+                (config.max_concurrent_checks / REQUEST_SHARE).max(1),
+            )),
             config,
             store,
             probe,
@@ -629,7 +639,7 @@ impl Tasks {
         }
     }
 
-    fn route(&mut self, command: Command) {
+    pub(crate) fn route(&mut self, command: Command) {
         tracing::debug!(?command, "change reported");
         match command {
             Command::Changed(id) => self.send(id, Msg::Reload),
@@ -637,6 +647,14 @@ impl Tasks {
             Command::MaintenanceChanged => self.shared.windows.changed(),
             Command::AgentResult(result, ack) => {
                 self.send(result.monitor, Msg::AgentResult(result, ack));
+            }
+            Command::CheckNow(id, request) => {
+                // A monitor without a task is one this engine does not
+                // check: paused, suspended or gone. A request must not start
+                // a task for it, so it is dropped, which answers it.
+                if let Some(sender) = self.senders.get(&id) {
+                    let _ = sender.tx.send(Msg::CheckNow(request));
+                }
             }
             Command::Removed(id) => {
                 if let Some(sender) = self.senders.remove(&id) {

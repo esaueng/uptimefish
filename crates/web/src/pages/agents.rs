@@ -23,12 +23,13 @@ use uptimefish_storage::AgentTokenId;
 
 use super::agent_install::{Install, parse_ranges};
 use super::monitors::path_id;
-use super::{Confirm, html, html_with};
+use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
-use crate::format;
+use crate::format::{self, Relative};
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 /// An agent's row.
@@ -38,7 +39,7 @@ pub(crate) struct AgentRow {
     /// `up`, `down` or `pending`, for the status's colour.
     pub class: &'static str,
     pub status: &'static str,
-    pub last_seen: String,
+    pub last_seen: Option<Relative>,
     pub monitors: u32,
 }
 
@@ -54,10 +55,7 @@ impl AgentRow {
             name: summary.agent.name.clone(),
             class,
             status,
-            last_seen: summary
-                .agent
-                .last_seen_at
-                .map_or_else(|| "never".to_owned(), |at| format::ago_words(now, at)),
+            last_seen: summary.agent.last_seen_at.map(|at| Relative::past(now, at)),
             monitors: summary.monitors,
         }
     }
@@ -67,7 +65,7 @@ impl AgentRow {
 pub(crate) struct TokenRow {
     pub id: u64,
     pub created: String,
-    pub last_used: String,
+    pub last_used: Option<Relative>,
     /// When it was revoked; `None` while it works.
     pub revoked: Option<String>,
 }
@@ -135,6 +133,12 @@ struct AgentsPage {
     created: Option<NewSecret>,
 }
 
+impl AgentsPage {
+    fn searched(&self) -> bool {
+        self.agents.len() > UNSEARCHED
+    }
+}
+
 #[derive(Template)]
 #[template(path = "agent.html")]
 struct AgentPage {
@@ -193,9 +197,7 @@ async fn agent_page(
         .map(|token| TokenRow {
             id: token.id.get(),
             created: format::date(token.created_at),
-            last_used: token
-                .last_used_at
-                .map_or_else(|| "never".to_owned(), |at| format::ago_words(now, at)),
+            last_used: token.last_used_at.map(|at| Relative::past(now, at)),
             revoked: token.revoked_at.map(format::date),
         })
         .collect();
@@ -374,7 +376,8 @@ pub(crate) async fn revoke(
 ) -> Result<Response, WebError> {
     let (id, token) = (path_id(&id)?, path_id(&token)?);
     actions::revoke_agent_token(state.api(), &user, LocationId(id), AgentTokenId(token)).await?;
-    Ok(see_other(&headers, &format!("/settings/agents/{id}")))
+    let back = see_other(&headers, &format!("/settings/agents/{id}"));
+    Ok(Notice::good("Token revoked.").waiting(&state, back))
 }
 
 /// `GET /settings/agents/{id}/delete`.
@@ -419,7 +422,10 @@ pub(crate) async fn delete(
 ) -> Result<Response, WebError> {
     let id = LocationId(path_id(&id)?);
     match actions::delete_agent(state.api(), &user, id).await {
-        Ok(()) => Ok(see_other(&headers, "/settings/agents")),
+        Ok(()) => {
+            let back = see_other(&headers, "/settings/agents");
+            Ok(Notice::good("Agent deleted.").waiting(&state, back))
+        }
         Err(error) if error.status() == StatusCode::CONFLICT => {
             let errors = FieldErrors::form(sentence(error.message()));
             let page = agent_page(&state, &user, id, errors, None).await?;

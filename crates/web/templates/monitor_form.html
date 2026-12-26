@@ -4,17 +4,21 @@
 <nav class="crumbs" aria-label="Breadcrumb"><a href="{{ cancel }}">{% if editing %}Back to monitor{% else %}Monitors{% endif %}</a></nav>
 <div class="page-head"><h1>{{ layout.title }}</h1></div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" class="card form" novalidate>
-  <div class="row lead">
-    <div class="field">
-      <label for="f-type">What to check</label>
-      <select id="f-type" name="type" hx-get="/monitors/check-fields" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
-        {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-      </select>
-    </div>
-    {% call m::input("name", "Name", form.name, "text", "Shown in alerts and on status pages. Blank uses the address; heartbeats need one.", errors) %}{% endcall %}
+{% if let Some(copied) = copied %}
+<div class="notice copy-note" id="copy-note">
+  <p>These are the settings of <a href="/monitors/{{ copied.id }}">{{ copied.name }}</a>. The copy starts with no history{% if !form.is_active() %} and gets its own ping URL{% endif %}.</p>
+  {% if !form.withheld.is_empty() %}<p><strong>Not copied, as they may be secret:</strong> the request header{% if form.withheld.len() > 1 %}s{% endif %} {% for name in form.withheld %}{% if !loop.first %}, {% endif %}<code>{{ name }}</code>{% endfor %}. If the copy needs {% if form.withheld.len() > 1 %}them, enter them{% else %}it, enter it{% endif %} again under <a href="#f-headers">Request headers</a>.</p>{% endif %}
+</div>
+{% endif %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form monitor-form" novalidate>
+  {% if let Some(copied) = copied %}<input type="hidden" name="copy" value="{{ copied.id }}">{% endif %}
+  <div class="field short">
+    <label for="f-type">What to check</label>
+    <select id="f-type" name="type" autocomplete="off" hx-get="/monitors/check-fields{% if !issues_ping %}?pinged=1{% endif %}" hx-target="#check-fields" hx-swap="innerHTML" hx-trigger="change">
+      {% for option in form.type_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+    </select>
   </div>
-  <div id="check-fields" aria-live="polite"{% if editing || !errors.is_empty() %} data-filled{% endif %}>
+  <div id="check-fields" aria-live="polite"{% if filled %} data-filled{% endif %}>
     {% include "monitor_fields.html" %}
   </div>
   {% if let Some(agents) = agents %}

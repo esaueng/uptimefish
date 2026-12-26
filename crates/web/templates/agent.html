@@ -10,37 +10,33 @@
 <section class="card" aria-labelledby="agent-heading">
   <h2 id="agent-heading">{{ agent.name }}</h2>
   <dl class="pairs">
-    <dt>Status</dt><dd><span class="status status-{{ agent.class }}">{{ agent.status }}</span></dd>
-    <dt>Last seen</dt><dd>{{ agent.last_seen }}</dd>
+    <dt>Status</dt><dd><span class="status status-{{ agent.class }}"><span class="dot dot-sm dot-{{ agent.class }}" aria-hidden="true"></span>{{ agent.status }}</span></dd>
+    <dt>Last seen</dt><dd>{% if let Some(at) = agent.last_seen %}{{ at }}{% else %}Never{% endif %}</dd>
     <dt>Monitors</dt><dd>{{ agent.monitors }}</dd>
   </dl>
 </section>
 <section class="card flush">
   <div class="card-head"><h2>Tokens <span class="count-badge">{{ tokens.len() }}</span></h2></div>
-  <p class="meta">At most two tokens work at once, so a new one can be put in place before the old one is revoked.</p>
+  <p class="meta list-note">At most two tokens work at once, so a new one can be put in place before the old one is revoked.</p>
   {% if tokens.is_empty() %}<p class="menu-empty">No tokens.</p>{% else %}
-  <div class="table-wrap">
-  <table class="stacked">
-    <thead><tr><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">State</th>{% if layout.can_edit() %}<th scope="col"><span class="visually-hidden">Actions</span></th>{% endif %}</tr></thead>
-    <tbody>
+  <ul class="list rows">
     {% for token in tokens %}
-    <tr>
-      <td data-label="Created" class="meta">{{ token.created }}</td>
-      <td data-label="Last used" class="meta">{{ token.last_used }}</td>
-      <td data-label="State">{% if let Some(at) = token.revoked %}Revoked {{ at }}{% else %}Works{% endif %}</td>
-      {% if layout.can_edit() %}<td>{% if token.revoked.is_none() %}<a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke</a>{% endif %}</td>{% endif %}
-    </tr>
+    <li{% if token.revoked.is_some() %} class="is-past"{% endif %}>
+      <div class="grow">
+        <div class="row-name"><span class="title">Created {{ token.created }}</span></div>
+        <div class="sub"><span>{% if let Some(at) = token.revoked %}Revoked {{ at }}{% else %}Works{% endif %}</span><span>{% if let Some(at) = token.last_used %}Last used {{ at }}{% else %}Never used{% endif %}</span></div>
+      </div>
+      {% if layout.can_edit() && token.revoked.is_none() %}<div class="actions"><a class="button small subtle" href="/settings/agents/{{ agent.id }}/tokens/{{ token.id }}/revoke">Revoke<span class="visually-hidden"> the token created {{ token.created }}</span></a></div>{% endif %}
+    </li>
     {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  </ul>
   {% endif %}
 </section>
 {% if layout.can_edit() && can_add_token %}
 <section class="card form-grid">
   <header><h2>New token</h2><p>For a new install, or to rotate this agent’s token. It is shown once, with a command that installs the agent with it.</p></header>
   <div class="fields">
-  <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" novalidate>
+  <form class="form" method="post" action="/settings/agents/{{ agent.id }}/tokens" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
     {% call m::input("ranges", "Private ranges it may reach", form_ranges, "text", "Optional. Comma-separated, such as 192.168.1.0/24, 10.0.0.0/8. Only fills in the install command; it is not stored.", errors) %}{% endcall %}
     <div><button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}New token</button></div>
   </form>
@@ -48,6 +44,6 @@
 </section>
 {% endif %}
 {% if layout.can_edit() %}
-<div class="form-actions"><a class="button small danger-outline" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
+<div class="form-actions"><a class="button small subtle" href="/settings/agents/{{ agent.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete agent</a></div>
 {% endif %}
 {% endblock %}

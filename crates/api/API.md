@@ -77,14 +77,14 @@ Every error has this shape and an HTTP status to match:
 | 403 | `forbidden`, `read_only_token`, `csrf`, `invalid_credentials` (password change), `subscriptions_unavailable`, `subscriptions_full` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
-| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done`, `in_use`, `too_many_tokens` |
+| 409 | `conflict`, `email_taken`, `slug_taken`, `hostname_taken`, `name_taken`, `setup_done`, `in_use`, `too_many_tokens`, `monitor_paused`, `heartbeat_monitor`, `runs_on_agent` |
 | 410 | `link_expired` |
 | 413 | `payload_too_large` (bodies over 64 KiB; imports over 10 MiB; pings over 1 KiB; agent result batches over 256 KiB as sent or 1 MiB inflated) |
 | 415 | `unsupported_media_type`, `unsupported_encoding` |
 | 422 | `invalid`, `invalid_theme`, `invalid_body`, `limit_reached`, `last_owner`, `not_heartbeat`, `invalid_batch_id`, `too_many_results` |
 | 429 | `rate_limited` (with `Retry-After`), `email_limit_reached` |
 | 500 | `internal` |
-| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s); 503 `retry_later` (agent results not stored yet, with `Retry-After`) |
+| 502/503 | `delivery_*` (test notifications); 503 `timeout` (request took over 30 s); 503 `retry_later` (agent results not stored yet, with `Retry-After`); 503 `check_not_run` (a check asked for was not run) |
 
 Lists are returned as `{"items": [...]}`; paged lists add `limit` and
 `offset`, take `?limit=` (1–1000, default 100) and `?offset=`, and are newest
@@ -135,6 +135,7 @@ A token is `{id, name, user, read_only, created_at, last_used_at, expires_at}`.
 | `DELETE /monitors/{id}` | admin | 204, with its results and incidents |
 | `POST /monitors/{id}/pause` | admin | monitor |
 | `POST /monitors/{id}/resume` | admin | monitor |
+| `POST /monitors/{id}/check` | admin | 200 result, or 202 while it is still running: see [below](#checking-a-monitor-now) |
 | `POST /monitors/{id}/ping-token` | admin | `{ping_url, ping_token}`; heartbeat monitors only (422 `not_heartbeat`). The old token stops working |
 | `PUT /monitors/{id}/tags` | admin | `{tags: [ids]}` → `{tags}`: replaces its tags |
 | `POST /monitors/bulk` | admin | `{monitors: [ids], action, ...}` → `{monitors, changed}` |
@@ -198,6 +199,38 @@ or nothing changes (404): `{"action": "pause"}`, `"resume"`, `"delete"`,
 `{"action": "move_to_group", "group": id | null}`, `{"action": "add_tag",
 "tag": id}` and `{"action": "remove_tag", "tag": id}`. `changed` counts
 the monitors that changed; pausing a paused one does not.
+
+### Checking a monitor now
+
+`POST /monitors/{id}/check` checks a monitor now, besides its schedule,
+and takes no body. Its result is stored, and it can open or resolve an
+incident and send alerts. Its next scheduled check stays when it was. If a
+check of the monitor is already running, one more follows it.
+
+Asking often changes no figure and raises no false alarm:
+
+- The result counts toward uptime and response times only if no other check
+  has counted for an interval, as for a monitor just created or resumed, or
+  if it opens an incident. Otherwise it is listed among the results and
+  nothing more.
+- A failure opens an incident only when `failure_threshold` is 1. It adds
+  nothing toward a higher one, which only scheduled checks reach.
+- When very many are asked for at once, they take turns: at most a quarter
+  of the checks that may run at once are on request.
+
+- 200 once the check has finished, up or down, with its result as
+  `GET /monitors/{id}/results` lists it. The monitor's `state` and
+  incidents follow from it by then.
+- 202 `{"status": "running"}` if it has not finished within 20 s. It goes
+  on, and its result appears among the monitor's results.
+- 404 `not_found` for a monitor that is not the account's.
+- 409 for one this server does not check: `heartbeat_monitor` (it waits for
+  pings), `runs_on_agent`, or `monitor_paused`.
+- 429 `rate_limited` with `Retry-After`: each monitor can be checked this
+  way three times at once, then once every 10 s, whoever asks.
+- 503 `check_not_run` if no check was run: the server is starting or on
+  standby, or cannot run this type of check. It does not count against the
+  limit.
 
 ### Groups and tags
 
@@ -267,25 +300,42 @@ stored, so it cannot be shown again; regenerate it if lost.
 
 | Method and path | Query | Result |
 |---|---|---|
-| `GET /monitors/{id}/results` | `from`, `to`, `limit`, `offset` | raw check results, newest first |
+| `GET /monitors/{id}/results` | `from`, `to`, `outcome`, `limit`, `offset` | raw check results, newest first; `outcome=down` lists only the failed ones |
 | `GET /monitors/{id}/series` | `from`, `to`, `width` (seconds, ≥ 60) | `{from, to, width, buckets: [{start, uptime: {checks, up}, latency_avg, latency_max}]}`, oldest first, empty buckets left out |
 | `GET /monitors/{id}/uptime` | | `{"24h", "7d", "30d", "90d"}`, each `{checks, up, ratio}` (`ratio` is `null` with no checks) |
 | `GET /monitors/{id}/daily` | `days` (1–400, default 90) | per UTC day `{day, uptime}`, oldest first |
 
 Ranges are `from` inclusive to `to` exclusive and default to the last 24
 hours. Without `width`, a series uses whole minutes for about 200 buckets.
+`outcome` takes `down` only; another value is 400 `invalid_query`.
 
 ### Incidents
 
 | Method and path | Role | Result |
 |---|---|---|
-| `GET /incidents` | any | paged incidents, newest first |
-| `GET /monitors/{id}/incidents` | any | the monitor's, paged |
+| `GET /incidents?status=&monitor_id=&since=&q=` | any | paged incidents, newest first |
+| `GET /monitors/{id}/incidents?status=` | any | the monitor's, paged |
 | `GET /incidents/{id}` | any | incident |
 | `GET /incidents/{id}/notes` | any | notes, oldest first |
 | `POST /incidents/{id}/notes` | admin | `{body}` → 201 `{id, incident, at, body}` |
 
 An incident is `{id, monitor, started_at, resolved_at, cause, open, duration}`.
+
+Every filter is optional, and an incident must pass all that are given:
+
+- `status` is `open` (not resolved yet) or `resolved`. Another value is 400
+  `invalid_query`.
+- `monitor_id` is one monitor's id. An id that is not the account's gives an
+  empty list, unlike `/monitors/{id}/incidents`, which is 404.
+- `since` is a time in Unix milliseconds. It keeps the incidents still going
+  at that time or later: those resolved at or after it and those not
+  resolved, however long before it they started.
+- `q` is text that the monitor's name or the description of the cause
+  contains: `timed out`, `connection failed` or `HTTP 503`, say, and not the
+  `kind` in `cause`. The case of the letters A to Z does not matter; on
+  SQLite that of other letters, such as `Ö`, does. `%`, `_` and `\` match
+  themselves, and a blank `q` filters nothing. Over 200 bytes, or with a NUL
+  in it, is 422 `invalid`.
 
 ## Maintenance windows
 

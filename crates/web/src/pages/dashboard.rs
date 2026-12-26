@@ -1,10 +1,11 @@
 //! The Monitors page: every monitor under its group, with a strip of its
 //! recent checks, 24-hour and 30-day uptime, average response time and
 //! when its status last changed. Filters, search and sorting are query
-//! parameters, so every view has a URL; the table refreshes itself by
-//! polling a fragment with the same parameters.
+//! parameters ([`query`]), so every view has a URL; the table refreshes
+//! itself by polling a fragment with the same parameters.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{RawQuery, State};
@@ -12,23 +13,34 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_api::actions;
-use uptimefish_core::{MonitorId, MonitorState, Timestamp};
+use uptimefish_core::{Check, MonitorId, MonitorState, Timestamp};
 use uptimefish_storage::{
-    AccountId, ChannelId, CheckStatus, MonitorGroupId, MonitorRecord, MonitorSummary, TagId, Uptime,
+    AccountId, ChannelId, CheckStatus, IncidentFilter, IncidentRecord, MonitorGroupId,
+    MonitorRecord, MonitorSummary, Page, TagId, TimeRange, Uptime,
 };
 
+use self::query::{Active, Column, Facet, KINDS, ListQuery, Sort, kind_key};
 use super::{StatusView, html, public, states, status_of};
-use crate::auth::{SignedIn, safe_next, see_other};
-use crate::error::WebError;
+use crate::auth::{SignedIn, safe_next};
+use crate::checks;
+use crate::error::{WebError, headline};
 use crate::format;
-use crate::forms::monitor::target;
-use crate::layout::Layout;
+use crate::forms::monitor::{kind_label, target};
+use crate::layout::{self, Layout};
+use crate::notice::{self, Notice};
 use crate::state::WebState;
 use crate::strip::{self, CheckKind, Strip, StripCheck};
 use crate::theme;
 
+pub(crate) mod query;
+
 /// Most monitors one bulk action changes.
 const MAX_BULK: usize = 500;
+/// The spans of the list's two uptime figures.
+const DAY: Duration = Duration::from_secs(86_400);
+const MONTH: Duration = Duration::from_secs(30 * 86_400);
+/// Most outages read to work out how long heartbeats were down.
+const MAX_OUTAGES: u32 = 1_000;
 
 /// A percentage cell: the text and a class that flags low values.
 pub(crate) struct Pct {
@@ -38,7 +50,7 @@ pub(crate) struct Pct {
 }
 
 impl Pct {
-    fn of(uptime: Uptime) -> Self {
+    pub(crate) fn of(uptime: Uptime) -> Self {
         match uptime.ratio() {
             None => Self {
                 text: "–".to_owned(),
@@ -83,20 +95,50 @@ pub(crate) struct Row {
     pub id: u64,
     pub name: String,
     pub status: StatusView,
-    /// Whether an enabled channel alerts for it.
-    pub alerts: bool,
+    /// `HTTP`, `TCP` and so on.
+    pub kind: &'static str,
+    /// What it checks.
+    pub target: String,
+    /// The target for a narrow cell: an address without `https://`.
+    pub brief: String,
+    /// The target, when it is a page a browser can open.
+    pub open: Option<String>,
+    /// Why it is down, while it is.
+    pub cause: Option<String>,
+    /// Nobody is told when it goes down, though others have alerts.
+    pub unwatched: bool,
+    pub paused: bool,
+    /// Whether "Check now" works for it, see [`checks::can_check`].
+    pub checkable: bool,
+    pub every: String,
+    pub last: Option<LastCheck>,
+    /// A heartbeat whose pings are not on record, only the misses: checks
+    /// could not tell how it does, so its last ping stands in for them.
+    pub pings: bool,
     pub tags: Vec<String>,
     pub strip: Strip,
     pub day: Pct,
     pub month: Pct,
     pub avg: Option<String>,
     pub changed: Option<When>,
-    /// For sorting.
+    alerts: bool,
+    /// For sorting and filtering.
     day_ratio: Option<f64>,
+    month_ratio: Option<f64>,
+    latency: Option<Duration>,
     changed_at: Option<Timestamp>,
     day_uptime: Uptime,
     group: Option<u64>,
+    kind_key: &'static str,
+    location: Option<u64>,
     search: String,
+}
+
+/// A monitor's newest check.
+pub(crate) struct LastCheck {
+    pub at: When,
+    /// "up in 127 ms"; empty for a ping, which only arrives.
+    pub words: String,
 }
 
 /// A group of rows under a collapsible header.
@@ -116,7 +158,7 @@ pub(crate) struct Group {
     pub collapsed: bool,
 }
 
-/// How many monitors have each status, before filtering.
+/// How many monitors have each status.
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
     pub all: usize,
@@ -129,6 +171,21 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
+    fn of<'a>(rows: impl Iterator<Item = &'a Row>) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            counts.all += 1;
+            match row.status.class {
+                "up" => counts.up += 1,
+                "down" => counts.down += 1,
+                "paused" => counts.paused += 1,
+                "maint" => counts.maintenance += 1,
+                _ => counts.pending += 1,
+            }
+        }
+        counts
+    }
+
     /// Dashboard shortcuts and their poll targets share the same keys.
     fn chips(&self) -> [(Option<&'static str>, &'static str, usize); 6] {
         [
@@ -140,187 +197,6 @@ impl Counts {
             (Some("maint"), "Maintenance", self.maintenance),
         ]
     }
-}
-
-/// How the list is sorted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Sort {
-    /// Down first, then pending, up and paused; by name within each.
-    #[default]
-    Status,
-    Name,
-    /// Lowest 24-hour uptime first.
-    Uptime,
-    /// Most recent status change first.
-    Changed,
-}
-
-impl Sort {
-    const ALL: [(Sort, &'static str, &'static str); 4] = [
-        (Sort::Status, "status", "Status"),
-        (Sort::Name, "name", "Name"),
-        (Sort::Uptime, "uptime", "Uptime"),
-        (Sort::Changed, "changed", "Last change"),
-    ];
-
-    fn key(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(sort, _, _)| *sort == self)
-            .map_or("status", |(_, key, _)| key)
-    }
-}
-
-/// The statuses the list can be filtered by.
-const STATUSES: [(&str, &str); 5] = [
-    ("up", "Up"),
-    ("down", "Down"),
-    ("pending", "Pending"),
-    ("paused", "Paused"),
-    ("maint", "Maintenance"),
-];
-
-/// The list's filters, search and sort, from the query string.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ListQuery {
-    pub statuses: Vec<&'static str>,
-    pub q: String,
-    pub tags: Vec<String>,
-    pub sort: Sort,
-    /// Grouping turned off.
-    pub flat: bool,
-}
-
-impl ListQuery {
-    pub(crate) fn parse(raw: Option<&str>) -> Self {
-        let mut query = Self::default();
-        for (key, value) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
-            match &*key {
-                "status" => {
-                    if let Some((status, _)) = STATUSES.iter().find(|(s, _)| *s == value)
-                        && !query.statuses.contains(status)
-                    {
-                        query.statuses.push(status);
-                    }
-                }
-                "q" => query.q = value.trim().chars().take(200).collect(),
-                "tag" if !value.is_empty() && query.tags.len() < 50 => {
-                    if !query.tags.iter().any(|tag| *tag == value) {
-                        query.tags.push(value.into_owned());
-                    }
-                }
-                "sort" => {
-                    query.sort = Sort::ALL
-                        .iter()
-                        .find(|(_, key, _)| *key == value)
-                        .map_or(Sort::Status, |(sort, _, _)| *sort);
-                }
-                "flat" => query.flat = value == "1",
-                _ => {}
-            }
-        }
-        query
-    }
-
-    /// The query string, without `?`; empty for the defaults.
-    pub(crate) fn encode(&self) -> String {
-        let mut out = url::form_urlencoded::Serializer::new(String::new());
-        for status in &self.statuses {
-            out.append_pair("status", status);
-        }
-        if !self.q.is_empty() {
-            out.append_pair("q", &self.q);
-        }
-        for tag in &self.tags {
-            out.append_pair("tag", tag);
-        }
-        if self.sort != Sort::Status {
-            out.append_pair("sort", self.sort.key());
-        }
-        if self.flat {
-            out.append_pair("flat", "1");
-        }
-        out.finish()
-    }
-
-    fn href(&self) -> String {
-        match self.encode() {
-            query if query.is_empty() => "/".to_owned(),
-            query => format!("/?{query}"),
-        }
-    }
-
-    /// The link for a status chip: `None` is All.
-    pub(crate) fn chip_href(&self, status: Option<&'static str>) -> String {
-        let mut next = self.clone();
-        next.statuses = status.into_iter().collect();
-        next.href()
-    }
-
-    /// Whether a chip is the current filter.
-    pub(crate) fn chip_current(&self, status: Option<&str>) -> bool {
-        match status {
-            None => self.statuses.is_empty(),
-            Some(status) => self.statuses.len() == 1 && self.statuses[0] == status,
-        }
-    }
-
-    pub(crate) fn sort_href(&self, key: &str) -> String {
-        let mut next = self.clone();
-        next.sort = Sort::ALL
-            .iter()
-            .find(|(_, k, _)| *k == key)
-            .map_or(Sort::Status, |(sort, _, _)| *sort);
-        next.href()
-    }
-
-    pub(crate) fn sorts(&self) -> Vec<(&'static str, &'static str, bool)> {
-        Sort::ALL
-            .iter()
-            .map(|(sort, key, label)| (*key, *label, *sort == self.sort))
-            .collect()
-    }
-
-    pub(crate) fn flat_href(&self) -> String {
-        let mut next = self.clone();
-        next.flat = !self.flat;
-        next.href()
-    }
-
-    pub(crate) fn status_options(&self) -> Vec<(&'static str, &'static str, bool)> {
-        STATUSES
-            .iter()
-            .map(|(key, label)| (*key, *label, self.statuses.contains(key)))
-            .collect()
-    }
-
-    pub(crate) fn sort_key(&self) -> &'static str {
-        self.sort.key()
-    }
-
-    /// The current sort's name, for the Sort menu's button.
-    pub(crate) fn sort_label(&self) -> &'static str {
-        Sort::ALL
-            .iter()
-            .find(|(sort, _, _)| *sort == self.sort)
-            .map_or("Status", |(_, _, label)| *label)
-    }
-
-    /// Choices ticked in the Filter menu.
-    pub(crate) fn menu_count(&self) -> usize {
-        self.statuses.len() + self.tags.len()
-    }
-
-    pub(crate) fn is_filtered(&self) -> bool {
-        !self.statuses.is_empty() || !self.q.is_empty() || !self.tags.is_empty()
-    }
-}
-
-/// A tag in the Tags filter and the bulk actions.
-pub(crate) struct TagOption {
-    pub id: u64,
-    pub name: String,
-    pub checked: bool,
 }
 
 /// A monitor that is down, for the incident banner over the table.
@@ -335,8 +211,7 @@ pub(crate) struct Table {
     /// Every monitor that is down, whatever the filters show.
     pub down: Vec<DownMonitor>,
     pub groups: Vec<Group>,
-    /// Every group's id and name, in order, for "Move to group".
-    pub group_names: Vec<(u64, String)>,
+    pub columns: Vec<Column>,
     pub grouped: bool,
     pub query: String,
     pub can_edit: bool,
@@ -349,14 +224,36 @@ pub(crate) struct Table {
 impl Table {
     /// Whether the filters leave nothing to show.
     pub(crate) fn no_matches(&self) -> bool {
-        self.groups.iter().all(|group| group.rows.is_empty())
+        self.shown() == 0
     }
+
+    /// Monitors the filters leave.
+    pub(crate) fn shown(&self) -> usize {
+        self.groups.iter().map(|group| group.rows.len()).sum()
+    }
+}
+
+/// Everything a view of the list shows.
+struct View {
+    table: Table,
+    /// Every monitor there is.
+    all: usize,
+    /// Those that the filters other than the status leave.
+    counts: Counts,
+    facets: Vec<Facet>,
+    active: Vec<Active>,
+    /// Every group's and tag's id and name, for the bulk actions.
+    groups: Vec<(u64, String)>,
+    tags: Vec<(u64, String)>,
+    /// No channel alerts for any monitor.
+    silent: bool,
 }
 
 #[derive(Template)]
 #[template(path = "dashboard_poll.html")]
 struct TableFragment {
     counts: Counts,
+    filtered: bool,
     table: Table,
 }
 
@@ -364,11 +261,20 @@ struct TableFragment {
 #[template(path = "dashboard.html")]
 struct Dashboard {
     layout: Layout,
+    /// Every monitor there is.
+    all: usize,
     counts: Counts,
     filters: ListQuery,
-    tags: Vec<TagOption>,
+    facets: Vec<Facet>,
+    active: Vec<Active>,
+    groups: Vec<(u64, String)>,
+    tags: Vec<(u64, String)>,
+    /// There are channels, but every one is off.
+    channels_off: bool,
     /// Enabled channels, for the bulk action that adds one.
     channels: Vec<(u64, String)>,
+    /// No channel alerts for any monitor, which is worth saying once.
+    silent: bool,
     table: Table,
 }
 
@@ -395,21 +301,27 @@ pub(crate) async fn home(
         }
     };
     let filters = ListQuery::parse(parts.uri.query());
-    let (table, counts, tags) = table(&state, &user, &filters, &parts.headers).await?;
+    let view = view(&state, &user, &filters, &parts.headers).await?;
     let mut layout = Layout::signed_in("Monitors", "monitors", &user);
-    layout.sea = table.sea;
+    layout.sea = view.table.sea;
     let channels = state.api().storage().channels(user.account()).await?;
     html(&Dashboard {
+        channels_off: !channels.is_empty() && channels.iter().all(|channel| !channel.enabled),
         channels: channels
             .into_iter()
             .filter(|channel| channel.enabled)
             .map(|channel| (channel.id.get(), channel.name))
             .collect(),
         layout,
-        counts,
+        all: view.all,
+        counts: view.counts,
         filters,
-        tags,
-        table,
+        facets: view.facets,
+        active: view.active,
+        groups: view.groups,
+        tags: view.tags,
+        silent: view.silent,
+        table: view.table,
     })
 }
 
@@ -421,26 +333,56 @@ pub(crate) async fn rows(
     RawQuery(query): RawQuery,
 ) -> Result<Response, WebError> {
     let filters = ListQuery::parse(query.as_deref());
-    let (table, counts, _) = table(&state, &user, &filters, &headers).await?;
-    html(&TableFragment { table, counts })
+    let view = view(&state, &user, &filters, &headers).await?;
+    html(&TableFragment {
+        filtered: filters.is_filtered(),
+        table: view.table,
+        counts: view.counts,
+    })
 }
 
-/// `POST /monitors/bulk`: pauses, resumes, deletes, moves to a group, tags
-/// or adds an alert channel to the chosen monitors (`id`, repeated), then
-/// returns to the list as it was (`return`). `action` is `pause`, `resume`,
+/// `POST /monitors/bulk`: checks, pauses, resumes, deletes, moves to a
+/// group, tags or adds an alert channel to the chosen monitors (`id`,
+/// repeated), then says so, and returns to the list as it was (`return`)
+/// unless a script asked to stay. `action` is `check`, `pause`, `resume`,
 /// `delete`, `group:{id}`, `group:none`, `tag:{id}`, `untag:{id}` or
-/// `channel:{id}`.
+/// `channel:{id}`; `do`, which the bar's own buttons send, outranks it, as
+/// the menu beside them is always part of the form.
 pub(crate) async fn bulk(
     State(state): State<WebState>,
     user: SignedIn,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, WebError> {
+    // Back to a view of the list, never anywhere else.
+    let back = url::form_urlencoded::parse(&body)
+        .filter(|(key, _)| key == "return")
+        .last()
+        .map(|(_, value)| value);
+    let back = match safe_next(back.as_deref()) {
+        path if path.starts_with("/?") => path,
+        _ => "/",
+    };
+    let done = bulk_action(&state, &user, &body).await;
+    notice::respond(&state, &headers, back, done)
+}
+
+/// "1 monitor", "3 monitors".
+fn monitors_words(n: usize) -> String {
+    if n == 1 {
+        "1 monitor".to_owned()
+    } else {
+        format!("{n} monitors")
+    }
+}
+
+/// Does what [`bulk`] was asked to, and says what it did.
+async fn bulk_action(state: &WebState, user: &SignedIn, body: &[u8]) -> Result<Notice, WebError> {
     user.require_admin()?;
     let mut ids = Vec::new();
-    let mut action = String::new();
-    let mut back = String::new();
-    for (key, value) in url::form_urlencoded::parse(&body) {
+    let mut chosen = String::new();
+    let mut button = None;
+    for (key, value) in url::form_urlencoded::parse(body) {
         match &*key {
             "id" => {
                 let id = value
@@ -450,11 +392,12 @@ pub(crate) async fn bulk(
                     ids.push(id);
                 }
             }
-            "action" => action = value.into_owned(),
-            "return" => back = value.into_owned(),
+            "action" => chosen = value.into_owned(),
+            "do" => button = Some(value.into_owned()),
             _ => {}
         }
     }
+    let action = button.unwrap_or(chosen);
     if ids.is_empty() {
         return Err(WebError::bad_request("choose at least one monitor"));
     }
@@ -480,6 +423,7 @@ pub(crate) async fn bulk(
     let account = user.account();
     let now = state.api().now();
     let monitors: Vec<MonitorId> = ids.into_iter().map(MonitorId).collect();
+    let some = monitors_words(monitors.len());
     let label = |prefix: &str| -> Result<Option<u64>, WebError> {
         match action.strip_prefix(prefix) {
             None => Ok(None),
@@ -489,55 +433,69 @@ pub(crate) async fn bulk(
                 .map_err(|_| WebError::bad_request("unknown action")),
         }
     };
-    match action.as_str() {
+    Ok(match action.as_str() {
+        "check" => checks::request(state, user, &monitors).await?,
         "pause" | "resume" => {
             for id in &monitors {
-                actions::set_paused(state.api(), &user, *id, action == "pause").await?;
+                actions::set_paused(state.api(), user, *id, action == "pause").await?;
             }
+            Notice::good(if action == "pause" {
+                format!("Paused {some}.")
+            } else {
+                checks::soon(state, user, monitors);
+                format!("Resumed {some}.")
+            })
+            .checking(action == "resume")
         }
         "delete" => {
             for id in &monitors {
-                actions::delete_monitor(state.api(), &user, *id).await?;
+                actions::delete_monitor(state.api(), user, *id).await?;
             }
+            Notice::good(format!("Deleted {some}."))
         }
         "group:none" => {
             storage
                 .set_monitors_group(account, &monitors, None, now)
-                .await?
+                .await?;
+            Notice::good(format!("Took {some} out of any group."))
         }
         _ => {
             if let Some(group) = label("group:")? {
                 storage
                     .set_monitors_group(account, &monitors, Some(MonitorGroupId(group)), now)
                     .await?;
+                Notice::good(format!("Moved {some} to the group."))
             } else if let Some(tag) = label("tag:")? {
                 storage.tag_monitors(account, &monitors, TagId(tag)).await?;
+                Notice::good(format!("Tagged {some}."))
             } else if let Some(tag) = label("untag:")? {
                 storage
                     .untag_monitors(account, &monitors, TagId(tag))
                     .await?;
+                Notice::good(format!("Took the tag off {some}."))
             } else if let Some(channel) = label("channel:")? {
                 // The account's own, before any monitor changes.
-                let channel = storage.channel(account, ChannelId(channel)).await?.id;
+                let channel = storage.channel(account, ChannelId(channel)).await?;
                 for id in &monitors {
                     let linked = storage.monitor_channels(account, *id).await?;
                     let mut linked: BTreeSet<_> = linked.into_iter().map(|c| c.id).collect();
-                    if linked.insert(channel) {
-                        actions::set_monitor_channels(state.api(), &user, *id, linked).await?;
+                    if linked.insert(channel.id) {
+                        actions::set_monitor_channels(state.api(), user, *id, linked).await?;
                     }
+                }
+                if channel.enabled {
+                    Notice::good(format!("{} now alerts for {some}.", channel.name))
+                } else {
+                    Notice::info(format!(
+                        "{} is set for {some}, but it is off: nothing is sent until it is on.",
+                        channel.name
+                    ))
                 }
             } else {
                 return Err(WebError::bad_request("unknown action"));
             }
         }
-    }
-    let back = safe_next(Some(&back));
-    let back = if back == "/" || back.starts_with("/?") {
-        back
-    } else {
-        "/"
-    };
-    Ok(see_other(&headers, back))
+    })
 }
 
 /// The request's host, lowercased and without a port, when it is not the
@@ -581,7 +539,7 @@ pub(crate) async fn in_maintenance(
 
 /// A monitor's status as the dashboard shows it: in maintenance while a
 /// current window covers it (unless paused), otherwise its own status.
-fn status_view(
+pub(super) fn status_view(
     record: &MonitorRecord,
     state: Option<&MonitorState>,
     maintenance: &HashSet<MonitorId>,
@@ -615,14 +573,86 @@ pub(crate) async fn account_sea(
     Ok(crate::layout::sea(down, maint))
 }
 
-/// Builds the table, the status counts and the tag filter for a view, with
-/// a fixed number of storage reads however many monitors there are.
-async fn table(
+/// Why each monitor with an outage under way went down.
+async fn open_causes(
+    state: &WebState,
+    account: AccountId,
+) -> Result<HashMap<MonitorId, String>, WebError> {
+    let open = IncidentFilter {
+        open: Some(true),
+        ..IncidentFilter::default()
+    };
+    Ok(state
+        .api()
+        .storage()
+        // One per monitor that is down, so this page holds them all.
+        .filtered_incidents(account, &open, Page::first(u32::MAX))
+        .await?
+        .into_iter()
+        .map(|record| {
+            let incident = record.incident;
+            (incident.monitor, headline(&incident.cause.to_string()))
+        })
+        .collect())
+}
+
+/// The time up to now.
+fn last(span: Duration, now: Timestamp) -> TimeRange {
+    let millis = i64::try_from(span.as_millis()).unwrap_or(i64::MAX);
+    let from = now.as_unix_millis().saturating_sub(millis);
+    TimeRange::new(Timestamp::from_unix_millis(from), now)
+}
+
+/// Whether a monitor's checks say nothing about how it does: a heartbeat's
+/// pings are not stored, only the ones that did not come.
+fn misses_only(record: &MonitorRecord, summary: &MonitorSummary) -> bool {
+    matches!(record.monitor.check, Check::Heartbeat(_))
+        && summary.uptime_30d.up == 0
+        && !summary
+            .recent
+            .iter()
+            .any(|check| check.status == CheckStatus::Up)
+}
+
+/// Uptime by the clock, as the monitor's own page has it, for one whose
+/// checks are [`misses_only`]. `outages` are its own of the last 30 days;
+/// if they are not all there, it has no figure rather than a wrong one.
+fn count_time(
+    record: &MonitorRecord,
+    state: Option<&MonitorState>,
+    summary: &mut MonitorSummary,
+    outages: &[IncidentRecord],
+    complete: bool,
+    now: Timestamp,
+) {
+    let figure = |span| {
+        if !complete {
+            return Uptime::default();
+        }
+        let Some(period) = super::monitors::watched(record, state, last(span, now)) else {
+            return Uptime::default();
+        };
+        let down = super::monitors::downtime(outages, period);
+        let time = super::monitors::time_up(record, period, down, !outages.is_empty());
+        // A minute weighs as much as a check a minute in a group's figure.
+        let minutes = |millis: u64| millis / 60_000;
+        Uptime {
+            checks: minutes(time.checks),
+            up: minutes(time.up),
+        }
+    };
+    summary.uptime_24h = figure(DAY);
+    summary.uptime_30d = figure(MONTH);
+}
+
+/// Builds the table, the status counts and the filters' choices for a view,
+/// with a fixed number of storage reads however many monitors there are.
+async fn view(
     state: &WebState,
     user: &SignedIn,
     filters: &ListQuery,
     headers: &HeaderMap,
-) -> Result<(Table, Counts, Vec<TagOption>), WebError> {
+) -> Result<View, WebError> {
     let storage = state.api().storage();
     let account = user.account();
     let now = state.api().now();
@@ -652,29 +682,78 @@ async fn table(
         }
     }
     let maintenance = in_maintenance(state, account, now).await?;
+    let mut causes = open_causes(state, account).await?;
+    // Names for the "Runs from" filter, shown once an agent runs something.
+    let agents: Vec<(u64, String)> =
+        if layout::agents_enabled() && records.iter().any(|record| record.location.is_some()) {
+            storage
+                .agents(account)
+                .await?
+                .into_iter()
+                .map(|agent| (agent.id.get(), agent.name))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-    let mut counts = Counts {
-        all: records.len(),
-        ..Counts::default()
-    };
+    // Outages of the heartbeats that only have those on record.
+    let mut missed: HashMap<MonitorId, Vec<IncidentRecord>> = HashMap::new();
+    let mut missed_all = true;
+    let jobs: HashSet<MonitorId> = records
+        .iter()
+        .filter(|record| {
+            let summary = summaries.get(&record.monitor.id);
+            summary.is_some_and(|summary| misses_only(record, summary))
+        })
+        .map(|record| record.monitor.id)
+        .collect();
+    if !jobs.is_empty() {
+        let lately = IncidentFilter {
+            since: Some(last(MONTH, now).from),
+            // Outages of the others must not use up the limit.
+            monitors: jobs.iter().copied().collect(),
+            ..IncidentFilter::default()
+        };
+        let outages = storage
+            .filtered_incidents(account, &lately, Page::first(MAX_OUTAGES))
+            .await?;
+        missed_all = outages.len() < MAX_OUTAGES as usize;
+        for outage in outages {
+            missed
+                .entry(outage.incident.monitor)
+                .or_default()
+                .push(outage);
+        }
+    }
+
     let mut rows = Vec::with_capacity(records.len());
     for record in &records {
         let id = record.monitor.id;
         let monitor_state = states.get(&id);
         let status = status_view(record, monitor_state, &maintenance);
-        match status.class {
-            "up" => counts.up += 1,
-            "down" => counts.down += 1,
-            "paused" => counts.paused += 1,
-            "maint" => counts.maintenance += 1,
-            _ => counts.pending += 1,
+        let mut summary = summaries.remove(&id);
+        let pings = jobs.contains(&id);
+        if let Some(summary) = summary.as_mut().filter(|_| pings) {
+            let own = missed.remove(&id).unwrap_or_default();
+            count_time(record, monitor_state, summary, &own, missed_all, now);
         }
-        let mut row = row(record, monitor_state, status, summaries.remove(&id), now);
+        let mut row = row(record, monitor_state, status, summary, pings, now);
         row.tags = tags.remove(&id).unwrap_or_default();
+        row.cause = causes.remove(&id).filter(|_| status.class == "down");
+        let group = groups.iter().find(|(id, _)| Some(*id) == row.group);
+        for words in row.tags.iter().chain(group.map(|(_, name)| name)) {
+            row.search.push('\n');
+            row.search.push_str(&words.to_lowercase());
+        }
         rows.push(row);
     }
 
+    let counts = Counts::of(rows.iter());
     let any = !rows.is_empty();
+    let silent = any && rows.iter().all(|row| !row.alerts);
+    for row in &mut rows {
+        row.unwatched = !silent && !row.alerts && !row.paused;
+    }
     let down = rows
         .iter()
         .filter(|row| row.status.class == "down")
@@ -684,46 +763,168 @@ async fn table(
             since: row.changed_at.map(|at| When::of(now, at)),
         })
         .collect();
-    let q = filters.q.to_lowercase();
-    rows.retain(|row| {
-        (filters.statuses.is_empty() || filters.statuses.contains(&row.status.class))
-            && (q.is_empty() || row.search.contains(&q))
-            && filters
-                .tags
-                .iter()
-                .all(|tag| row.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
-    });
-    sort(&mut rows, filters.sort);
-
-    let collapsed = collapsed_groups(headers);
-    let group_names = groups;
-    let groups = group(rows, &group_names, !filters.flat, &collapsed);
-    let grouped = groups.iter().any(|group| group.header);
-    let tags = all_tags
-        .into_iter()
-        .map(|tag| TagOption {
-            checked: filters
-                .tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&tag.name)),
-            id: tag.id.get(),
-            name: tag.name,
-        })
+    let words: Vec<String> = filters
+        .q
+        .split_whitespace()
+        .map(str::to_lowercase)
         .collect();
-    Ok((
-        Table {
+    let facets = facets(filters, &words, &rows, &groups, &all_tags, &agents);
+    let active = filters.active(&facets);
+    let sea = layout::sea(counts.down, counts.maintenance);
+    let left = Counts::of(
+        rows.iter()
+            .filter(|row| matches(row, filters, &words, "status")),
+    );
+    rows.retain(|row| matches(row, filters, &words, ""));
+    sort(&mut rows, filters.sort, filters.reversed);
+
+    // A match in a group that is folded away would look like none.
+    let collapsed = if filters.is_filtered() {
+        HashSet::new()
+    } else {
+        collapsed_groups(headers)
+    };
+    let shown = group(rows, &groups, !filters.flat, &collapsed);
+    Ok(View {
+        table: Table {
             down,
-            groups,
-            group_names,
-            grouped,
+            grouped: shown.iter().any(|group| group.header),
+            groups: shown,
+            columns: filters.columns(),
             query: filters.encode(),
-            can_edit: crate::layout::can_edit(user),
+            can_edit: layout::can_edit(user),
             any,
-            sea: crate::layout::sea(counts.down, counts.maintenance),
+            sea,
         },
-        counts,
-        tags,
-    ))
+        all: counts.all,
+        counts: left,
+        facets,
+        active,
+        groups,
+        tags: all_tags
+            .into_iter()
+            .map(|tag| (tag.id.get(), tag.name))
+            .collect(),
+        silent,
+    })
+}
+
+/// Whether the filters keep a row, leaving out the ones of the kind
+/// `but`: how many monitors a choice would show depends on every other kind
+/// of choice made, not on its own. Choices of one kind widen it (any of
+/// these types), except tags, which narrow it (all of these tags), and each
+/// kind narrows the others.
+fn matches(row: &Row, filters: &ListQuery, words: &[String], but: &str) -> bool {
+    let place = |id: Option<u64>, none: &str| id.map_or_else(|| none.to_owned(), |n| n.to_string());
+    (but == "status" || filters.statuses.is_empty() || filters.statuses.contains(&row.status.class))
+        && (but == "type" || filters.kinds.is_empty() || filters.kinds.contains(&row.kind_key))
+        && (but == "group"
+            || filters.groups.is_empty()
+            || filters.groups.contains(&place(row.group, "none")))
+        && (but == "from"
+            || filters.from.is_empty()
+            || filters.from.contains(&place(row.location, "server")))
+        && (but == "alerts" || !filters.silent || !row.alerts)
+        && words.iter().all(|word| row.search.contains(word))
+        && filters
+            .tags
+            .iter()
+            .all(|tag| row.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+}
+
+/// The Filter menu: each kind of choice with how many monitors it would
+/// leave beside the other filters in use. What no monitor has is left out,
+/// and so are kinds that could not tell any monitors apart; that never
+/// depends on the filters, so the menu keeps its shape.
+fn facets(
+    filters: &ListQuery,
+    words: &[String],
+    rows: &[Row],
+    groups: &[(u64, String)],
+    tags: &[uptimefish_storage::Tag],
+    agents: &[(u64, String)],
+) -> Vec<Facet> {
+    let count = |of: &dyn Fn(&Row) -> bool| rows.iter().filter(|row| of(row)).count();
+    // Tags narrow each other, so theirs count beside every filter.
+    let left = |but: &str, of: &dyn Fn(&Row) -> bool| {
+        count(&|row| of(row) && matches(row, filters, words, but))
+    };
+    let counts = Counts::of(
+        rows.iter()
+            .filter(|row| matches(row, filters, words, "status")),
+    );
+    let mut out = vec![Facet::new("status", "Status")];
+    for (key, label, n) in counts.chips() {
+        if let Some(key) = key {
+            out[0].add(key, label, n, filters.statuses.contains(&key));
+        }
+    }
+    let mut kinds = Facet::new("type", "Type");
+    for (key, label) in KINDS {
+        let n = count(&|row| row.kind_key == key);
+        let checked = filters.kinds.contains(&key);
+        if n > 0 || checked {
+            let n = left("type", &|row| row.kind_key == key);
+            kinds.add(key, label, n, checked);
+        }
+    }
+    let mut group = Facet::new("group", "Group");
+    for (id, name) in groups {
+        let key = id.to_string();
+        let n = count(&|row| row.group == Some(*id));
+        let checked = filters.groups.contains(&key);
+        if n > 0 || checked {
+            let n = left("group", &|row| row.group == Some(*id));
+            group.add(&key, name, n, checked);
+        }
+    }
+    let loose = count(&|row| row.group.is_none());
+    let checked = filters.groups.iter().any(|key| key == "none");
+    if (loose > 0 && !group.choices.is_empty()) || checked {
+        let n = left("group", &|row| row.group.is_none());
+        group.add("none", "No group", n, checked);
+    }
+    let mut tag = Facet::new("tag", "Tags, all of");
+    for t in tags {
+        let has = |name: &String| name.eq_ignore_ascii_case(&t.name);
+        let n = count(&|row| row.tags.iter().any(has));
+        let checked = filters.tags.iter().any(has);
+        if n > 0 || checked {
+            let n = left("", &|row| row.tags.iter().any(has));
+            tag.add(&t.name, &t.name, n, checked);
+        }
+    }
+    let mut from = Facet::new("from", "Runs from");
+    if !agents.is_empty() {
+        let checked = filters.from.iter().any(|key| key == "server");
+        from.add(
+            "server",
+            "This server",
+            left("from", &|row| row.location.is_none()),
+            checked,
+        );
+    }
+    for (id, name) in agents {
+        let key = id.to_string();
+        let checked = filters.from.contains(&key);
+        let n = left("from", &|row| row.location == Some(*id));
+        from.add(&key, name, n, checked);
+    }
+    let mut alerts = Facet::new("alerts", "Alerts");
+    let quiet = count(&|row| !row.alerts);
+    if (quiet > 0 && quiet < rows.len()) || filters.silent {
+        let n = left("alerts", &|row| !row.alerts);
+        alerts.add("none", "Nobody is alerted", n, filters.silent);
+    }
+    if kinds.choices.len() > 1 || !filters.kinds.is_empty() {
+        out.push(kinds);
+    }
+    out.extend(
+        [group, tag, from, alerts]
+            .into_iter()
+            .filter(|facet| !facet.choices.is_empty()),
+    );
+    out
 }
 
 fn row(
@@ -731,6 +932,7 @@ fn row(
     monitor_state: Option<&MonitorState>,
     status: StatusView,
     summary: Option<MonitorSummary>,
+    pings: bool,
     now: Timestamp,
 ) -> Row {
     let monitor = &record.monitor;
@@ -743,6 +945,22 @@ fn row(
             summary.alerts_enabled,
         ),
         None => Default::default(),
+    };
+    let last = if monitor.check.is_active() {
+        recent.last().map(|check| LastCheck {
+            at: When::of(now, check.at),
+            words: match check.status {
+                CheckStatus::Down => "failed".to_owned(),
+                // Whether it was up is not kept for these.
+                CheckStatus::Maintenance => "during maintenance".to_owned(),
+                CheckStatus::Up => format!("up in {}", format::millis(check.latency)),
+            },
+        })
+    } else {
+        record.last_ping_at.map(|at| LastCheck {
+            at: When::of(now, at),
+            words: String::new(),
+        })
     };
     let recent: Vec<StripCheck> = recent
         .iter()
@@ -764,8 +982,21 @@ fn row(
     Row {
         id: monitor.id.get(),
         search: format!("{}\n{}", monitor.name, target).to_lowercase(),
+        brief: brief(&target).to_owned(),
+        target,
         name: monitor.name.clone(),
         status,
+        kind: kind_label(&monitor.check),
+        kind_key: kind_key(&monitor.check),
+        open: web_address(&monitor.check),
+        cause: None,
+        unwatched: false,
+        paused: monitor.paused,
+        checkable: checks::can_check(record),
+        every: format::duration(monitor.interval.duration()),
+        last,
+        pings,
+        location: record.location.map(|agent| agent.get()),
         alerts,
         tags: Vec::new(),
         strip: strip::strip(&recent),
@@ -776,9 +1007,34 @@ fn row(
             .map(format::ms_number),
         changed: changed_at.map(|at| When::of(now, at)),
         day_ratio: day.ratio(),
+        month_ratio: month.ratio(),
+        latency: avg.filter(|_| monitor.check.is_active()),
         changed_at,
         day_uptime: day,
         group: record.group.map(|group| group.get()),
+    }
+}
+
+/// The address of the page a monitor checks, for a link that opens it.
+pub(crate) fn web_address(check: &Check) -> Option<String> {
+    match check {
+        Check::Http(http) | Check::Keyword { http, .. } | Check::Json { http, .. } => {
+            matches!(http.url.scheme(), "http" | "https").then(|| http.url.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// An address as people say it: no `https://`, and no slash after a bare
+/// host.
+pub(super) fn brief(target: &str) -> &str {
+    let rest = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))
+        .unwrap_or(target);
+    match rest.strip_suffix('/') {
+        Some(host) if !host.contains('/') => host,
+        _ => rest,
     }
 }
 
@@ -792,27 +1048,36 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
-fn sort(rows: &mut [Row], sort: Sort) {
-    let by_name = |a: &Row, b: &Row| {
+/// Sorts by a figure: monitors without one come last either way round.
+fn by_figure<T: PartialOrd>(rows: &mut [Row], reversed: bool, figure: impl Fn(&Row) -> Option<T>) {
+    use std::cmp::Ordering;
+    rows.sort_by(|a, b| match (figure(a), figure(b)) {
+        (Some(a), Some(b)) => {
+            let order = a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+            if reversed { order.reverse() } else { order }
+        }
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    });
+}
+
+fn sort(rows: &mut [Row], sort: Sort, reversed: bool) {
+    rows.sort_by(|a, b| {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
             .then(a.id.cmp(&b.id))
-    };
+    });
+    // The sorts below are stable, so names settle ties. Each `figure` runs
+    // smallest first, unless its natural order is the largest first.
+    let descending = sort.descending() != reversed;
     match sort {
-        Sort::Status => rows.sort_by(|a, b| {
-            status_rank(a.status.class)
-                .cmp(&status_rank(b.status.class))
-                .then_with(|| by_name(a, b))
-        }),
-        Sort::Name => rows.sort_by(by_name),
-        Sort::Uptime => rows.sort_by(|a, b| {
-            let key = |row: &Row| row.day_ratio.unwrap_or(2.0);
-            key(a).total_cmp(&key(b)).then_with(|| by_name(a, b))
-        }),
-        Sort::Changed => {
-            rows.sort_by(|a, b| b.changed_at.cmp(&a.changed_at).then_with(|| by_name(a, b)))
-        }
+        Sort::Status => rows.sort_by_key(|row| status_rank(row.status.class)),
+        Sort::Name if reversed => rows.reverse(),
+        Sort::Name => {}
+        Sort::Uptime => by_figure(rows, descending, |row| row.day_ratio),
+        Sort::Month => by_figure(rows, descending, |row| row.month_ratio),
+        Sort::Latency => by_figure(rows, descending, |row| row.latency),
+        Sort::Changed => by_figure(rows, descending, |row| row.changed_at),
     }
 }
 
@@ -910,30 +1175,13 @@ fn make_group(key: String, name: String, header: bool, rows: Vec<Row>, collapsed
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::brief;
 
     #[test]
-    fn queries_round_trip() {
-        let query = ListQuery::parse(Some(
-            "status=down&status=bogus&status=down&q=+api+&tag=prod&tag=prod&sort=uptime&flat=1",
-        ));
-        assert_eq!(query.statuses, vec!["down"]);
-        assert_eq!(query.q, "api");
-        assert_eq!(query.tags, vec!["prod"]);
-        assert_eq!(query.sort, Sort::Uptime);
-        assert!(query.flat);
-        assert_eq!(
-            query.encode(),
-            "status=down&q=api&tag=prod&sort=uptime&flat=1"
-        );
-        assert_eq!(ListQuery::parse(Some(&query.encode())), query);
-        assert_eq!(ListQuery::parse(None).encode(), "");
-        assert_eq!(query.chip_href(None), "/?q=api&tag=prod&sort=uptime&flat=1");
-        assert!(query.chip_current(Some("down")));
-        assert_eq!(
-            ListQuery::default().sort_href("name"),
-            "/?sort=name".to_owned()
-        );
-        assert_eq!(ListQuery::default().sort_href("status"), "/");
+    fn addresses_are_shortened_for_the_list() {
+        assert_eq!(brief("https://docs.acme.test/"), "docs.acme.test");
+        assert_eq!(brief("http://acme.test/health/"), "acme.test/health/");
+        assert_eq!(brief("db1.acme.test:5432"), "db1.acme.test:5432");
+        assert_eq!(brief("MX acme.test"), "MX acme.test");
     }
 }

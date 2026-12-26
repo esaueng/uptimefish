@@ -50,9 +50,16 @@ you can also hand the job to an AI agent with an API token. See
 [crates/api/THEMING.md](crates/api/THEMING.md), which includes a prompt to
 give the agent.
 
-On the Monitors page, expand a row for recent checks and uptime figures,
-or follow the monitor name to see its history. Status counts cover all
-monitors even when the list is filtered.
+On the Monitors page, expand a row for its last check and quick actions,
+or follow the monitor name to see its history. **Filter** narrows the list
+by status, type, group, tag and more; the filters are in the address, so a
+view can be bookmarked or shared. The number beside each choice is how many
+monitors it would show with the other filters in use. The round arrow checks
+a monitor at once.
+
+**Quick search** (Ctrl K, or ⌘ K) finds monitors, incidents and pages from
+anywhere, and acts on them: type `check orders`, `pause orders` or
+`new channel`. Press `?` for the other keyboard shortcuts.
 
 ## Quick start
 

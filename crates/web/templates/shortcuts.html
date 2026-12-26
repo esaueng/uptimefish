@@ -1,0 +1,47 @@
+{#- The keyboard shortcuts, which `?` and the account menu open. The keys
+    themselves are on the links and buttons they press (`data-key`). -#}
+<dialog id="shortcuts" class="sheet" aria-labelledby="shortcuts-title">
+  <div class="sheet-head">
+    <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+    <button type="button" class="icon-button" data-shortcuts-close aria-label="Close">{% call i::icon("x") %}{% endcall %}</button>
+  </div>
+  <div class="sheet-body">
+    <section aria-labelledby="keys-anywhere">
+      <h3 id="keys-anywhere">Anywhere</h3>
+      <dl class="keys">
+        <div><dt>Search the page</dt><dd><kbd>/</kbd></dd></div>
+        <div><dt>Quick search and actions</dt><dd><kbd data-shortcut>Ctrl K</kbd></dd></div>
+        <div><dt>This list</dt><dd><kbd>?</kbd></dd></div>
+      </dl>
+    </section>
+    <section aria-labelledby="keys-go">
+      <h3 id="keys-go">Go to</h3>
+      <dl class="keys">
+        <div><dt>Monitors</dt><dd><kbd>g</kbd> <kbd>m</kbd></dd></div>
+        <div><dt>Incidents</dt><dd><kbd>g</kbd> <kbd>i</kbd></dd></div>
+        <div><dt>Status pages</dt><dd><kbd>g</kbd> <kbd>p</kbd></dd></div>
+        <div><dt>Maintenance</dt><dd><kbd>g</kbd> <kbd>w</kbd></dd></div>
+        <div><dt>Settings</dt><dd><kbd>g</kbd> <kbd>s</kbd></dd></div>
+      </dl>
+    </section>
+    {% if layout.can_edit() %}
+    <section aria-labelledby="keys-list">
+      <h3 id="keys-list">On a list</h3>
+      <dl class="keys">
+        <div><dt>New monitor, channel and so on</dt><dd><kbd>n</kbd></dd></div>
+      </dl>
+    </section>
+    <section aria-labelledby="keys-monitor">
+      <h3 id="keys-monitor">On a monitor’s page</h3>
+      <dl class="keys">
+        <div><dt>Check now</dt><dd><kbd>c</kbd></dd></div>
+        <div><dt>Edit</dt><dd><kbd>e</kbd></dd></div>
+        <div><dt>Pause or resume</dt><dd><kbd>p</kbd></dd></div>
+      </dl>
+    </section>
+    {% endif %}
+  </div>
+  <div class="sheet-foot">
+    <label class="menu-item"><input type="checkbox" id="shortcuts-on" checked> Use single-key shortcuts</label>
+  </div>
+</dialog>

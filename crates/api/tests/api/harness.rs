@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uptimefish_api::{ApiConfig, ApiState, Clock, EmailPauses, ManualClock, MonitorEvents, router};
-use uptimefish_core::{CheckResult, MonitorId, Timestamp};
+use uptimefish_core::{CheckResult, LocationId, MonitorId, Outcome, Timestamp};
 use uptimefish_notify::{DeliveryError, Dispatcher, MailTransport, Network};
 use uptimefish_storage::{Account, NewUser, Role, SqliteStore, Storage, User};
 use url::Url;
@@ -35,6 +35,7 @@ pub enum Recorded {
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
     AgentResults(Vec<CheckResult>),
+    CheckNow(MonitorId),
 }
 
 #[derive(Debug, Default)]
@@ -42,7 +43,27 @@ pub struct Recorder(
     Mutex<Vec<Recorded>>,
     Mutex<AgentReply>,
     Mutex<Vec<tokio::sync::oneshot::Sender<bool>>>,
+    Mutex<CheckReply>,
 );
+
+/// How the recorder answers a request to check a monitor now, standing in
+/// for the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CheckReply {
+    /// Not run, known at once.
+    #[default]
+    NotRun,
+    /// Not run, known only after a moment.
+    NotRunLater,
+    /// Ran, with this outcome.
+    Finished(Outcome),
+    /// Never finishes.
+    Hold,
+}
+
+impl CheckReply {
+    pub const UP: Self = Self::Finished(Outcome::Up { status: Some(200) });
+}
 
 /// How the recorder answers agent results, standing in for the engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,6 +85,11 @@ impl Recorder {
     /// Sets how agent results are answered from now on.
     pub fn agent_reply(&self, reply: AgentReply) {
         *self.1.lock().unwrap() = reply;
+    }
+
+    /// Sets how requests to check a monitor are answered from now on.
+    pub fn check_reply(&self, reply: CheckReply) {
+        *self.3.lock().unwrap() = reply;
     }
 
     /// Answers every batch held so far with `handled`.
@@ -101,6 +127,26 @@ impl MonitorEvents for Recorder {
                 self.2.lock().unwrap().push(reply);
                 Box::pin(async move { answer.await.unwrap_or(false) })
             }
+        }
+    }
+
+    fn check_now(&self, id: MonitorId) -> uptimefish_api::CheckNowFinished {
+        self.0.lock().unwrap().push(Recorded::CheckNow(id));
+        match self.3.lock().unwrap().clone() {
+            CheckReply::NotRun => Box::pin(std::future::ready(None)),
+            CheckReply::NotRunLater => Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                None
+            }),
+            CheckReply::Finished(outcome) => Box::pin(std::future::ready(Some(CheckResult {
+                monitor: id,
+                location: LocationId(1),
+                started_at: Timestamp::from_unix_millis(START),
+                elapsed: Duration::from_millis(84),
+                outcome,
+                tls_days_remaining: None,
+            }))),
+            CheckReply::Hold => Box::pin(std::future::pending()),
         }
     }
 }

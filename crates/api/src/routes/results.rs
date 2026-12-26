@@ -30,8 +30,17 @@ const MAX_DAYS: u32 = 400;
 pub(super) struct ResultsQuery {
     from: Option<i64>,
     to: Option<i64>,
+    outcome: Option<OutcomeFilter>,
     limit: Option<u32>,
     offset: Option<u64>,
+}
+
+/// Which results to list. There is no `up`: nearly every result is, so the
+/// whole list serves as well.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OutcomeFilter {
+    Down,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -74,7 +83,8 @@ async fn monitor(state: &ApiState, current: &CurrentUser, id: u64) -> Result<Mon
     Ok(record.monitor.id)
 }
 
-/// `GET /monitors/{id}/results`: raw results, newest first.
+/// `GET /monitors/{id}/results`: raw results, or only the failed ones with
+/// `outcome=down`, newest first.
 pub(super) async fn list(
     State(state): State<ApiState>,
     current: CurrentUser,
@@ -88,10 +98,11 @@ pub(super) async fn list(
         offset: query.offset,
     }
     .page()?;
-    let results = state
-        .storage()
-        .results(current.account(), id, range, page)
-        .await?;
+    let (storage, account) = (state.storage(), current.account());
+    let results = match query.outcome {
+        None => storage.results(account, id, range, page).await?,
+        Some(OutcomeFilter::Down) => storage.failed_results(account, id, range, page).await?,
+    };
     Ok(List::paged(results, page).into_response())
 }
 

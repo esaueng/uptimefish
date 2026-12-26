@@ -518,7 +518,8 @@ prunes old data only while it is active:
   checks before it claims any window's start, so a claim held up by a
   database lock delays only the maintenance notice.
   Push agents get `503` with `Retry-After` and keep their results to send
-  again.
+  again. A check asked for with `POST /api/v1/monitors/{id}/check` is not
+  run, and gets `503` too.
 - **starting**: no answer yet, for up to 2 minutes while the witness
   cannot be reached. Nothing is checked yet.
 

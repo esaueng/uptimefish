@@ -79,12 +79,14 @@
 
 pub mod assets;
 mod auth;
+mod checks;
 pub mod demo;
 mod error;
 mod format;
 mod forms;
 mod gzip;
 mod layout;
+mod notice;
 mod page_cache;
 mod pages;
 mod security;
@@ -179,14 +181,15 @@ pub fn router(state: WebState) -> Router {
         .route("/monitors", post(monitors::create))
         .route("/monitors/check-fields", get(monitors::check_fields))
         .route("/monitors/{id}", get(monitors::show).post(monitors::update))
-        // The same page, polled while a monitor is down or awaits its first
-        // check, so it must not keep an idle session signed in.
+        // The same page, polled by itself, so it must not keep an idle
+        // session signed in.
         .route(
             "/monitors/{id}/live",
             get(monitors::live).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
         )
         .route("/monitors/{id}/edit", get(monitors::edit_form))
         .route("/monitors/{id}/series.json", get(monitors::series))
+        .route("/monitors/{id}/check", post(monitors::check))
         .route("/monitors/{id}/pause", post(monitors::pause))
         .route("/monitors/{id}/resume", post(monitors::resume))
         .route(
@@ -197,6 +200,16 @@ pub fn router(state: WebState) -> Router {
         .route("/monitors/{id}/channels", post(monitors::set_channels))
         .route("/incidents", get(incidents::list))
         .route("/incidents/{id}", get(incidents::show))
+        // The same pages, polled while something is ongoing, so they must
+        // not keep an idle session signed in.
+        .route(
+            "/incidents/live",
+            get(incidents::list).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
+        .route(
+            "/incidents/{id}/live",
+            get(incidents::live).layer(axum::Extension(uptimefish_api::auth::BackgroundRequest)),
+        )
         .route("/incidents/{id}/notes", post(incidents::add_note))
         .route("/channels", get(channels::list).post(channels::create))
         .route("/channels/new", get(channels::new_form))
@@ -208,6 +221,8 @@ pub fn router(state: WebState) -> Router {
             get(channels::confirm_delete).post(channels::delete),
         )
         .route("/channels/{id}/test", post(channels::test))
+        .route("/channels/{id}/enable", post(channels::enable))
+        .route("/channels/{id}/disable", post(channels::disable))
         .route(
             "/status-pages",
             get(status_pages::list).post(status_pages::create),

@@ -125,6 +125,10 @@ pub trait EngineStore: Send + Sync + 'static {
     /// Stores a result from a maintenance window, flagged so it never
     /// counts against uptime.
     async fn append_maintenance_result(&self, result: &CheckResult) -> Result<()>;
+    /// Stores the result of a check that someone asked for soon after
+    /// another, flagged so that asking often never moves the uptime. Only
+    /// this node's own checks can be asked for, so never an agent's.
+    async fn append_extra_result(&self, result: &CheckResult) -> Result<()>;
     /// Windows, in every account, that have not ended at `now`.
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>>;
     /// `true` only for the first caller, who tells subscribers it started,
@@ -315,6 +319,12 @@ impl Store for StorageStore {
         }
         self.0
             .append_maintenance_results(std::slice::from_ref(result))
+            .await
+    }
+
+    async fn append_extra_result(&self, result: &CheckResult) -> Result<()> {
+        self.0
+            .append_extra_results(std::slice::from_ref(result))
             .await
     }
 

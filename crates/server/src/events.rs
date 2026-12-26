@@ -8,7 +8,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use uptimefish_api::{AgentResultsHandled, MonitorEvents};
+use uptimefish_api::{AgentResultsHandled, CheckNowFinished, MonitorEvents};
 use uptimefish_core::{CheckResult, MonitorId, Timestamp};
 use uptimefish_engine::{EngineHandle, EngineStats, Throughput};
 
@@ -118,6 +118,16 @@ impl MonitorEvents for CurrentEngine {
             None => Box::pin(std::future::ready(false)),
         }
     }
+
+    /// Only an engine that is scheduling is asked. One still loading would
+    /// keep the request until it is done, which a database that does not
+    /// answer can put off for good, and a person is waiting.
+    fn check_now(&self, id: MonitorId) -> CheckNowFinished {
+        match self.get() {
+            Some(engine) if engine.scheduling() => Box::pin(engine.check_now(id)),
+            _ => Box::pin(std::future::ready(None)),
+        }
+    }
 }
 
 /// The current engine's figures. Before the first engine starts they read
@@ -193,9 +203,12 @@ mod tests {
         assert_eq!(current.stats(), EngineStats::default());
         current.monitor_changed(MonitorId(1));
         assert!(!current.agent_results(Vec::new()).await);
+        assert_eq!(current.check_now(MonitorId(1)).await, None);
 
         let first = test_engine().await;
         current.set(first.handle());
+        // One that has not started scheduling is not waited for.
+        assert_eq!(current.check_now(MonitorId(1)).await, None);
         let stop = CancellationToken::new();
         let run = tokio::spawn(first.run(stop.clone()));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -222,6 +235,7 @@ mod tests {
             tls_days_remaining: None,
         };
         assert!(!current.agent_results(vec![pushed]).await);
+        assert_eq!(current.check_now(MonitorId(1)).await, None);
 
         // The next engine counts from its own start.
         let second = test_engine().await;

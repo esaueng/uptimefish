@@ -24,7 +24,7 @@
     <div class="actions">
       <a class="button" href="/account/theme">{% if theme.is_some() %}Edit the theme{% else %}Make a theme{% endif %}</a>
       {% if theme.is_some() %}
-      <form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false">
+      <form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
         <button type="submit" class="button">Reset to the Fish look</button>
       </form>
       {% endif %}
@@ -39,7 +39,7 @@
   <div class="fields narrow-card">
   {% if changed %}<div class="notice success" role="status">Your password was changed. Other sessions were logged out.</div>{% endif %}
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" novalidate>
+  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
     {% call m::input("current_password", "Current password", "", "password", "", errors) %}{% endcall %}
     {% call m::input("new_password", "New password", "", "password", "At least 8 characters.", errors) %}{% endcall %}
     {% call m::input("confirm_password", "New password again", "", "password", "", errors) %}{% endcall %}

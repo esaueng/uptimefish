@@ -25,6 +25,10 @@ document.addEventListener("click", (event) => {
   const open = toggle.getAttribute("aria-expanded") !== "true";
   toggle.setAttribute("aria-expanded", String(open));
   body.classList.toggle("collapsed", !open);
+  if (document.querySelector("#monitors .active-filters")) {
+    // Filtering opens every group; that says nothing about the whole list.
+    return;
+  }
   const keys = collapsed();
   if (open) {
     keys.delete(toggle.dataset.groupToggle);
@@ -62,6 +66,7 @@ function selectorOf(control) {
 }
 
 let expanded = new Set();
+let folded = [];
 let focused = null;
 document.addEventListener("htmx:beforeSwap", (event) => {
   if (event.detail.target?.id === "monitor-table") {
@@ -69,6 +74,23 @@ document.addEventListener("htmx:beforeSwap", (event) => {
     focused = event.detail.target.contains(active) ? selectorOf(active) : null;
     const buttons = event.detail.target.querySelectorAll('.row-toggle[aria-expanded="true"]');
     expanded = new Set(Array.from(buttons, (button) => button.getAttribute("aria-controls")));
+    folded = Array.from(event.detail.target.querySelectorAll("tbody.collapsed"), (body) => body.id);
+  }
+});
+
+function fold() {
+  folded.forEach((id) => {
+    const body = document.getElementById(id);
+    body?.classList.add("collapsed");
+    body?.querySelector("[data-group-toggle]")?.setAttribute("aria-expanded", "false");
+  });
+}
+
+// Again once settled, when htmx puts back the server's own classes.
+document.addEventListener("htmx:afterSettle", (event) => {
+  if (event.detail.target?.id === "monitor-table") {
+    fold();
+    folded = [];
   }
 });
 
@@ -80,6 +102,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
       }
     });
     expanded.clear();
+    fold();
     // Last, once a summary's link is visible again.
     if (focused && document.activeElement === document.body) {
       document.querySelector("#monitor-table " + focused)?.focus({ preventScroll: true });

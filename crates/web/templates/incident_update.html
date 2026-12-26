@@ -1,0 +1,15 @@
+{#- The form that posts an update on an incident. Pressed twice it posts
+    once, and it stops a refresh of the page that is on its way. -#}
+{% import "macros.html" as m %}
+<section class="card" id="update" aria-labelledby="update-heading">
+  <h2 id="update-heading">Add an update</h2>
+  {% call m::form_error(errors) %}{% endcall %}
+  <form class="form" method="post" action="/incidents/{{ incident.id }}/notes" hx-boost="true" hx-push-url="false" hx-sync="#incident-now:drop">
+    <div class="field">
+      <textarea id="f-body" name="body" rows="4" required aria-labelledby="update-heading" aria-describedby="h-body">
+{{ body }}</textarea>
+      <p class="hint" id="h-body">Updates appear on status pages that list this monitor.</p>
+    </div>
+    <div><button type="submit" class="button{% if incident.open %} primary{% endif %}">Post update</button></div>
+  </form>
+</section>

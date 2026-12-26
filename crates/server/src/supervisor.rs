@@ -84,7 +84,9 @@
 //!   an engine reads the last ping again at each deadline before it counts
 //!   one missed, so a ping that reached the passive node counts too;
 //! - a push agent's results are not taken: the API answers `503` with
-//!   `Retry-After`, and the agent keeps them and sends them again.
+//!   `Retry-After`, and the agent keeps them and sends them again;
+//! - a check a person asks for is not run: the API answers `503`. So it
+//!   does while an engine is loading.
 //!
 //! None of this queues anything: an engine's queue closes when it stops.
 //!
