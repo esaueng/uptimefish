@@ -80,7 +80,8 @@ pub(super) async fn results(
     }
     fresh.sort_by_key(|e| (e.result.monitor, e.result.started_at));
     for entry in &fresh {
-        super::results::append(&mut tx, &entry.result, entry.maintenance).await?;
+        let counts = super::results::Counts::in_maintenance(entry.maintenance);
+        super::results::append(&mut tx, &entry.result, counts).await?;
     }
     tx.commit().await?;
     Ok(fresh.len() as u64)

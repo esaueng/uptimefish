@@ -178,12 +178,17 @@ impl SearchHit {
     }
 }
 
-/// Escapes `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern and wraps the
-/// text in `%`, lowercased to match `LOWER(column)`.
+/// Like [`contains_pattern`], lowercased to match `LOWER(column)`.
 pub(crate) fn like_pattern(text: &str) -> String {
+    contains_pattern(&text.to_lowercase())
+}
+
+/// Escapes `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern and wraps the
+/// text in `%`.
+pub(crate) fn contains_pattern(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push('%');
-    for c in text.to_lowercase().chars() {
+    for c in text.chars() {
         if matches!(c, '%' | '_' | '\\') {
             pattern.push('\\');
         }
@@ -205,6 +210,7 @@ mod tests {
     fn patterns_escape_wildcards() {
         assert_eq!(like_pattern("Api"), "%api%");
         assert_eq!(like_pattern("100%_a\\b"), "%100\\%\\_a\\\\b%");
+        assert_eq!(contains_pattern("A_b"), "%A\\_b%");
     }
 
     #[test]

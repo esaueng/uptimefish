@@ -28,6 +28,11 @@
 //!   bucket width is a whole number of hours, and reads raw rows otherwise,
 //!   so narrower buckets only cover times whose raw rows are kept.
 //! - [`daily_uptime`](crate::Storage::daily_uptime) reads rollups only.
+//! - [`failed_results`](crate::Storage::failed_results) returns raw rows, and
+//!   reads rollups to skip the hours without a failure. Where raw rows go
+//!   back further than the monitor's rollups it reads every raw row in the
+//!   range instead, which is slower. A rollup that was pruned and rebuilt by
+//!   late results is taken at its word here too.
 //!
 //! `uptime` and `series` are each one SQL statement, so rollups and raw rows
 //! are read from the same snapshot.
@@ -38,6 +43,13 @@
 //! Checks run during a maintenance window (see [`crate::maintenance`]) are
 //! stored flagged and counted in a separate rollup column, so none of the
 //! figures above include them; [`crate::dashboard`] reports them apart.
+//!
+//! Uptime is the share of checks that were up, which is only fair while each
+//! check stands for the same length of time. So a check run beyond the
+//! schedule, because someone asked for one soon after another, is kept the
+//! same way: flagged, counted in a column of its own, listed with the other
+//! results and left out of the figures. See
+//! [`append_extra_results`](crate::Storage::append_extra_results).
 
 use std::time::Duration;
 

@@ -36,13 +36,34 @@ pub(super) async fn lock_assigned(
     }
 }
 
+/// What a result adds to the figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Counts {
+    /// A check of the schedule: uptime and latency.
+    Fully,
+    /// Run during a maintenance window: neither.
+    Maintenance,
+    /// Asked for soon after another check: neither.
+    Extra,
+}
+
+impl Counts {
+    pub(super) fn in_maintenance(maintenance: bool) -> Self {
+        if maintenance {
+            Self::Maintenance
+        } else {
+            Self::Fully
+        }
+    }
+}
+
 /// Inserts one result, unless its monitor is gone, and adds it to its hour's
 /// rollup. Takes a shared lock on the monitor first, so a concurrent delete
 /// either waits for this transaction or has already removed the monitor, and
 /// the result is skipped instead of failing the whole batch.
 ///
-/// A `maintenance` result is flagged and counted only in the rollup's
-/// `maintenance_checks`, so uptime and latency leave it out.
+/// A result that does not count [`Fully`](Counts::Fully) is flagged and counted only
+/// in a column of its own in the rollup, so uptime and latency leave it out.
 ///
 /// An agent runs a monitor once per schedule slot, so storage keeps at most
 /// one of its results per slot of the monitor's current interval: one whose
@@ -54,7 +75,7 @@ pub(super) async fn lock_assigned(
 /// The check reads before it inserts, so every transaction that writes an
 /// agent's result takes [`lock_agent_results`] for its monitor first, and
 /// such writes for one monitor, from any process, run one at a time.
-pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: bool) -> Result<()> {
+pub(super) async fn append(conn: &mut Conn, result: &CheckResult, counts: Counts) -> Result<()> {
     let monitor = sql_id(result.monitor.get());
     let live = sqlx::query(SHARE_MONITOR)
         .bind(monitor)
@@ -76,7 +97,8 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     let inserted = sqlx::query(
         "INSERT INTO check_results \
          (monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
-         tls_days_remaining, maintenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         tls_days_remaining, maintenance, extra) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT DO NOTHING",
     )
     .bind(monitor)
@@ -87,22 +109,26 @@ pub(super) async fn append(conn: &mut Conn, result: &CheckResult, maintenance: b
     .bind(status)
     .bind(failure)
     .bind(result.tls_days_remaining.map(i64::from))
-    .bind(maintenance)
+    .bind(counts == Counts::Maintenance)
+    .bind(counts == Counts::Extra)
     .execute(&mut *conn)
     .await?;
     if inserted.rows_affected() == 0 {
         return Ok(());
     }
-    if maintenance {
+    if counts != Counts::Fully {
         sqlx::query(
             "INSERT INTO check_rollups \
              (monitor_id, hour_start, checks, up, latency_sum_ms, latency_max_ms, \
-             maintenance_checks) VALUES ($1, $2, 0, 0, 0, NULL, 1) \
+             maintenance_checks, extra_checks) VALUES ($1, $2, 0, 0, 0, NULL, $3, $4) \
              ON CONFLICT (monitor_id, hour_start) DO UPDATE SET \
-             maintenance_checks = check_rollups.maintenance_checks + 1",
+             maintenance_checks = check_rollups.maintenance_checks + excluded.maintenance_checks, \
+             extra_checks = check_rollups.extra_checks + excluded.extra_checks",
         )
         .bind(monitor)
         .bind(floor_to(started_at, HOUR_MS))
+        .bind(i64::from(counts == Counts::Maintenance))
+        .bind(i64::from(counts == Counts::Extra))
         .execute(conn)
         .await?;
         return Ok(());
@@ -249,6 +275,14 @@ pub(super) async fn newest(pool: &Pool, monitor: MonitorId) -> Result<Option<Tim
     Ok(newest.map(time))
 }
 
+/// The columns of a [`ResultRow`], from `check_results r`.
+macro_rules! result_columns {
+    () => {
+        "r.monitor_id, r.location_id, r.started_at, r.elapsed_ms, r.up, r.status_code, \
+         r.failure, r.tls_days_remaining"
+    };
+}
+
 pub(super) async fn list(
     conn: &mut Conn,
     monitor: MonitorId,
@@ -256,11 +290,13 @@ pub(super) async fn list(
     page: Page,
 ) -> Result<Vec<CheckResult>> {
     let (limit, offset) = page.sql();
-    let rows: Vec<ResultRow> = sqlx::query_as(
-        "SELECT monitor_id, location_id, started_at, elapsed_ms, up, status_code, failure, \
-         tls_days_remaining FROM check_results WHERE monitor_id = $1 AND started_at >= $2 AND started_at < $3 \
-         ORDER BY started_at DESC, id DESC LIMIT $4 OFFSET $5",
-    )
+    let rows: Vec<ResultRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        result_columns!(),
+        " FROM check_results r \
+         WHERE r.monitor_id = $1 AND r.started_at >= $2 AND r.started_at < $3 \
+         ORDER BY r.started_at DESC, r.id DESC LIMIT $4 OFFSET $5"
+    ))
     .bind(sql_id(monitor.get()))
     .bind(ms(range.from))
     .bind(ms(range.to))
@@ -270,6 +306,87 @@ pub(super) async fn list(
     .await?;
     rows.into_iter().map(ResultRow::into_result).collect()
 }
+
+/// The failures among [`list`]'s results.
+///
+/// The index on `(monitor_id, started_at)` does not say which results are
+/// failures, so going through the range reads each of its rows from the
+/// table: for a monitor that never failed, a month's 130,000 at one check
+/// every 20 s, scattered between other monitors' rows. A partial index on
+/// failures would avoid that, but building it reads the whole table while
+/// the upgrade waits, and there is no need: the rollups, written with every
+/// result, already say which hours to look in.
+pub(super) async fn failed(
+    conn: &mut Conn,
+    monitor: MonitorId,
+    range: TimeRange,
+    page: Page,
+) -> Result<Vec<CheckResult>> {
+    let (limit, offset) = page.sql();
+    let (first_result, first_rollup): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT MIN(started_at) FROM check_results \
+         WHERE monitor_id = $1 AND started_at >= $2), \
+         (SELECT MIN(hour_start) FROM check_rollups WHERE monitor_id = $1)",
+    )
+    .bind(sql_id(monitor.get()))
+    .bind(ms(range.from))
+    .fetch_one(&mut *conn)
+    .await?;
+    let Some(first_result) = first_result else {
+        return Ok(Vec::new());
+    };
+    // Rollups are normally kept longer than raw results. Set to be kept
+    // shorter, they say nothing about the oldest results, and only reading
+    // the range finds the failures there.
+    let by_hour = first_rollup.is_some_and(|hour| hour <= first_result);
+    let mut query = sqlx::query_as(if by_hour {
+        FAILED_BY_HOUR
+    } else {
+        FAILED_BY_RANGE
+    })
+    .bind(sql_id(monitor.get()))
+    .bind(ms(range.from))
+    .bind(ms(range.to))
+    .bind(limit)
+    .bind(offset);
+    if by_hour {
+        query = query.bind(floor_to(ms(range.from), HOUR_MS));
+    }
+    let rows: Vec<ResultRow> = query.fetch_all(conn).await?;
+    rows.into_iter().map(ResultRow::into_result).collect()
+}
+
+/// Reads the raw results of only the hours, from `$6` on, that a rollup says
+/// had a failure, or a check that it counts apart and without its outcome.
+///
+/// Both databases find the hours newest first, look up each hour's results
+/// in turn (see `for_each_hour`) and stop once the page is full, so a
+/// monitor that fails all the time is as quick. Each hour's bounds are cut
+/// to the range here, not in conditions of their own, of which SQLite might
+/// pick the range's for the index and read all of it again for every hour.
+const FAILED_BY_HOUR: &str = concat!(
+    "SELECT ",
+    result_columns!(),
+    " FROM check_rollups h ",
+    for_each_hour!(
+        "r.monitor_id = $1 \
+         AND r.started_at >= CASE WHEN h.hour_start < $2 THEN $2 ELSE h.hour_start END \
+         AND r.started_at < CASE WHEN h.hour_start + 3600000 > $3 THEN $3 \
+             ELSE h.hour_start + 3600000 END \
+         AND r.up = FALSE"
+    ),
+    " h.monitor_id = $1 AND h.hour_start >= $6 AND h.hour_start < $3 \
+     AND (h.up < h.checks OR h.maintenance_checks > 0 OR h.extra_checks > 0) \
+     ORDER BY h.hour_start DESC, r.started_at DESC, r.id DESC LIMIT $4 OFFSET $5"
+);
+
+const FAILED_BY_RANGE: &str = concat!(
+    "SELECT ",
+    result_columns!(),
+    " FROM check_results r \
+     WHERE r.monitor_id = $1 AND r.started_at >= $2 AND r.started_at < $3 AND r.up = FALSE \
+     ORDER BY r.started_at DESC, r.id DESC LIMIT $4 OFFSET $5"
+);
 
 /// Aggregate columns, optionally keyed by bucket number `k`.
 #[derive(FromRow)]
@@ -338,7 +455,7 @@ macro_rules! hours_and_edges {
          UNION ALL \
          SELECT (started_at - $4) / $5, 1, CASE WHEN up THEN 1 ELSE 0 END, \
          CASE WHEN up THEN elapsed_ms ELSE 0 END, CASE WHEN up THEN elapsed_ms END \
-         FROM check_results WHERE monitor_id = $1 AND maintenance = FALSE \
+         FROM check_results WHERE monitor_id = $1 AND maintenance = FALSE AND extra = FALSE \
          AND ((started_at >= $6 AND started_at < $2) OR (started_at >= $3 AND started_at < $7)) \
          AND NOT EXISTS (SELECT 1 FROM pruned p \
          WHERE started_at >= p.hour_start AND started_at < p.hour_start + 3600000)"
@@ -455,7 +572,7 @@ pub(super) async fn series(
     .bind(plan.edges[1])
     .fetch_all(conn)
     .await?;
-    // An hour with only maintenance checks has a rollup row but no checks.
+    // An hour with only checks that count apart has a rollup row, but none.
     Ok(rows
         .iter()
         .filter(|row| row.checks > 0)

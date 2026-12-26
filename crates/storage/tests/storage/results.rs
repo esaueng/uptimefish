@@ -5,10 +5,13 @@ use std::time::Duration;
 
 use uptimefish_core::{CheckResult, Failure, LocationId, MonitorId, Outcome};
 use uptimefish_storage::{
-    AccountId, Bucket, DayUptime, Page, Storage, StorageError, TimeRange, Uptime,
+    AccountId, Bucket, DayUptime, Page, PostgresStore, Storage, StorageError, TimeRange, Uptime,
 };
 
-use crate::harness::{BASE, DAY, HOUR, MINUTE, account, monitor, now, suite, ts};
+use crate::harness::{
+    BASE, DAY, HOUR, MINUTE, POSTGRES_URL, account, drop_schema, fresh_schema, monitor, now,
+    postgres_pool, postgres_store, postgres_url, suite, ts,
+};
 
 suite!(
     results_are_listed_newest_first,
@@ -17,8 +20,11 @@ suite!(
     pruning_a_backlog_leaves_no_gap_behind,
     a_deleted_monitors_results_go_with_it,
     uptime_ignores_latency_totals,
+    extra_checks_leave_the_figures_alone,
     rebuilt_rollup_does_not_hide_raw_rows,
     raw_retention_mark_picks_the_edge_source,
+    failed_results_are_the_down_results,
+    failed_results_do_without_rollups,
 );
 
 fn up(monitor: MonitorId, at: i64, latency_ms: u64) -> CheckResult {
@@ -474,6 +480,51 @@ async fn a_deleted_monitors_results_go_with_it(store: Arc<dyn Storage>) {
     store.delete_monitor(acme, kept).await.unwrap();
 }
 
+/// Checks beyond the schedule are listed, failures among them too, and
+/// change no figure, whether it comes from rollups or from raw rows.
+async fn extra_checks_leave_the_figures_alone(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    store
+        .append_results(&[up(id, BASE, 40), up(id, BASE + HOUR, 60)])
+        .await
+        .unwrap();
+    let extra: Vec<_> = (1..=10)
+        .flat_map(|i| {
+            [
+                down(id, BASE + i * MINUTE),
+                up(id, BASE + HOUR + i * MINUTE, 900),
+            ]
+        })
+        // An hour with nothing else.
+        .chain([down(id, BASE + 2 * HOUR)])
+        .collect();
+    store.append_extra_results(&extra).await.unwrap();
+    for (from, to, counted) in [
+        (BASE, BASE + 3 * HOUR, 2),
+        (BASE, BASE + 30 * MINUTE, 1),
+        (BASE + 5 * MINUTE, BASE + 30 * MINUTE, 0),
+    ] {
+        let range = range(from, to);
+        assert_eq!(
+            store.uptime(acme, id, range).await.unwrap(),
+            uptime(counted, counted)
+        );
+        for width in [60, 3_600] {
+            let width = Duration::from_secs(width);
+            let buckets = store.series(acme, id, range, width).await.unwrap();
+            assert_eq!(buckets.len() as u64, counted);
+            let slowest = buckets.iter().filter_map(|b| b.latency_max).max();
+            assert!(slowest <= Some(Duration::from_millis(60)));
+        }
+    }
+    let day = store.daily_uptime(acme, id, 1, ts(BASE + 3 * HOUR)).await;
+    assert_eq!(day.unwrap()[0].uptime, uptime(2, 2));
+    let all = range(BASE, BASE + 3 * HOUR);
+    let listed = store.results(acme, id, all, Page::first(50)).await.unwrap();
+    assert_eq!(listed.len(), 23);
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 11);
+}
+
 /// A rollup pruned while its raw rows are kept, then rebuilt by a late result,
 /// counts fewer checks than the raw rows, which stay the source for the edge.
 async fn rebuilt_rollup_does_not_hide_raw_rows(store: Arc<dyn Storage>) {
@@ -549,6 +600,195 @@ async fn raw_retention_mark_picks_the_edge_source(store: Arc<dyn Storage>) {
             .unwrap(),
         uptime(1, 1)
     );
+}
+
+/// `failed_results` must be `results` without the up ones, whatever the
+/// range and the page.
+async fn assert_failed_matches(store: &dyn Storage, account: AccountId, id: MonitorId) -> usize {
+    let mut most = 0;
+    for (from, to) in [
+        (BASE - DAY, BASE + 3 * DAY),
+        (BASE, BASE + HOUR),
+        // Bounds inside an hour, on a failure and just after one.
+        (BASE + 10 * MINUTE, BASE + 5 * HOUR + 10 * MINUTE),
+        (BASE + 10 * MINUTE + 1, BASE + 5 * HOUR + 10 * MINUTE + 1),
+        (BASE + 5 * MINUTE, BASE + 15 * MINUTE),
+        (BASE + 20 * MINUTE, BASE + 30 * MINUTE),
+        (BASE, BASE),
+        (i64::MIN, i64::MAX),
+    ] {
+        let all = store.results(account, id, range(from, to), Page::first(1_000));
+        let mut down = all.await.unwrap();
+        down.retain(|result| !result.outcome.is_up());
+        most = most.max(down.len());
+        for page in [Page::first(1_000), Page::new(3, 0), Page::new(3, 2)] {
+            let failed = store.failed_results(account, id, range(from, to), page);
+            let expected: Vec<_> = down
+                .iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .cloned()
+                .collect();
+            assert_eq!(failed.await.unwrap(), expected, "{from}..{to} {page:?}");
+        }
+    }
+    most
+}
+
+/// A result at each of these times: several failures in one hour, two at
+/// once from different locations, hours with none, and one on an hour.
+fn mixed(id: MonitorId) -> Vec<CheckResult> {
+    let mut elsewhere = down(id, BASE + 10 * MINUTE);
+    elsewhere.location = LocationId(3);
+    vec![
+        up(id, BASE, 100),
+        down(id, BASE + 10 * MINUTE),
+        elsewhere,
+        up(id, BASE + 20 * MINUTE, 100),
+        down(id, BASE + 40 * MINUTE),
+        up(id, BASE + HOUR, 100),
+        up(id, BASE + 2 * HOUR + 30 * MINUTE, 100),
+        down(id, BASE + 5 * HOUR),
+        down(id, BASE + 5 * HOUR + 10 * MINUTE),
+        up(id, BASE + 5 * HOUR + 11 * MINUTE, 100),
+        down(id, BASE + 2 * DAY),
+    ]
+}
+
+async fn failed_results_are_the_down_results(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 0);
+    store.append_results(&mixed(id)).await.unwrap();
+    // Checks during maintenance are listed too, and only a rollup's
+    // maintenance count tells of their hour.
+    store
+        .append_maintenance_results(&[
+            down(id, BASE + 3 * HOUR + 10 * MINUTE),
+            up(id, BASE + 3 * HOUR + 11 * MINUTE, 100),
+            up(id, BASE + 4 * HOUR, 100),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 7);
+
+    // A monitor that never failed, and one that did nothing else.
+    for (name, result) in [("up", up(id, BASE, 1)), ("down", down(id, BASE))] {
+        let created = store
+            .create_monitor(acme, &monitor(name), None, now())
+            .await;
+        let monitor = created.unwrap().monitor.id;
+        let results: Vec<_> = (0..200)
+            .map(|i| CheckResult {
+                monitor,
+                started_at: ts(BASE + i * MINUTE),
+                ..result.clone()
+            })
+            .collect();
+        store.append_results(&results).await.unwrap();
+        let failures = if name == "up" { 0 } else { 200 };
+        assert_eq!(
+            assert_failed_matches(&*store, acme, monitor).await,
+            failures
+        );
+    }
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 7);
+
+    // Once raw results are pruned their failures are gone, as in `results`.
+    store.prune_results(ts(BASE + 4 * HOUR)).await.unwrap();
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 3);
+
+    assert!(matches!(
+        store
+            .failed_results(acme, id, range(BASE + 1, BASE), Page::first(1))
+            .await,
+        Err(StorageError::Invalid(_))
+    ));
+    let other = account(&*store, "Other").await.id;
+    for (account, id) in [(other, id), (acme, MonitorId(999_999))] {
+        assert!(matches!(
+            store
+                .failed_results(account, id, range(BASE, BASE + DAY), Page::first(1))
+                .await,
+            Err(StorageError::NotFound)
+        ));
+    }
+}
+
+/// Retention may keep rollups for less time than raw results.
+async fn failed_results_do_without_rollups(store: Arc<dyn Storage>) {
+    let (acme, id) = setup(&*store).await;
+    store.append_results(&mixed(id)).await.unwrap();
+    store.prune_rollups(ts(BASE + HOUR)).await.unwrap();
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 6);
+    store.prune_rollups(ts(BASE + 10 * DAY)).await.unwrap();
+    assert_eq!(assert_failed_matches(&*store, acme, id).await, 6);
+}
+
+/// Postgres plans the join of hours and results from guesses, and must not
+/// end up reading a monitor's whole history for a page of failures, neither
+/// when it plans for the values given nor when it plans for any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_reads_only_the_hours_with_a_failure() {
+    const HOURS: i64 = 40;
+    const PER_HOUR: i64 = 100;
+    let Some(url) = postgres_url() else {
+        eprintln!("{POSTGRES_URL} is not set; skipping");
+        return;
+    };
+    let schema = fresh_schema(&url).await;
+    let store = postgres_store(&url, &schema).await;
+    let (acme, id) = setup(&store).await;
+    let failure = down(id, BASE + (HOURS - 2) * HOUR + 1);
+    let mut results: Vec<_> = (0..HOURS * PER_HOUR)
+        .map(|i| up(id, BASE + i * (HOUR / PER_HOUR), 100))
+        .collect();
+    results.push(failure.clone());
+    store.append_results(&results).await.unwrap();
+    let admin = postgres_pool(&url, &schema).await;
+    sqlx::query("ANALYZE").execute(&admin).await.unwrap();
+    let rows_read = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables \
+             WHERE relname = 'check_results' AND schemaname = current_schema()",
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+    };
+
+    let end = BASE + HOURS * HOUR;
+    for mode in ["force_custom_plan", "force_generic_plan"] {
+        for from in [end - 4 * HOUR, BASE] {
+            let before = rows_read().await;
+            let mut url = url::Url::parse(&url).unwrap();
+            url.query_pairs_mut()
+                .append_pair("options", &format!("-c plan_cache_mode={mode}"));
+            let pool = postgres_pool(url.as_str(), &schema).await;
+            let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+            let failed = store
+                .failed_results(acme, id, range(from, end), Page::first(50))
+                .await
+                .unwrap();
+            assert_eq!(failed, std::slice::from_ref(&failure));
+            // A session reports what it read by the time it has ended.
+            pool.close().await;
+            let mut read = 0;
+            for _ in 0..500 {
+                read = rows_read().await - before;
+                if read >= PER_HOUR {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                (PER_HOUR..2 * PER_HOUR).contains(&read),
+                "read {read} results from {from} with {mode}"
+            );
+        }
+    }
+    admin.close().await;
+    drop(store);
+    drop_schema(&url, &schema).await;
 }
 
 /// Uptime sums counts only, so huge latencies in a whole hour and an edge

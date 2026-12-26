@@ -18,7 +18,7 @@ use crate::id::{AccountId, IncidentId, MaintenanceId, MonitorGroupId, StatusPage
 use crate::results::Uptime;
 
 /// Longest search query, in bytes.
-const MAX_QUERY_BYTES: usize = 200;
+pub(super) const MAX_QUERY_BYTES: usize = 200;
 
 /// A monitor's rollups summed over the last day, or over the 29 before it.
 #[derive(FromRow)]
