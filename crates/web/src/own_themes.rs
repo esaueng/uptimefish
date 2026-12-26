@@ -23,13 +23,18 @@ use crate::auth::SignedIn;
 use crate::error::WebError;
 use crate::state::WebState;
 
-/// The account setting with the list: `[{"id", "theme"}]`. A pack on its own
-/// is read as a list of that one.
+/// The account setting with the list: `[{"id", "theme"}]`, and
+/// `{"id", "gone": true}` for a deleted theme. A pack on its own is read as a
+/// list of that one.
 const SETTING: &str = "appearance.custom_theme";
 
 /// How many themes of its own an account can make. One stored through the
 /// API is kept even when there are this many: nothing is lost for a limit.
 pub(crate) const MAX_OWN: usize = 10;
+
+/// How many deleted themes' slugs are remembered, the newest ones. A page
+/// left open through more deletions than this is not expected.
+const MAX_GONE: usize = 100;
 
 /// The slug of the Fish theme, which is no pack at all.
 pub(crate) const FISH: &str = "fish";
@@ -56,6 +61,9 @@ pub(crate) struct Themes {
     /// Entries this build cannot read, such as a newer version's. They are
     /// not shown, and written back as they are.
     unread: Vec<Value>,
+    /// The slugs of deleted themes, oldest first. No theme gets one again:
+    /// a page still open on the deleted one would save over it.
+    gone: Vec<String>,
 }
 
 /// Held from reading the list to writing it, so that two people saving at
@@ -89,12 +97,17 @@ impl Themes {
             own: Vec::new(),
             in_use: FISH.to_owned(),
             unread: Vec::new(),
+            gone: Vec::new(),
         };
         let entries = match list {
             Some(Value::Array(entries)) => entries,
             Some(pack) => vec![json!({ "theme": pack })],
             None => Vec::new(),
         };
+        let (gone, entries): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|entry| entry["gone"] == true);
+        let gone = gone.iter().filter_map(|entry| entry["id"].as_str());
+        themes.gone = gone.map(str::to_owned).collect();
         for entry in entries {
             match ThemePack::from_json(entry["theme"].clone()) {
                 Ok(pack) => {
@@ -203,15 +216,18 @@ impl Themes {
         id
     }
 
-    /// Takes the theme `id` off the list.
+    /// Takes the theme `id` off the list, and remembers its slug.
     pub(crate) fn remove(&mut self, id: &str) {
         self.own.retain(|own| own.id != id);
+        self.gone.push(id.to_owned());
+        let old = self.gone.len().saturating_sub(MAX_GONE);
+        self.gone.drain(..old);
     }
 
     /// A slug for a theme that was stored without one. It follows from the
     /// whole pack, so a theme stored through the API has the same one each
     /// time it is read, before it is in the list, and another of its name
-    /// does not.
+    /// does not. Nor does the same one stored again after it was deleted.
     fn new_id(&self, pack: &ThemePack) -> String {
         let pack = json!(pack);
         (0_u32..)
@@ -219,14 +235,24 @@ impl Themes {
                 let digest = Sha256::digest(format!("{n} {pack}"));
                 format!("own-{}", hex(&digest[..6]))
             })
-            .find(|id| self.own(id).is_none())
+            .find(|id| self.own(id).is_none() && !self.gone.contains(id))
             .expect("one of four billion is free")
+    }
+
+    /// The list as it is stored.
+    fn list(&self) -> Value {
+        let own = self.own.iter();
+        let gone = self.gone.iter();
+        own.map(|own| json!({ "id": own.id, "theme": own.pack }))
+            .chain(gone.map(|id| json!({ "id": id, "gone": true })))
+            .chain(self.unread.iter().cloned())
+            .collect()
     }
 
     /// Writes the list. Owners and admins only.
     pub(crate) async fn keep(&self, state: &WebState, user: &SignedIn) -> Result<(), WebError> {
         user.require_admin()?;
-        if self.own.is_empty() && self.unread.is_empty() {
+        if self.own.is_empty() && self.unread.is_empty() && self.gone.is_empty() {
             state
                 .api()
                 .storage()
@@ -234,16 +260,10 @@ impl Themes {
                 .await?;
             return Ok(());
         }
-        let list: Vec<Value> = self
-            .own
-            .iter()
-            .map(|own| json!({ "id": own.id, "theme": own.pack }))
-            .chain(self.unread.iter().cloned())
-            .collect();
         state
             .api()
             .storage()
-            .set_setting(user.account(), SETTING, &json!(list))
+            .set_setting(user.account(), SETTING, &self.list())
             .await?;
         Ok(())
     }
@@ -259,11 +279,6 @@ mod tests {
             radius: Some(radius),
             ..ThemePack::fish()
         }
-    }
-
-    fn list(themes: &Themes) -> Value {
-        let entry = |own: &OwnTheme| json!({ "id": own.id, "theme": own.pack });
-        themes.own.iter().map(entry).collect()
     }
 
     fn names(themes: &Themes) -> Vec<&str> {
@@ -298,16 +313,16 @@ mod tests {
         assert_eq!(names(&first), ["Acme"]);
         let again = Themes::read(Some(pack("Acme", 4)), None);
         assert_eq!(again.in_use, first.in_use);
-        let kept = Themes::read(Some(pack("Acme", 4)), Some(list(&first)));
+        let kept = Themes::read(Some(pack("Acme", 4)), Some(first.list()));
         assert_eq!(kept.own, first.own);
         // The same name again is a newer version; another is another theme.
-        let newer = Themes::read(Some(pack("acme ", 9)), Some(list(&first)));
+        let newer = Themes::read(Some(pack("acme ", 9)), Some(first.list()));
         assert_eq!(newer.in_use, first.in_use);
         assert_eq!(
             (names(&newer), newer.own[0].pack.radius),
             (vec!["acme "], Some(9))
         );
-        let other = Themes::read(Some(pack("Beta", 4)), Some(list(&first)));
+        let other = Themes::read(Some(pack("Beta", 4)), Some(first.list()));
         assert_eq!(names(&other), ["Acme", "Beta"]);
         assert_eq!(other.in_use, other.own[1].id);
     }
@@ -358,6 +373,31 @@ mod tests {
         // Nor for one stored through the API.
         let first = Themes::read(Some(pack("Acme", 4)), None).in_use;
         assert_ne!(Themes::read(Some(pack("Acme", 9)), None).in_use, first);
+    }
+
+    /// Also not for the very same theme, stored through the API once more
+    /// after it was deleted. Its new slug stays from one read to the next.
+    #[test]
+    fn a_deleted_themes_slug_is_not_used_again() {
+        let mut themes = Themes::read(Some(pack("Acme", 4)), None);
+        let first = themes.in_use.clone();
+        themes.remove(&first);
+        let list = themes.list();
+        let again = Themes::read(Some(pack("Acme", 4)), Some(list.clone()));
+        assert_eq!(names(&again), ["Acme"]);
+        assert_ne!(again.in_use, first);
+        assert_eq!(
+            Themes::read(Some(pack("Acme", 4)), Some(list)).in_use,
+            again.in_use
+        );
+        let kept = Themes::read(Some(pack("Acme", 4)), Some(again.list()));
+        assert_eq!((kept.own, kept.gone), (again.own, vec![first]));
+
+        for n in 0..=MAX_GONE {
+            themes.remove(&format!("own-{n}"));
+        }
+        assert_eq!(themes.gone.len(), MAX_GONE);
+        assert_eq!(themes.gone.last(), Some(&format!("own-{MAX_GONE}")));
     }
 
     #[test]

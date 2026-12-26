@@ -447,6 +447,34 @@ async fn an_old_tab_never_saves_over_a_theme_with_the_same_name() {
     assert_eq!(stored(&app, account).await.unwrap()["radius"], 9);
 }
 
+/// The same when the theme came from the API, and the very same one is
+/// stored again after it was deleted.
+#[tokio::test]
+async fn an_old_tab_never_saves_over_a_theme_stored_again() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    set_theme(&app, account, &acme()).await;
+    let old = slug(&gallery(&app, &owner).await, "Acme");
+    choose(&app, &owner, "harbour").await;
+    let delete = format!("/account/theme/{old}/delete");
+    let deleted = app.post(&delete).cookie(&owner).send().await;
+    assert!(deleted.redirect().is_some(), "{}", deleted.text);
+    set_theme(&app, account, &acme()).await;
+    let html = gallery(&app, &owner).await;
+    let new = slug(&html, "Acme");
+    assert_ne!(new, old);
+    assert!(is_in_use(&html, &new));
+
+    let late = save(&app, &owner, "Acme", "12", &old).await;
+    assert_eq!(late.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stored(&app, account).await, Some(json!(acme())));
+    // From a page that knows the new one, it is saved.
+    let saved = save(&app, &owner, "Acme", "12", &new).await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme"]);
+}
+
 /// Two cards with one name could not be told apart.
 #[tokio::test]
 async fn a_theme_needs_a_name_no_other_has() {
