@@ -11,6 +11,64 @@ cut.
 
 ## Unreleased
 
+- **Check now:** a monitor can be checked at once from its row, its page,
+  an incident, quick search or, for many, the bulk bar, and through
+  `POST /api/v1/monitors/{id}/check`. The result is listed with the others and
+  can open or resolve an incident. Asking often leaves the uptime alone, adds
+  nothing toward "Down after", and holds up no scheduled check. Agents and
+  heartbeats run on their own time and have no button. A monitor that is added, resumed, or changed in what it checks is also
+  checked at once, instead of an interval later.
+
+- The Monitors list shows what each monitor checks, or why it is down, and
+  its 30-day uptime. It can be filtered by status, type, group, tag, agent
+  and missing alerts, with the number of monitors each choice would show
+  beside the other filters, and searched by address, group and tag as well as
+  name. Filters in use are listed above the table and go away one by one. Any column heading sorts.
+  A row opens to its last check and to View, Check now, Pause, Edit and
+  Duplicate.
+
+- A monitor's page starts with what is wrong, since when and why, with the
+  buttons to act on it beside its name. It says when the next check runs,
+  how long the monitor was down in each period, and how its response times
+  were, and can list only the failed checks. Heartbeats show when the last
+  ping came and when the next is due.
+
+- Incidents can be filtered by state, monitor, period and cause. Ongoing
+  ones come first however old they are, here and under the bell. An
+  incident's page has its duration, a timeline from the outage to the
+  recovery, and the way to the monitor's other incidents.
+
+- Quick search (Ctrl K) also acts: "pause orders", "check orders", "new
+  channel". It finds monitors by address, and offers to add one for an
+  address nothing checks yet.
+
+- A monitor can be duplicated. Headers that may hold a secret are left out
+  and named, to enter again.
+
+- Buttons say what they did in a short notice, with a button that takes a
+  pause back, and no longer reload the page or lose a selection. A form is
+  sent once however often its button is pressed, a notice says when the
+  server cannot be reached, and signing in again after a session has ended
+  leads back to the page.
+
+- Keyboard shortcuts: `/` searches the page, `?` lists the rest. They can
+  be turned off there.
+
+- Fixed: deleting monitors from the bulk bar asks first. The question was
+  there but never shown.
+
+- Fixed: a heartbeat whose pings are not stored read as 0% up on the
+  Monitors list after one that did not come. It is counted by the clock now,
+  as on its own page.
+
+- A paused monitor's uptime ends at the pause, and does not go on counting
+  an outage nobody watched the end of. Times "ago" are rounded down, as
+  durations are.
+
+- API: `GET /incidents` takes `status`, `monitor_id`, `since` and `q`,
+  `GET /monitors/{id}/incidents` takes `status`, and
+  `GET /monitors/{id}/results` takes `outcome=down`.
+
 - Setting up a monitor takes less: the name is optional (the host is used),
   `https://` is assumed when a URL has no scheme, options most checks do not
   need are folded away, and the form lists the account's alert channels with
@@ -22,9 +80,16 @@ cut.
   shown and can add an alert channel to them. The table no longer jumps when
   a monitor is selected.
 
+- The lists under Settings, Status Pages and Maintenance say more in less
+  room: how many monitors use a channel, when a token expires, whether a
+  status page is up, how long a window has left. Long lists have a search
+  field. A channel can be turned off and on from the list, a past window can
+  be repeated, and monitors can be found and ticked together when planning
+  maintenance or editing a status page. Saving and deleting there say so.
+
 - Times are shown in the browser's time zone, with the zone named. The
-  Maintenance page, where windows are planned, and pages without scripts
-  stay in UTC.
+  maintenance form is filled in in UTC and shows the same times in the
+  browser's zone. Pages without scripts stay in UTC.
 
 - A monitor's page updates itself while it waits for a first check or is
   down. Status pages say how many services are down. On phones, check
