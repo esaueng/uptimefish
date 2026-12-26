@@ -1044,6 +1044,19 @@ impl Storage for Store {
         Ok(())
     }
 
+    async fn add_monitor_channel(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        channel: ChannelId,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        ensure_monitor(&mut tx, account, monitor).await?;
+        let added = channels::add_to_monitor(&mut tx, account, monitor, channel).await?;
+        tx.commit().await?;
+        Ok(added)
+    }
+
     async fn monitor_channels(
         &self,
         account: AccountId,

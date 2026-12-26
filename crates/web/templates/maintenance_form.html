@@ -24,6 +24,11 @@
       <button type="button" class="button small" data-start-now>{% call i::icon("clock") %}{% endcall %}Start now</button>
     </div>
     <p class="window-words" data-window-words aria-live="polite"></p>
+    {#- For an hour that comes twice when the clocks go back. -#}
+    <div class="twins">
+      <button type="button" class="button small" data-twin="#f-starts_at" hidden></button>
+      <button type="button" class="button small" data-twin="#f-ends_at" hidden></button>
+    </div>
   </fieldset>
   <fieldset class="group">
     <legend>Monitors</legend>

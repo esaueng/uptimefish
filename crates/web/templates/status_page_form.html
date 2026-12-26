@@ -16,7 +16,7 @@
   {% call m::input("title", "Title", form.title, "text", "What visitors see at the top, such as Acme status.", errors) %}{% endcall %}
   <div class="field{% if errors.has("slug") %} has-error{% endif %}">
     <label for="f-slug">Address</label>
-    <div class="with-prefix"><span id="slug-base">{{ base }}</span><input id="f-slug" name="slug" type="text" value="{{ form.slug }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if is_new() %} data-slug-from="#f-title"{% endif %}{% if errors.has("slug") %} aria-invalid="true" aria-describedby="slug-base e-slug"{% else %} aria-describedby="slug-base h-slug"{% endif %}></div>
+    <div class="with-prefix"><span id="slug-base">{{ base }}</span><input id="f-slug" name="slug" type="text" value="{{ form.slug }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if is_new() %} data-slug-from="#f-title"{% endif %}{% if errors.has("slug") %} aria-invalid="true" aria-describedby="slug-base e-slug"{% else %} aria-describedby="slug-base h-slug"{% endif %}>{% if is_new() %}<input type="hidden" name="slug_typed" value="{% if form.slug_typed %}on{% endif %}" data-slug-typed>{% endif %}</div>
     <p class="hint" id="h-slug">The end of the page's link. Lowercase letters, digits and hyphens.</p>
     {% if let Some(message) = errors.get("slug") %}<p class="error" id="e-slug">{{ message }}</p>{% endif %}
   </div>

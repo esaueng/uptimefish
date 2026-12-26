@@ -134,6 +134,9 @@ const BAD_BAR_WINDOW: &str = "Choose the last 24 hours or the last 90 days.";
 /// The page form's fields.
 pub(crate) struct PageForm {
     pub slug: String,
+    /// The address was typed, not made from the title by `quickfill.js`,
+    /// which sends this along to know it when the form is shown again.
+    pub slug_typed: bool,
     pub title: String,
     pub description: String,
     pub published: bool,
@@ -309,6 +312,7 @@ impl PageForm {
         match page {
             Some(page) => Self {
                 slug: page.slug.clone(),
+                slug_typed: false,
                 title: page.title.clone(),
                 description: page.description.clone(),
                 published: page.published,
@@ -323,6 +327,7 @@ impl PageForm {
             },
             None => Self {
                 slug: String::new(),
+                slug_typed: false,
                 title: String::new(),
                 description: String::new(),
                 published: false,
@@ -338,7 +343,7 @@ impl PageForm {
         }
     }
 
-    /// Reads posted fields over the choices: `slug`, `title`,
+    /// Reads posted fields over the choices: `slug`, `slug_typed`, `title`,
     /// `description`, `published`, `custom_hostname`, `bar_window`,
     /// `subscriptions_enabled`, `use_theme`, `section_name_{n}` for each
     /// section from 1, and per monitor `listed_{id}`, `section_{id}`,
@@ -364,6 +369,7 @@ impl PageForm {
         for (name, value) in fields {
             match name.as_str() {
                 "slug" => self.slug = value.trim().to_owned(),
+                "slug_typed" => self.slug_typed = !value.is_empty(),
                 "title" => self.title = value,
                 "description" => self.description = value,
                 "published" => self.published = !value.is_empty(),

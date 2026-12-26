@@ -14,7 +14,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, MutexGuard};
-use uptimefish_api::actions;
+use uptimefish_api::{ApiError, actions};
 use uptimefish_core::theme::{PRESETS, Preset, ThemePack};
 use uptimefish_storage::AccountId;
 
@@ -100,7 +100,7 @@ impl Themes {
                 Ok(pack) => {
                     let id = entry["id"]
                         .as_str()
-                        .map_or_else(|| themes.new_id(&pack.name), str::to_owned);
+                        .map_or_else(|| themes.new_id(&pack), str::to_owned);
                     themes.own.push(OwnTheme { id, pack });
                 }
                 Err(_) => themes.unread.push(entry),
@@ -174,6 +174,20 @@ impl Themes {
             .unwrap_or(name)
     }
 
+    /// Adds a theme made in the studio. Its slug is drawn at random, so that
+    /// a tab still open on a deleted theme never saves over another that
+    /// was given the same name.
+    pub(crate) fn add(&mut self, pack: ThemePack) -> Result<(), WebError> {
+        let mut bytes = [0; 6];
+        getrandom::fill(&mut bytes).map_err(|error| {
+            tracing::error!(%error, "no randomness");
+            ApiError::internal()
+        })?;
+        let id = format!("own-{}", hex(&bytes));
+        self.own.push(OwnTheme { id, pack });
+        Ok(())
+    }
+
     /// Puts `pack` in the list, over the theme `id` or as a new one, and
     /// returns its slug.
     pub(crate) fn put(&mut self, id: Option<&str>, pack: ThemePack) -> String {
@@ -181,7 +195,7 @@ impl Themes {
             own.pack = pack;
             return own.id.clone();
         }
-        let id = self.new_id(&pack.name);
+        let id = self.new_id(&pack);
         self.own.push(OwnTheme {
             id: id.clone(),
             pack,
@@ -194,13 +208,15 @@ impl Themes {
         self.own.retain(|own| own.id != id);
     }
 
-    /// A slug for a new theme called `name`. It follows from the name, so a
-    /// theme stored through the API has the same one each time it is read,
-    /// before it is in the list.
-    fn new_id(&self, name: &str) -> String {
+    /// A slug for a theme that was stored without one. It follows from the
+    /// whole pack, so a theme stored through the API has the same one each
+    /// time it is read, before it is in the list, and another of its name
+    /// does not.
+    fn new_id(&self, pack: &ThemePack) -> String {
+        let pack = json!(pack);
         (0_u32..)
             .map(|n| {
-                let digest = Sha256::digest(format!("{n} {}", name.trim().to_lowercase()));
+                let digest = Sha256::digest(format!("{n} {pack}"));
                 format!("own-{}", hex(&digest[..6]))
             })
             .find(|id| self.own(id).is_none())
@@ -328,6 +344,20 @@ mod tests {
         assert_eq!(names(&themes), ["Beta", "Acme"]);
         themes.remove(&acme);
         assert_eq!(names(&themes), ["Acme"]);
+    }
+
+    /// A page open on a theme names it by its slug, also once it is gone.
+    #[test]
+    fn a_slug_is_not_used_again_for_another_theme() {
+        let mut themes = Themes::read(None, None);
+        themes.add(pack("Acme", 4)).unwrap();
+        let first = themes.own[0].id.clone();
+        themes.remove(&first);
+        themes.add(pack("Acme", 4)).unwrap();
+        assert_ne!(themes.own[0].id, first);
+        // Nor for one stored through the API.
+        let first = Themes::read(Some(pack("Acme", 4)), None).in_use;
+        assert_ne!(Themes::read(Some(pack("Acme", 9)), None).in_use, first);
     }
 
     #[test]

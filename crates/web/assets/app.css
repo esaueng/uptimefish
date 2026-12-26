@@ -1572,6 +1572,8 @@ details.more > .fields { display: grid; gap: var(--s5); }
 .quick-times .chip[aria-pressed="true"] { background: var(--primary-bg); }
 .window-words { color: var(--text-2); }
 .window-words:empty { display: none; }
+.twins { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.twins:not(:has(> :not([hidden]))) { display: none; }
 
 /* Maintenance: open windows in cards, the rest in rows. */
 .window-now { grid-template-columns: auto minmax(0, 1fr) auto; border-color: var(--maint-line); background: var(--maint-soft); }
@@ -1684,7 +1686,7 @@ body.public .sp-head { display: flex; align-items: flex-start; justify-content: 
   .incident-rows .lasted { grid-area: lasted; }
   .incident-rows > li > .button { grid-area: go; }
   .starters .chip, .quick-times .chip, .incident-tools .chip { min-height: 44px; }
-  .quick-times .button { min-height: 44px; }
+  :is(.quick-times, .twins) .button { min-height: 44px; }
   .incident-tools .chips { width: 100%; }
   .incident-tools .chip { flex: 1 1 auto; justify-content: center; }
   .incident-tools .toolbar-search { flex: 1 0 100%; max-width: none; }

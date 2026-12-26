@@ -426,6 +426,42 @@ async fn channels_say_how_many_monitors_use_them() {
     }
 }
 
+/// Channels added at the same moment all alert for the monitors there are.
+#[tokio::test]
+async fn channels_added_at_once_keep_each_other() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut monitors = Vec::new();
+    for name in ["One", "Two", "Three"] {
+        let id = app.http_monitor(account, name, "https://example.com/");
+        monitors.push(id.await);
+    }
+    let create = async |name: String| {
+        app.post("/channels")
+            .cookie(&owner)
+            .form(&[
+                ("kind", "webhook"),
+                ("name", &name),
+                ("url", "https://hook.example/"),
+                ("enabled", "on"),
+                ("existing", "on"),
+            ])
+            .send()
+            .await
+    };
+    for round in 0..10 {
+        let (a, b) = tokio::join!(create(format!("A{round}")), create(format!("B{round}")));
+        for made in [a, b] {
+            assert_eq!(made.redirect(), Some("/channels"), "{}", made.text);
+        }
+        for monitor in &monitors {
+            let alerts = app.alerts(account, *monitor).await;
+            assert_eq!(alerts.len(), 2 * (round + 1), "round {round}");
+        }
+    }
+}
+
 /// A new channel can be used for the monitors there are, beside the
 /// channels they have.
 #[tokio::test]

@@ -227,6 +227,12 @@ async fn maintenance_is_split_into_now_next_and_over() {
         let button = format!(r#"data-minutes="{minutes}""#);
         assert!(form.text.contains(&button), "{button}");
     }
+    // For an hour that comes twice, quickfill.js offers the other one.
+    for field in ["f-starts_at", "f-ends_at"] {
+        assert!(form.text.contains(&format!(r#"id="{field}""#)));
+        let button = format!(r##"data-twin="#{field}" hidden></button>"##);
+        assert!(form.text.contains(&button), "{button}");
+    }
 }
 
 #[tokio::test]
@@ -314,6 +320,16 @@ async fn only_a_new_pages_address_follows_its_title() {
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(refused.text.contains("Enter only the domain"));
     assert!(refused.text.contains(follows));
+    // One that was typed is known as such, also when it is what the title
+    // makes.
+    let typed = |on: &str| format!(r#"name="slug_typed" value="{on}" data-slug-typed"#);
+    assert!(new.text.contains(&typed("")) && added.text.contains(&typed("")));
+    let mut own = fields("add").to_vec();
+    own.push(("slug_typed", "on"));
+    let shown = app.post("/status-pages").cookie(&owner).form(&own);
+    assert!(shown.send().await.ok().text.contains(&typed("on")));
+    let script = include_str!("../../assets/js/quickfill.js");
+    assert!(script.contains("!slugTyped()?.value && address.value === slug(title.value)"));
 
     // Links to a page that is there already must keep working.
     let path = format!("/status-pages/{page}");
@@ -392,6 +408,17 @@ async fn public_pages_explain_their_squares_and_fold_old_incidents() {
         );
     }
     assert!(page.text.contains(r#"<div role="status"><h2>"#));
+    // Email updates can be turned on or off while the page is open: these
+    // are what the script finds them and their places by.
+    let script = include_str!("../../assets/js/public.js");
+    assert!(script.contains("syncSubscribe(next);"));
+    for (part, found_by) in [
+        (r#"<div class="sp-tools">"#, r#"".sp-tools""#),
+        (r#"<footer class="sp-foot">"#, r#"".sp-foot""#),
+    ] {
+        assert!(page.text.contains(part), "{part}");
+        assert!(script.contains(found_by), "{found_by}");
+    }
 
     for n in (1..=10).rev() {
         over(&app, api, n * DAY).await;

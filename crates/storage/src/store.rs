@@ -834,6 +834,17 @@ pub trait Storage: Send + Sync + 'static {
         channels: &[ChannelId],
     ) -> Result<()>;
 
+    /// Adds a channel to those that alert for a monitor, keeping the others,
+    /// also those added at the same time. Returns whether it was not among
+    /// them yet. `NotFound`, changing nothing, if the monitor or the channel
+    /// is not in `account`.
+    async fn add_monitor_channel(
+        &self,
+        account: AccountId,
+        monitor: MonitorId,
+        channel: ChannelId,
+    ) -> Result<bool>;
+
     /// The channels that alert for a monitor, enabled or not.
     async fn monitor_channels(
         &self,

@@ -51,8 +51,9 @@ cut.
   maintenance, and refreshes itself once a minute while it is open.
 
 - Maintenance is split into in progress, upcoming and past, and is planned
-  in the browser's time zone; it was UTC. A window can start now with
-  one click. One that has already ended is refused.
+  in the browser's time zone; it was UTC. When the clocks go back, the form
+  says which of the two hours it means and offers the other. A window can
+  start now with one click. One that has already ended is refused.
 
 - Channels explain where to find each service's URL or token, and keep what
   was typed when the kind changes. A new channel can be used at once
@@ -68,6 +69,9 @@ cut.
   pages can be read with the arrow keys, and states keep their shapes in
   forced colours.
 
+- Channels added to a monitor at the same moment, in the dashboard or with
+  `PUT /monitors/{id}/channels/{channel}`, no longer replace each other.
+
 ### Breaking
 
 - The Basic look is gone, and with it the Fish/Basic switch in the account
@@ -78,7 +82,8 @@ cut.
   responses and exports; older exports still import.
 
 - Rust code that uses `uptimefish_storage` must drop `PageLook` and the
-  `look` fields of `StatusPage` and `StatusPageInput`. In `uptimefish_api`,
+  `look` fields of `StatusPage` and `StatusPageInput`, and implementations of
+  `Storage` must add `add_monitor_channel`. In `uptimefish_api`,
   `ExportStatusPage` has no `look` and `PageInput::look` is a placeholder to
   fill with `Default::default()`. In
   `uptimefish_core::theme`, code that builds a `ThemePack` or `Preset` with

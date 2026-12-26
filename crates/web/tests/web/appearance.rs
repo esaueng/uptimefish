@@ -419,6 +419,34 @@ async fn an_account_keeps_every_theme_it_makes() {
     assert_eq!(stored(&app, account).await.unwrap()["radius"], 12);
 }
 
+/// A studio left open on a theme that was deleted since never saves over
+/// another theme that was given its name.
+#[tokio::test]
+async fn an_old_tab_never_saves_over_a_theme_with_the_same_name() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let account = app.account_of(OWNER).await;
+    save(&app, &owner, "Acme", "4", "fish").await;
+    let old = slug(&gallery(&app, &owner).await, "Acme");
+    choose(&app, &owner, "harbour").await;
+    let delete = format!("/account/theme/{old}/delete");
+    let deleted = app.post(&delete).cookie(&owner).send().await;
+    assert!(deleted.redirect().is_some(), "{}", deleted.text);
+    let saved = save(&app, &owner, "Acme", "9", "harbour").await;
+    assert!(saved.redirect().is_some(), "{}", saved.text);
+    assert_ne!(slug(&gallery(&app, &owner).await, "Acme"), old);
+
+    let late = save(&app, &owner, "Acme", "12", &old).await;
+    assert_eq!(late.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        late.text.contains("You already have a theme called Acme."),
+        "{}",
+        late.text
+    );
+    assert_eq!(own_themes(&gallery(&app, &owner).await), ["Acme"]);
+    assert_eq!(stored(&app, account).await.unwrap()["radius"], 9);
+}
+
 /// Two cards with one name could not be told apart.
 #[tokio::test]
 async fn a_theme_needs_a_name_no_other_has() {

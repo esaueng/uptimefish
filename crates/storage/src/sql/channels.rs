@@ -168,6 +168,33 @@ pub(super) async fn set_for_monitor(
     Ok(())
 }
 
+/// Adds one channel to the monitor's, and returns whether it was not among
+/// them yet. The caller has checked the monitor is in the account and runs
+/// this in a transaction. Locks the monitor as [`set_for_monitor`] does, so
+/// that a replacement cannot insert the same link in between.
+pub(super) async fn add_to_monitor(
+    conn: &mut Conn,
+    account: AccountId,
+    monitor: MonitorId,
+    id: ChannelId,
+) -> Result<bool> {
+    lock_row(&mut *conn, LOCK_MONITOR, sql_id(monitor.get())).await?;
+    sqlx::query("SELECT 1 FROM channels WHERE id = $1 AND account_id = $2")
+        .bind(sql_id(id.get()))
+        .bind(sql_id(account.get()))
+        .fetch_one(&mut *conn)
+        .await?;
+    let added = sqlx::query(
+        "INSERT INTO monitor_channels (monitor_id, channel_id) VALUES ($1, $2) \
+         ON CONFLICT (monitor_id, channel_id) DO NOTHING",
+    )
+    .bind(sql_id(monitor.get()))
+    .bind(sql_id(id.get()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(added.rows_affected() > 0)
+}
+
 pub(super) async fn for_monitor(
     conn: &mut Conn,
     account: AccountId,

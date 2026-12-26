@@ -979,8 +979,12 @@ pub(crate) async fn save(
     match parsed {
         Ok(pack) if problems.is_empty() => {
             let value = json!(pack);
-            if own {
-                themes.put(target.as_deref(), pack);
+            match &target {
+                _ if !own => {}
+                Some(id) => {
+                    themes.put(Some(id), pack);
+                }
+                None => themes.add(pack)?,
             }
             // The list first: if the second write fails, nothing is lost.
             themes.keep(&state, &user).await?;

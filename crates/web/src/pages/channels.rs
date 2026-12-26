@@ -1,6 +1,6 @@
 //! Notification channels: list, create, edit, delete and send a test.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use axum::Form;
@@ -10,7 +10,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use uptimefish_api::actions::{self, ChannelChange};
 use uptimefish_core::MonitorId;
-use uptimefish_storage::{ChannelId, StorageError};
+use uptimefish_storage::ChannelId;
 
 use super::monitors::path_id;
 use super::{Confirm, UNSEARCHED, html, html_with};
@@ -291,16 +291,15 @@ pub(crate) async fn alert_for(
     channel: ChannelId,
     monitors: &[MonitorId],
 ) -> Result<(), WebError> {
-    let storage = state.api().storage();
     for &monitor in monitors {
-        let linked = match storage.monitor_channels(user.account(), monitor).await {
-            // Deleted meanwhile, which must not cost the others theirs.
-            Err(StorageError::NotFound) => continue,
-            linked => linked?,
-        };
-        let mut linked: BTreeSet<_> = linked.into_iter().map(|channel| channel.id).collect();
-        if linked.insert(channel) {
-            actions::set_monitor_channels(state.api(), user, monitor, linked).await?;
+        match actions::add_monitor_channel(state.api(), user, monitor, channel).await {
+            // The monitor was deleted meanwhile, which must not cost the
+            // others theirs. Without the channel there is nothing to add.
+            Err(error) if error.status() == StatusCode::NOT_FOUND => {
+                let storage = state.api().storage();
+                storage.channel(user.account(), channel).await?;
+            }
+            added => added?,
         }
     }
     Ok(())

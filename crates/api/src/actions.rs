@@ -13,7 +13,8 @@ pub use crate::routes::agents::{
 };
 pub use crate::routes::auth::setup_owner;
 pub use crate::routes::channels::{
-    ChannelChange, create_channel, set_monitor_channels, test_channel, update_channel,
+    ChannelChange, add_monitor_channel, create_channel, set_monitor_channels, test_channel,
+    update_channel,
 };
 pub use crate::routes::checks::{CheckNow, check_now, request_checks};
 pub use crate::routes::groups::create_monitor_group;

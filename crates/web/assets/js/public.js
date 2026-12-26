@@ -60,6 +60,23 @@ function syncParts(live, fresh) {
   had.forEach((part) => part.remove());
 }
 
+/** Email updates can be turned on or off meanwhile. What is there in both
+    stays as it is, with an address half typed. */
+function syncSubscribe(next) {
+  [
+    ['.sp-tools > a[href="#subscribe"]', (link) => document.querySelector(".sp-tools").prepend(link)],
+    ["#subscribe", (form) => document.querySelector(".sp-foot").before(form)],
+  ].forEach(([selector, add]) => {
+    const now = document.querySelector(selector);
+    const fresh = next.querySelector(selector);
+    if (now && !fresh) {
+      now.remove();
+    } else if (fresh && !now) {
+      add(fresh);
+    }
+  });
+}
+
 const builtAt = (root) => Date.parse(root.querySelector(".sp-updated time")?.getAttribute("datetime"));
 
 async function update() {
@@ -76,6 +93,7 @@ async function update() {
   }
   refresh(next); // Its times in the reader's zone too, or all would differ.
   syncParts(document.getElementById("live"), fresh);
+  syncSubscribe(next);
   // Last, so the time never speaks for anything older than itself.
   sync(document.querySelector(".sp-updated"), next.querySelector(".sp-updated"));
 }

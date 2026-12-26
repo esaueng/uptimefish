@@ -140,6 +140,27 @@ async fn monitor_links_replace_atomically(store: Arc<dyn Storage>) {
         .set_monitor_channels(acme.id, id, &[chat.id])
         .await
         .unwrap();
+    // Adding one keeps the others, and says whether it was new.
+    for new in [true, false] {
+        let added = store.add_monitor_channel(acme.id, id, mail.id).await;
+        assert_eq!(added.unwrap(), new);
+        assert_eq!(
+            store.monitor_channels(acme.id, id).await.unwrap(),
+            [mail.clone(), chat.clone()]
+        );
+    }
+    for (account, channel) in [(acme.id, foreign.id), (other.id, foreign.id)] {
+        assert!(matches!(
+            store.add_monitor_channel(account, id, channel).await,
+            Err(StorageError::NotFound)
+        ));
+    }
+    assert_eq!(store.monitor_channels(acme.id, id).await.unwrap().len(), 2);
+
+    store
+        .set_monitor_channels(acme.id, id, &[chat.id])
+        .await
+        .unwrap();
     assert_eq!(
         store.monitor_channels(acme.id, id).await.unwrap(),
         std::slice::from_ref(&chat)
