@@ -66,7 +66,7 @@ fn words(html: &str, start: &str, end: &str) -> String {
 }
 
 fn timing(html: &str) -> String {
-    words(html, "<p class=\"timing\">", "</p>")
+    words(html, "<p class=\"checked\">", "</p>")
 }
 
 fn rows(html: &str) -> usize {
@@ -99,6 +99,10 @@ async fn the_actions_follow_the_monitor() {
         .http_monitor(account, "Site", "https://example.com/a?b=1&c=2")
         .await;
     let path = format!("/monitors/{id}");
+    // There are incidents to view only once there was one.
+    let html = page(&app, &owner, &path).await;
+    assert!(!html.contains("href=\"/incidents?monitor="));
+    app.incident(id).await;
     let html = page(&app, &owner, &path).await;
     for (action, key) in [("check", "c"), ("pause", "p")] {
         assert!(html.contains(&format!(
@@ -139,7 +143,7 @@ async fn the_actions_follow_the_monitor() {
     let html = page(&app, &owner, &format!("/monitors/{dns}")).await;
     assert!(html.contains("<span class=\"target\">MX example.com</span>"));
     assert!(html.contains("data-copy=\"example.com\""));
-    assert!(!html.contains("Open the address"));
+    assert!(!html.contains("target=\"_blank\""));
 
     // A heartbeat has nothing to check, to open or to copy.
     let job = Check::Heartbeat(HeartbeatCheck {
@@ -148,7 +152,7 @@ async fn the_actions_follow_the_monitor() {
     let job = app.monitor(account, "Job", job).await;
     let html = page(&app, &owner, &format!("/monitors/{job}")).await;
     assert!(!html.contains(&format!("/monitors/{job}/check")));
-    assert!(!html.contains("Open the address") && !html.contains("Copy the address"));
+    assert!(!html.contains("target=\"_blank\"") && !html.contains("Copy the address"));
     assert!(!html.contains("data-series"), "it has no response time");
 }
 
@@ -163,6 +167,7 @@ async fn viewers_get_the_actions_that_only_read() {
         .http_monitor(account, "Site", "https://example.com/")
         .await;
     app.channel(account, "Ops", true).await;
+    app.incident(id).await;
     app.store
         .create_maintenance(
             account,
@@ -179,10 +184,10 @@ async fn viewers_get_the_actions_that_only_read() {
         .unwrap();
     let html = page(&app, &viewer, &format!("/monitors/{id}")).await;
     for shown in [
-        "Open the address",
+        "href=\"https://example.com/\" target=\"_blank\"",
         "Copy the address",
         &format!("href=\"/incidents?monitor={id}\""),
-        "Nobody is told when it goes down.",
+        "Nobody is told when this goes down.",
         "Move &#60;b&#62;racks&#60;/b&#62;",
     ] {
         assert!(html.contains(shown), "{shown}");
@@ -480,13 +485,8 @@ async fn an_outage_is_said_at_the_top() {
     let failed = result(id, ago(&app, MINUTE), Some(Failure::Dns));
     app.store.append_results(&[failed]).await.unwrap();
     let html = page(&app, &owner, &path).await;
-    let notices = |html: &str| {
-        words(
-            html,
-            "class=\"monitor-notices\">",
-            "<div class=\"monitor-grid\"",
-        )
-    };
+    let notices = |html: &str| words(html, "class=\"monitor-notices\">", "<section");
+    let state = |html: &str| words(html, "<p class=\"state\">", "</p>");
     assert!(
         notices(&html).starts_with(
             "The latest check failed: DNS lookup failed. It counts as down once 3 scheduled checks in a row have failed."
@@ -494,26 +494,26 @@ async fn an_outage_is_said_at_the_top() {
         "{}",
         notices(&html)
     );
-    assert!(words(&html, "<p class=\"subtitle\">", "</p>").starts_with("Up for 1d"));
+    assert_eq!(state(&html), "Up for 1d");
 
     let incident = app.incident(id).await;
     let html = page(&app, &owner, &path).await;
-    assert!(
-        notices(&html).starts_with("Down since 31 Dec 2025 23:50, for 10m: HTTP 503. View the"),
-        "{}",
-        notices(&html)
+    assert_eq!(
+        state(&html),
+        "Down for 10m, since 31 Dec 2025 23:50 · Incident: HTTP 503"
     );
     assert!(html.contains(&format!(
         "id=\"open-incident\" href=\"/incidents/{}\"",
         incident.id
     )));
     assert!(!html.contains("The latest check failed"));
-    assert!(!words(&html, "<p class=\"subtitle\">", "</p>").contains("for 10m"));
+    assert!(!notices(&html).contains("Down"), "it is said once");
 
     // Paused, it is not looked at, so it is not called down.
     change(&app, account, id, |monitor| monitor.paused = true).await;
     let html = page(&app, &owner, &path).await;
-    assert!(!html.contains("Down since"));
+    assert!(state(&html).starts_with("Paused"), "{}", state(&html));
+    assert!(!html.contains("open-incident") && !html.contains(">Down<"));
 }
 
 /// A low uptime says in words how much was missing.
@@ -536,11 +536,11 @@ async fn figures_say_what_was_missing() {
     app.store.append_results(&checks).await.unwrap();
     let html = page(&app, &owner, &path).await;
     assert!(html.contains(
-        "Uptime 24h</span><span class=\"v\">99.00%</span><span class=\"about low\">1 failed check<"
+        "Uptime 24h</span><span class=\"v\">99.00%</span><span class=\"figure-note low\">1 of 100 failed<"
     ));
     // (98 * 100 + 12500) / 99.
     assert!(html.contains(
-        "Response 24h</span><span class=\"v\">225 ms</span><span class=\"about\">average, slowest 12.5 s<"
+        "Response 24h</span><span class=\"v\">225 ms</span><span class=\"figure-note\">Average, slowest 12.5 s<"
     ));
 
     // An outage from before the last day counts for the part within it.
@@ -570,6 +570,8 @@ async fn figures_say_what_was_missing() {
     // A period ends a millisecond from now, to have what happens now.
     assert!(note("24h").contains("29m down") || note("24h").contains("30m down"));
     assert!(note("7d").contains("1h 30m down"), "{}", note("7d"));
+    // How many checks that was stays beside it.
+    assert!(note("7d").contains("1 of 100 failed"), "{}", note("7d"));
 
     // A heartbeat stores only what it missed, so its uptime counts time.
     let job = Check::Heartbeat(HeartbeatCheck {
@@ -586,7 +588,7 @@ async fn figures_say_what_was_missing() {
     let html = page(&app, &owner, &path).await;
     assert!(
         html.contains(
-            "Uptime 24h</span><span class=\"v\">100.00%</span><span class=\"about \">1 missed ping<"
+            "Uptime 24h</span><span class=\"v\">100.00%</span><span class=\"figure-note \">1 missed ping<"
         ),
         "{html}"
     );
@@ -632,7 +634,8 @@ async fn a_pause_stops_the_clock() {
     // Paused longer than the period: there is no figure for it.
     app.clock.advance(Duration::from_secs(3 * 86_400));
     for id in [fine, late, site] {
-        assert_eq!(figure(id, "24h").await, "–");
+        let checks = if id == site { "No checks" } else { "" };
+        assert_eq!(figure(id, "24h").await, format!("–{checks}"));
     }
     let list = page(&app, &owner, "/").await;
     assert!(!list.contains(">100%</span>"));
@@ -658,7 +661,7 @@ async fn certificates_warn_before_they_fail() {
         let html = page(&app, &owner, &format!("/monitors/{id}")).await;
         let figure = format!(
             "<span class=\"v\">{days} <small>days left</small></span>\
-             <span class=\"about {class}\">fails at 14 days</span>"
+             <span class=\"figure-note {class}\">Fails at 14 days</span>"
         );
         assert!(html.contains(&figure), "{days}");
     }
@@ -707,8 +710,8 @@ async fn results_have_a_filter_and_more() {
     for link in [
         "id=\"results-failed\" href=\"{path}?range=7d&#38;results=failed\" aria-current=\"true\"",
         "id=\"results-all\" href=\"{path}?range=7d\">",
-        "id=\"range-24h\" href=\"{path}?results=failed\">",
-        "id=\"range-30d\" href=\"{path}?range=30d&#38;results=failed\">",
+        "id=\"range-24h\" href=\"{path}?results=failed\" data-range=\"{path}/series.json?range=24h\">",
+        "id=\"range-30d\" href=\"{path}?range=30d&#38;results=failed\" data-range=\"{path}/series.json?range=30d\">",
         "hx-get=\"{path}/live?range=7d&#38;results=failed\"",
     ] {
         let link = link.replace("{path}", &path);
@@ -727,17 +730,20 @@ async fn results_have_a_filter_and_more() {
             "{group}"
         );
         assert!(group.contains("#monitor-head,"), "{group}");
-        for part in refresh.split(',') {
+        // The ranges, which keep the filter, are the script's to change.
+        for part in refresh.split(',').chain(["#chart-range"]) {
             assert!(group.contains(part), "{part} in {group}");
         }
     }
-    assert_eq!(groups, 2, "the ranges and the filter");
+    assert_eq!(groups, 1, "the filter");
 
     // More in steps, up to a bound, whatever the address asks for.
     let mut next = format!("{path}?range=30d");
     for count in [15, 50, 100, 200] {
         let html = page(&app, &owner, &next).await;
         assert_eq!(rows(&html), count);
+        // The filter's links and the one for more.
+        assert_eq!(html.matches("show:none").count(), 2);
         match html.split("id=\"more-results\" href=\"").nth(1) {
             Some(rest) => {
                 next = rest.split('"').next().unwrap().replace("&#38;", "&");
@@ -853,14 +859,18 @@ async fn a_new_ping_url_is_there_to_copy_once() {
     let issued = app.post(&format!("{path}/ping-token")).cookie(&owner);
     let issued = issued.send().await;
     let html = &issued.ok().text;
-    let url = html.split("data-copy=\"").nth(1).unwrap();
-    let url = url.split('"').next().unwrap();
+    let url = html.split("<code class=\"secret\" tabindex=\"0\">").nth(1);
+    let url = url.unwrap().split('<').next().unwrap();
     assert!(url.starts_with("https://uptime.example/ping/"), "{url}");
-    let command = format!("data-copy=\"curl -fsS -m 10 --retry 3 -o /dev/null {url}\"");
+    // Each has a button that copies the code before it.
+    let copy = "</code><button type=\"button\" class=\"button";
+    let command = format!(">curl -fsS -m 10 --retry 3 -o /dev/null {url}{copy}");
     assert!(html.contains(&command));
+    assert!(html.contains(&format!("{url}{copy}")));
+    assert_eq!(html.matches(" data-copy data-copied=").count(), 2);
     for path in [path.clone(), format!("{path}/live")] {
         let later = page(&app, &owner, &path).await;
-        assert!(!later.contains(url) && !later.contains("curl "));
+        assert!(!later.contains(url) && !later.contains(" data-copy "));
         assert!(later.contains("Issue a new ping URL"));
     }
 }

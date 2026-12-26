@@ -147,6 +147,12 @@ pub(crate) fn email_key(email: &str) -> Result<String, StorageError> {
     Ok(email.to_lowercase())
 }
 
+/// Checks an email address as creating a user does, for a form that reports
+/// every mistake at once.
+pub fn check_email(email: &str) -> Result<(), StorageError> {
+    email_key(email).map(drop)
+}
+
 /// Checks a display name, such as an account, monitor or channel name.
 pub(crate) fn check_name(name: &str) -> Result<(), StorageError> {
     if name.trim().is_empty() {

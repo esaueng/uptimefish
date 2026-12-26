@@ -79,7 +79,7 @@ mod subscriber;
 
 pub use account::{
     Account, ApiToken, DEFAULT_ACCOUNT_NAME, MAX_NAME_BYTES, NewApiToken, NewUser, Role, Session,
-    User, UserUpdate,
+    User, UserUpdate, check_email,
 };
 pub use agent::{Agent, AgentLiveness, AgentMark, AgentToken, MAX_ACTIVE_AGENT_TOKENS};
 pub use calendar::month_bounds;
@@ -113,7 +113,7 @@ pub use secret::{PasswordHash, TokenHash};
 pub use setting::{MAX_KEY_BYTES, MAX_VALUE_BYTES};
 pub use sqlite::SqliteStore;
 pub use status_page::{
-    BarWindow, MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, PageLook,
+    BarWindow, MAX_DESCRIPTION_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout,
     SectionInput, StatusPage, StatusPageInput, StatusPageMonitor, StatusPageSection, is_valid_slug,
     normalize_hostname,
 };

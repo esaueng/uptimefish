@@ -138,6 +138,110 @@ impl fmt::Display for Relative {
 /// Only digits, words from this file and the markup above.
 impl askama::filters::HtmlSafe for Relative {}
 
+impl Stamp {
+    /// The same moment without its date, for a list under a day's heading.
+    pub(crate) fn clock(&self) -> Clock {
+        Clock(self.0)
+    }
+
+    /// The ISO 8601 time, for `data-at`.
+    pub(crate) fn iso(&self) -> String {
+        iso(self.0)
+    }
+}
+
+/// `14:05 UTC` in a `<time>`, which `time.js` rewrites like a [`Stamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Clock(pub Timestamp);
+
+impl fmt::Display for Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "<time datetime=\"{}\" data-local=\"clock\">{}\u{a0}UTC</time>",
+            iso(self.0),
+            clock(self.0)
+        )
+    }
+}
+
+/// Only digits, punctuation and the markup above.
+impl askama::filters::HtmlSafe for Clock {}
+
+/// What happened on one day of a list, newest day first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Day<T> {
+    /// `Today`, `Yesterday`, `Monday 21 December`.
+    pub label: String,
+    pub rows: Vec<T>,
+}
+
+/// Splits rows, already in order of time, into days in UTC. `time.js` does
+/// the same again in the reader's time zone.
+pub(crate) fn by_day<T>(
+    rows: impl IntoIterator<Item = T>,
+    at: impl Fn(&T) -> Timestamp,
+    now: Timestamp,
+) -> Vec<Day<T>> {
+    let mut days: Vec<Day<T>> = Vec::new();
+    for row in rows {
+        let label = day_words(at(&row), now);
+        match days.last_mut() {
+            Some(day) if day.label == label => day.rows.push(row),
+            _ => days.push(Day {
+                label,
+                rows: vec![row],
+            }),
+        }
+    }
+    days
+}
+
+/// A day as people say it, with the year when it is not this one's:
+/// `Today`, `Yesterday`, `Monday 21 December`, `Friday 2 January 2026`.
+fn day_words(at: Timestamp, now: Timestamp) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let day_of = |at: Timestamp| at.as_unix_millis().div_euclid(86_400_000);
+    let (days, today) = (day_of(at), day_of(now));
+    if days == today {
+        return "Today".to_owned();
+    }
+    if days == today - 1 {
+        return "Yesterday".to_owned();
+    }
+    let (year, month, day) = civil_from_days(days);
+    // 1970-01-01, day 0, was a Thursday. Both indexes are in range.
+    let weekday = WEEKDAYS[usize::try_from(days.rem_euclid(7)).unwrap_or(0)];
+    let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];
+    if year == civil_from_days(today).0 {
+        format!("{weekday} {day} {month}")
+    } else {
+        format!("{weekday} {day} {month} {year}")
+    }
+}
+
 /// An ISO 8601 time in UTC to the second, for `<time datetime>`:
 /// `2026-01-31T14:05:09Z`.
 pub(crate) fn iso(at: Timestamp) -> String {
@@ -435,6 +539,36 @@ mod tests {
         );
         assert_eq!(date(ts(951_782_400_000)), "2000-02-29");
         assert_eq!(date(ts(-86_400_000)), "1969-12-31");
+    }
+
+    #[test]
+    fn lists_are_split_into_days() {
+        const DAY: i64 = 86_400_000;
+        // 2026-01-01, a Thursday, at 09:00.
+        let now = ts(1_767_225_600_000 + 9 * 3_600_000);
+        let ago = |ms: i64| ts(now.as_unix_millis() - ms);
+        let days = by_day(
+            [ago(0), ago(3_600_000), ago(DAY), ago(3 * DAY)],
+            |at| *at,
+            now,
+        );
+        let labels: Vec<_> = days
+            .iter()
+            .map(|day| (day.label.as_str(), day.rows.len()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Today", 2),
+                ("Yesterday", 1),
+                ("Monday 29 December 2025", 1)
+            ]
+        );
+        assert_eq!(day_words(ts(0), ts(9 * DAY)), "Thursday 1 January");
+        assert_eq!(
+            Clock(now).to_string(),
+            "<time datetime=\"2026-01-01T09:00:00Z\" data-local=\"clock\">09:00\u{a0}UTC</time>"
+        );
     }
 
     #[test]

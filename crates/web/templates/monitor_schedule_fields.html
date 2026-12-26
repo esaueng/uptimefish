@@ -1,0 +1,12 @@
+{% import "monitor_macros.html" as mm %}
+{#- How often, and how patient to be. -#}
+<fieldset class="group">
+  <legend>Schedule</legend>
+  {% if form.is_active() %}
+  {% call mm::seconds("interval", "Check every", form.interval, form.interval_presets(), "From 20 seconds to a day.", errors) %}{% endcall %}
+  {% else %}
+  {% call mm::seconds("interval", "Your job runs every", form.interval, form.interval_presets(), "Up to a day.", errors) %}{% endcall %}
+  {% call mm::seconds("grace", "How late it may be", form.grace, form.grace_presets(), "The grace period: extra time before a missing ping counts. Up to a day.", errors) %}{% endcall %}
+  {% endif %}
+  {% call mm::counted("failure_threshold", "Call it down after", form.failure_threshold, "failed in a row", "1 tells you soonest. 2 or more ignores a passing blip.", errors) %}{% endcall %}
+</fieldset>

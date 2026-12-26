@@ -1,16 +1,10 @@
 {% extends "base.html" %}
-{% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% block content %}
 <section class="message-page">
-  {% if not_found %}
-  <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>
-  <h1 class="fish-only">This page swam off</h1>
-  <h1 class="plain-only">{{ heading }}</h1>
-  {% else %}
-  <span class="empty-icon">{% call i::icon("alert") %}{% endcall %}</span>
-  <h1>{{ heading }}</h1>
-  {% endif %}
+  {% if not_found %}{% call art::bones("") %}{% endcall %}{% else %}{% call art::boat("") %}{% endcall %}{% endif %}
+  <h1>{% if not_found %}This page swam off{% else %}{{ heading }}{% endif %}</h1>
   <p>{{ message }}</p>
-  <p><a class="button" href="/">Go to the dashboard</a></p>
+  <p><a class="button primary" href="/">Go to the dashboard</a></p>
 </section>
 {% endblock %}

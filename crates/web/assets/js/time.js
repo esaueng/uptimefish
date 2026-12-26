@@ -10,7 +10,9 @@
 // the whole time is in the tooltip. A stretch of time,
 // <time datetime="ISO" data-until="ISO">, likewise. Tooltips and
 // labels that mention a time (check strips, hourly squares, search hits)
-// are rewritten the same way, so a page never mixes two zones.
+// are rewritten the same way, so a page never mixes two zones. data-local
+// set to "clock" leaves the date out, for a row under its day's heading;
+// lists of those ([data-days]) are split again at the reader's midnights.
 //
 // Times very near: <time datetime="ISO" data-soon> counts down, "in 40
 // seconds", in the server's words again.
@@ -98,6 +100,11 @@ function clock(date) {
   return pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
+/** The reader's zone at `date`, as it is named beside every time: "GMT+1". */
+export function zoneName(date) {
+  return isUtc(date) ? "UTC" : zone(date);
+}
+
 /** "2026-01-31 14:05 GMT+1", in the reader's time zone. */
 export function local(date) {
   const day = date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate());
@@ -164,7 +171,7 @@ function localize(root) {
     } else if (element.hasAttribute("data-local")) {
       element.dataset.utc = element.textContent;
       element.title = element.textContent;
-      element.textContent = local(date);
+      element.textContent = element.dataset.local === "clock" ? clock(date) + "\u00a0" + zone(date) : local(date);
     } else if (element.dataset.until) {
       element.dataset.utc = element.textContent;
       element.title = element.textContent;
@@ -192,6 +199,46 @@ function localize(root) {
   });
 }
 
+function dayWords(date) {
+  const midnight = (at) => new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const now = new Date();
+  const ago = Math.round((midnight(now) - midnight(date)) / (DAY * 1000));
+  if (ago === 0 || ago === 1) {
+    return ago ? "Yesterday" : "Today";
+  }
+  const part = (options) => new Intl.DateTimeFormat("en-GB", options).format(date);
+  const year = date.getFullYear() === now.getFullYear() ? "" : " " + date.getFullYear();
+  return part({ weekday: "long" }) + " " + date.getDate() + " " + part({ month: "long" }) + year;
+}
+
+// The server splits a list at midnight UTC. Elsewhere its rows are dealt
+// out again: each day is a copy of the first one's frame.
+function splitDays(root) {
+  if (new Date().getTimezoneOffset() === 0) {
+    return;
+  }
+  root.querySelectorAll("[data-days]:not([data-split])").forEach((list) => {
+    list.dataset.split = "";
+    const rows = [...list.querySelectorAll("[data-at]")];
+    const frame = list.querySelector(".day").cloneNode(true);
+    frame.querySelector("ul").replaceChildren();
+    const days = new Map();
+    // A refresh gives the focus back before this moves its row.
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    rows.forEach((row) => {
+      const words = dayWords(new Date(row.dataset.at));
+      if (!days.has(words)) {
+        const day = frame.cloneNode(true);
+        day.querySelector(".day-name").textContent = words;
+        days.set(words, day);
+      }
+      days.get(words).querySelector("ul").append(row);
+    });
+    list.replaceChildren(...days.values());
+    focused?.focus({ preventScroll: true });
+  });
+}
+
 function countDown(root) {
   const now = Date.now();
   root.querySelectorAll("time[data-soon]").forEach((element) => {
@@ -204,6 +251,7 @@ function countDown(root) {
 }
 
 export function refresh(root = document) {
+  splitDays(root);
   localize(root);
   countDown(root);
   const now = Date.now();

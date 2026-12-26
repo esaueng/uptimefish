@@ -1,8 +1,8 @@
 //! Incidents: the account's list, one incident's page and its notes.
 //!
 //! The list's filters are query parameters ([`query`]). Ongoing incidents
-//! come first on it, however long ago they began, then resolved ones,
-//! newest first.
+//! come first on it, however long ago they began, then resolved ones by
+//! day, newest first.
 
 use std::collections::HashMap;
 
@@ -25,7 +25,7 @@ use super::{html, html_with};
 use crate::auth::SignedIn;
 use crate::checks;
 use crate::error::{WebError, headline, sentence};
-use crate::format::{self, Stamp};
+use crate::format::{self, Day, Stamp};
 use crate::forms::FieldErrors;
 use crate::layout::{self, Layout};
 use crate::notice::{self, Notice};
@@ -50,6 +50,13 @@ pub(crate) struct IncidentRow {
     pub duration: String,
     pub began: When,
     pub ended: Option<When>,
+}
+
+/// An incident that is not over, with the last thing said about it.
+struct OngoingRow {
+    incident: IncidentRow,
+    /// The newest update and when it was posted.
+    update: Option<(String, When)>,
 }
 
 /// Rows for incidents, naming monitors from `names`.
@@ -112,8 +119,11 @@ struct ListPage {
     total: u64,
     page: u32,
     pages: u32,
-    ongoing: Vec<IncidentRow>,
-    resolved: Vec<IncidentRow>,
+    ongoing: Vec<OngoingRow>,
+    /// Resolved incidents by the day they began.
+    days: Vec<Day<IncidentRow>>,
+    /// How many incidents are on this page.
+    listed: usize,
 }
 
 impl ListPage {
@@ -134,12 +144,18 @@ impl ListPage {
         ]
     }
 
-    /// The page's two lists, each with its label.
-    fn lists(&self) -> [(&'static str, &[IncidentRow]); 2] {
-        [
-            ("Ongoing incidents", &self.ongoing),
-            ("Resolved incidents", &self.resolved),
-        ]
+    /// Whether the list shows one status only.
+    fn only(&self, open: bool) -> bool {
+        self.filters.open == Some(open)
+    }
+
+    /// Whether to say above the resolved ones that all is well: nothing is
+    /// ongoing, and nothing is left out that could be.
+    fn all_clear(&self) -> bool {
+        self.counts.open == 0
+            && self.page == 1
+            && self.filters.open.is_none()
+            && !self.filters.is_narrowed()
     }
 
     /// Where the page asks for its own refresh.
@@ -154,8 +170,7 @@ impl ListPage {
     /// The first and last incident on this page, counted over all of them.
     fn range(&self) -> (u64, u64) {
         let before = u64::from(self.page - 1) * u64::from(PER_PAGE);
-        let shown = self.ongoing.len() + self.resolved.len();
-        (before + 1, before + shown as u64)
+        (before + 1, before + self.listed as u64)
     }
 }
 
@@ -182,6 +197,9 @@ struct IncidentPage {
     others: u64,
     /// Newest first.
     timeline: Vec<Entry>,
+    /// The published status pages that show this incident: title and slug.
+    /// Only looked up for people who can post an update.
+    shown_on: Vec<(String, String)>,
     body: String,
     errors: FieldErrors,
 }
@@ -215,7 +233,7 @@ pub(crate) async fn list(
     Ok(response)
 }
 
-/// A page of the list, from at most five storage reads.
+/// A page of the list, from at most six storage reads.
 async fn list_page(
     state: &WebState,
     user: &SignedIn,
@@ -285,6 +303,8 @@ async fn list_page(
         Vec::new()
     };
 
+    let listed = ongoing.len() + resolved.len();
+    let resolved = incident_rows(resolved, &names, now);
     Ok(ListPage {
         layout: Layout::signed_in("Incidents", "incidents", user),
         active,
@@ -310,10 +330,49 @@ async fn list_page(
         total,
         page,
         pages,
-        ongoing: incident_rows(ongoing, &names, now),
-        resolved: incident_rows(resolved, &names, now),
+        ongoing: with_updates(state, user, ongoing, &names, now).await?,
+        days: format::by_day(resolved, |row| row.started.0, now),
+        listed,
         filters,
     })
+}
+
+/// Rows for ongoing incidents, each with its newest update.
+async fn with_updates(
+    state: &WebState,
+    user: &SignedIn,
+    ongoing: Vec<IncidentRecord>,
+    names: &HashMap<MonitorId, String>,
+    now: Timestamp,
+) -> Result<Vec<OngoingRow>, WebError> {
+    let monitors: Vec<MonitorId> = ongoing
+        .iter()
+        .map(|record| record.incident.monitor)
+        .collect();
+    let mut updates: HashMap<u64, (String, When)> = HashMap::new();
+    if !monitors.is_empty() {
+        // "Open, or started since" a time that never comes: the open one of
+        // each monitor, with its notes.
+        let never = Timestamp::from_unix_millis(i64::MAX);
+        let most = u32::try_from(monitors.len()).unwrap_or(PER_PAGE);
+        for (record, notes) in state
+            .api()
+            .storage()
+            .recent_incidents(user.account(), &monitors, never, most)
+            .await?
+        {
+            if let Some(note) = notes.into_iter().next_back() {
+                updates.insert(record.id.get(), (note.body, When::of(now, note.at)));
+            }
+        }
+    }
+    Ok(incident_rows(ongoing, names, now)
+        .into_iter()
+        .map(|incident| OngoingRow {
+            update: updates.remove(&incident.id),
+            incident,
+        })
+        .collect())
 }
 
 async fn incident_page(
@@ -353,10 +412,38 @@ async fn incident_page(
         paused: monitor.as_ref().is_some_and(|record| record.monitor.paused),
         others: (counts.open + counts.resolved).saturating_sub(1),
         timeline: timeline(&incident, notes, now),
+        shown_on: Vec::new(),
         incident,
         body,
         errors,
     })
+}
+
+/// The titles and addresses of the public pages that show `incident`'s
+/// updates, for the form that posts one.
+async fn shown_on(
+    state: &WebState,
+    user: &SignedIn,
+    incident: &IncidentRow,
+) -> Result<Vec<(String, String)>, WebError> {
+    let mut shown_on = Vec::new();
+    if !layout::can_edit(user) {
+        return Ok(shown_on);
+    }
+    let storage = state.api().storage();
+    let account = user.account();
+    for page in storage.status_pages(account).await? {
+        if page.published
+            && storage
+                .status_page_monitors(account, page.id)
+                .await?
+                .iter()
+                .any(|listed| listed.monitor.get() == incident.monitor_id)
+        {
+            shown_on.push((page.title, page.slug));
+        }
+    }
+    Ok(shown_on)
 }
 
 /// Whether `user` may have a monitor checked now, and it can be.
@@ -406,21 +493,25 @@ pub(crate) async fn show(
     Path(id): Path<String>,
 ) -> Result<Response, WebError> {
     let id = IncidentId(path_id(&id)?);
-    html(&incident_page(&state, &user, id, String::new(), FieldErrors::default()).await?)
+    let mut page = incident_page(&state, &user, id, String::new(), FieldErrors::default()).await?;
+    page.shown_on = shown_on(&state, &user, &page.incident).await?;
+    html(&page)
 }
 
 /// `GET /incidents/{id}/live`: the same page, for its own refresh. Once the
 /// incident is gone the browser loads the page again, which says so.
 pub(crate) async fn live(
-    state: State<WebState>,
+    State(state): State<WebState>,
     user: SignedIn,
-    id: Path<String>,
+    Path(id): Path<String>,
 ) -> Result<Response, WebError> {
-    match show(state, user, id).await {
+    let id = IncidentId(path_id(&id)?);
+    match incident_page(&state, &user, id, String::new(), FieldErrors::default()).await {
         Err(WebError::Api(error)) if error.status() == StatusCode::NOT_FOUND => {
             Ok((StatusCode::NOT_FOUND, [("hx-refresh", "true")]).into_response())
         }
-        shown => shown,
+        // Without `shown_on`: the refresh leaves the form as it is.
+        page => html(&page?),
     }
 }
 
@@ -436,8 +527,13 @@ pub(crate) async fn add_note(
     let id = IncidentId(path_id(&id)?);
     let api = state.api();
     let body = form.body.trim();
+    let wrong = |message: &str| {
+        let mut errors = FieldErrors::default();
+        errors.add("body", message);
+        errors
+    };
     let result = if body.is_empty() {
-        Err(FieldErrors::form("Write an update first."))
+        Err(wrong("Write an update first."))
     } else {
         match api
             .storage()
@@ -445,7 +541,7 @@ pub(crate) async fn add_note(
             .await
         {
             Ok(_) => Ok(()),
-            Err(StorageError::Invalid(message)) => Err(FieldErrors::form(sentence(message))),
+            Err(StorageError::Invalid(message)) => Err(wrong(&sentence(message))),
             Err(error) => return Err(error.into()),
         }
     };
@@ -456,10 +552,11 @@ pub(crate) async fn add_note(
             &format!("/incidents/{}", id.get()),
             Ok(Notice::good("Update posted.")),
         ),
-        Err(errors) => html_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &incident_page(&state, &user, id, form.body, errors).await?,
-        ),
+        Err(errors) => {
+            let mut page = incident_page(&state, &user, id, form.body, errors).await?;
+            page.shown_on = shown_on(&state, &user, &page.incident).await?;
+            html_with(StatusCode::UNPROCESSABLE_ENTITY, &page)
+        }
     }
 }
 

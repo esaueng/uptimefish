@@ -2,7 +2,7 @@
 //! actions.
 
 use axum::http::StatusCode;
-use uptimefish_core::{MonitorId, MonitorState, Status};
+use uptimefish_core::{MonitorId, MonitorState, Status, Timestamp};
 
 use crate::harness::{App, OWNER, app};
 
@@ -212,14 +212,174 @@ async fn bulk_actions_pause_resume_and_delete() {
             .paused
     );
 
-    let deleted = app
-        .post("/monitors/bulk")
-        .cookie(&owner)
-        .form(&[("action", "delete"), ("id", &charlie.to_string())])
+    // Deleting asks first, by name, whatever sent it.
+    let delete = |confirmed: Option<&'static str>| {
+        let (app, owner) = (&app, &owner);
+        let mut form = vec![
+            ("action", "delete".to_owned()),
+            ("id", alpha.to_string()),
+            ("id", charlie.to_string()),
+            ("return", "/?sort=name".to_owned()),
+        ];
+        form.extend(confirmed.map(|value| ("confirmed", value.to_owned())));
+        async move {
+            let form: Vec<_> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            app.post("/monitors/bulk")
+                .cookie(owner)
+                .form(&form)
+                .send()
+                .await
+        }
+    };
+    let asked = delete(None).await;
+    asked.ok();
+    for part in [
+        "Delete 2 monitors?</h1>",
+        "<li>Alpha API</li><li>Charlie</li>",
+        &format!("name=\"id\" value=\"{charlie}\""),
+        "name=\"confirmed\" value=\"1\"",
+        "name=\"return\" value=\"/?sort=name\"",
+        "href=\"/?sort=name\">Cancel",
+    ] {
+        assert!(asked.text.contains(part), "{part}");
+    }
+    // A step of its own, so that Back returns to the list.
+    assert_eq!(asked.header("hx-push-url"), Some("/?sort=name"));
+    for id in [alpha, charlie] {
+        assert!(app.store.monitor(account, id).await.is_ok());
+    }
+    let deleted = delete(Some("1")).await;
+    assert_eq!(deleted.redirect(), Some("/?sort=name"));
+    for id in [alpha, charlie] {
+        assert!(app.store.monitor(account, id).await.is_err());
+    }
+    assert!(app.store.monitor(account, bravo).await.is_ok());
+}
+
+/// A closed row's details stay out of the page and its refresh; they come
+/// when it is opened, and with the refresh while it is open.
+#[tokio::test]
+async fn row_details_load_when_opened() {
+    let (app, owner, ids) = seeded().await;
+    let account = app.account_of(OWNER).await;
+    let (alpha, bravo) = (ids[0], ids[1]);
+    let get = |path: String| {
+        let (app, owner) = (&app, &owner);
+        async move { app.get(&path).cookie(owner).send().await }
+    };
+    for path in ["/", "/fragments/monitors"] {
+        let page = get(path.to_owned()).await;
+        page.ok();
+        assert!(!page.text.contains("check-summary"), "{path}");
+        assert!(
+            !page
+                .text
+                .contains("aria-expanded=\"true\" aria-controls=\"checks-")
+        );
+    }
+
+    let details = get(format!("/fragments/monitors/{alpha}")).await;
+    details.ok();
+    assert!(!details.text.contains("<html"));
+    for part in [
+        "class=\"check-summary\"",
+        &format!("id=\"pause-{alpha}\""),
+        // It keeps the page, so the list stays as it is.
+        &format!("data-act=\"/monitors/{alpha}/pause\""),
+        "<dt>Since</dt>",
+    ] {
+        assert!(details.text.contains(part), "{part}");
+    }
+
+    let poll = get(format!(
+        "/fragments/monitors?sort=name&open={alpha}.x.{bravo}"
+    ))
+    .await;
+    poll.ok();
+    assert_eq!(poll.text.matches("class=\"check-summary\"").count(), 2);
+    for id in [alpha, bravo] {
+        assert!(poll.text.contains(&format!(
+            "aria-expanded=\"true\" aria-controls=\"checks-{id}\""
+        )));
+        assert!(poll.text.contains(&format!("id=\"checks-{id}\">")));
+    }
+    // Which rows are open is no part of the view.
+    assert!(
+        poll.text
+            .contains("hx-get=\"/fragments/monitors?sort=name\"")
+    );
+
+    // Another account's monitor is not found, and a viewer gets no buttons
+    // that would be refused.
+    let other = app.other_account("other@example.com").await;
+    let theirs = app
+        .http_monitor(other, "Theirs", "https://theirs.example/")
+        .await;
+    for id in [theirs.to_string(), "x".to_owned()] {
+        let missing = get(format!("/fragments/monitors/{id}")).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+    let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
+    let details = app
+        .get(&format!("/fragments/monitors/{alpha}"))
+        .cookie(&viewer)
         .send()
         .await;
-    assert_eq!(deleted.redirect(), Some("/"));
-    assert!(app.store.monitor(account, charlie).await.is_err());
+    assert!(details.ok().text.contains("View monitor"));
+    assert!(!details.text.contains("Pause"));
+
+    // During maintenance "Since" would be when it last went up or down.
+    app.store
+        .create_maintenance(
+            account,
+            &uptimefish_storage::MaintenanceInput {
+                title: "Upgrade".to_owned(),
+                description: String::new(),
+                starts_at: app.now(),
+                ends_at: Timestamp::from_unix_millis(app.now().as_unix_millis() + 60_000),
+                monitors: vec![alpha],
+            },
+            app.now(),
+        )
+        .await
+        .unwrap();
+    let details = get(format!("/fragments/monitors/{alpha}")).await;
+    assert!(details.text.contains("In maintenance"));
+    assert!(!details.text.contains("Since"));
+}
+
+/// Controls a filter replaces have ids, which the focus is given back by,
+/// and clearing them keeps the order.
+#[tokio::test]
+async fn filters_keep_their_ids_and_clear_alone() {
+    let (app, owner, _) = seeded().await;
+    let page = app
+        .get("/?status=down&q=b&sort=name")
+        .cookie(&owner)
+        .send()
+        .await;
+    page.ok();
+    for id in [
+        "list-status",
+        "chip-all",
+        "chip-down",
+        "filter-summary",
+        "filter-status-1",
+        "group-toggle",
+        "sort-toggle",
+    ] {
+        assert!(page.text.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    // Each filter goes away alone, and all of them at once.
+    for href in ["/?q=b&#38;sort=name", "/?status=down&#38;sort=name"] {
+        assert!(page.text.contains(&format!("href=\"{href}\"")), "{href}");
+    }
+    assert!(
+        page.text
+            .contains("id=\"clear-filters\" href=\"/?sort=name\"")
+    );
+    let sorted = app.get("/?sort=name").cookie(&owner).send().await;
+    assert!(!sorted.ok().text.contains("clear-filters"));
 }
 
 #[tokio::test]
@@ -261,13 +421,26 @@ async fn a_bulk_action_adds_an_alert_channel() {
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
     assert_eq!(app.alerts(account, alpha).await, [mail]);
     for _ in 0..2 {
-        assert_eq!(add(ops.to_string()).await.redirect(), Some("/"));
+        let added = add(ops.to_string()).await;
+        assert_eq!(added.redirect(), Some("/"));
+        let notice = added.header("set-cookie").unwrap();
+        assert!(
+            notice.contains("good.Ops%20now%20alerts%20for%202%20monitors."),
+            "{notice}"
+        );
         let mut alerts = app.alerts(account, alpha).await;
         alerts.sort_unstable();
         assert_eq!(alerts, [ops, mail], "added to the one it had");
         assert_eq!(app.alerts(account, bravo).await, [ops]);
         assert!(app.alerts(account, charlie).await.is_empty());
     }
+    // One that is off is not said to alert.
+    let added = add(off.to_string()).await;
+    let notice = added.header("set-cookie").unwrap();
+    assert!(
+        notice.contains("info.Old%20pager%20is%20set%20for%202%20monitors"),
+        "{notice}"
+    );
 }
 
 #[tokio::test]

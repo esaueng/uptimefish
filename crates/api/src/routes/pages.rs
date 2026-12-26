@@ -11,12 +11,13 @@ use std::collections::HashSet;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use uptimefish_core::{MonitorId, Timestamp};
 use uptimefish_storage::{
-    BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, PageLook, Role,
-    SectionId, SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor,
-    StatusPageSection, Subscriber, SubscriberId, is_valid_slug,
+    BarWindow, MAX_NAME_BYTES, MAX_PAGE_MONITORS, MAX_PAGE_SECTIONS, PageLayout, Role, SectionId,
+    SectionInput, StatusPage, StatusPageId, StatusPageInput, StatusPageMonitor, StatusPageSection,
+    Subscriber, SubscriberId, is_valid_slug,
 };
 
 use super::{List, Paging};
@@ -59,17 +60,16 @@ pub struct PageInput {
     /// New pages default to `24h`; an update without it keeps the setting.
     #[serde(default)]
     pub bar_window: Option<BarWindow>,
-    /// The page's look, `plain` or `fish`. New pages default to `plain`;
-    /// an update without it keeps the setting.
+    /// Deprecated: accepted with any value and ignored. Pages once had a
+    /// choice of two looks, and clients that still send one get no error.
     #[serde(default)]
-    pub look: Option<PageLook>,
+    pub look: IgnoredAny,
     /// Whether visitors may subscribe to email updates. New pages default
     /// to off; an update without it keeps the setting.
     #[serde(default)]
     pub subscriptions_enabled: Option<bool>,
-    /// Whether the page shows the account's theme pack (`/theme`), which
-    /// applies to the `fish` look only. New pages default to off; an
-    /// update without it keeps the setting.
+    /// Whether the page shows the account's theme pack (`/theme`). New
+    /// pages default to off; an update without it keeps the setting.
     #[serde(default)]
     pub use_theme: Option<bool>,
 }
@@ -94,7 +94,6 @@ struct PageView {
     published: bool,
     custom_hostname: Option<String>,
     bar_window: BarWindow,
-    look: PageLook,
     subscriptions_enabled: bool,
     /// Subscriptions are on and the server can send email.
     subscriptions_available: bool,
@@ -133,7 +132,6 @@ impl PageView {
             published: page.published,
             custom_hostname: page.custom_hostname,
             bar_window: page.bar_window,
-            look: page.look,
             subscriptions_enabled: page.subscriptions_enabled,
             subscriptions_available: page.subscriptions_enabled && email,
             use_theme: page.use_theme,
@@ -164,10 +162,10 @@ fn stored(monitors: Vec<PageMonitor>) -> Vec<StatusPageMonitor> {
 
 /// Checks the input and returns it in storage's form. Every monitor must
 /// be the caller's and appear once, so storing them cannot fail halfway.
-/// Settings the input leaves out (`bar_window`, `look`,
-/// `subscriptions_enabled`, `use_theme`) are left to the write itself: the defaults for
-/// a new page, and on an update whatever the stored page has when the write
-/// happens, so leaving them out never undoes a concurrent change.
+/// Settings the input leaves out (`bar_window`, `subscriptions_enabled`,
+/// `use_theme`) are left to the write itself: the defaults for a new page,
+/// and on an update whatever the stored page has when the write happens, so
+/// leaving them out never undoes a concurrent change.
 async fn checked(
     state: &ApiState,
     current: &CurrentUser,
@@ -207,7 +205,6 @@ async fn checked(
         published: input.published,
         custom_hostname: input.custom_hostname.filter(|host| !host.trim().is_empty()),
         bar_window: input.bar_window,
-        look: input.look,
         subscriptions_enabled: input.subscriptions_enabled,
         use_theme: input.use_theme,
     };

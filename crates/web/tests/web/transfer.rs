@@ -7,7 +7,8 @@ use uptimefish_web::CONTENT_SECURITY_POLICY;
 
 use crate::harness::{OWNER, app};
 
-fn multipart(fields: &[(&str, Option<&str>, &str)]) -> (String, Vec<u8>) {
+/// A multipart body of `(name, filename, value)` parts, and its content type.
+pub fn multipart(fields: &[(&str, Option<&str>, &str)]) -> (String, Vec<u8>) {
     let boundary = "----uptimefish-test-boundary";
     let mut body = Vec::new();
     for (name, filename, value) in fields {
@@ -219,4 +220,36 @@ async fn import_preview_then_commit_from_uptimeworker_file_and_escapes_html() {
     );
     assert_eq!(app.store.monitors(account).await.unwrap().len(), 1);
     assert_eq!(app.store.groups(account).await.unwrap().len(), 1);
+}
+
+/// A little over the limit, and so far over that the server stops reading:
+/// both say what the limit is.
+#[tokio::test]
+async fn an_import_that_is_too_large_says_so() {
+    let app = app().await;
+    let owner = app.setup().await;
+    for bytes in [(10 << 20) + 1, 11 << 20] {
+        let value = " ".repeat(bytes);
+        for (name, filename, words) in [
+            ("file", Some("export.json"), "file"),
+            ("json", None, "pasted JSON"),
+        ] {
+            let (content_type, body) = multipart(&[(name, filename, &value)]);
+            let sent = app
+                .post("/settings/transfer/import")
+                .cookie(&owner)
+                .body(&content_type, body)
+                .send()
+                .await;
+            assert_eq!(sent.status, StatusCode::PAYLOAD_TOO_LARGE, "{name} {bytes}");
+            // Past the server's own limit it may not know which field it was.
+            let about = [words, "upload"]
+                .map(|what| format!("The {what} is larger than the 10 MiB limit."));
+            assert!(
+                about.iter().any(|words| sent.text.contains(words)),
+                "{name} {bytes}: {}",
+                sent.text
+            );
+        }
+    }
 }

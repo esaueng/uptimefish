@@ -2,15 +2,16 @@
 //! recent checks, 24-hour and 30-day uptime, average response time and
 //! when its status last changed. Filters, search and sorting are query
 //! parameters ([`query`]), so every view has a URL; the table refreshes
-//! itself by polling a fragment with the same parameters.
+//! itself by polling a fragment with the same parameters. A row's details
+//! are sent when it is opened.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use askama::Template;
-use axum::extract::{RawQuery, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path, RawQuery, State};
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_api::actions;
 use uptimefish_core::{Check, MonitorId, MonitorState, Timestamp};
@@ -20,10 +21,11 @@ use uptimefish_storage::{
 };
 
 use self::query::{Active, Column, Facet, KINDS, ListQuery, Sort, kind_key};
+use super::monitors::path_id;
 use super::{StatusView, html, public, states, status_of};
 use crate::auth::{SignedIn, safe_next};
 use crate::checks;
-use crate::error::{WebError, headline};
+use crate::error::{self, WebError};
 use crate::format;
 use crate::forms::monitor::{kind_label, target};
 use crate::layout::{self, Layout};
@@ -102,7 +104,7 @@ pub(crate) struct Row {
     /// The target for a narrow cell: an address without `https://`.
     pub brief: String,
     /// The target, when it is a page a browser can open.
-    pub open: Option<String>,
+    pub link: Option<String>,
     /// Why it is down, while it is.
     pub cause: Option<String>,
     /// Nobody is told when it goes down, though others have alerts.
@@ -121,7 +123,10 @@ pub(crate) struct Row {
     pub month: Pct,
     pub avg: Option<String>,
     pub changed: Option<When>,
-    alerts: bool,
+    /// Whether an enabled channel alerts for it.
+    pub alerts: bool,
+    /// Whether its details show.
+    pub open: bool,
     /// For sorting and filtering.
     day_ratio: Option<f64>,
     month_ratio: Option<f64>,
@@ -132,6 +137,16 @@ pub(crate) struct Row {
     kind_key: &'static str,
     location: Option<u64>,
     search: String,
+}
+
+impl Row {
+    /// Since when it has the status shown. Unknown during maintenance:
+    /// `changed` is when the monitor last went up or down.
+    fn since(&self) -> Option<&When> {
+        self.changed
+            .as_ref()
+            .filter(|_| self.status != StatusView::MAINTENANCE)
+    }
 }
 
 /// A monitor's newest check.
@@ -206,8 +221,52 @@ pub(crate) struct DownMonitor {
     pub since: Option<When>,
 }
 
+/// How the monitors are doing, for the top of the dashboard: a sentence,
+/// and a line under it for when none is down (otherwise their names).
+fn headline(counts: &Counts) -> (String, String) {
+    let Counts {
+        all,
+        up,
+        down,
+        pending,
+        paused,
+        maintenance,
+    } = *counts;
+    let sentence = match (all, down) {
+        (0, _) => "No monitors yet".to_owned(),
+        (_, 1) => "1 monitor is down".to_owned(),
+        (_, 2..) => format!("{down} monitors are down"),
+        (1, _) if up == 1 => "Your monitor is up".to_owned(),
+        _ if up == all => format!("All {all} monitors are up"),
+        _ if paused == all => "Everything is paused".to_owned(),
+        _ if pending == all => "Waiting for the first checks".to_owned(),
+        _ => "Nothing is down".to_owned(),
+    };
+    let detail = if all == 0 {
+        "Add one, and hear about it the moment something breaks.".to_owned()
+    } else if up == all {
+        "This page refreshes by itself.".to_owned()
+    } else {
+        [
+            (up, "up"),
+            (maintenance, "in maintenance"),
+            (pending, "waiting for a first check"),
+            (paused, "paused"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    };
+    (sentence, detail)
+}
+
 /// The monitor table, inside the page and alone for polling.
 pub(crate) struct Table {
+    /// See [`headline`].
+    pub headline: String,
+    pub detail: String,
     /// Every monitor that is down, whatever the filters show.
     pub down: Vec<DownMonitor>,
     pub groups: Vec<Group>,
@@ -255,6 +314,30 @@ struct TableFragment {
     counts: Counts,
     filtered: bool,
     table: Table,
+}
+
+/// What an opened row shows, on its own.
+#[derive(Template)]
+#[template(path = "dashboard_row.html")]
+struct RowFragment {
+    row: Row,
+    can_edit: bool,
+}
+
+/// The page that asks before monitors are deleted in bulk.
+#[derive(Template)]
+#[template(path = "dashboard_delete.html")]
+struct ConfirmDelete {
+    layout: Layout,
+    /// Ids and names.
+    monitors: Vec<(MonitorId, String)>,
+    /// The list to return to.
+    back: String,
+}
+
+impl ConfirmDelete {
+    /// How many monitors it lists by name.
+    const NAMED: usize = 10;
 }
 
 #[derive(Template)]
@@ -325,7 +408,9 @@ pub(crate) async fn home(
     })
 }
 
-/// `GET /fragments/monitors`: the table and live status indicators.
+/// `GET /fragments/monitors`: the table and live status indicators. `open`
+/// names the monitors whose details are showing, separated by dots, so that
+/// only theirs are sent.
 pub(crate) async fn rows(
     State(state): State<WebState>,
     user: SignedIn,
@@ -333,11 +418,50 @@ pub(crate) async fn rows(
     RawQuery(query): RawQuery,
 ) -> Result<Response, WebError> {
     let filters = ListQuery::parse(query.as_deref());
-    let view = view(&state, &user, &filters, &headers).await?;
+    let mut view = view(&state, &user, &filters, &headers).await?;
+    let open = opened(query.as_deref());
+    let rows = view.table.groups.iter_mut();
+    for row in rows.flat_map(|group| &mut group.rows) {
+        row.open = open.contains(&row.id);
+    }
     html(&TableFragment {
         filtered: filters.is_filtered(),
         table: view.table,
         counts: view.counts,
+    })
+}
+
+/// The monitors in the refresh's `open` parameter.
+fn opened(query: Option<&str>) -> HashSet<u64> {
+    let mut open = HashSet::new();
+    for (key, ids) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        if key == "open" {
+            open.extend(ids.split('.').filter_map(|id| id.parse::<u64>().ok()));
+        }
+    }
+    open
+}
+
+/// `GET /fragments/monitors/{id}`: what one row shows when it is opened.
+pub(crate) async fn row_details(
+    State(state): State<WebState>,
+    user: SignedIn,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, WebError> {
+    let id = path_id(&id)?;
+    let table = view(&state, &user, &ListQuery::default(), &headers)
+        .await?
+        .table;
+    let row = table
+        .groups
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .find(|row| row.id == id)
+        .ok_or_else(WebError::not_found)?;
+    html(&RowFragment {
+        row,
+        can_edit: table.can_edit,
     })
 }
 
@@ -347,155 +471,191 @@ pub(crate) async fn rows(
 /// unless a script asked to stay. `action` is `check`, `pause`, `resume`,
 /// `delete`, `group:{id}`, `group:none`, `tag:{id}`, `untag:{id}` or
 /// `channel:{id}`; `do`, which the bar's own buttons send, outranks it, as
-/// the menu beside them is always part of the form.
+/// the menu beside them is always part of the form. `delete` without
+/// `confirmed` deletes nothing and answers with the page that asks.
 pub(crate) async fn bulk(
     State(state): State<WebState>,
     user: SignedIn,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, WebError> {
-    // Back to a view of the list, never anywhere else.
-    let back = url::form_urlencoded::parse(&body)
-        .filter(|(key, _)| key == "return")
-        .last()
-        .map(|(_, value)| value);
-    let back = match safe_next(back.as_deref()) {
-        path if path.starts_with("/?") => path,
-        _ => "/",
+    let asked = match Bulk::read(&state, &user, &body).await {
+        Ok(asked) => asked,
+        Err(error) => return notice::respond(&state, &headers, "/", Err(error)),
     };
-    let done = bulk_action(&state, &user, &body).await;
-    notice::respond(&state, &headers, back, done)
+    if asked.action == "delete" && !asked.confirmed {
+        // A step of its own, so that Back returns to the list.
+        let back = HeaderValue::from_str(&asked.back);
+        let mut page = html(&asked.question(&user))?;
+        if let Ok(back) = back {
+            page.headers_mut().insert("hx-push-url", back);
+        }
+        return Ok(page);
+    }
+    let done = asked.run(&state, &user).await;
+    notice::respond(&state, &headers, &asked.back, done)
 }
 
-/// "1 monitor", "3 monitors".
-fn monitors_words(n: usize) -> String {
-    if n == 1 {
-        "1 monitor".to_owned()
-    } else {
-        format!("{n} monitors")
-    }
+/// What [`bulk`] was asked to do.
+struct Bulk {
+    /// The chosen monitors' ids and names, all of them the account's.
+    monitors: Vec<(MonitorId, String)>,
+    action: String,
+    /// The view of the list to return to.
+    back: String,
+    confirmed: bool,
 }
 
-/// Does what [`bulk`] was asked to, and says what it did.
-async fn bulk_action(state: &WebState, user: &SignedIn, body: &[u8]) -> Result<Notice, WebError> {
-    user.require_admin()?;
-    let mut ids = Vec::new();
-    let mut chosen = String::new();
-    let mut button = None;
-    for (key, value) in url::form_urlencoded::parse(body) {
-        match &*key {
-            "id" => {
-                let id = value
-                    .parse::<u64>()
-                    .map_err(|_| WebError::bad_request("an id is not a number"))?;
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            "action" => chosen = value.into_owned(),
-            "do" => button = Some(value.into_owned()),
-            _ => {}
-        }
-    }
-    let action = button.unwrap_or(chosen);
-    if ids.is_empty() {
-        return Err(WebError::bad_request("choose at least one monitor"));
-    }
-    if ids.len() > MAX_BULK {
-        return Err(WebError::bad_request(format!(
-            "choose at most {MAX_BULK} monitors at once"
-        )));
-    }
-    // Every id must be one of the account's monitors before anything
-    // changes, so a stale or foreign id changes nothing.
-    let owned: HashSet<u64> = state
-        .api()
-        .storage()
-        .monitors(user.account())
-        .await?
-        .iter()
-        .map(|record| record.monitor.id.get())
-        .collect();
-    if ids.iter().any(|id| !owned.contains(id)) {
-        return Err(WebError::not_found());
-    }
-    let storage = state.api().storage();
-    let account = user.account();
-    let now = state.api().now();
-    let monitors: Vec<MonitorId> = ids.into_iter().map(MonitorId).collect();
-    let some = monitors_words(monitors.len());
-    let label = |prefix: &str| -> Result<Option<u64>, WebError> {
-        match action.strip_prefix(prefix) {
-            None => Ok(None),
-            Some(id) => id
-                .parse()
-                .map(Some)
-                .map_err(|_| WebError::bad_request("unknown action")),
-        }
-    };
-    Ok(match action.as_str() {
-        "check" => checks::request(state, user, &monitors).await?,
-        "pause" | "resume" => {
-            for id in &monitors {
-                actions::set_paused(state.api(), user, *id, action == "pause").await?;
-            }
-            Notice::good(if action == "pause" {
-                format!("Paused {some}.")
-            } else {
-                checks::soon(state, user, monitors);
-                format!("Resumed {some}.")
-            })
-            .checking(action == "resume")
-        }
-        "delete" => {
-            for id in &monitors {
-                actions::delete_monitor(state.api(), user, *id).await?;
-            }
-            Notice::good(format!("Deleted {some}."))
-        }
-        "group:none" => {
-            storage
-                .set_monitors_group(account, &monitors, None, now)
-                .await?;
-            Notice::good(format!("Took {some} out of any group."))
-        }
-        _ => {
-            if let Some(group) = label("group:")? {
-                storage
-                    .set_monitors_group(account, &monitors, Some(MonitorGroupId(group)), now)
-                    .await?;
-                Notice::good(format!("Moved {some} to the group."))
-            } else if let Some(tag) = label("tag:")? {
-                storage.tag_monitors(account, &monitors, TagId(tag)).await?;
-                Notice::good(format!("Tagged {some}."))
-            } else if let Some(tag) = label("untag:")? {
-                storage
-                    .untag_monitors(account, &monitors, TagId(tag))
-                    .await?;
-                Notice::good(format!("Took the tag off {some}."))
-            } else if let Some(channel) = label("channel:")? {
-                // The account's own, before any monitor changes.
-                let channel = storage.channel(account, ChannelId(channel)).await?;
-                for id in &monitors {
-                    let linked = storage.monitor_channels(account, *id).await?;
-                    let mut linked: BTreeSet<_> = linked.into_iter().map(|c| c.id).collect();
-                    if linked.insert(channel.id) {
-                        actions::set_monitor_channels(state.api(), user, *id, linked).await?;
+impl Bulk {
+    async fn read(state: &WebState, user: &SignedIn, body: &[u8]) -> Result<Self, WebError> {
+        user.require_admin()?;
+        let mut ids = Vec::new();
+        let mut chosen = String::new();
+        let mut button = None;
+        let mut back = None;
+        let mut confirmed = false;
+        for (key, value) in url::form_urlencoded::parse(body) {
+            match &*key {
+                "id" => {
+                    let id = value
+                        .parse::<u64>()
+                        .map_err(|_| WebError::bad_request("an id is not a number"))?;
+                    if !ids.contains(&id) {
+                        ids.push(id);
                     }
                 }
-                if channel.enabled {
-                    Notice::good(format!("{} now alerts for {some}.", channel.name))
-                } else {
-                    Notice::info(format!(
-                        "{} is set for {some}, but it is off: nothing is sent until it is on.",
-                        channel.name
-                    ))
-                }
-            } else {
-                return Err(WebError::bad_request("unknown action"));
+                "action" => chosen = value.into_owned(),
+                "do" => button = Some(value.into_owned()),
+                "return" => back = Some(value),
+                "confirmed" => confirmed = value == "1",
+                _ => {}
             }
         }
-    })
+        if ids.is_empty() {
+            return Err(WebError::bad_request("choose at least one monitor"));
+        }
+        if ids.len() > MAX_BULK {
+            return Err(WebError::bad_request(format!(
+                "choose at most {MAX_BULK} monitors at once"
+            )));
+        }
+        // Every id must be one of the account's monitors before anything
+        // changes, so a stale or foreign id changes nothing.
+        let mut owned: HashMap<u64, String> = state
+            .api()
+            .storage()
+            .monitors(user.account())
+            .await?
+            .into_iter()
+            .map(|record| (record.monitor.id.get(), record.monitor.name))
+            .collect();
+        let monitors = ids
+            .into_iter()
+            .map(|id| Some((MonitorId(id), owned.remove(&id)?)))
+            .collect::<Option<_>>()
+            .ok_or_else(WebError::not_found)?;
+        Ok(Self {
+            monitors,
+            action: button.unwrap_or(chosen),
+            // Back to a view of the list, never anywhere else.
+            back: match safe_next(back.as_deref()) {
+                path if path.starts_with("/?") => path.to_owned(),
+                _ => "/".to_owned(),
+            },
+            confirmed,
+        })
+    }
+
+    /// The page that asks before a Delete.
+    fn question(self, user: &SignedIn) -> ConfirmDelete {
+        let title = match self.monitors.len() {
+            1 => "Delete this monitor?".to_owned(),
+            count => format!("Delete {count} monitors?"),
+        };
+        ConfirmDelete {
+            layout: Layout::signed_in(title, "monitors", user),
+            monitors: self.monitors,
+            back: self.back,
+        }
+    }
+
+    /// Does it, and says what it did.
+    async fn run(&self, state: &WebState, user: &SignedIn) -> Result<Notice, WebError> {
+        let storage = state.api().storage();
+        let account = user.account();
+        let now = state.api().now();
+        let monitors: Vec<MonitorId> = self.monitors.iter().map(|(id, _)| *id).collect();
+        let some = match self.monitors.as_slice() {
+            [(_, name)] => name.clone(),
+            several => format!("{} monitors", several.len()),
+        };
+        let label = |prefix: &str| -> Result<Option<u64>, WebError> {
+            match self.action.strip_prefix(prefix) {
+                None => Ok(None),
+                Some(id) => id
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| WebError::bad_request("unknown action")),
+            }
+        };
+        Ok(match self.action.as_str() {
+            "check" => checks::request(state, user, &monitors).await?,
+            "pause" | "resume" => {
+                for id in &monitors {
+                    actions::set_paused(state.api(), user, *id, self.action == "pause").await?;
+                }
+                Notice::good(if self.action == "pause" {
+                    format!("Paused {some}.")
+                } else {
+                    checks::soon(state, user, monitors);
+                    format!("Resumed {some}.")
+                })
+                .checking(self.action == "resume")
+            }
+            "delete" => {
+                for id in &monitors {
+                    actions::delete_monitor(state.api(), user, *id).await?;
+                }
+                Notice::good(format!("Deleted {some}."))
+            }
+            "group:none" => {
+                storage
+                    .set_monitors_group(account, &monitors, None, now)
+                    .await?;
+                Notice::good(format!("Took {some} out of any group."))
+            }
+            _ => {
+                if let Some(group) = label("group:")? {
+                    storage
+                        .set_monitors_group(account, &monitors, Some(MonitorGroupId(group)), now)
+                        .await?;
+                    Notice::good(format!("Moved {some} to the group."))
+                } else if let Some(tag) = label("tag:")? {
+                    storage.tag_monitors(account, &monitors, TagId(tag)).await?;
+                    Notice::good(format!("Tagged {some}."))
+                } else if let Some(tag) = label("untag:")? {
+                    storage
+                        .untag_monitors(account, &monitors, TagId(tag))
+                        .await?;
+                    Notice::good(format!("Took the tag off {some}."))
+                } else if let Some(channel) = label("channel:")? {
+                    // The account's own, before any monitor changes.
+                    let channel = storage.channel(account, ChannelId(channel)).await?;
+                    super::channels::alert_for(state, user, channel.id, &monitors).await?;
+                    if channel.enabled {
+                        Notice::good(format!("{} now alerts for {some}.", channel.name))
+                    } else {
+                        Notice::info(format!(
+                            "{} is set for {some}, but it is off: nothing is sent until it is on.",
+                            channel.name
+                        ))
+                    }
+                } else {
+                    return Err(WebError::bad_request("unknown action"));
+                }
+            }
+        })
+    }
 }
 
 /// The request's host, lowercased and without a port, when it is not the
@@ -591,7 +751,10 @@ async fn open_causes(
         .into_iter()
         .map(|record| {
             let incident = record.incident;
-            (incident.monitor, headline(&incident.cause.to_string()))
+            (
+                incident.monitor,
+                error::headline(&incident.cause.to_string()),
+            )
         })
         .collect())
 }
@@ -771,6 +934,7 @@ async fn view(
     let facets = facets(filters, &words, &rows, &groups, &all_tags, &agents);
     let active = filters.active(&facets);
     let sea = layout::sea(counts.down, counts.maintenance);
+    let (headline, detail) = headline(&counts);
     let left = Counts::of(
         rows.iter()
             .filter(|row| matches(row, filters, &words, "status")),
@@ -787,6 +951,8 @@ async fn view(
     let shown = group(rows, &groups, !filters.flat, &collapsed);
     Ok(View {
         table: Table {
+            headline,
+            detail,
             down,
             grouped: shown.iter().any(|group| group.header),
             groups: shown,
@@ -988,7 +1154,8 @@ fn row(
         status,
         kind: kind_label(&monitor.check),
         kind_key: kind_key(&monitor.check),
-        open: web_address(&monitor.check),
+        link: web_address(&monitor.check),
+        open: false,
         cause: None,
         unwatched: false,
         paused: monitor.paused,

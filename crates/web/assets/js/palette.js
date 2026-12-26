@@ -24,8 +24,7 @@ let kept = "";
 let pointer = "";
 
 function options() {
-  // Options the look hides are skipped.
-  return Array.from(results().querySelectorAll('[role="option"]')).filter((option) => option.getClientRects().length > 0);
+  return Array.from(results().querySelectorAll('[role="option"]'));
 }
 
 function current() {
@@ -59,6 +58,16 @@ function move(step) {
     first();
   } else {
     select(all[next]);
+  }
+}
+
+/** How many results a search has, for screen readers. */
+function say() {
+  const n = options().length;
+  const words = !answered.trim() ? "" : n === 0 ? "Nothing matches" : n === 1 ? "1 result" : n + " results";
+  const status = document.getElementById("palette-status");
+  if (status.textContent !== words) {
+    status.textContent = words;
   }
 }
 
@@ -121,22 +130,21 @@ document.addEventListener("keydown", (event) => {
     open();
     return;
   }
-  if (event.target !== input() || event.isComposing) {
+  // Anywhere in the dialog, as a click may have moved the focus.
+  if (event.isComposing || !dialog()?.contains(event.target)) {
     return;
   }
   if (event.key === "Escape") {
     // The browser would only empty the field, and close at the second press.
     event.preventDefault();
     dialog().close();
-  } else if (event.key === "ArrowDown") {
+  } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
-    move(1);
-  } else if (event.key === "ArrowUp") {
-    event.preventDefault();
-    move(-1);
+    input().focus();
+    move(event.key === "ArrowDown" ? 1 : -1);
   } else if (event.key === "Enter") {
     event.preventDefault();
-    if (event.target.value !== answered) {
+    if (input().value !== answered) {
       // The list is still that of an earlier search. Never choose from it:
       // an entry may pause a monitor.
       chooseNext = true;
@@ -187,6 +195,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
   } else {
     first();
   }
+  say();
   if (chooseNext && asked === input().value) {
     chooseNext = false;
     const option = current();

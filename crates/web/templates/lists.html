@@ -1,7 +1,6 @@
 {#- Parts of the lists under Settings, Status pages and Maintenance. A row
     is one <li data-item="words to search by">: its name and one line about
-    it, then its buttons. On phones the buttons keep only their icons, with
-    the words left for screen readers. Buttons have ids so that the focus
+    it, then its buttons. Buttons have ids so that the focus
     stays on them when a list is refreshed. -#}
 {% import "icons.html" as i %}
 
@@ -19,21 +18,19 @@
 
 {% macro nothing(list) %}<p class="menu-empty" role="status" data-list-empty="#{{ list }}" hidden>Nothing matches.</p>{% endmacro %}
 
-{#- The tools over a long set of boxes to tick (settings.js). -#}
-{% macro chooser(id, list) %}
+{#- The tools over a set of boxes to tick (settings.js), with a search when
+    it is long. -#}
+{% macro chooser(id, list, long) %}
 <div class="chooser-tools">
+  {% if long %}
   <div class="toolbar-search">
     {% call i::icon("search") %}{% endcall %}
     <label for="{{ id }}" class="visually-hidden">Find monitors in this list</label>
     <input id="{{ id }}" type="search" placeholder="Find monitors" autocomplete="off" spellcheck="false" data-list-filter="#{{ list }}">
   </div>
-  <button type="button" class="button small" data-choose="shown">Select all shown</button>
-  <button type="button" class="button small" data-choose="none">Select none</button>
+  {% endif %}
   <span class="chosen" data-chosen aria-live="polite"></span>
+  <button type="button" class="button small subtle" data-choose="shown">Select all{% if long %} shown{% endif %}</button>
+  <button type="button" class="button small subtle" data-choose="none">Select none</button>
 </div>
 {% endmacro %}
-
-{% macro edit(id, href, name) %}<a class="button small act" id="edit-{{ id }}" href="{{ href }}" title="Edit">{% call i::icon("edit") %}{% endcall %}<span>Edit<span class="visually-hidden"> {{ name }}</span></span></a>{% endmacro %}
-
-{#- Quieter than the buttons beside it; it leads to a page that asks. -#}
-{% macro remove(id, href, verb, name) %}<a class="button small icon-only" id="delete-{{ id }}" href="{{ href }}" title="{{ verb }}" aria-label="{{ verb }} {{ name }}">{% call i::icon("trash") %}{% endcall %}</a>{% endmacro %}

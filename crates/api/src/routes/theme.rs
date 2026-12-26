@@ -1,12 +1,12 @@
 //! The account's theme pack: its own colours, fonts and corner radius over
-//! the Fish look, for people and agents to change without touching code.
+//! the Fish theme, for people and agents to change without touching code.
 //!
 //! The pack is stored as the account setting [`THEME_SETTING`] and checked
 //! by [`ThemePack::validate`] before it is: an invalid pack is refused with
 //! every problem listed, so a tool can fix them all in one go.
 //! `POST /theme/validate` checks a pack without storing it,
 //! `GET /theme/schema` serves the format as a JSON Schema, `GET /theme/fish`
-//! the Fish look's colours as a pack to start from, and `GET /theme/guide`
+//! the Fish theme's colours as a pack to start from, and `GET /theme/guide`
 //! a guide for people and agents ([`THEME_GUIDE`]).
 
 use axum::extract::State;
@@ -30,7 +30,7 @@ pub const THEME_SETTING: &str = "appearance.theme";
 
 #[derive(Debug, Serialize)]
 struct ThemeView {
-    /// The stored pack, or `null` for the plain Fish look.
+    /// The stored pack, or `null` for the Fish theme.
     theme: Option<ThemePack>,
 }
 
@@ -45,7 +45,7 @@ struct Validation {
 
 /// The account's theme pack, or `None` when it has none. A stored value
 /// this build cannot read, such as one written by a newer version, counts
-/// as none and is logged, so pages still render in the Fish look.
+/// as none and is logged, so pages still render in the Fish theme.
 pub async fn account_theme(
     state: &ApiState,
     account: AccountId,
@@ -104,7 +104,7 @@ pub async fn set_account_theme(
     Ok(pack)
 }
 
-/// Removes the account's theme pack, back to the plain Fish look. Owners
+/// Removes the account's theme pack, back to the Fish theme. Owners
 /// and admins only. Returns whether there was one.
 pub async fn clear_account_theme(
     state: &ApiState,
@@ -146,7 +146,7 @@ pub(super) async fn put(
     Ok(axum::Json(ThemeView { theme: Some(theme) }).into_response())
 }
 
-/// `DELETE /theme`: back to the plain Fish look.
+/// `DELETE /theme`: back to the Fish theme.
 pub(super) async fn delete(
     State(state): State<ApiState>,
     current: RequireRole<Admin>,
@@ -188,7 +188,7 @@ pub(super) async fn schema(_current: CurrentUser) -> Response {
         .into_response()
 }
 
-/// `GET /theme/fish`: the Fish look's colours as a valid pack, to start a
+/// `GET /theme/fish`: the Fish theme's colours as a valid pack, to start a
 /// theme from.
 pub(super) async fn fish(_current: CurrentUser) -> Response {
     axum::Json(ThemeView {

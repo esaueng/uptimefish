@@ -4,10 +4,12 @@
 // table's periodic refresh.
 //
 // Check now, Pause and Resume keep the page and the selection, so one can
-// follow another; the rest load the list again.
+// follow another; the rest load the list again (place.js).
 //
 // Filtering swaps the whole list, bulk form included, so elements are
 // looked up when used, never kept, and listeners are on the document.
+//
+// Nothing here asks before a Delete: the server does, for every client.
 
 import { act } from "./actions.js";
 
@@ -32,8 +34,9 @@ function update() {
   }
   bar.hidden = checked.length === 0;
   const count = document.getElementById("bulk-count");
-  if (count) {
-    count.textContent = checked.length === 1 ? "1 selected" : checked.length + " selected";
+  const words = checked.length + " selected";
+  if (count && count.textContent !== words) {
+    count.textContent = words; // Read out, so only when it changes.
   }
   const every = document.getElementById("select-all");
   if (every) {
@@ -106,12 +109,6 @@ document.addEventListener("submit", (event) => {
     data.append("do", event.submitter.value);
     act("/monitors/bulk", data, event.submitter.dataset.busy);
     return;
-  }
-  const action = event.target.querySelector("select[name=action]")?.value;
-  const n = boxes().filter((box) => box.checked).length;
-  if (action === "delete" && !window.confirm("Delete " + n + (n === 1 ? " monitor" : " monitors") + " and their history?")) {
-    event.preventDefault();
-    event.stopImmediatePropagation();
   }
 }, true);
 

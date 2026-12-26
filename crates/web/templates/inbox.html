@@ -1,32 +1,40 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1>Inbox</h1>
-    <p class="subtitle">Nothing in the demo is really sent. Alerts, test notifications and status-page emails arrive here instead.{% if let Some(expires) = expires %} This copy of the demo is deleted {{ expires }}.{% endif %}</p>
+    <p class="summary">Nothing in the demo is really sent. Alerts, test notifications and status-page emails arrive here instead.{% if let Some(expires) = expires %} This copy of the demo is deleted {{ expires }}.{% endif %}</p>
   </div>
-  <a class="button" href="/inbox">Refresh</a>
+  <a class="button" href="/inbox">{% call i::icon("refresh") %}{% endcall %}Refresh</a>
 </div>
 {% if messages.is_empty() %}
 <section class="empty-state card">
-  <span class="empty-icon">{% call i::icon("mail") %}{% endcall %}</span>
+  {% call art::fish("spot") %}{% endcall %}
   <h2>Nothing yet</h2>
   <p>The Orders API recovers about 12 minutes after you sign in, and its recovery alert lands here. To see one sooner, send a test from a <a href="/channels">notification channel</a>, or subscribe to your <a href="/status-pages">status page</a>.</p>
 </section>
 {% else %}
+<div class="card flush mail-list">
 {% for message in messages %}
-<article class="card inbox-message">
-  <header class="card-head">
-    <h2>{{ message.subject }}</h2>
-    <span class="badge">{{ message.via }}</span>
-  </header>
-  <p class="meta">To {{ message.to }} · <time datetime="{{ message.iso }}">{{ message.when }}</time></p>
-  {% if !message.body.is_empty() %}<pre class="snippet inbox-body">{{ message.body }}</pre>{% endif %}
-  {% if !message.links.is_empty() %}
-  <p class="inbox-links">{% for (label, url) in message.links %}<a class="button small" href="{{ url }}">{{ label }}</a>{% endfor %}</p>
-  {% endif %}
-</article>
+<details class="mail"{% if loop.first %} open{% endif %}>
+  <summary>
+    <span class="tile">{% call i::icon(message.icon) %}{% endcall %}</span>
+    <span class="mail-about">
+      <span class="title">{{ message.subject }}</span>
+      <span class="sub"><span>{{ message.via }} to {{ message.to }}</span><time datetime="{{ message.iso }}" data-relative>{{ message.when }}</time></span>
+    </span>
+    {% call i::icon("chevron-down") %}{% endcall %}
+  </summary>
+  <div class="mail-body">
+    {% if !message.body.is_empty() %}<pre class="snippet inbox-body">{{ message.body }}</pre>{% endif %}
+    {% if !message.links.is_empty() %}
+    <p class="inbox-links">{% for (label, url) in message.links %}<a class="button small" href="{{ url }}">{{ label }}</a>{% endfor %}</p>
+    {% endif %}
+  </div>
+</details>
 {% endfor %}
+</div>
 {% endif %}
 {% endblock %}

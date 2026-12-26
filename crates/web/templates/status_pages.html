@@ -1,39 +1,54 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% import "lists.html" as l %}
 {% block content %}
 <div class="page-head">
   <div>
-    <h1>Status Pages <span class="count-badge">{{ pages.len() }}</span></h1>
-    <p class="summary">Public pages with the current status and uptime of the monitors you choose. Visitors see display names only, never targets or settings.</p>
+    <h1>Status pages</h1>
+    <p class="summary">Public pages that show whether your services are up. Visitors see the names you choose, never addresses or settings.</p>
   </div>
-  {% if layout.can_edit() %}<a class="button primary" href="/status-pages/new" data-key="n">{% call i::icon("plus") %}{% endcall %}New page</a>{% endif %}
+  {% if layout.can_edit() && !pages.is_empty() %}<a class="button primary" href="/status-pages/new" data-key="n">{% call i::icon("plus") %}{% endcall %}New status page</a>{% endif %}
 </div>
 {% if pages.is_empty() %}
-<section class="empty-state card">{% call i::empty_art("globe") %}{% endcall %}<h2>No status pages yet</h2><p>Share your uptime with customers on a page of your own.</p></section>
+{% if layout.can_edit() %}
+<section class="card start">
+  {% call art::lighthouse("start-light") %}{% endcall %}
+  <div>
+    <h2>Let people see for themselves</h2>
+    <p>A status page answers “is it down, or is it just me?” before anyone has to ask you.</p>
+    <ol class="start-steps">
+      <li><b>Choose what to show</b><span>Pick monitors and give them names your visitors know.</span></li>
+      <li><b>Publish it</b><span>It keeps itself up to date. Incidents and planned maintenance appear on their own.</span></li>
+      <li><b>Share the link</b><span>Anyone can open it, with no login. It can live at your own domain too.</span></li>
+    </ol>
+    <a class="button primary large" href="/status-pages/new" data-key="n">{% call i::icon("plus") %}{% endcall %}New status page</a>
+  </div>
+</section>
+{% else %}
+<section class="empty-state card">{% call art::lighthouse("spot spot-tall") %}{% endcall %}<h2>No status pages yet</h2><p>A status page shows the public whether your services are up. An admin can make one.</p></section>
+{% endif %}
 {% else %}
 {% if searched() %}{% call l::search("page-search", "page-list", "Find a status page") %}{% endcall %}{% endif %}
-<ul class="card flush list rows" id="page-list">
+<ul class="page-cards" id="page-list">
   {% for page in pages %}
-  <li data-item="{{ page.title }} {{ page.slug }} {% if let Some(host) = page.custom_hostname %}{{ host }} {% endif %}{% if page.published %}published{% else %}draft{% endif %}">
-    <span class="dot dot-sm {% if page.published %}dot-{{ page.state.class }}{% else %}dot-paused{% endif %}" aria-hidden="true"></span>
-    <div class="grow">
-      <div class="row-name"><span class="title">{{ page.title }}</span></div>
-      <div class="sub">
-        <span><span class="badge">{% if page.published %}Published{% else %}Draft{% endif %}</span></span>
-        {% if page.published %}<span class="t-{{ page.state.class }}">{{ page.state.words }}</span>{% else %}<span>Visitors cannot see it yet</span>{% endif %}
-        {% if page.monitors > 0 %}<span>{% if page.monitors == 1 %}1 monitor{% else %}{{ page.monitors }} monitors{% endif %}</span>{% endif %}
-        <span>{% if page.published %}<a href="{{ page.address }}">{{ page.shown }}</a>{% else %}{{ page.shown }}{% endif %}</span>
-      </div>
-    </div>
+  <li data-item="{{ page.title }} {{ page.slug }} {% if let Some(host) = page.custom_hostname %}{{ host }} {% endif %}{% if page.published %}published{% else %}draft{% endif %}" class="card page-card">
+    <header>
+      <h2 class="title">{{ page.title }}</h2>
+      {% if page.published %}<span class="badge badge-up">Published</span>{% else %}<span class="badge">Draft</span>{% endif %}
+    </header>
+    <p class="page-state"><span class="dot dot-sm dot-{{ page.state.class }}" aria-hidden="true"></span>{{ page.state.words }}</p>
+    {% if page.published %}
+    <div class="copy-row"><code id="page-url-{{ page.id }}">{% if page.custom_hostname.is_some() %}<a href="{{ page.url }}" target="_blank" rel="noopener noreferrer">{{ page.url }}</a>{% else %}{{ page.url }}{% endif %}</code><button type="button" class="button icon-only copy-link" data-copy="#page-url-{{ page.id }}" data-copied="Copied the link to {{ page.title }}." aria-label="Copy the link to {{ page.title }}" title="Copy link">{% call i::icon("copy") %}{% endcall %}</button></div>
+    {% else %}
+    <p class="page-draft">Nobody can see it yet. Publish it when it is ready.</p>
+    {% endif %}
+    <p class="meta">{{ page.bars }}{% if page.subscriptions %} · Visitors can subscribe{% endif %}</p>
     <div class="actions">
-      {% if page.published %}
-      <a class="button small act" href="/status/{{ page.slug }}" target="_blank" rel="noopener noreferrer" title="View">{% call i::icon("external") %}{% endcall %}<span>View<span class="visually-hidden"> {{ page.title }} (opens in a new tab)</span></span></a>
-      <button type="button" class="button small act" data-copy="{{ page.address }}" title="Copy link">{% call i::icon("copy") %}{% endcall %}<span>Copy link<span class="visually-hidden"> to {{ page.title }}</span></span></button>
-      {% endif %}
+      {% if page.published %}<a class="button{% if !layout.can_edit() %} primary{% endif %}" href="/status/{{ page.slug }}" target="_blank" rel="noopener noreferrer">{% call i::icon("external") %}{% endcall %}Open<span class="visually-hidden"> {{ page.title }} (opens in a new tab)</span></a>{% endif %}
       {% if layout.can_edit() %}
-      {% call l::edit(page.id, "/status-pages/" ~ page.id ~ "/edit", page.title) %}{% endcall %}
-      {% call l::remove(page.id, "/status-pages/" ~ page.id ~ "/delete", "Delete", page.title) %}{% endcall %}
+      <a class="button" href="/status-pages/{{ page.id }}/edit">{% call i::icon("edit") %}{% endcall %}Edit<span class="visually-hidden"> {{ page.title }}</span></a>
+      <a class="button subtle quiet-delete" href="/status-pages/{{ page.id }}/delete">{% call i::icon("trash") %}{% endcall %}Delete<span class="visually-hidden"> {{ page.title }}</span></a>
       {% endif %}
     </div>
   </li>

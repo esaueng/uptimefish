@@ -20,12 +20,12 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use uptimefish_api::actions::{self, OverallStatus, PublicBar, PublicStatus, WindowState};
 use uptimefish_core::{MonitorId, Timestamp};
-use uptimefish_storage::{BarWindow, IncidentRecord, PageLook, StatusPage, Uptime};
+use uptimefish_storage::{BarWindow, IncidentRecord, StatusPage, Uptime};
 
 use super::StatusView;
 use crate::assets;
 use crate::error::{WebError, headline};
-use crate::format::{self, Stamp};
+use crate::format::{self, Day, Span, Stamp};
 use crate::gzip;
 use crate::page_cache::{Rendered, Source};
 use crate::state::WebState;
@@ -38,6 +38,8 @@ pub(crate) const CACHE_CONTROL: &str = "public, max-age=30";
 const RECENT_MS: i64 = 14 * 86_400_000;
 /// Most incidents listed.
 const MAX_INCIDENTS: u32 = 20;
+/// Resolved incidents shown before the rest are folded away.
+const PAST_SHOWN: usize = 5;
 const HOUR_MS: i64 = 3_600_000;
 
 /// One monitor's row.
@@ -60,6 +62,8 @@ pub(crate) struct Section {
     pub up: usize,
     /// How many are down, shown before the up count.
     pub down: usize,
+    /// How many are in maintenance, which visitors must not read as down.
+    pub maintenance: usize,
 }
 
 pub(crate) struct PublicIncident {
@@ -68,6 +72,7 @@ pub(crate) struct PublicIncident {
     pub open: bool,
     pub started: Stamp,
     pub duration: String,
+    /// Newest first.
     pub notes: Vec<(Stamp, String)>,
 }
 
@@ -76,8 +81,7 @@ pub(crate) struct PublicMaintenance {
     pub title: String,
     pub description: String,
     pub active: bool,
-    pub starts: Stamp,
-    pub ends: Stamp,
+    pub span: Span,
     /// The page's monitors it covers, by display name.
     pub monitors: String,
 }
@@ -96,10 +100,7 @@ pub(crate) struct Overall {
 #[derive(Template)]
 #[template(path = "public_status.html")]
 struct PublicPage {
-    /// The owner's choice, `plain` or `fish`; never the visitor's.
-    look: &'static str,
-    /// The account's theme stylesheet, when the page uses it and has the
-    /// fish look, which packs apply to.
+    /// The account's theme stylesheet, when the page uses it.
     theme_css: Option<String>,
     title: String,
     description: String,
@@ -109,7 +110,11 @@ struct PublicPage {
     squares: usize,
     axis_start: &'static str,
     open: Vec<PublicIncident>,
-    past: Vec<PublicIncident>,
+    /// Resolved incidents, by the day they began.
+    past: Vec<Day<PublicIncident>>,
+    /// Those folded away, and how many there are.
+    older: Vec<Day<PublicIncident>>,
+    older_count: usize,
     maintenance: Vec<PublicMaintenance>,
     /// Where the email sign-up form posts, when subscriptions are on and
     /// the server can send email.
@@ -123,14 +128,18 @@ impl PublicPage {
         assets::url(name)
     }
 
-    /// The page's favicon, and in plain its mark: the fish badge, or the
-    /// plain look's pixel fish. The fish look's page shows no mark.
-    fn mark(&self) -> String {
-        assets::url(if self.look == "fish" {
-            "favicon.svg"
+    /// What the uptime figures and squares cover.
+    fn window(&self) -> &'static str {
+        if self.squares == 24 {
+            "24 hours"
         } else {
-            "favicon-plain.svg"
-        })
+            "90 days"
+        }
+    }
+
+    /// What one square stands for.
+    fn square_unit(&self) -> &'static str {
+        if self.squares == 24 { "hour" } else { "day" }
     }
 
     fn has_active_maintenance(&self) -> bool {
@@ -176,7 +185,7 @@ async fn render(
     let page = page
         .filter(|page| page.published)
         .ok_or_else(WebError::not_found)?;
-    let theme_css = if page.use_theme && page.look == PageLook::Fish {
+    let theme_css = if page.use_theme {
         theme_pack::link(state, page.account).await
     } else {
         None
@@ -283,6 +292,10 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
                 name: section.name.clone(),
                 up: monitors.iter().filter(|m| m.status.class == "up").count(),
                 down: monitors.iter().filter(|m| m.status.class == "down").count(),
+                maintenance: monitors
+                    .iter()
+                    .filter(|m| m.status.class == "maint")
+                    .count(),
                 monitors,
             }
         })
@@ -294,8 +307,10 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
             title: window.title.clone(),
             description: window.description.clone(),
             active: window.state == WindowState::Active,
-            starts: Stamp(window.starts_at),
-            ends: Stamp(window.ends_at),
+            span: Span {
+                from: window.starts_at,
+                to: window.ends_at,
+            },
             monitors: window.monitors.join(", "),
         })
         .collect();
@@ -309,7 +324,7 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
         .collect();
     let listed: Vec<MonitorId> = names.keys().copied().collect();
     let since = Timestamp::from_unix_millis(now.as_unix_millis().saturating_sub(RECENT_MS));
-    let (open, past): (Vec<_>, Vec<_>) = storage
+    let (open, mut past): (Vec<_>, Vec<PublicIncident>) = storage
         .recent_incidents(account, &listed, since, MAX_INCIDENTS)
         .await?
         .into_iter()
@@ -325,13 +340,22 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
             duration: format::duration(incident.duration(now)),
             notes: notes
                 .into_iter()
+                .rev()
                 .map(|note| (Stamp(note.at), note.body))
                 .collect(),
         })
         .partition(|incident| incident.open);
+    // One or two more are shown rather than put behind a click.
+    let older = if past.len() > PAST_SHOWN + 2 {
+        past.split_off(PAST_SHOWN)
+    } else {
+        Vec::new()
+    };
+    let older_count = older.len();
+    let by_day =
+        |incidents: Vec<PublicIncident>| format::by_day(incidents, |past| past.started.0, now);
 
     Ok(PublicPage {
-        look: page.look.as_str(),
         theme_css: source.theme_css.clone(),
         title: page.title.clone(),
         description: page.description.clone(),
@@ -346,7 +370,9 @@ async fn build(state: &WebState, source: &Source, base: &str) -> Result<PublicPa
         squares: if by_hour { 24 } else { 90 },
         axis_start: if by_hour { "24h ago" } else { "90 days ago" },
         open,
-        past,
+        past: by_day(past),
+        older: by_day(older),
+        older_count,
         maintenance,
         subscribe: view
             .subscriptions_available

@@ -1,0 +1,35 @@
+{#- Small pictures of the dashboard in a theme's own colours. SVG fills are
+    attributes, not styles, so the page's style policy allows them. One
+    scene is 160 by 112 units; the words are set in the theme's heading font
+    and there are marks as well as colours for up and down, as on the page.
+    Decorative: the choice's name says which theme it is. -#}
+{% macro scene(s) %}<g{% if !s.scope.is_empty() %} class="{{ s.scope }}"{% endif %}>
+<rect width="160" height="112" fill="{{ s.bg }}"/>
+{% if s.scenery %}<g{% if !s.scope.is_empty() %} class="scenery"{% endif %}>
+<path fill="{{ s.orb }}" d="M86 52a13 13 0 0 1 26 0v4H86z"/>
+<path fill="#ffe6b6" stroke="{{ s.hull_edge }}" stroke-width=".6" d="M94 41h6v6h-6zM87.5 47h23l-3.5 6.5H91z"/><path fill="#ff692e" d="M97 34.5l6 1.5-6 1.5z"/><path stroke="{{ s.text }}" stroke-width=".7" d="M97 34v7"/>
+<path fill="{{ s.sea }}" d="M0 53q10-4 20 0t20 0 20 0 20 0 20 0 20 0 20 0 20 0v5q-10 4-20 0t-20 0-20 0-20 0-20 0-20 0-20 0-20 0z"/></g>{% endif %}
+<path fill="{{ s.text }}" d="M9 9.5q3-3.5 8-3.5 4 0 6.5 2.5L28 6v7l-4.5-2.5Q21 13 17 13q-5 0-8-3.5z"/>
+<path fill="{{ s.muted }}" d="M36 8.3h14v2.4H36zM55 8.3h11v2.4H55zM71 8.3h14v2.4H71z"/>
+<path stroke="{{ s.border }}" stroke-width=".8" d="M0 19h160"/>
+<text x="9" y="38" class="{{ s.font }}" font-size="12.5" font-weight="700" fill="{{ s.text }}">1 is down</text>
+<rect x="121" y="27" width="30" height="13" rx="{{ s.button_radius }}" fill="{{ s.primary }}"/><path fill="{{ s.primary_text }}" d="M128 32.3h16v2.4h-16z"/>
+<rect x="9.4" y="65.4" width="141.2" height="60" rx="{{ s.card_radius }}" fill="{{ s.surface }}" stroke="{{ s.edge }}" stroke-width=".8"/>
+<path stroke="{{ s.border }}" stroke-width=".8" d="M9.8 80.5h140.4M9.8 96h140.4"/>
+<circle cx="18" cy="73" r="2.8" fill="{{ s.up }}"/><rect x="15.2" y="85.5" width="5.6" height="5.6" rx="1" fill="{{ s.down }}"/><circle cx="18" cy="104" r="2.8" fill="{{ s.up }}"/>
+<path fill="{{ s.text }}" d="M25 71.6h26v2.8H25zM25 86.9h19v2.8H25zM25 102.6h30v2.8H25z"/>
+<path fill="{{ s.up }}" d="M70 69h3v8h-3zM75 69h3v8h-3zM80 69h3v8h-3zM85 69h3v8h-3zM90 69h3v8h-3zM95 69h3v8h-3zM100 69h3v8h-3zM105 69h3v8h-3zM110 69h3v8h-3zM115 69h3v8h-3zM120 69h3v8h-3zM125 69h3v8h-3zM130 69h3v8h-3zM135 69h3v8h-3zM140 69h3v8h-3zM70 84.3h3v8h-3zM75 84.3h3v8h-3zM80 84.3h3v8h-3zM85 84.3h3v8h-3zM90 84.3h3v8h-3zM95 84.3h3v8h-3zM100 84.3h3v8h-3zM105 84.3h3v8h-3zM110 84.3h3v8h-3zM115 84.3h3v8h-3zM120 84.3h3v8h-3zM125 84.3h3v8h-3zM70 100h3v8h-3zM75 100h3v8h-3zM80 100h3v8h-3zM85 100h3v8h-3zM90 100h3v8h-3zM100 100h3v8h-3zM105 100h3v8h-3zM110 100h3v8h-3zM115 100h3v8h-3zM120 100h3v8h-3zM125 100h3v8h-3zM130 100h3v8h-3zM135 100h3v8h-3zM140 100h3v8h-3z"/>
+<path fill="{{ s.warn }}" d="M95 103h3v5h-3z"/><path fill="{{ s.down }}" d="M130 88.3h3v4h-3zM135 88.3h3v4h-3zM140 88.3h3v4h-3z"/></g>{% endmacro %}
+
+{#- Dark and light side by side. -#}
+{% macro picture(p, class) %}<svg class="{{ class }}" viewBox="0 0 320 112" aria-hidden="true" focusable="false"><svg width="160" height="112">{% call scene(p.dark) %}{% endcall %}</svg><svg x="160" width="160" height="112">{% call scene(p.light) %}{% endcall %}</svg></svg>{% endmacro %}
+
+{#- One scheme on its own. -#}
+{% macro single(s, class) %}<svg class="{{ class }}" viewBox="0 0 160 112" aria-hidden="true" focusable="false">{% call scene(s) %}{% endcall %}</svg>{% endmacro %}
+
+{#- One page, dark on the left and light on the right. -#}
+{% macro halves(p, class) %}<svg class="{{ class }}" viewBox="0 0 160 112" aria-hidden="true" focusable="false"><svg width="80" height="112">{% call scene(p.dark) %}{% endcall %}</svg><svg x="80" width="80" height="112" viewBox="80 0 80 112">{% call scene(p.light) %}{% endcall %}</svg></svg>{% endmacro %}
+
+{#- A theme's main colours as a round token: dark half, light half and the
+    main button's colour across both. -#}
+{% macro token(p) %}<svg class="theme-token" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="{{ p.dark.bg }}" stroke="{{ p.dark.edge }}" d="M12 1a11 11 0 0 0 0 22z"/><path fill="{{ p.light.bg }}" stroke="{{ p.light.edge }}" d="M12 1a11 11 0 0 1 0 22z"/><path fill="{{ p.dark.primary }}" d="M12 7a5 5 0 0 0 0 10z"/><path fill="{{ p.light.primary }}" d="M12 7a5 5 0 0 1 0 10z"/></svg>{% endmacro %}

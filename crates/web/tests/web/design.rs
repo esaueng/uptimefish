@@ -128,96 +128,35 @@ async fn every_page_renders_in_both_themes() {
     assert!(old.text.contains("<html lang=\"en\">"));
 }
 
+/// Every page has the wordmark and one favicon. The look some browsers still
+/// have in a cookie, from when there were two, changes nothing.
 #[tokio::test]
-async fn every_page_renders_in_both_looks() {
+async fn every_page_has_the_mark_and_ignores_the_old_look_cookie() {
     let (app, owner, paths) = seeded().await;
     for path in &paths {
-        let fish = app.get(path).cookie(&owner).send().await;
-        // The fish look is the default and needs no attribute.
-        assert!(!fish.text.contains("data-look="), "{path}: fish");
-        let plain = app
+        let page = app.get(path).cookie(&owner).send().await;
+        let old = app
             .get(path)
             .cookie(&owner)
             .with_cookie("uf_look=plain")
             .send()
             .await;
-        assert_eq!(plain.status, fish.status, "{path}");
-        assert!(
-            plain
-                .text
-                .contains("<html lang=\"en\" data-look=\"plain\">"),
-            "{path}: plain"
-        );
-        let both = app
-            .get(path)
-            .cookie(&owner)
-            .with_cookie("uf_theme=light; uf_look=plain")
-            .send()
-            .await;
-        assert!(
-            both.text
-                .contains("<html lang=\"en\" data-theme=\"light\" data-look=\"plain\">"),
-            "{path}: theme and look"
-        );
-        // The look menu marks the choice, and the favicon follows it.
-        if fish.status == StatusCode::OK {
+        assert_eq!(old.status, page.status, "{path}");
+        for page in [&page, &old] {
+            assert!(page.text.contains("<html lang=\"en\">"), "{path}");
             assert!(
-                fish.text
-                    .contains("data-look-set=\"fish\" aria-checked=\"true\""),
+                page.text.contains(&icon_link("favicon.svg"))
+                    || page.text.contains(&icon_link("favicon-down.svg")),
                 "{path}"
             );
-            assert!(
-                plain
-                    .text
-                    .contains("data-look-set=\"plain\" aria-checked=\"true\""),
-                "{path}"
-            );
-        }
-        let icon = |page: &crate::harness::Response| {
-            let at = page.text.find("<link rel=\"icon\" href=\"").unwrap();
-            page.text[at..at + page.text[at..].find('>').unwrap()].to_owned()
-        };
-        assert!(icon(&fish).contains("/favicon"), "{path}");
-        assert!(!icon(&fish).contains("/favicon-plain"), "{path}");
-        assert!(icon(&plain).contains("/favicon-plain"), "{path}");
-        // Both looks' logos are on the page; CSS shows one.
-        for page in [&fish, &plain] {
             assert!(
                 page.text.contains(
-                    "<svg class=\"logo masthead bm-fish\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
+                    "<svg class=\"logo masthead\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
                 ),
                 "{path}"
             );
-            assert!(
-                page.text.contains("class=\"brand-mark bm-plain\""),
-                "{path}"
-            );
         }
     }
-    // A forged or unknown value is ignored, not echoed.
-    for forged in [
-        "uf_look=\"><script>alert(1)</script>",
-        "uf_look=fish",
-        "uf_look=PLAIN",
-    ] {
-        let page = app.get("/").cookie(&owner).with_cookie(forged).send().await;
-        assert!(page.text.contains("<html lang=\"en\">"), "{forged}");
-        assert!(!page.text.contains("<script>alert"), "{forged}");
-    }
-    // Signed-out pages have a toggle of their own and follow the cookie.
-    let login = app.get("/login").send().await;
-    assert!(
-        login
-            .text
-            .contains("data-look-toggle aria-pressed=\"false\"")
-    );
-    let plain = app.get("/login").with_cookie("uf_look=plain").send().await;
-    assert!(plain.text.contains("data-look=\"plain\""));
-    assert!(
-        plain
-            .text
-            .contains("data-look-toggle aria-pressed=\"true\"")
-    );
 }
 
 /// The `<link rel="icon">` tag for the favicon called `name`.
@@ -228,7 +167,7 @@ fn icon_link(name: &str) -> String {
     )
 }
 
-/// The favicon gains a red badge while a monitor is down, in either look.
+/// The favicon gains a red badge while a monitor is down.
 #[tokio::test]
 async fn the_dashboard_favicon_shows_a_monitor_down() {
     let app = app().await;
@@ -238,19 +177,32 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .http_monitor(account, "Website", "https://example.com/")
         .await;
     app.results(id, 10, true).await;
+    app.store
+        .save_state(
+            id,
+            &MonitorState {
+                status: Status::Up,
+                consecutive_failures: 0,
+                since: Some(app.now()),
+                outage_since: None,
+                last_failure_at: None,
+            },
+        )
+        .await
+        .unwrap();
     let calm = app.get("/").cookie(&owner).send().await;
     assert!(calm.text.contains(&icon_link("favicon.svg")));
-    // The page renders the banner in place (out of band only in the poll)
-    // and tells the favicon script nothing is down.
-    assert!(calm.text.contains("<div id=\"incident-banner\"></div>"));
-    assert!(!calm.text.contains("hx-swap-oob"));
-    assert!(calm.text.contains("data-down=\"false\""));
-    // Each row has a status pill with the word; CSS shows it in the fish
-    // look, where it stands in for the bare symbol.
+    // The page renders the headline in place (out of band only in the
+    // poll) and tells the favicon script nothing is down.
     assert!(
         calm.text
-            .contains("row-pill\"><span class=\"dot dot-sm dot-")
+            .contains("<div id=\"incident-banner\">\n<h1>Your monitor is up</h1>")
     );
+    assert!(!calm.text.contains("hx-swap-oob"));
+    assert!(calm.text.contains("data-down=\"false\""));
+    // Each row's symbol is named, and says its status to the scripts.
+    assert!(calm.text.contains("role=\"img\" aria-label=\"Up\""));
+    assert!(calm.text.contains("data-status=\"up\""));
     app.results(id, 10, false).await;
     app.store
         .save_state(
@@ -267,45 +219,39 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
         .unwrap();
     let down = app.get("/").cookie(&owner).send().await;
     assert!(down.text.contains(&icon_link("favicon-down.svg")));
-    // The incident shows as a banner over the table, and the row's pill
-    // says Down in words.
+    // The headline counts what is down and names it, and the row says so
+    // in words.
+    let headline = "<h1>1 monitor is down</h1>";
+    assert!(down.text.contains(headline));
     assert!(down.text.contains(&format!(
-        "<p class=\"notice error incident-note\"><a class=\"signal\" href=\"/incidents\" aria-label=\"View incidents, 1 down\">1 down</a> <a href=\"/monitors/{}\">Website</a> <time",
-        id.get()
+        "<a class=\"link\" id=\"down-{id}\" href=\"/monitors/{id}\">Website</a> <time",
     )));
-    assert!(
-        down.text
-            .contains("<span class=\"badge badge-down row-pill\">")
-    );
+    assert!(down.text.contains("role=\"img\" aria-label=\"Down\""));
+    assert!(down.text.contains("data-status=\"down\""));
     assert!(down.text.contains("data-down=\"true\""));
-    // Filtering swaps the whole #monitors from the full page, and htmx
-    // runs out-of-band swaps before it selects: a banner marked
-    // out of band there would be swapped into the old #monitors and lost,
-    // leaving later polls nowhere to put it. So the filtered page carries
-    // exactly one banner, in place, and the poll that follows the filter
-    // carries it out of band, with the favicon's down flag.
+    // Filtering swaps #monitors from the full page, and htmx runs
+    // out-of-band swaps before it selects, so the filtered page carries
+    // exactly one headline, in place, outside what the filter replaces. The
+    // poll that follows carries it out of band, with the favicon's down
+    // flag.
     let filtered = app.get("/?status=up").cookie(&owner).send().await;
     assert_eq!(filtered.text.matches("id=\"incident-banner\"").count(), 1);
-    assert!(
-        filtered
-            .text
-            .contains("<div id=\"incident-banner\"><p class=\"notice error incident-note\">")
-    );
+    assert!(filtered.text.contains(headline));
     assert!(!filtered.text.contains("hx-swap-oob"));
     let monitors = filtered.text.find("<div id=\"monitors\" ").unwrap();
     let banner = filtered.text.find("id=\"incident-banner\"").unwrap();
     assert!(
-        monitors < banner,
-        "the banner is inside #monitors, which filters replace"
+        banner < monitors,
+        "a filter replaces #monitors, never the headline"
     );
     let rows = app
         .get("/fragments/monitors?status=up")
         .cookie(&owner)
         .send()
         .await;
-    assert!(rows.text.contains(
-        "<div id=\"incident-banner\" hx-swap-oob=\"true\"><p class=\"notice error incident-note\">"
-    ));
+    assert!(rows.text.contains(&format!(
+        "<div id=\"incident-banner\" hx-swap-oob=\"true\">\n{headline}"
+    )));
     for (key, count) in [
         ("all", 1),
         ("up", 0),
@@ -323,13 +269,6 @@ async fn the_dashboard_favicon_shows_a_monitor_down() {
     }
     assert_eq!(rows.text.matches("id=\"incident-banner\"").count(), 1);
     assert!(rows.text.contains("data-down=\"true\""));
-    let plain = app
-        .get("/")
-        .cookie(&owner)
-        .with_cookie("uf_look=plain")
-        .send()
-        .await;
-    assert!(plain.text.contains(&icon_link("favicon-plain-down.svg")));
     // Only the dashboard counts monitors; other pages show the calm mark.
     let other = app.get("/incidents").cookie(&owner).send().await;
     assert!(other.text.contains(&icon_link("favicon.svg")));
@@ -344,84 +283,28 @@ async fn status_pages_never_vary_by_cookie() {
         .http_monitor(account, "Website", "https://example.com/")
         .await;
     app.page(account, "acme", true, None, &[(id, None)]).await;
-    let plain = app.get("/status/acme").send().await;
+    let page = app.get("/status/acme").send().await;
     let themed = app
         .get("/status/acme")
         .with_cookie("uf_theme=light; uf_look=plain")
         .send()
         .await;
-    plain.ok();
-    assert_eq!(plain.text, themed.text, "shared caches keep one copy");
-    // Status pages are plain whatever the visitor's own look.
-    assert!(
-        plain
-            .text
-            .contains("<html lang=\"en\" data-look=\"plain\">")
-    );
-    assert!(plain.text.contains(&icon_link("favicon-plain.svg")));
-    assert!(!plain.text.contains("data-look-set"));
-    assert!(plain.text.contains("/theme-init.js\"></script>"));
-    assert!(plain.text.contains("data-theme-toggle"));
-    assert!(plain.text.contains("data-relative"), "a live updated time");
-}
-
-/// An owner can switch a status page to the fish look; visitors' cookies
-/// still change nothing, and the page stays free of the dashboard's fish.
-#[tokio::test]
-async fn status_pages_take_the_owners_look() {
-    let app = app().await;
-    app.setup().await;
-    let account = app.account_of(OWNER).await;
-    let id = app
-        .http_monitor(account, "Website", "https://example.com/")
-        .await;
-    app.page(account, "acme", true, None, &[(id, None)]).await;
-    let page = app
-        .store
-        .status_page_by_slug("acme")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        page.look,
-        uptimefish_storage::PageLook::Plain,
-        "the default"
-    );
-    let input = uptimefish_storage::StatusPageInput {
-        slug: page.slug.clone(),
-        title: page.title.clone(),
-        description: page.description.clone(),
-        published: true,
-        custom_hostname: None,
-        bar_window: Some(page.bar_window),
-        look: Some(uptimefish_storage::PageLook::Fish),
-        subscriptions_enabled: Some(false),
-        use_theme: None,
-    };
-    app.store
-        .update_status_page(account, page.id, &input, app.now())
-        .await
-        .unwrap();
-
-    let fish = app.get("/status/acme").send().await;
-    fish.ok();
-    let visitor = app
-        .get("/status/acme")
-        .with_cookie("uf_theme=light; uf_look=plain")
-        .send()
-        .await;
-    assert_eq!(fish.text, visitor.text, "shared caches keep one copy");
-    assert!(fish.text.contains("<html lang=\"en\" data-look=\"fish\">"));
-    assert!(fish.text.contains(&icon_link("favicon.svg")));
+    page.ok();
+    assert_eq!(page.text, themed.text, "shared caches keep one copy");
+    assert!(page.text.contains("<html lang=\"en\">"));
+    assert!(page.text.contains(&icon_link("favicon.svg")));
+    assert!(page.text.contains("/theme-init.js\"></script>"));
+    assert!(page.text.contains("data-theme-toggle"));
+    assert!(page.text.contains("data-relative"), "a live updated time");
     // The header is the page's own title, with no mark; the footer is
     // "Powered by" and the Uptime Fish wordmark.
-    assert!(!fish.text.contains("class=\"doodle"));
-    assert!(!fish.text.contains("class=\"brand-mark"));
-    assert!(fish.text.contains(
+    assert!(!page.text.contains("class=\"doodle"));
+    assert!(!page.text.contains("class=\"brand-mark"));
+    assert!(page.text.contains(
         "<footer class=\"sp-foot\"><span>Powered by</span><svg class=\"logo sp-foot-mark\" viewBox=\"0 0 460 140\" role=\"img\" aria-label=\"Uptime Fish\""
     ));
-    for dashboard_only in ["id=\"aquarium\"", "data-look-set", "hx-", "htmx", "fish.js"] {
-        assert!(!fish.text.contains(dashboard_only), "{dashboard_only}");
+    for dashboard_only in ["id=\"aquarium\"", "hx-", "htmx", "fish.js"] {
+        assert!(!page.text.contains(dashboard_only), "{dashboard_only}");
     }
 }
 
@@ -615,19 +498,14 @@ async fn strips_describe_every_check_in_words() {
                 .contains("aria-label=\"Last 65 checks: 60 up, 5 down\""),
             "{path}"
         );
-        // The healthy pattern and the five exceptions share the same rounded block.
-        assert_eq!(
-            page.text
-                .matches(r#"width="4.8" height="6" rx=".8""#)
-                .count(),
-            6
-        );
-        assert_eq!(
-            page.text
-                .matches(r#"class="check-symbol" d="M1.3 3h2.2""#)
-                .count(),
-            5
-        );
+        // A healthy check fills the strip's height and a failed one is a
+        // stub, so they differ without their colours.
+        // The monitor's page has a key to them as well.
+        let strip = page.text.split_once("<svg class=\"strip\"").unwrap().1;
+        let strip = strip.split_once("</svg>").unwrap().0;
+        assert_eq!(strip.matches(r#"width="4" height="18""#).count(), 1);
+        assert_eq!(strip.matches(r#"class="s-down" x="#).count(), 5);
+        assert_eq!(strip.matches(r#"width="4" height="7""#).count(), 5);
         // Each failed check has its own tooltip; the monitor's page also
         // says why it failed.
         assert_eq!(page.text.matches(": down, ").count(), 5, "{path}");
@@ -663,19 +541,19 @@ async fn dashboard_scripts_find_their_elements() {
         let id = controls.split_once('"').unwrap().0;
         assert!(html.contains(&format!(r#"id="checks-{id}" hidden"#)));
         assert!(html.contains(&format!(r#"id="toggle-{id}""#)));
-        assert!(html.contains(&format!(r#"id="view-{id}""#)));
         assert!(html.contains(r#"aria-label="More about API""#));
-        assert!(html.contains(r#"class="check-summary""#));
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
     for script in [
         "bulk.js",
         "groups.js",
+        "filters.js",
         "palette.js",
         "menus.js",
         "theme.js",
-        "look.js",
         "fish.js",
+        "toast.js",
+        "actions.js",
     ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for part in source.split("getElementById(\"").skip(1) {
@@ -693,7 +571,13 @@ async fn dashboard_scripts_find_their_elements() {
 #[test]
 fn list_scripts_keep_no_elements() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
-    for script in ["bulk.js", "groups.js"] {
+    for script in [
+        "bulk.js",
+        "groups.js",
+        "filters.js",
+        "toast.js",
+        "actions.js",
+    ] {
         let source = std::fs::read_to_string(dir.join(script)).unwrap();
         for line in source.lines() {
             assert!(
@@ -705,38 +589,56 @@ fn list_scripts_keep_no_elements() {
     }
 }
 
-/// The custom properties set in the first `selector {` block of app.css.
+/// The custom properties app.css sets in its `selector {` blocks, later
+/// ones winning, as in a browser.
 fn tokens(css: &str, selector: &str) -> std::collections::BTreeMap<String, String> {
-    let open = format!("{selector} {{\n");
-    let at = css
-        .find(&open)
-        .unwrap_or_else(|| panic!("app.css has no `{selector}` block"));
-    assert_eq!(
-        css.matches(&open).count(),
-        1,
-        "`{selector}` is defined once"
-    );
-    let body = &css[at + open.len()..];
-    let body = &body[..body.find('}').unwrap()];
-    body.lines()
-        .filter_map(|line| {
+    let open = format!("\n{selector} {{\n");
+    let mut found = std::collections::BTreeMap::new();
+    for (at, _) in css.match_indices(&open) {
+        let body = &css[at + open.len()..];
+        let body = &body[..body.find('}').unwrap()];
+        found.extend(body.lines().filter_map(|line| {
             let (name, value) = line.trim().strip_suffix(';')?.split_once(": ")?;
             name.starts_with("--")
                 .then(|| (name.to_owned(), value.to_owned()))
-        })
-        .collect()
+        }));
+    }
+    assert!(!found.is_empty(), "app.css has no `{selector}` block");
+    found
 }
 
-/// A timestamp was clipped inside the 130px uptime columns on phones.
+/// A lost closing brace puts every rule after it inside one media query,
+/// which still parses. Outside its block, a rule starts in the first
+/// column, so a nested one there means a brace is missing.
 #[test]
-fn incident_timestamps_can_wrap_in_their_own_grid() {
-    let incident = include_str!("../../templates/incident.html");
+fn the_stylesheet_closes_every_block() {
     let css = include_str!("../../assets/app.css");
-    assert!(incident.contains(r#"class="stats timing""#));
-    assert!(css.contains(
-        ".stats.timing { grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); }"
-    ));
-    assert!(css.contains(".timing .stat .v { white-space: normal; overflow-wrap: anywhere; }"));
+    let mut depth = 0_i32;
+    let mut comment = false;
+    for (number, line) in css.lines().enumerate() {
+        let starts_inside = comment;
+        let mut code = String::new();
+        let mut rest = line;
+        while !rest.is_empty() {
+            let (mark, next) = if comment { ("*/", false) } else { ("/*", true) };
+            let (part, after) = rest.split_once(mark).unwrap_or((rest, ""));
+            if !comment {
+                code.push_str(part);
+            }
+            if part.len() == rest.len() {
+                break;
+            }
+            comment = next;
+            rest = after;
+        }
+        if !starts_inside && code.starts_with(|c: char| !c.is_whitespace() && c != '}') {
+            assert_eq!(depth, 0, "app.css:{}: {line}", number + 1);
+        }
+        depth += i32::try_from(code.matches('{').count()).unwrap();
+        depth -= i32::try_from(code.matches('}').count()).unwrap();
+        assert!(depth >= 0, "app.css:{}: {line}", number + 1);
+    }
+    assert_eq!(depth, 0);
 }
 
 /// The WCAG 2 contrast ratio of two `#rrggbb` colours, by the same
@@ -749,7 +651,7 @@ fn contrast(a: &str, b: &str) -> f64 {
     uptimefish_core::theme::contrast(colour(a), colour(b))
 }
 
-/// Theme packs override the Fish look's tokens with selectors that are
+/// Theme packs override the Fish theme's tokens with selectors that are
 /// more specific than app.css's token blocks: `:root` plus two attribute
 /// conditions. A new block that sets the palette with a more specific
 /// selector would quietly beat every theme pack, so this lists them.
@@ -766,45 +668,29 @@ fn theme_packs_outrank_every_token_block() {
         }
         let open = css[..at].rfind('{').unwrap();
         let line = css[..open].rfind('\n').unwrap();
-        selectors.push(css[line + 1..open].trim().to_owned());
+        let selector = css[line + 1..open].trim();
+        selectors.push(selector.to_owned());
     }
     assert_eq!(
         selectors,
         [
-            ":root",
+            ":root, .scheme-dark",
             r#":root:not([data-theme="dark"])"#,
-            r#":root[data-theme="light"]"#,
-            r#":root[data-look="plain"]"#,
-            r#":root[data-look="plain"]:not([data-theme="dark"])"#,
-            r#":root[data-look="plain"][data-theme="light"]"#,
+            r#":root[data-theme="light"], .scheme-light"#,
         ]
     );
 }
 
-/// Every text colour meets WCAG AA (4.5:1) on every background, in both
-/// looks and both themes, as app.css's header promises.
+/// Every text colour meets WCAG AA (4.5:1) on every background in both
+/// themes, as app.css's header promises.
 #[test]
 fn text_colours_meet_wcag_aa() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
     let css = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-    let base = tokens(&css, ":root");
-    let light = tokens(&css, ":root[data-theme=\"light\"]");
-    let plain = tokens(&css, ":root[data-look=\"plain\"]");
-    let plain_light = tokens(&css, ":root[data-look=\"plain\"][data-theme=\"light\"]");
-    // The system-preference copies match the explicit theme blocks.
-    assert_eq!(
-        tokens(&css, "  :root:not([data-theme=\"dark\"])"),
-        light,
-        "fish light"
-    );
-    assert_eq!(
-        tokens(
-            &css,
-            "  :root[data-look=\"plain\"]:not([data-theme=\"dark\"])"
-        ),
-        plain_light,
-        "plain light"
-    );
+    let base = tokens(&css, ":root, .scheme-dark");
+    let light = tokens(&css, ":root[data-theme=\"light\"], .scheme-light");
+    // The system-preference copy matches the explicit theme block.
+    assert_eq!(tokens(&css, "  :root:not([data-theme=\"dark\"])"), light);
     let merged = |layers: &[&std::collections::BTreeMap<String, String>]| {
         let mut all = std::collections::BTreeMap::new();
         for layer in layers {
@@ -813,10 +699,8 @@ fn text_colours_meet_wcag_aa() {
         all
     };
     let combos = [
-        ("fish dark", merged(&[&base])),
-        ("fish light", merged(&[&base, &light])),
-        ("plain dark", merged(&[&base, &plain])),
-        ("plain light", merged(&[&base, &light, &plain_light])),
+        ("dark", merged(&[&base])),
+        ("light", merged(&[&base, &light])),
     ];
     let texts = [
         "--text",
@@ -894,210 +778,107 @@ fn text_colours_meet_wcag_aa() {
                 );
             }
         }
-        // The fish look's control edges (3:1, as graphics), the current
-        // page's label over the highlighter, and the solid buttons' labels
-        // at rest, hovered and pressed.
-        if combo.starts_with("fish") {
-            for background in backgrounds {
-                assert!(
-                    contrast(get("--border-strong"), get(background)) >= 3.0,
-                    "{combo}: --border-strong on {background}"
-                );
-            }
-            assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
-            let buttons = [
-                ("--primary-text", "--primary-active"),
-                ("--text", "--btn-bg"),
-                ("--text", "--btn-hover"),
-                ("--text", "--btn-active"),
-                ("--text-2", "--btn-bg"),
-                ("--muted", "--btn-bg"),
-                ("--danger-text", "--danger-bg"),
-                ("--danger-text", "--danger-hover"),
-                ("--danger-text", "--danger-active"),
-                // The incident ribbon: the page colour on a down chip.
-                ("--bg", "--down"),
-            ];
-            for (label, fill) in buttons {
-                let ratio = contrast(get(label), get(fill));
-                assert!(ratio >= 4.5, "{combo}: {label} on {fill} is {ratio:.2}:1");
-            }
-            // The secondary buttons' edges against the page (3:1).
-            for background in backgrounds {
-                assert!(
-                    contrast(get("--btn-edge"), get(background)) >= 3.0,
-                    "{combo}: --btn-edge on {background}"
-                );
-            }
-        }
-        // Plain's early-web touches: visited links, the grey bevelled
-        // buttons' labels, and the sunken fields' edges (3:1, as graphics).
-        if combo.starts_with("plain") {
-            for background in backgrounds {
-                let ratio = contrast(get("--visited"), get(background));
-                assert!(ratio >= 4.5, "{combo}: --visited on {background}");
-                assert!(
-                    contrast(get("--border-strong"), get(background)) >= 3.0,
-                    "{combo}: --border-strong on {background}"
-                );
-            }
-            for label in ["--bevel-text", "--bevel-danger"] {
-                let ratio = contrast(get(label), get("--bevel"));
-                assert!(ratio >= 4.5, "{combo}: {label} on --bevel is {ratio:.2}:1");
-            }
+        // Control edges (3:1, as graphics), the current page's label over
+        // the highlighter, and the solid buttons' labels at rest, hovered
+        // and pressed.
+        for background in backgrounds {
             assert!(
-                contrast(get("--bevel"), get("--bevel-text")) >= 4.5,
-                "{combo}: the look switch's chosen side"
+                contrast(get("--border-strong"), get(background)) >= 3.0,
+                "{combo}: --border-strong on {background}"
+            );
+        }
+        assert!(contrast(get("--text"), get("--hi")) >= 4.5, "{combo}: --hi");
+        let buttons = [
+            ("--primary-text", "--primary-active"),
+            ("--text", "--btn-bg"),
+            ("--text", "--btn-hover"),
+            ("--text", "--btn-active"),
+            ("--text-2", "--btn-bg"),
+            ("--muted", "--btn-bg"),
+            ("--danger-text", "--danger-bg"),
+            ("--danger-text", "--danger-hover"),
+            ("--danger-text", "--danger-active"),
+        ];
+        for (label, fill) in buttons {
+            let ratio = contrast(get(label), get(fill));
+            assert!(ratio >= 4.5, "{combo}: {label} on {fill} is {ratio:.2}:1");
+        }
+        // The secondary buttons' edges against the page (3:1).
+        for background in backgrounds {
+            assert!(
+                contrast(get("--btn-edge"), get(background)) >= 3.0,
+                "{combo}: --btn-edge on {background}"
             );
         }
     }
     assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 1e-9);
 }
 
-/// Basic's later, narrower rules must win over its shared ones: a focused
-/// Theme or Look choice stays black on grey (the menu's navy highlight is
-/// white text), a field with an error keeps its red edge, and danger
-/// buttons keep their dark red label at rest.
+/// The states a quick look relies on: what is chosen is filled with the
+/// primary colour (its contrast is checked with the other tokens), a long
+/// name wraps on a phone instead of being cut short, and forced colours,
+/// which drop backgrounds, get the glyphs and choices drawn again.
 #[test]
-fn basic_states_keep_their_own_colours() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
-    let css = std::fs::read_to_string(path).unwrap();
-    let rule = |selector: &str| -> String {
-        let at = css
-            .find(&format!("{selector} {{"))
-            .unwrap_or_else(|| panic!("no rule for {selector}"));
-        let body = &css[at + selector.len()..];
-        body[..body.find('}').unwrap()].to_string()
-    };
-    let highlight = ":root[data-look=\"plain\"] :is(.menu-item, .notif-list a, .palette-list a):is(:hover, :focus-visible, [aria-selected=\"true\"])";
-    assert!(rule(highlight).contains("color: var(--primary-text) !important"));
-    let choice =
-        rule(":root[data-look=\"plain\"] .theme-switch .menu-item:is(:hover, :focus-visible)");
-    assert!(choice.contains("background: var(--bevel)"), "{choice}");
-    assert!(
-        choice.contains("color: var(--bevel-text) !important"),
-        "{choice}"
-    );
-    assert!(
-        css.find(highlight).unwrap()
-            < css
-                .find(".theme-switch .menu-item:is(:hover, :focus-visible)")
-                .unwrap(),
-        "the choice rule comes after the highlight"
-    );
-
-    // At rest as well as hovered or focused: the rule's selector list
-    // starts with the resting field.
-    let error = rule(
-        ":root[data-look=\"plain\"] .has-error :is(input, select, textarea), \
-         :root[data-look=\"plain\"] .has-error :is(input, select, textarea):is(:hover, :focus-visible)",
-    );
-    assert!(error.contains("border-color: var(--down)"), "{error}");
-    let fields = css
-        .find(":root[data-look=\"plain\"] :is(input[type=\"text\"]")
-        .unwrap();
-    let focus = css
-        .find(":root[data-look=\"plain\"] :is(input, select, textarea):focus-visible")
-        .unwrap();
-    let errors = css.find(":root[data-look=\"plain\"] .has-error").unwrap();
-    assert!(
-        fields < errors && focus < errors,
-        "the error edge comes after the field rules"
-    );
-
-    // The shared bevel rule's :is() takes the specificity of its most
-    // specific entry, `.menu > summary.avatar-button` (0,2,1), so the
-    // danger rule names the element as well to outrank it.
-    let danger =
-        rule(":root[data-look=\"plain\"] :is(a, button).button:is(.danger, .danger-outline)");
-    assert!(danger.contains("color: var(--bevel-danger)"), "{danger}");
-    let bevel = css
-        .find(":root[data-look=\"plain\"] :is(.button, .button.subtle")
-        .unwrap();
-    assert!(bevel < css.find(":is(a, button).button:is(.danger").unwrap());
-}
-
-/// The incident ribbon's count was painted in the link colour, because the
-/// shared link rule (`main a:not(…)`, 0,4,2) outranked the fish ribbon rule
-/// (0,4,1): 1.8:1 on orange in dark and 1.27:1 in light. It is now a solid
-/// down chip in the page colour, under a selector that outranks the link
-/// rule (0,5,2), and its contrast is checked with the other tokens.
-#[test]
-fn the_incident_ribbon_is_a_readable_chip() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
-    let css = std::fs::read_to_string(path).unwrap();
-    let selector = ":root:not([data-look=\"plain\"]) main .incident-note a.signal.signal {";
-    let at = css.find(selector).expect("the ribbon rule");
-    let rule = &css[at..at + css[at..].find('}').unwrap()];
-    assert!(
-        rule.contains("background: var(--down); color: var(--bg);"),
-        "{rule}"
-    );
-    assert!(css.contains("main a:not(.button):not(.chip):not(.row-link):not(.toggle-button) {"));
-    // The old cut-out ribbon and the double rules are gone.
-    assert!(!css.contains("a.signal::before"));
-    assert!(!css.contains("4px double"));
-}
-
-/// Review fixes: the chosen range keeps an edge as well as a fill, a
-/// monitor's name keeps its room where the row runs short, and quick search
-/// shows where focus is.
-#[test]
-fn the_clean_fish_look_keeps_its_cues() {
+fn chosen_things_look_chosen() {
     let css = include_str!("../../assets/app.css");
-    let rule = |selector: &str| {
-        let at = css.find(selector).unwrap_or_else(|| panic!("{selector}"));
-        &css[at..at + css[at..].find('}').unwrap()]
-    };
-    // The selected segment's fill alone is under 3:1 against its card.
-    let chosen = rule(".segmented a[aria-current=\"true\"]) {");
-    assert!(
-        chosen.contains("box-shadow: inset 0 0 0 1px var(--text);"),
-        "{chosen}"
-    );
-    // The glyph carries a row's status, and the words stay out of the
-    // name's way. Forced colours would drop the glyph's fills, so it is drawn
-    // in system colours there.
-    assert!(css.contains(
-        ".row-pill, :root:not([data-look=\"plain\"]) .badge.row-pill { display: none; }"
-    ));
-    let at = css
-        .find("@media (forced-colors: active) {")
-        .expect("forced colours");
-    let forced = &css[at..at + css[at..].find("\n}").unwrap()];
+    for chosen in [
+        ".chip:is([aria-current=\"true\"], [aria-pressed=\"true\"]) {",
+        ".subnav a[aria-current=\"page\"] {",
+        ".pick:has(input:checked) {",
+        ".segmented > :is([aria-current=\"true\"], [aria-pressed=\"true\"], [aria-checked=\"true\"]), .theme-switch > .menu-item[aria-checked=\"true\"] {",
+        ".palette-list a[aria-selected=\"true\"] {",
+    ] {
+        let at = css.find(chosen).unwrap_or_else(|| panic!("{chosen}"));
+        let rule = &css[at..at + css[at..].find('}').unwrap()];
+        assert!(
+            rule.contains("background: var(--primary-bg);")
+                && rule.contains("color: var(--primary-text);"),
+            "{rule}"
+        );
+    }
+    // The shared block, after the pages' own.
+    let forced = &css[css
+        .rfind("@media (forced-colors: active) {")
+        .expect("forced colours")..];
+    let forced = &forced[..forced.find("\n}").unwrap()];
     for line in [
-        ":root:not([data-look=\"plain\"]) .dot { forced-color-adjust: none; background: CanvasText; box-shadow: none; }",
-        ":root:not([data-look=\"plain\"]) .dot::after { background: Canvas; }",
+        ".dot { forced-color-adjust: none; background: CanvasText; }",
+        ".dot::after { background: Canvas; }",
+        "background: Highlight; color: HighlightText;",
+        ".palette-input:has(input:focus-visible) { outline: 2px solid Highlight;",
     ] {
         assert!(forced.contains(line), "{forced}");
     }
-    assert!(!forced.contains("row-pill"), "{forced}");
-    let at = css.find("@media (max-width: 1200px) {\n  :root:not([data-look=\"plain\"]) .name-cell .cell { gap: 5px; }").expect("the narrow row");
-    let narrow = &css[at..at + css[at..].find("\n}").unwrap()];
-    for line in [
-        ".mtable td.name-cell { padding-right: var(--s2); }",
-        ".name-cell .tag { padding: 0 4px; }",
-        ".name-cell .row-tags { max-width: 22%; }",
-    ] {
-        assert!(narrow.contains(line), "{line}");
-    }
-    // On phones a long name wraps rather than being cut short.
-    let at = css.find("@media (max-width: 720px) {\n  :root:not([data-look=\"plain\"]) .mtable .name-cell .cell { gap: 4px; }").expect("the phone row");
-    let phone = &css[at..at + css[at..].find("\n}").unwrap()];
-    assert!(
-        phone.contains(
-            ".mtable .name-cell .row-link { white-space: normal; overflow-wrap: break-word; }"
-        ),
-        "{phone}"
-    );
-    // The field hides its own outline, so its row shows the ring.
-    assert!(css.contains(".palette-input:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }"));
+    let phone = &css[css.find("@media (max-width: 720px) {").unwrap()..];
+    assert!(phone.contains(
+        ".mtable .name-cell .row-link { white-space: normal; overflow-wrap: break-word; }"
+    ));
 }
 
-/// The fish look is flat and needs nothing from another site: no blurred,
-/// glowing or graded fills, and its one font is bundled.
+/// Motion is decoration: none of it runs for someone who asked for less,
+/// in a hidden tab, or on a public status page.
 #[test]
-fn the_fish_look_is_flat_and_self_hosted() {
+fn motion_can_be_stopped() {
+    let css = include_str!("../../assets/app.css");
+    let at = css
+        .find("@media (prefers-reduced-motion: reduce) {")
+        .expect("reduced motion");
+    let reduced = &css[at..at + css[at..].find("\n}").unwrap()];
+    assert!(
+        reduced.contains(
+            "*, *::before, *::after { animation: none !important; transition: none !important; }"
+        ),
+        "{reduced}"
+    );
+    assert!(reduced.contains("navigation: none;"), "{reduced}");
+    assert!(css.contains(".tab-hidden * { animation-play-state: paused !important; }"));
+    assert!(css.contains("body.public :is(.swell, .weed, .swims) { animation: none; }"));
+}
+
+/// The design is flat and needs nothing from another site: no blurred,
+/// glowing or graded fills, and its one font is served beside app.css.
+#[test]
+fn the_design_is_flat_and_self_hosted() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.css");
     let css = std::fs::read_to_string(path).unwrap();
     for banned in [
@@ -1110,15 +891,21 @@ fn the_fish_look_is_flat_and_self_hosted() {
     ] {
         assert!(!css.contains(banned), "{banned}");
     }
-    // Only the select's arrow, which predates the looks, is drawn with a
-    // linear gradient.
+    // Only the select's arrow is drawn with a linear gradient.
     assert_eq!(css.matches("linear-gradient").count(), 2);
-    // Plain's frosted top bar and the down symbol's halo are off in fish.
-    assert!(css.contains(":root:not([data-look=\"plain\"]) .topbar { background: var(--bg); border-bottom-color: transparent; backdrop-filter: none; }"));
-    assert!(css.contains(":root:not([data-look=\"plain\"]) .dot-down { box-shadow: none; }"));
-    // Both looks use the system's fonts; the wordmark is drawn, not set.
-    assert!(!css.contains("@font-face"));
-    // The wordmark takes its colours from the look, never fixed ones, and
+    assert!(!css.contains("backdrop-filter"));
+    // The headings' font comes from this server, under the name app.css
+    // uses, and shows a system serif until it has loaded.
+    assert_eq!(css.matches("@font-face").count(), 1);
+    assert!(css.contains("src: url(\"besley-700.woff2\") format(\"woff2\");"));
+    assert!(css.contains("font-display: swap;"));
+    let font = assets::ASSETS
+        .iter()
+        .find(|asset| asset.name == "besley-700.woff2")
+        .expect("the font is served");
+    assert_eq!(font.content_type, "font/woff2");
+    assert!(font.bytes.starts_with(b"wOF2"));
+    // The wordmark takes its colours from the tokens, never fixed ones, and
     // its body is edged in navy on a light page.
     let icons = include_str!("../../templates/icons.html");
     let mark = &icons[icons.find("{% macro wordmark(class) %}").unwrap()..];
@@ -1155,19 +942,10 @@ async fn the_aquarium_follows_the_monitors() {
         let page = app.get(path).cookie(&owner).send().await;
         assert_eq!(page.text.matches("id=\"aquarium\"").count(), 1, "{path}");
         assert!(
-            page.text.contains(
-                "<div class=\"aquarium fish-aquarium\" id=\"aquarium\" aria-hidden=\"true\">"
-            ),
-            "{path}"
-        );
-        // The boat and gulls that move, and no fish under them.
-        assert!(
             page.text
-                .contains("<g class=\"boat\" transform=\"translate(735 64) rotate(-5)\"")
-                && page.text.contains("<path class=\"gulls\""),
+                .contains("<div class=\"aquarium scenery\" id=\"aquarium\" aria-hidden=\"true\">"),
             "{path}"
         );
-        assert!(!page.text.contains("class=\"doodle"), "{path}");
     }
     // `seeded` has one monitor down. The dashboard counts it as it renders,
     // so its mood is known, with no timer of its own: the table's poll
@@ -1192,14 +970,11 @@ async fn the_aquarium_follows_the_monitors() {
     let other = app.get("/incidents").cookie(&owner).send().await;
     assert_eq!(
         mood(&other.text),
-        Some(("unknown", Some("load, every 30s, refresh-mood")))
+        Some(("unknown", Some("load, every 30s")))
     );
     let fetched = app.get("/fragments/mood").cookie(&owner).send().await;
     fetched.ok();
-    assert_eq!(
-        mood(&fetched.text),
-        Some(("down", Some("every 30s, refresh-mood")))
-    );
+    assert_eq!(mood(&fetched.text), Some(("down", Some("every 30s"))));
     assert!(!fetched.text.contains("hx-swap-oob"));
     let css = std::str::from_utf8(
         assets::ASSETS
@@ -1209,57 +984,26 @@ async fn the_aquarium_follows_the_monitors() {
             .bytes,
     )
     .unwrap();
-    for rule in [
-        ".aquarium .boat { transform-box: view-box; transform-origin: 0 0; animation: boat-rock",
-        "  .aquarium * { animation: none !important; }",
-    ] {
-        assert!(css.contains(rule), "{rule}");
-    }
-    // No fish swims, wiggles or rests in the sea, and the sea's state
-    // draws nothing: it only badges the favicon.
-    for gone in [
-        "fish-travel",
-        "fish-drift",
-        "tail-wiggle",
-        "is-feeding",
-        "fish-track",
-        "swimmer",
-        ".fish-mood[",
-    ] {
-        assert!(!css.contains(gone), "{gone}");
-    }
-    // The boat's keyframes start where its transform attribute puts it, so
-    // reduced motion, which drops the animation, shows the same boat.
-    assert!(css.contains("0%, 100% { transform: translate(735px, 64px) rotate(-5deg); }"));
-    // The mood no longer comes from the notification menu's recent eight.
-    assert!(!css.contains("notif-indicator"));
+    // One fish shows its bones while something is down; the state itself is
+    // only a hidden element, so a poll never restarts the scenery.
+    assert!(css.contains(
+        ":root:has(#fish-mood[data-sea=\"down\"]) .aquarium .fish-2 .dead { display: inline; }"
+    ));
+    assert!(css.contains(".fish-mood { display: none; }"));
+    // A theme can leave the scenery out.
+    assert!(css.contains(".scenery { display: var(--scene, block); }"));
     // The sea is the page's footer, never fixed over the content.
     let aquarium = &css[css.find("\n.aquarium {").unwrap()..];
     let aquarium = &aquarium[..aquarium.find('}').unwrap()];
     assert!(aquarium.contains("position: relative"), "{aquarium}");
-    assert!(!aquarium.contains("fixed"), "{aquarium}");
-    assert!(!css.contains("padding-bottom: var(--sea-band)"));
+    assert!(aquarium.contains("pointer-events: none"), "{aquarium}");
     assert!(
         dashboard.text.find("</main>").unwrap() < dashboard.text.find("id=\"aquarium\"").unwrap()
     );
-    // Nothing turns.
-    for turn in ["rotateY", "scaleX(-1)", "fish-turn"] {
-        assert!(!css.contains(turn), "{turn}");
-    }
-    // Plain keeps the markup, so switching back needs no reload; CSS hides it.
-    let plain = app
-        .get("/")
-        .cookie(&owner)
-        .with_cookie("uf_look=plain")
-        .send()
-        .await;
-    assert!(plain.text.contains("id=\"aquarium\""));
-    // Signed-out pages get the sea without the account's state, and no
-    // fish.
+    // Signed-out pages get the sea without the account's state.
     let login = app.get("/login").send().await;
     assert!(login.text.contains("id=\"aquarium\""));
     assert!(!login.text.contains("id=\"fish-mood\""));
-    assert!(!login.text.contains("class=\"doodle"));
 }
 
 /// The account's sea on a page: its state and its poll trigger, if it
@@ -1313,7 +1057,7 @@ async fn the_sea_is_calm_or_in_maintenance() {
     let other = app.get("/channels").cookie(&owner).send().await;
     assert_eq!(
         mood(&other.text),
-        Some(("unknown", Some("load, every 30s, refresh-mood")))
+        Some(("unknown", Some("load, every 30s")))
     );
     assert_eq!(fetched_mood(&app, &owner).await, "maint");
     let web = app
@@ -1361,8 +1105,8 @@ async fn mood_polls_never_keep_an_idle_session_alive() {
 }
 
 /// The fish worries while any monitor is down, however many incidents have
-/// opened and closed since: the mood reads the monitors, not the eight most
-/// recent incidents. The notification menu finds the outage as well.
+/// opened and closed since: the mood reads the monitors, not the
+/// notification menu's eight most recent incidents.
 #[tokio::test]
 async fn an_old_outage_still_worries_the_fish() {
     let app = app().await;
@@ -1410,7 +1154,8 @@ async fn an_old_outage_still_worries_the_fish() {
             .0
             .unwrap();
     }
-    // The newest eight are all resolved, but the old outage is open.
+    // The recent incidents are all resolved, but the old outage is still
+    // open: the bell lists it and the sea shows it.
     let bell = app
         .get("/fragments/notifications")
         .cookie(&owner)
@@ -1420,66 +1165,34 @@ async fn an_old_outage_still_worries_the_fish() {
     assert_eq!(fetched_mood(&app, &owner).await, "down");
 }
 
-/// The fish look's words appear only in quiet places, and plain keeps the
-/// neutral ones.
+/// Whether a page's own content has a drawing or an icon for its empty
+/// list, hidden from assistive technology.
+fn has_picture(page: &str) -> bool {
+    let main = page.split_once("<main").unwrap().1;
+    let main = main.split_once("</main>").unwrap().0;
+    main.contains("class=\"empty-icon\"") || main.contains("class=\"art scenery ")
+}
+
+/// The fish's words appear only in quiet places: empty lists and the 404.
 #[tokio::test]
-async fn quiet_places_speak_fish_only_in_the_fish_look() {
+async fn quiet_places_speak_fish() {
     let app = app().await;
     let owner = app.setup().await;
-    let get = |path: &'static str, plain: bool| {
-        let call = app.get(path).cookie(&owner);
-        let call = if plain {
-            call.with_cookie("uf_look=plain")
-        } else {
-            call
-        };
-        call.send()
-    };
-    // Both looks' words and pictures are in the page, each marked for CSS
-    // to show in its own look, so switching the look needs no reload.
-    let cases = [
-        (
-            "/",
-            "<span class=\"fish-only\">Your tank is empty</span>",
-            "<span class=\"plain-only\">No monitors yet</span>",
-        ),
-        (
-            "/incidents",
-            "<span class=\"fish-only\">Calm waters</span>",
-            "<span class=\"plain-only\">No incidents</span>",
-        ),
-        (
-            "/no-such-page",
-            "<h1 class=\"fish-only\">This page swam off</h1>",
-            "<h1 class=\"plain-only\">Not found</h1>",
-        ),
-    ];
-    // Both looks show the same plain icon: the old doodles are gone.
-    for (path, fish, plain) in cases {
-        for look in [false, true] {
-            let page = get(path, look).await;
-            assert!(page.text.contains(fish), "{path}");
-            assert!(page.text.contains(plain), "{path}");
-            assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
-        }
+    for (path, words) in [
+        ("/", "<h1>No monitors yet</h1>"),
+        ("/incidents", "<h2>Calm waters</h2>"),
+        ("/no-such-page", "<h1>This page swam off</h1>"),
+    ] {
+        let page = app.get(path).cookie(&owner).send().await;
+        assert!(page.text.contains(words), "{path}");
+        assert!(has_picture(&page.text), "{path}");
     }
     for path in ["/channels", "/status-pages", "/maintenance"] {
-        let page = get(path, true).await;
-        assert!(page.text.contains("<span class=\"empty-icon\">"), "{path}");
+        let page = app.get(path).cookie(&owner).send().await;
+        assert!(has_picture(&page.text), "{path}");
     }
-    let css = std::str::from_utf8(
-        assets::ASSETS
-            .iter()
-            .find(|a| a.name == "app.css")
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    assert!(css.contains(
-        ":root[data-look=\"plain\"] .fish-only, :root:not([data-look=\"plain\"]) .plain-only { display: none !important; }"
-    ));
     // Loading says so in words as well as dots.
-    let page = get("/", false).await;
+    let page = app.get("/").cookie(&owner).send().await;
     assert!(
         page.text
             .contains("role=\"status\"><span class=\"loader\" aria-hidden=\"true\">")
@@ -1488,81 +1201,31 @@ async fn quiet_places_speak_fish_only_in_the_fish_look() {
         page.text
             .contains("<span class=\"visually-hidden\">Loading</span>")
     );
-    // Errors other than a 404 stay neutral in either look.
+    // Errors other than a 404 stay neutral.
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
     let forbidden = app.get("/users/new").cookie(&viewer).send().await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert!(!forbidden.text.contains("swam"));
 }
 
-/// The fish look's older decorations are gone: the fish peeking over the
-/// login card, the 404's lost fish, empty fishbowls, bubbles, the water in
-/// uptime cards and the bursts on recovered rows. The fish under the boat
-/// and the boat itself are what remain.
+/// Drawings are only ever decoration: hidden from assistive technology,
+/// never in the way of a click, and never standing in for words. Nothing on
+/// a page needs an inline style, which the Content-Security-Policy forbids.
 #[tokio::test]
-async fn the_old_fish_decorations_are_gone() {
+async fn drawings_are_only_decoration() {
     let (app, owner, paths) = seeded().await;
-    let css = std::str::from_utf8(
-        assets::ASSETS
-            .iter()
-            .find(|a| a.name == "app.css")
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    let js = std::str::from_utf8(
-        assets::ASSETS
-            .iter()
-            .find(|a| a.name == "fish.js")
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    let gone = [
-        "peek-fish",
-        "lost-fish",
-        "fish-art",
-        "bubbles",
-        "recovered",
-        "class=\"water",
-        "auth-stack",
-        "fish-track",
-        "swimmer",
-        "pellet",
-        "data-feed-fish",
-        "Feed the fish",
-    ];
-    for old in gone {
-        assert!(!css.contains(old), "app.css {old}");
-        assert!(!js.contains(old), "fish.js {old}");
-    }
-    assert!(!css.contains("loader-rise"));
     for path in &paths {
         let page = app.get(path).cookie(&owner).send().await;
-        for old in gone {
-            assert!(!page.text.contains(old), "{path} {old}");
+        for (at, _) in page.text.match_indices("<svg class=\"art") {
+            let tag = &page.text[at..at + page.text[at..].find('>').unwrap()];
+            let inside = page.text[..at].rfind("aria-hidden=\"true\"").is_some();
+            assert!(
+                tag.contains("aria-hidden=\"true\"")
+                    || (tag.contains("focusable=\"false\"") && inside),
+                "{path}: {tag}"
+            );
         }
-    }
-    // The uptime cards keep their figures without the water.
-    let monitor = paths
-        .iter()
-        .find(|path| {
-            path.starts_with("/monitors/") && !path.ends_with("/edit") && *path != "/monitors/new"
-        })
-        .unwrap();
-    let page = app.get(monitor).cookie(&owner).send().await;
-    let card = "<div class=\"stat\"><span class=\"micro\">Uptime 24h</span><span class=\"v\">";
-    let at = page.text.find(card).expect("uptime card") + card.len();
-    assert!(page.text[at..].split('<').next().unwrap().ends_with('%'));
-    // The signed-out forms: login, and first-run setup on a new install.
-    let fresh = crate::harness::app().await;
-    for (on, path) in [(&app, "/login"), (&fresh, "/setup")] {
-        let page = on.get(path).send().await;
-        page.ok();
-        for old in gone {
-            assert!(!page.text.contains(old), "{path} {old}");
-        }
-        assert!(!page.text.contains("class=\"doodle"), "{path}");
+        assert!(!page.text.contains(" style=\""), "{path}");
     }
 }
 
@@ -1585,27 +1248,10 @@ async fn design_review_fixes_hold() {
         let body = &css[at..];
         &body[..body.find('}').unwrap()]
     };
-    // The top bar's links scroll inside a box that would clip their focus
-    // rings, so it pads them room and takes it back.
-    let nav = rule(".nav");
-    assert!(nav.contains("padding: 4px; margin: -4px;"), "{nav}");
-    // So do the narrower layouts, which move the links to their own row.
-    assert!(css.contains(
-        "  .topbar-inner > .nav { order: 3; flex: 1 0 100%; margin: -4px calc(-1 * var(--s2)) 0 calc(-1 * var(--s3)); padding: 4px var(--s2) var(--s2); }"
-    ));
-    assert!(css.contains("  .topbar-inner > .nav { margin: -4px -4px 0; padding-inline: 4px; }"));
-    assert!(!css.contains(".topbar-inner > .nav { margin: 0;"));
     // Fields side by side keep their own height.
     assert!(rule(".field").contains("align-content: start"));
-    // The bulk bar's select is as tall as its small buttons.
-    assert!(rule(".bulkbar select").contains("height: 30px; min-height: 30px;"));
-    assert!(rule(".button.small").contains("min-height: 30px;"));
     // uPlot's stylesheet loads after ours, so the chart's font outranks it.
-    assert!(css.contains("\n.uplot.uplot { font-family: var(--font);"));
-    // Stacked tables' labels are in the page's font, not a figure's.
-    assert!(css.contains(
-        "table.stacked td[data-label]::before { content: attr(data-label); color: var(--muted); font-family: var(--font);"
-    ));
+    assert!(css.contains("\n.uplot.uplot { font-family: var(--ui);"));
 
     // The Group toggle is a link, which cannot be pressed: its state is in
     // its name and a class, never aria-pressed.
@@ -1684,4 +1330,27 @@ async fn design_review_fixes_hold() {
         1,
         "focus moves only in the frame"
     );
+}
+
+/// A form is sent once, however often its button is pressed. And a link
+/// inside a boosted form would inherit its boost, and then load its
+/// page under the form's own address: Cancel after Delete left `/delete`
+/// behind for the next reload.
+#[test]
+fn links_in_a_boosted_form_are_plain_links() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        let html = std::fs::read_to_string(&path).unwrap();
+        for form in html.split("<form").skip(1) {
+            let tag = form.split_once("\n").map_or(form, |(tag, _)| tag);
+            assert!(
+                !tag.contains(r#"hx-push-url="false""#)
+                    || (tag.contains(r#"hx-disinherit="hx-boost hx-push-url hx-sync""#)
+                        && tag.contains("hx-sync=")),
+                "{}: {tag}",
+                path.display()
+            );
+        }
+    }
 }

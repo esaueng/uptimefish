@@ -1,10 +1,5 @@
 {% import "icons.html" as i -%}
 {% if groups.is_empty() %}
-<div class="palette-empty" role="status">
-  <p>Nothing matches “{{ query }}”.</p>
-  <p class="hint">{% if layout.can_edit() %}Try part of a name or address, or an action such as “pause orders”.{% else %}Try part of a name or address.{% endif %}</p>
-</div>
-<ul class="palette-list" id="palette-list" role="listbox" aria-label="Results"></ul>
-{% else %}
-{% include "search_list.html" %}
+<p class="palette-empty"><b>Nothing matches “{{ query }}”.</b> {% if layout.can_edit() %}Try part of a name or address, or an action such as “pause orders”.{% else %}Try part of a name or address.{% endif %}</p>
 {% endif %}
+{% include "search_list.html" %}

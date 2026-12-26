@@ -42,7 +42,7 @@ struct ErrorPage {
     layout: Layout,
     heading: &'static str,
     message: String,
-    /// A 404, which the fish look words its own way.
+    /// A 404, which has a heading of its own.
     not_found: bool,
 }
 

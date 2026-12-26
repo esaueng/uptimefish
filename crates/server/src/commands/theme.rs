@@ -10,7 +10,7 @@ use uptimefish_core::theme::{THEME_JSON_SCHEMA, ThemePack};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ThemeCommand {
-    /// Print the Fish look's colours as a theme pack, to start from.
+    /// Print the Fish theme's colours as a theme pack, to start from.
     Fish,
     /// Check a theme pack file and list every problem.
     Validate {

@@ -1,23 +1,31 @@
 {% extends "base.html" %}
+{% import "macros.html" as m %}
 {% import "icons.html" as i %}
 {% block content %}
+<header class="section-intro">
+  <h2>Private networks</h2>
+  <p>Monitor things that are not on the public internet, such as a NAS, a printer or an internal site, by letting this server join a private network. Only owners see this page.</p>
+</header>
 <section class="card form-grid" aria-labelledby="tailscale-heading">
   <header>
-    <h2 id="tailscale-heading">Tailscale</h2>
-    <p>Lets checks reach the devices on your tailnet that its access rules allow, and nothing else of it. Uptime Fish only reads Tailscale's status; it never changes Tailscale's settings.</p>
+    <h3 class="section-name" id="tailscale-heading">Tailscale</h3>
+    {% if panel.is_none() %}<span class="badge">Not set up</span>{% endif %}
+    <p>Checks can reach the devices your tailnet’s access rules allow, and nothing else of it. Uptime Fish only reads Tailscale’s status; it never changes its settings.</p>
   </header>
   <div class="fields">
   {% if let Some(panel) = panel %}
     {% include "networks_panel.html" %}
   {% else %}
-    <p>This server is not set up to use Tailscale. Whoever runs it turns it on by running Tailscale next to Uptime Fish and setting <code>checks.tailscale_socket</code>; the deployment guide's Tailscale section explains how.</p>
+    <p>This server is not set up to use Tailscale.</p>
+    <p class="meta">Whoever runs the server turns it on by running Tailscale next to Uptime Fish and setting <code>checks.tailscale_socket</code>. The <a href="https://github.com/esaueng/uptimefish/blob/main/deploy/README.md" target="_blank" rel="noopener noreferrer">deployment guide</a>’s Tailscale section shows how.</p>
   {% endif %}
   </div>
 </section>
 <section class="card form-grid" aria-labelledby="twingate-heading">
   <header>
-    <h2 id="twingate-heading">Twingate</h2>
-    <p>Lets checks reach the Resources a Twingate service account may reach, and nothing else private. Uptime Fish only reads the routes the Twingate client sets up; it never talks to the client.</p>
+    <h3 class="section-name" id="twingate-heading">Twingate</h3>
+    {% if twingate.is_none() %}<span class="badge">Not set up</span>{% endif %}
+    <p>Checks can reach the Resources a Twingate service account may reach, and nothing else private. Uptime Fish only reads the routes the Twingate client sets up; it never talks to the client.</p>
   </header>
   <div class="fields">
   {% if let Some(twingate) = twingate %}
@@ -26,7 +34,7 @@
     {% endif %}
     {% include "networks_twingate.html" %}
     {% if key_upload %}
-    {% if let Some(message) = errors.get("key") %}<div class="notice error" role="alert">{{ message }}</div>{% endif %}
+    {% if let Some(message) = errors.get("key") %}<div class="notice error" id="e-key" role="alert">{{ message }}</div>{% endif %}
     {% if !twingate.key_present %}
     <ol class="steps">
       <li><p>In the Twingate Admin Console, under <strong>Team → Services</strong>, add a service account for Uptime Fish. Give it access to only the Resources you monitor.</p></li>
@@ -34,20 +42,21 @@
       <li><p>Upload it here. The Twingate client next to Uptime Fish starts with it within about a minute; this card updates by itself.</p></li>
     </ol>
     {% endif %}
-    <form class="form" method="post" action="/settings/networks/twingate/key" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
+    <form class="form" method="post" action="/settings/networks/twingate/key" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
       <div class="field{% if errors.has("key") %} has-error{% endif %}">
         <label for="f-key">{% if twingate.key_present %}Replace the service key{% else %}Service key file{% endif %}</label>
+        <input class="drop" id="f-key" name="key" type="file" accept=".json,application/json" aria-describedby="h-key{% if errors.has("key") %} e-key{% endif %}"{% if errors.has("key") %} aria-invalid="true"{% endif %}>
         <p class="hint" id="h-key">The <code>.json</code> file Twingate gives you. Uptime Fish writes it to the key file and never shows it again.</p>
-        <input id="f-key" name="key" type="file" accept=".json,application/json" aria-describedby="h-key"{% if errors.has("key") %} aria-invalid="true"{% endif %}>
       </div>
-      <div class="form-actions">
-        <button type="submit" class="button primary">{% call i::icon("key") %}{% endcall %}Upload key</button>
+      <div class="actions">
+        <button type="submit" class="button{% if !twingate.key_present %} primary{% endif %}">{% call i::icon("key") %}{% endcall %}Upload key</button>
         {% if twingate.key_present %}<a class="button danger-outline" href="/settings/networks/twingate/key/remove">Remove key</a>{% endif %}
       </div>
     </form>
     {% endif %}
   {% else %}
-    <p>This server is not set up to use Twingate. Whoever runs it turns it on by running the Twingate client next to Uptime Fish and setting <code>checks.twingate_interface</code>; the deployment guide's Twingate section explains how.</p>
+    <p>This server is not set up to use Twingate.</p>
+    <p class="meta">Whoever runs the server turns it on by running the Twingate client next to Uptime Fish and setting <code>checks.twingate_interface</code>. The <a href="https://github.com/esaueng/uptimefish/blob/main/deploy/README.md" target="_blank" rel="noopener noreferrer">deployment guide</a>’s Twingate section shows how.</p>
   {% endif %}
   </div>
 </section>

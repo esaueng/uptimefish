@@ -220,7 +220,7 @@ async fn every_channel_kind_renders() {
             .await;
         form.ok();
         assert!(
-            form.text.contains(&format!("value=\"{kind}\" selected")),
+            form.text.contains(&format!("value=\"{kind}\" checked")),
             "{kind}"
         );
         let fields = app

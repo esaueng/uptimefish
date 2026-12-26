@@ -11,6 +11,7 @@ use super::current;
 use crate::auth::SignedIn;
 use crate::error::WebError;
 use crate::format;
+use crate::forms::channel::label_icon;
 use crate::layout::Layout;
 use crate::pages::html;
 use crate::state::WebState;
@@ -26,6 +27,7 @@ struct InboxPage {
 
 struct Row {
     via: &'static str,
+    icon: &'static str,
     to: String,
     subject: String,
     when: String,
@@ -66,6 +68,7 @@ pub(crate) async fn inbox_page(
             }
             Row {
                 via: preview.via,
+                icon: label_icon(preview.via),
                 to: preview.to,
                 subject: preview.subject,
                 when: format::ago_words(now, message.at),

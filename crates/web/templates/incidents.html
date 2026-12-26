@@ -1,16 +1,22 @@
 {% extends "base.html" %}
 {% import "icons.html" as i %}
+{% import "art.html" as art %}
 {% block content %}
 {# One request at a time: a filter stops a refresh that is on its way, and
    no refresh starts while a filter waits for its answer. Either would put
    the other's list, or its counts, in the page. #}
 <div id="incidents" hx-sync="this:replace">
-<div class="page-head"><h1>Incidents</h1></div>
+<div class="page-head">
+  <div>
+    <h1>Incidents</h1>
+    <p class="summary">An incident opens by itself when a monitor goes down, and closes when it recovers.</p>
+  </div>
+</div>
 {% if all > 0 %}
-<div class="toolbar">
+<div class="toolbar incident-tools">
   <nav class="chips" id="incident-chips" aria-label="Filter by status" hx-boost="true" hx-select="#incidents" hx-target="#incidents" hx-swap="outerHTML show:none">
     {% for chip in chips() %}
-    <a class="chip" id="chip-{{ chip.key }}" href="{{ chip.href }}" aria-current="{{ chip.current }}">{% if let Some(dot) = chip.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% endif %}{{ chip.label }} <span class="n{% if chip.key == "open" && chip.count > 0 %} is-some{% endif %}" id="count-{{ chip.key }}">{{ chip.count }}</span></a>
+    <a class="chip" id="chip-{{ chip.key }}" href="{{ chip.href }}" aria-current="{{ chip.current }}">{% if let Some(dot) = chip.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% endif %}{{ chip.label }} <span class="n" id="count-{{ chip.key }}">{{ chip.count }}</span></a>
     {% endfor %}
   </nav>
   {# The form stays where it is when it filters, so that nothing typed
@@ -35,7 +41,7 @@
       <option value="">All time</option>
       {% for (key, label, chosen) in filters.periods() %}<option value="{{ key }}"{% if chosen %} selected{% endif %}>{{ label }}</option>{% endfor %}
     </select>
-    <noscript><button type="submit" class="button small">Filter</button></noscript>
+    <noscript><button type="submit" class="button">Filter</button></noscript>
   </form>
 </div>
 {% endif %}
@@ -43,22 +49,23 @@
 {% if all > 0 && filters.is_narrowed() %}
 <div class="active-filters" role="group" aria-label="Filters in use" hx-boost="true" hx-select="#incidents" hx-target="#incidents" hx-swap="outerHTML show:none" hx-sync="closest #incidents:replace">
   <span class="shown"><strong>{{ total }}</strong> of {{ all }} incidents</span>
-  {% for filter in active %}<a class="filter-chip" id="remove-{{ filter.kind|lower }}" href="{{ filter.href }}" title="Remove this filter"><span class="visually-hidden">Remove filter </span><span class="what">{{ filter.kind }}:</span> <span class="which">{{ filter.label }}</span>{% call i::icon("x") %}{% endcall %}</a>{% endfor %}
-  <a class="clear-filters" id="clear-filters" href="/incidents">Clear {% if active.len() > 1 || filters.open.is_some() %}all{% else %}filter{% endif %}</a>
+  {% for filter in active %}<a class="filter-chip" id="remove-{{ filter.kind|lower }}" href="{{ filter.href }}" title="Remove this filter"><span class="visually-hidden">Remove filter </span><span class="what">{{ filter.kind }}</span> <span class="which">{{ filter.label }}</span>{% call i::icon("x") %}{% endcall %}</a>{% endfor %}
+  <a class="link clear-filters" id="clear-filters" href="/incidents">Clear {% if active.len() > 1 || filters.open.is_some() %}all{% else %}filter{% endif %}</a>
 </div>
 {% endif %}
 {% if all == 0 %}
 <section class="empty-state card">
-  {% call i::empty_art("check") %}{% endcall %}
-  <h2><span class="fish-only">Calm waters</span><span class="plain-only">No incidents</span></h2>
-  <p>An incident opens when a monitor goes down and closes when it recovers.</p>
+  {% call art::fish("spot") %}{% endcall %}
+  <h2>Calm waters</h2>
+  <p>Nothing has gone down yet. When a monitor does, you will see what happened here, when, and for how long.</p>
+  {% if layout.can_edit() %}<a class="button" id="choose-alerts" href="/channels">{% call i::icon("bell") %}{% endcall %}Choose where alerts go</a>{% endif %}
 </section>
 {% else if total == 0 %}
 <section class="empty-state card">
-  {% if filters.open == Some(true) && !filters.is_narrowed() %}
-  {% call i::empty_art("check") %}{% endcall %}
-  <h2>Nothing is ongoing</h2>
-  <p>Every incident so far is resolved.</p>
+  {% if only(true) && !filters.is_narrowed() %}
+  {% call art::fish("spot") %}{% endcall %}
+  <h2>Nothing is down</h2>
+  <p>Every incident so far is over.</p>
   {% else %}
   <h2>No incidents match</h2>
   <p>Take away a filter, or try another search.</p>
@@ -66,30 +73,60 @@
   <a class="button" id="show-all" href="/incidents">Show all incidents</a>
 </section>
 {% endif %}
-{% for (label, incidents) in lists() %}
-{% if !incidents.is_empty() %}
-<ol class="inc-list{% if incidents[0].open %} is-ongoing{% else %} card flush{% endif %}" aria-label="{{ label }}">
-  {% for incident in *incidents %}
-  <li class="inc-row">
-    <span class="inc-state">{% if incident.open %}<span class="dot dot-down" aria-hidden="true"></span><span class="word">Ongoing</span>{% else %}<span class="dot dot-up" aria-hidden="true"></span><span class="word">Resolved</span>{% endif %}</span>
-    <a class="row-link" id="incident-{{ incident.id }}" href="/incidents/{{ incident.id }}" aria-describedby="cause-{{ incident.id }} when-{{ incident.id }}">{{ incident.monitor }}</a>
-    <span class="inc-what"><span class="inc-cause" id="cause-{{ incident.id }}">{{ incident.cause }}</span>
-    <span class="inc-when" id="when-{{ incident.id }}"><time datetime="{{ incident.began.iso }}" data-relative title="{{ incident.began.exact }}">{{ incident.began.words }}</time> <span class="exact">{{ incident.started }}</span></span></span>
-    <span class="inc-span">{% if incident.open %}for{% else %}lasted{% endif %} <strong>{{ incident.duration }}</strong></span>
-    <span class="inc-acts">
-      {% if can_check(incident) %}<form method="post" action="/monitors/{{ incident.monitor_id }}/check"><button type="submit" class="row-act" id="check-{{ incident.id }}" data-act="/monitors/{{ incident.monitor_id }}/check" aria-label="Check {{ incident.monitor }} now" title="Check now">{% call i::icon("refresh") %}{% endcall %}</button></form>{% endif %}
-      {% if !incident.gone %}<a class="row-act" id="monitor-{{ incident.id }}" href="/monitors/{{ incident.monitor_id }}" aria-label="View monitor {{ incident.monitor }}" title="View monitor">{% call i::icon("activity") %}{% endcall %}</a>{% endif %}
-    </span>
-  </li>
+{% if !ongoing.is_empty() %}
+<section class="ongoing" aria-labelledby="ongoing-heading">
+  <h2 id="ongoing-heading" class="{% if only(true) %}visually-hidden{% else %}section-title{% endif %}">Ongoing</h2>
+  {% for row in ongoing %}
+  {% let incident = &row.incident %}
+  <article class="ongoing-card" data-row-link>
+    <span class="dot dot-down" aria-hidden="true"></span>
+    <div class="ongoing-what">
+      <h3><a class="row-link" id="incident-{{ incident.id }}" href="/incidents/{{ incident.id }}" aria-describedby="cause-{{ incident.id }}">{{ incident.monitor }}</a></h3>
+      <p id="cause-{{ incident.id }}"><b class="t-down">Down for {{ incident.duration }}</b> · {{ incident.cause }}</p>
+      <p class="meta">Since {{ incident.started }}</p>
+    </div>
+    <div class="ongoing-said">
+      {% if let Some((body, at)) = &row.update %}<p class="note-body">{{ body }}</p><p class="meta">Updated <time datetime="{{ at.iso }}" data-relative title="{{ at.exact }}">{{ at.words }}</time></p>
+      {% else %}<p class="meta">Nobody has posted an update yet.</p>{% endif %}
+    </div>
+    <div class="actions">
+      {% if layout.can_edit() %}<a class="button" id="update-{{ incident.id }}" href="/incidents/{{ incident.id }}#f-body">{% call i::icon("edit") %}{% endcall %}Post an update<span class="visually-hidden"> on {{ incident.monitor }}</span></a>{% endif %}
+      {% if can_check(incident) %}<form method="post" action="/monitors/{{ incident.monitor_id }}/check"><button type="submit" class="button icon-only" id="check-{{ incident.id }}" data-act="/monitors/{{ incident.monitor_id }}/check" aria-label="Check {{ incident.monitor }} now" title="Check now">{% call i::icon("refresh") %}{% endcall %}</button></form>{% endif %}
+      {% if !incident.gone %}<a class="button icon-only" id="monitor-{{ incident.id }}" href="/monitors/{{ incident.monitor_id }}" aria-label="View monitor {{ incident.monitor }}" title="View monitor">{% call i::icon("activity") %}{% endcall %}</a>{% endif %}
+    </div>
+  </article>
   {% endfor %}
-</ol>
+</section>
 {% endif %}
-{% endfor %}
+{% if !days.is_empty() %}
+<section aria-labelledby="resolved-heading">
+  <h2 id="resolved-heading" class="{% if only(false) || ongoing.is_empty() && !all_clear() %}visually-hidden{% else %}section-title{% endif %}">Resolved</h2>
+  {% if all_clear() %}<p class="all-clear"><span class="dot dot-up" aria-hidden="true"></span>Nothing is down right now.</p>{% endif %}
+  <div data-days>
+  {% for day in days %}
+  <section class="day">
+    <h3 class="day-name">{{ day.label }}</h3>
+    <ul class="card flush incident-rows">
+      {% for incident in day.rows %}
+      <li data-row-link data-at="{{ incident.started.iso() }}">
+        <span class="dot dot-sm dot-up" aria-hidden="true"></span>
+        <span class="what"><a class="row-link" id="incident-{{ incident.id }}" href="/incidents/{{ incident.id }}" aria-describedby="cause-{{ incident.id }} when-{{ incident.id }}">{{ incident.monitor }}</a> <span class="cause" id="cause-{{ incident.id }}">{{ incident.cause }}</span></span>
+        <span class="when" id="when-{{ incident.id }}"><span class="word">Started</span> {{ incident.started.clock() }}</span>
+        <span class="lasted">Lasted <b>{{ incident.duration }}</b></span>
+        {% if !incident.gone %}<a class="button small icon-only" id="monitor-{{ incident.id }}" href="/monitors/{{ incident.monitor_id }}" aria-label="View monitor {{ incident.monitor }}" title="View monitor">{% call i::icon("activity") %}{% endcall %}</a>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+  </div>
+</section>
+{% endif %}
 {% if pages > 1 %}
 <nav class="pager" aria-label="Pages">
-  <span>{% if page > 1 %}<a class="button small" id="page-newer" href="{{ filters.page_href(page - 1) }}">Newer</a>{% endif %}</span>
+  <span>{% if page > 1 %}<a class="button" id="page-newer" href="{{ filters.page_href(page - 1) }}">{% call i::icon("chevron-left") %}{% endcall %}Newer</a>{% endif %}</span>
   <span class="meta">{{ range().0 }} to {{ range().1 }} of {{ total }}</span>
-  <span>{% if page < pages %}<a class="button small" id="page-older" href="{{ filters.page_href(page + 1) }}">Older</a>{% endif %}</span>
+  <span>{% if page < pages %}<a class="button" id="page-older" href="{{ filters.page_href(page + 1) }}">Older{% call i::icon("chevron-right") %}{% endcall %}</a>{% endif %}</span>
 </nav>
 {% endif %}
 </div>

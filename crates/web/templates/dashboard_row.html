@@ -1,0 +1,27 @@
+{#- What an opened row shows, in the table or alone: the `row`. What the
+    table has a column for is an `extra`, shown where that is hidden. -#}
+{% import "icons.html" as i %}
+<div class="check-summary">
+  <dl class="mon-facts">
+    <div class="wide"><dt>{{ row.kind }}</dt><dd>{% if let Some(link) = row.link %}<a class="link" href="{{ link }}" target="_blank" rel="noopener noreferrer" id="open-{{ row.id }}">{{ row.target }}{% call i::icon("external") %}{% endcall %}<span class="visually-hidden"> (opens in a new tab)</span></a>{% else %}{{ row.target }}{% endif %}</dd></div>
+    <div><dt>Status</dt><dd class="t-{{ row.status.class }}">{{ row.status.label }}</dd></div>
+    {% if let Some(cause) = row.cause %}<div><dt>Reason</dt><dd class="t-down">{{ cause }}</dd></div>{% endif %}
+    {% if let Some(when) = row.since() %}<div><dt>Since</dt><dd><time datetime="{{ when.iso }}" data-relative title="{{ when.exact }}">{{ when.words }}</time></dd></div>{% endif %}
+    {% if let Some(last) = row.last %}<div><dt>{% if last.words.is_empty() %}Last ping{% else %}Last check{% endif %}</dt><dd><time datetime="{{ last.at.iso }}" data-relative title="{{ last.at.exact }}">{{ last.at.words }}</time>{% if !last.words.is_empty() %}, {{ last.words }}{% endif %}</dd></div>{% endif %}
+    <div><dt>{% if row.kind == "Heartbeat" %}Expected every{% else %}Checked every{% endif %}</dt><dd>{{ row.every }}</dd></div>
+    {% if !row.pings %}<div><dt>Recent checks</dt><dd>{{ row.strip.label }}</dd></div>{% endif %}
+    <div><dt>Alerts</dt><dd>{% if row.alerts %}On{% else %}Nobody is alerted{% endif %}</dd></div>
+    <div class="extra"><dt>Uptime, 30 days</dt><dd>{{ row.month.text }}</dd></div>
+    {% if let Some(avg) = row.avg %}<div class="extra"><dt>Average response</dt><dd>{{ avg }} ms</dd></div>{% endif %}
+    {% if !row.tags.is_empty() %}<div><dt>Tags</dt><dd>{% for tag in row.tags %}<span class="tag">{{ tag }}</span> {% endfor %}</dd></div>{% endif %}
+  </dl>
+  <div class="actions">
+    <a class="button small" id="view-{{ row.id }}" href="/monitors/{{ row.id }}">View monitor</a>
+    {% if can_edit %}
+    {% if row.checkable %}<button type="button" class="button small" id="check-{{ row.id }}" data-act="/monitors/{{ row.id }}/check">{% call i::icon("refresh") %}{% endcall %}Check now</button>{% endif %}
+    {% if row.paused %}<button type="button" class="button small" id="pause-{{ row.id }}" data-act="/monitors/{{ row.id }}/resume">{% call i::icon("play") %}{% endcall %}Resume</button>{% else %}<button type="button" class="button small" id="pause-{{ row.id }}" data-act="/monitors/{{ row.id }}/pause">{% call i::icon("pause") %}{% endcall %}Pause</button>{% endif %}
+    <a class="button small" id="edit-{{ row.id }}" href="/monitors/{{ row.id }}/edit">{% call i::icon("edit") %}{% endcall %}Edit</a>
+    <a class="button small" id="duplicate-{{ row.id }}" href="/monitors/new?copy={{ row.id }}">{% call i::icon("copy") %}{% endcall %}Duplicate</a>
+    {% endif %}
+  </div>
+</div>

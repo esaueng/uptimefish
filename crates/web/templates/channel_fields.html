@@ -1,31 +1,92 @@
 {% import "macros.html" as m %}
 {% let keep = keeps() %}
+{#- Where to find what the fields ask for, then the fields. The help comes
+    first in the page; wide screens show it beside them. -#}
+<div class="howto">
 {% if form.kind == "email" %}
-{% call m::textarea("recipients", "Recipients", form.recipients, "Email addresses, one per line or separated by commas. Up to 20.", errors) %}{% endcall %}
+  <h3>Good to know</h3>
+  <p>Everyone listed gets each alert, without seeing who else does. Once the channel is saved, send a test: a first email sometimes lands in spam.</p>
+{% else if form.kind == "slack" %}
+  <h3>Where to find it</h3>
+  <ol class="steps">
+    <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">api.slack.com/apps</a> and create an app from scratch for your workspace.</li>
+    <li>Under <b>Incoming Webhooks</b>, turn them on and choose <b>Add New Webhook</b>.</li>
+    <li>Pick the channel to post in, then copy the webhook URL.</li>
+  </ol>
+{% else if form.kind == "discord" %}
+  <h3>Where to find it</h3>
+  <ol class="steps">
+    <li>In Discord, open the channel’s settings (the cog beside its name).</li>
+    <li>Choose <b>Integrations</b>, then <b>Webhooks</b> and <b>New Webhook</b>.</li>
+    <li>Give it a name and choose <b>Copy Webhook URL</b>.</li>
+  </ol>
+{% else if form.kind == "teams" %}
+  <h3>Where to find it</h3>
+  <ol class="steps">
+    <li>In Teams, open the <b>•••</b> menu beside the channel and choose <b>Workflows</b>.</li>
+    <li>Pick the template that posts to a channel when a webhook request is received.</li>
+    <li>Follow it to the end and copy the URL it gives you.</li>
+  </ol>
+{% else if form.kind == "telegram" %}
+  <h3>Where to find them</h3>
+  <ol class="steps">
+    <li>In Telegram, message <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>, send <code>/newbot</code> and copy the token it replies with.</li>
+    <li>Add your bot to the group or channel, or send it a message to be alerted yourself.</li>
+    <li>For a public channel, the chat id is its <code>@name</code>. Otherwise open <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> in a browser and copy the number after <code>"chat":{"id":</code>. A group’s starts with a minus.</li>
+  </ol>
+{% else if form.kind == "pushover" %}
+  <h3>Where to find them</h3>
+  <ol class="steps">
+    <li>Sign in at <a href="https://pushover.net" target="_blank" rel="noopener noreferrer">pushover.net</a>. Your user key is at the top of the page.</li>
+    <li>Choose <b>Create an Application/API Token</b>, name it Uptime Fish and copy its token.</li>
+  </ol>
+{% else if form.kind == "ntfy" %}
+  <h3>How it works</h3>
+  <ol class="steps">
+    <li>Make up a topic name that is hard to guess, such as <code>acme-alerts-k3v9</code>.</li>
+    <li>Subscribe to it in the <a href="https://ntfy.sh" target="_blank" rel="noopener noreferrer">ntfy</a> app on your phone.</li>
+    <li>Enter the same topic here. Anyone who knows a topic on a public server can read it.</li>
+  </ol>
+{% else if form.kind == "webhook" %}
+  <h3>How it works</h3>
+  <p>Uptime Fish sends a JSON POST to your address each time a monitor goes down or recovers. Use it for a script, an automation or a service not listed above.</p>
+  <p><a href="https://github.com/esaueng/uptimefish/blob/main/crates/notify/README.md" target="_blank" rel="noopener noreferrer">What it sends, and how to check a signature</a></p>
 {% endif %}
-{% if form.kind == "slack" || form.kind == "discord" || form.kind == "teams" %}
-{% call m::secret("url", "Webhook URL", keep, "The incoming webhook URL from the service's settings.", errors) %}{% endcall %}
+</div>
+<div class="fields" data-kind="{{ form.kind }}">
+{% if form.kind == "email" %}
+{% call m::textarea("recipients", "Recipients", form.recipients, "Up to 20 email addresses, one per line or separated by commas.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "slack" %}
+{% call m::secret("url", "Webhook URL", keep, "Starts with https://hooks.slack.com/. Keep it private: anyone who has it can post.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "discord" %}
+{% call m::secret("url", "Webhook URL", keep, "Starts with https://discord.com/api/webhooks/. Keep it private: anyone who has it can post.", errors) %}{% endcall %}
+{% endif %}
+{% if form.kind == "teams" %}
+{% call m::secret("url", "Webhook URL", keep, "The long https:// address the workflow gives you. Keep it private: anyone who has it can post.", errors) %}{% endcall %}
 {% endif %}
 {% if form.kind == "telegram" %}
 {% call m::secret("bot_token", "Bot token", keep, "From @BotFather, such as 123456:ABC-DEF.", errors) %}{% endcall %}
-{% call m::input("chat_id", "Chat id", form.chat_id, "text", "A numeric chat id or @channelname.", errors) %}{% endcall %}
+{% call m::input("chat_id", "Chat id", form.chat_id, "text", "A number, or @channelname.", errors) %}{% endcall %}
 {% endif %}
 {% if form.kind == "pushover" %}
-{% call m::secret("user_key", "User key", keep, "", errors) %}{% endcall %}
-{% call m::secret("app_token", "Application token", keep, "", errors) %}{% endcall %}
-{% call m::input("priority", "Priority", form.priority, "number", "Optional, -2 to 2. Blank uses the default.", errors) %}{% endcall %}
+{% call m::secret("user_key", "User key", keep, "30 letters and digits, from your Pushover page.", errors) %}{% endcall %}
+{% call m::secret("app_token", "Application token", keep, "30 letters and digits, from the application you created.", errors) %}{% endcall %}
+{% call m::input("priority", "Priority", form.priority, "number", "Optional, from -2 (silent) to 2 (repeats until you confirm it). Blank is normal.", errors) %}{% endcall %}
 {% endif %}
 {% if form.kind == "ntfy" %}
-{% call m::input("server_url", "Server", form.server_url, "url", "https://ntfy.sh or your own server.", errors) %}{% endcall %}
-{% call m::secret("topic", "Topic", keep, "Letters, digits, - and _. Anyone who knows a topic on a public server can read it.", errors) %}{% endcall %}
-{% call m::secret("access_token", "Access token", false, "Optional, for protected topics.", errors) %}{% endcall %}
+{% call m::secret("topic", "Topic", keep, "Letters, digits, - and _.", errors) %}{% endcall %}
+{% call m::input("server_url", "Server", form.server_url, "url", "Change it only if you run your own ntfy server.", errors) %}{% endcall %}
+{% call m::secret("access_token", "Access token", false, "Optional, for topics that need a login.", errors) %}{% endcall %}
 {% if let Some(stored) = stored %}{% if keep && stored.has_access_token %}{% call m::checkbox("clear_access_token", "Remove the stored access token", false, "An access token is stored. Leave the field blank to keep it.") %}{% endcall %}{% endif %}{% endif %}
-{% call m::input("priority", "Priority", form.priority, "number", "Optional, 1 to 5. Blank uses the server's default.", errors) %}{% endcall %}
+{% call m::input("priority", "Priority", form.priority, "number", "Optional, from 1 (lowest) to 5 (urgent). Blank uses the server's default.", errors) %}{% endcall %}
 {% endif %}
 {% if form.kind == "webhook" %}
-{% call m::secret("url", "URL", keep, "Receives a signed JSON POST for each event.", errors) %}{% endcall %}
-{% call m::textarea("headers", "Extra headers", "", "Optional, one per line as Name: value. Hidden once saved.", errors) %}{% endcall %}
+{% call m::secret("url", "URL", keep, "The full address, starting with https://.", errors) %}{% endcall %}
+{% call m::textarea("headers", "Extra headers", "", "Optional, one per line as Name: value, such as Authorization: Bearer abc. Hidden once saved.", errors) %}{% endcall %}
 {% if let Some(stored) = stored %}{% if keep && stored.header_count > 0 %}{% call m::checkbox("clear_headers", "Remove the stored headers", false, "Headers are stored and hidden. Leave the field blank to keep them.") %}{% endcall %}{% endif %}{% endif %}
-{% call m::secret("signing_secret", "Signing secret", false, "Optional. Signs each request so you can verify it.", errors) %}{% endcall %}
+{% call m::secret("signing_secret", "Signing secret", false, "Optional. A password of your own that signs each request, so you can tell it came from here.", errors) %}{% endcall %}
 {% if let Some(stored) = stored %}{% if keep && stored.has_signing_secret %}{% call m::checkbox("clear_signing_secret", "Remove the stored signing secret", false, "A signing secret is stored. Leave the field blank to keep it.") %}{% endcall %}{% endif %}{% endif %}
 {% endif %}
+</div>

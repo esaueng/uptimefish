@@ -32,6 +32,7 @@ suite!(
     a_change_of_check_kind_keeps_an_outage_opened_meanwhile,
     bulk_tagging_does_not_deadlock_with_bulk_deletes,
     rollup_pruning_does_not_deadlock_with_batches,
+    channels_added_at_once_keep_each_other,
 );
 
 backend_suite!(a_bulk_delete_does_not_deadlock_with_a_batch);
@@ -160,7 +161,6 @@ async fn concurrent_link_replacements_do_not_merge(store: Arc<dyn Storage>) {
                     published: true,
                     custom_hostname: None,
                     bar_window: Some(uptimefish_storage::BarWindow::Days90),
-                    look: Default::default(),
                     subscriptions_enabled: Some(false),
                     use_theme: None,
                 },
@@ -798,4 +798,48 @@ async fn a_bulk_delete_does_not_deadlock_with_a_batch(backend: &Backend) {
     batch.await.unwrap().unwrap();
     delete.await.unwrap().unwrap();
     assert!(store.monitors(acme.id).await.unwrap().is_empty());
+}
+
+/// Channels added to a monitor at the same moment all stay, also while its
+/// set is replaced by one that holds them.
+async fn channels_added_at_once_keep_each_other(store: Arc<dyn Storage>) {
+    let acme = account(&*store, "Acme").await;
+    let input = monitor("api");
+    let created = store.create_monitor(acme.id, &input, None, now()).await;
+    let id = created.unwrap().monitor.id;
+    let mut channels = Vec::new();
+    for n in 0..4 {
+        let input = ChannelInput {
+            name: format!("Channel {n}"),
+            kind: "slack".into(),
+            config: ChannelConfig::new(json!({"webhook": "https://hooks.example/x"})),
+            enabled: true,
+        };
+        let channel = store.create_channel(acme.id, &input, now()).await;
+        channels.push(channel.unwrap().id);
+    }
+    for _ in 0..ROUNDS {
+        store.set_monitor_channels(acme.id, id, &[]).await.unwrap();
+        let mut adding: Vec<_> = channels
+            .iter()
+            .map(|&channel| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    store
+                        .add_monitor_channel(acme.id, id, channel)
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .collect();
+        let (all, replacing) = (channels.clone(), store.clone());
+        adding.push(tokio::spawn(async move {
+            replacing.set_monitor_channels(acme.id, id, &all).await
+        }));
+        for added in adding {
+            added.await.unwrap().unwrap();
+        }
+        let linked = store.monitor_channels(acme.id, id).await.unwrap();
+        assert_eq!(linked.len(), channels.len());
+    }
 }

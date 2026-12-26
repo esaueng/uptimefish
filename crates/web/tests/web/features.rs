@@ -105,7 +105,13 @@ async fn the_monitor_form_sets_its_group_and_tags() {
     // Bulk: move the untagged monitor into the group and tag it.
     let group = groups[0].id.get();
     let prod = app.store.tags(account).await.unwrap()[1].id.get();
-    for action in [format!("group:{group}"), format!("tag:{prod}")] {
+    for (action, said) in [
+        (
+            format!("group:{group}"),
+            "good.Moved%20Untagged%20to%20the%20group.",
+        ),
+        (format!("tag:{prod}"), "good.Tagged%20Untagged."),
+    ] {
         let moved = app
             .post("/monitors/bulk")
             .cookie(&owner)
@@ -113,6 +119,8 @@ async fn the_monitor_form_sets_its_group_and_tags() {
             .send()
             .await;
         assert_eq!(moved.redirect(), Some("/"), "{}", moved.text);
+        let notice = moved.header("set-cookie").unwrap();
+        assert!(notice.contains(said), "{notice}");
     }
     let record = app.store.monitor(account, other).await.unwrap();
     assert_eq!(record.group, Some(groups[0].id));
@@ -341,7 +349,6 @@ async fn the_status_page_editor_arranges_sections() {
             ("title", "Acme".to_owned()),
             ("published", "on".to_owned()),
             ("bar_window", "24h".to_owned()),
-            ("look", "fish".to_owned()),
             ("subscriptions_enabled", "on".to_owned()),
             ("section_name_1", "Services".to_owned()),
             ("section_name_2", "Websites".to_owned()),
@@ -401,7 +408,6 @@ async fn the_status_page_editor_arranges_sections() {
         .unwrap()
         .unwrap();
     assert_eq!(page.bar_window, BarWindow::Hours24);
-    assert_eq!(page.look, uptimefish_storage::PageLook::Fish);
     assert!(page.subscriptions_enabled);
     let sections = app
         .store
@@ -420,48 +426,7 @@ async fn the_status_page_editor_arranges_sections() {
     assert!(edit.text.contains("value=\"Websites\""));
     assert!(edit.text.contains("value=\"24h\" checked"));
 
-    // A look that is neither plain nor fish is a field error, not a silent
-    // switch to plain; the page keeps its look.
-    let mut bad = fields(None);
-    for (key, value) in &mut bad {
-        if *key == "look" {
-            *value = "Fish".to_owned();
-        }
-    }
-    let pairs: Vec<(&str, &str)> = bad.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let refused = app
-        .post(&format!("/status-pages/{}", page.id.get()))
-        .cookie(&owner)
-        .form(&pairs)
-        .send()
-        .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text.contains("Choose Basic or Uptime Fish."));
-    assert!(
-        refused
-            .text
-            .contains("name=\"look\" value=\"fish\" checked")
-    );
-    // A layout button with the same look shows the error too.
-    bad.push(("op", "add".to_owned()));
-    let pairs: Vec<(&str, &str)> = bad.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let shown = app
-        .post(&format!("/status-pages/{}", page.id.get()))
-        .cookie(&owner)
-        .form(&pairs)
-        .send()
-        .await;
-    shown.ok();
-    assert!(shown.text.contains("Choose Basic or Uptime Fish."));
-    let kept = app
-        .store
-        .status_page_by_slug("acme")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(kept.look, uptimefish_storage::PageLook::Fish);
-
-    // Uptime bars that are neither 24h nor 90d are a field error too, not
+    // Uptime bars that are neither 24h nor 90d are a field error, not
     // a silent switch to the default; the page keeps its bars.
     let mut bad = fields(None);
     for (key, value) in &mut bad {
@@ -540,7 +505,6 @@ async fn a_full_page_says_it_is_not_taking_subscribers() {
         published: true,
         custom_hostname: None,
         bar_window: Some(page.bar_window),
-        look: Some(page.look),
         subscriptions_enabled: Some(true),
         use_theme: None,
     };
@@ -594,7 +558,6 @@ async fn visitors_subscribe_confirm_and_unsubscribe() {
         published: true,
         custom_hostname: None,
         bar_window: Some(page.bar_window),
-        look: Some(page.look),
         subscriptions_enabled: Some(true),
         use_theme: None,
     };
@@ -1044,4 +1007,59 @@ async fn a_monitor_page_warns_when_its_labels_were_not_applied() {
         "{}",
         flagged.text
     );
+}
+
+/// A section whose monitors are all being worked on is not headed "0 up".
+#[tokio::test]
+async fn a_public_section_in_maintenance_says_so() {
+    let app = app().await;
+    app.setup().await;
+    let account = app.account_of(OWNER).await;
+    let mut monitors = Vec::new();
+    for name in ["API", "Site"] {
+        let id = app
+            .http_monitor(account, name, "https://api.internal/")
+            .await;
+        let state = MonitorState {
+            status: Status::Up,
+            consecutive_failures: 0,
+            since: Some(app.now()),
+            outage_since: None,
+            last_failure_at: None,
+        };
+        app.store.save_state(id, &state).await.unwrap();
+        monitors.push(StatusPageMonitor {
+            monitor: id,
+            display_name: None,
+        });
+    }
+    let window = MaintenanceInput {
+        title: "Upgrade".into(),
+        description: String::new(),
+        starts_at: Timestamp::from_unix_millis(app.now().as_unix_millis() - 60_000),
+        ends_at: Timestamp::from_unix_millis(app.now().as_unix_millis() + 3_600_000),
+        monitors: vec![monitors[0].monitor],
+    };
+    app.store
+        .create_maintenance(account, &window, app.now())
+        .await
+        .unwrap();
+    for (slug, listed, words) in [
+        ("one", 1, ">1 in maintenance</span>"),
+        ("both", 2, ">1 in maintenance · 1 up</span>"),
+    ] {
+        app.page(account, slug, true, None, &[]).await;
+        let page = app.store.status_page_by_slug(slug).await.unwrap().unwrap();
+        let section = SectionInput {
+            name: "Platform".into(),
+            monitors: monitors[..listed].to_vec(),
+        };
+        app.store
+            .set_status_page_sections(account, page.id, &[section])
+            .await
+            .unwrap();
+        let public = app.get(&format!("/status/{slug}")).send().await;
+        let words = format!("<span class=\"sp-count\"{words}");
+        assert!(public.ok().text.contains(&words), "{slug}: {}", public.text);
+    }
 }

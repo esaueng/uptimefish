@@ -80,7 +80,7 @@ async fn a_pending_login_offers_the_link() {
     let page = app.get("/settings/networks").cookie(&owner).send().await;
     page.ok();
     assert!(page.text.contains(
-        r#"<a class="button primary" href="https://login.tailscale.com/a/abc123" target="_blank" rel="noopener noreferrer">Connect Tailscale</a>"#
+        r#"<a class="button primary" id="tailscale-connect" href="https://login.tailscale.com/a/abc123" target="_blank" rel="noopener noreferrer">Connect Tailscale</a>"#
     ));
     assert!(page.text.contains("tag:uptimefish"));
     assert!(page.text.contains(r#"hx-trigger="every 5s""#));
@@ -523,7 +523,7 @@ async fn each_device_links_to_a_monitor_form_filled_in_with_its_address() {
         form.text
             .contains(r#"name="host" type="text" value="100.101.1.2""#)
     );
-    assert!(form.text.contains(r#"<option value="tcp" selected"#));
+    assert!(form.text.contains(r#"name="type" value="tcp" checked>"#));
 }
 
 #[tokio::test]

@@ -12,35 +12,51 @@ There is no npm, Vite or other front-end build step.
 
 | File | Purpose |
 | --- | --- |
-| `app.css` | Hand-written styles: design tokens as CSS variables, the Fish and Basic (`plain`) looks in dark and light themes, system fonts. |
-| `favicon.svg`, `favicon-plain.svg` | The tab's mark: the woodcut mackerel's head on a navy tile, from the Uptime Fish logo pack, and the Basic look's pixel-art fish on a navy square, which Basic also shows in the top bar and on its status pages. The Fish wordmark itself is inline SVG (`templates/icons.html`), coloured by app.css. |
-| `favicon-down.svg`, `favicon-plain-down.svg` | Shown while a monitor is down: the mackerel's bones on a red tile, and the pixel fish with a red badge. |
-| `theme-init.js` | A classic script that applies the `uf_theme` and `uf_look` cookies before the first paint, for cached pages, and marks the page as one where scripts run (`data-scripts`). |
+| `app.css` | Hand-written styles: design tokens as CSS variables, dark and light themes, the scenery and its motion. Text is in the system's fonts, headings in Besley. |
+| `favicon.svg` | The tab's mark: the woodcut mackerel's head on a navy tile, from the Uptime Fish logo pack. The wordmark itself is inline SVG (`templates/icons.html`), coloured by app.css. |
+| `favicon-down.svg` | Shown while a monitor is down: the mackerel's bones on a red tile. |
+| `theme-init.js` | A classic script that applies the `uf_theme` cookie before the first paint, for cached pages, and marks the page as one where scripts run (`data-scripts`). |
 | `js/app.js` | The dashboard's entry module; imports the modules below. |
-| `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie. |
-| `js/look.js` | Look toggle and menu choice (fish or plain), saved in the `uf_look` cookie. |
-| `js/fish.js` | The aquarium's extras: keeping the favicon's down badge current, resting the monitor table's refresh and pausing the rocking boat in a hidden tab. |
-| `js/menus.js` | One open `<details>` menu at a time; Escape and outside clicks close it. |
-| `js/time.js` | Shows `<time data-local>` in the browser's time zone and keeps `<time data-relative>` text such as "5 minutes ago" or "in 5 days" current. `data-local="short"` is "31 Jan 14:05" for lists, `data-until` a stretch of time, and `<time data-soon>` counts down, "in 40 seconds". |
-| `js/toast.js` | Notices in the page's corner: what a button did, or what went wrong (`src/notice.rs`). |
-| `js/actions.js` | Buttons that act and keep the page (`data-act`): check now, pause, resume. |
+| `js/theme.js` | Theme toggle and menu choice, saved in the `uf_theme` cookie, and the switch that keeps the scenery still (`uf_still`). |
+| `fonts/besley-700.woff2` | The headings' font; see [Fonts](#fonts). |
+| `js/fish.js` | Keeps the favicon's down badge current, and rests the monitor table's refresh and the scenery in a hidden tab. |
+| `js/menus.js` | One open `<details>` menu at a time; Escape, outside clicks and tabbing on close it. |
+| `js/time.js` | Shows `<time data-local>` in the browser's time zone and splits lists under day headings at the reader's midnights, and keeps `<time data-relative>` text such as "5 minutes ago" or "in 5 days" current. `data-local="short"` is "31 Jan 14:05" for lists, `data-local="clock"` the time alone, `data-until` a stretch of time, and `<time data-soon>` counts down, "in 40 seconds". |
+| `js/toast.js` | Notices in the corner: what a button did, a server that did not answer, or a monitor that went down while the list was open. |
+| `js/actions.js` | Buttons that act and keep the page (`data-act`), such as Check now and Pause, and forms that do (`data-act-form`). |
 | `js/copy.js` | Copy buttons (`data-copy`). |
-| `js/shortcuts.js` | Keyboard shortcuts (`data-key`), and the list of them that `?` opens. |
-| `js/filters.js` | Keeps the Filter menu open between choices, and filters the short lists in Settings as you type (`data-list-filter`). |
-| `js/settings.js` | The forms and lists under Settings, Status pages and Maintenance: choosing among many monitors (`data-chooser`), and a maintenance window's times in the reader's own zone. |
+| `js/clicks.js` | Show-password buttons (`data-reveal`) and table rows that open where they are clicked (`data-row-link`). |
+| `js/shortcuts.js` | Keyboard shortcuts (`data-key`) and the list of them that `?` opens. |
+| `js/settings.js` | Lists of boxes to tick, with "select all shown" and what a search hides, and lists in parts (maintenance windows) while they are searched or refreshed. |
 | `js/palette.js` | Quick search (Ctrl-K): the dialog, its keyboard navigation and choosing what it found. |
-| `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie. |
-| `js/theme_editor.js` | The theme editor's live preview: points the page's theme stylesheet at a preview of the draft as fields change. |
-| `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, adds `https://`, suggests the name and sums up the closed settings. |
-| `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones. |
-| `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors. |
-| `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes. |
-| `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs. |
-| `js/public.js` | The public status pages' entry module: theme toggle and relative times. |
+| `js/groups.js` | Collapsible monitor groups, remembered in the `uf_collapsed` cookie, and the monitor rows that open to show more. |
+| `js/filters.js` | Keeps the open Filter menu, the focus and what is being typed when a filter replaces the monitor or incident list, and filters the short lists in Settings as you type (`data-list-filter`). |
+| `js/place.js` | Puts back the scroll, the open rows and the focus after an action that reloads the page it was made from, such as tagging several monitors. |
+| `js/appearance.js` | Previews a theme from the gallery in Settings, Appearance on the page itself, by swapping its theme stylesheet. |
+| `js/theme_editor.js` | The theme studio's live side: previews the draft as fields change, shows each contrast problem at its field, fills in the colours a brand colour makes and undoes that step by step, and asks before leaving unsaved changes. |
+| `js/fields.js` | The monitor form: keeps what was typed when the kind of check changes, adds `https://`, suggests the name, sums up the closed advanced options, and fills in the usual lengths of time and the tags in use. |
+| `js/quickfill.js` | Shortcuts on forms: a maintenance window's times in the reader's own zone and what they mean in words, a length that fills in its end, words to start an incident update with, and a status page's address from its title. |
+| `js/kinds.js` | Keeps what was typed for each kind of notification channel while another is looked at. |
+| `js/strips.js` | Keeps the current filter chip or settings tab in view where the strip scrolls sideways, on phones, and what the keyboard reaches fully in view. |
+| `js/forms.js` | Moves focus to the first field marked invalid when a form comes back with errors, or to the question when it comes back asking for one. |
+| `js/bulk.js` | Select-all, the selected count and the bulk action bar, kept across refreshes and after Check now, Pause and Resume. |
+| `js/chart.js` | Draws response-time charts with uPlot from `data-series` URLs, and changes their period in place. |
+| `js/public.js` | The public status pages' entry module: theme toggle, times in the reader's zone, the squares by keyboard, and a refresh in place every minute while the page is open. |
 
 Every script is a static file because the CSP allows no inline scripts.
 Modules import each other by relative path, which resolves inside the same
 hashed `/assets/{version}/` directory.
+
+## Fonts
+
+`fonts/besley-700.woff2` is Besley at weight 700, by the Besley Project
+Authors, under the SIL Open Font License 1.1 (`fonts/besley-OFL.txt`). It is
+cut from the variable font at
+<https://github.com/google/fonts/tree/main/ofl/besley> with fonttools:
+`fontTools.varLib.instancer` fixes the weight and `pyftsubset` keeps Latin-1,
+Latin Extended-A and common punctuation, which is 20 KB. Other scripts fall
+back to a system serif. Its SHA-256 is
+`cb5bd35e7dac5e01743740176e414970b72c712f310f61f6987f9dde5a306753`.
 
 ## Vendored files
 

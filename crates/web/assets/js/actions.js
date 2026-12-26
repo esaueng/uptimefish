@@ -9,7 +9,7 @@
 // its buttons replaced, while an answer is on its way, so what is running
 // is remembered by path and marked again on whatever button has it.
 
-import { found, toast } from "./toast.js";
+import { found, refused, toast, unsent } from "./toast.js";
 
 const running = new Set();
 
@@ -45,19 +45,22 @@ export async function act(path, body = null, key = path) {
   // "/monitors/3": what was paused a moment ago need not be said any more
   // once it runs again.
   const about = path.replace(/\/[^/]*$/, "");
+  // The answer's, once there is one.
+  let status = 0;
   try {
     const response = await fetch(path, {
       method: "POST",
       headers: { "HX-Request": "true", "HX-Current-URL": location.href, Accept: "application/json" },
       body: body ? new URLSearchParams(body) : null,
     });
+    status = response.status;
     const login = response.headers.get("HX-Redirect");
     if (login) {
       location.assign(login);
       return false;
     }
     const notice = await response.json();
-    found();
+    found(response.ok);
     const undo = notice.undo && { label: notice.undo.label, run: () => act(notice.undo.post) };
     toast(notice.message, notice.kind, undo, about);
     if (notice.kind === "info" || notice.checking) {
@@ -65,13 +68,19 @@ export async function act(path, body = null, key = path) {
     }
     return response.ok;
   } catch {
-    // Its own notice, which stays when the refresh below gets through.
-    toast("Could not reach the server. Try again in a moment.", "bad", null, about);
+    // Without an answer nothing is refreshed: that would fail too.
+    if (status) {
+      refused(status);
+    } else {
+      unsent();
+    }
     return false;
   } finally {
     running.delete(key);
     mark();
-    refresh();
+    if (status) {
+      refresh();
+    }
   }
 }
 

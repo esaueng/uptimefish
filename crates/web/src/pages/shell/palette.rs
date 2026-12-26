@@ -89,6 +89,28 @@ impl Entry {
         self.detail = detail.into();
         self
     }
+
+    /// The title around the part that has what was typed, if one does.
+    pub(crate) fn marked(&self, typed: &str) -> (&str, &str, &str) {
+        marked(&self.title, typed)
+    }
+}
+
+/// `title` before, at and after `typed`, ignoring ASCII case as the search
+/// does. All of it is before when `typed` is not in it.
+fn marked<'a>(title: &'a str, typed: &str) -> (&'a str, &'a str, &'a str) {
+    // ASCII case only, so the places are those in `title`.
+    let at = title
+        .to_ascii_lowercase()
+        .find(&typed.to_ascii_lowercase())
+        .filter(|_| !typed.is_empty());
+    match at {
+        Some(at) => {
+            let end = at + typed.len();
+            (&title[..at], &title[at..end], &title[end..])
+        }
+        None => (title, "", ""),
+    }
 }
 
 /// Entries under a heading.
@@ -143,7 +165,7 @@ fn all_commands(layout: &Layout) -> Vec<(&'static str, &'static str, Vec<Command
             "/incidents",
             "Incidents",
             "incident",
-            "outages history",
+            "outages down history",
         ),
         open(
             "ongoing",
@@ -172,7 +194,7 @@ fn all_commands(layout: &Layout) -> Vec<(&'static str, &'static str, Vec<Command
                 "/monitors/new",
                 "New monitor",
                 "plus",
-                "add create check website",
+                "add create check watch website",
             ),
             open(
                 "new-page",
@@ -186,7 +208,7 @@ fn all_commands(layout: &Layout) -> Vec<(&'static str, &'static str, Vec<Command
                 "/maintenance/new",
                 "Schedule maintenance",
                 "plus",
-                "add create new plan window",
+                "add create new planned window",
             ),
             open(
                 "new-channel",
@@ -197,24 +219,23 @@ fn all_commands(layout: &Layout) -> Vec<(&'static str, &'static str, Vec<Command
             ),
         ];
     }
-    // The same pages as the tabs under Settings, for the same people.
+    // The same pages as the list beside Settings, for the same people.
     let mut settings: Vec<Command> = layout
         .settings_tabs()
         .into_iter()
         .map(|(key, path, title)| {
-            let (icon, words) = match key {
-                "channels" => (
-                    "send",
-                    "settings alerts email slack telegram discord webhook",
-                ),
-                "tokens" => ("key", "settings keys"),
-                "users" => ("users", "settings people team members invite"),
-                "networks" => ("globe", "settings tailscale twingate vpn"),
-                "agents" => ("system", "settings locations"),
-                "transfer" => ("arrow-down", "settings backup restore download"),
-                "account" => ("user", "settings password email theme profile"),
-                _ => ("settings", "settings"),
+            let words = match key {
+                "channels" => "settings alerts email slack telegram discord webhook",
+                "tokens" => "settings keys",
+                "users" => "settings people team members invite",
+                "networks" => "settings tailscale twingate vpn",
+                "agents" => "settings locations",
+                "transfer" => "settings backup restore download",
+                "appearance" => "settings theme colours colors look scenery",
+                "account" => "settings password email profile sign",
+                _ => "settings",
             };
+            let icon = layout.settings_icon(key);
             open(key, path, title, icon, words)
         })
         .collect();
@@ -230,7 +251,7 @@ fn all_commands(layout: &Layout) -> Vec<(&'static str, &'static str, Vec<Command
         ".topbar [data-theme-toggle]",
         "Switch between light and dark theme",
         "sun",
-        "mode colours colors appearance",
+        "mode toggle night day colours colors",
     ));
     vec![
         ("go", "Go to", go),
@@ -775,6 +796,13 @@ mod tests {
         assert_eq!(ranked("api orders"), Some(4));
         assert_eq!(ranked("shop api"), Some(5));
         assert_eq!(ranked("billing"), None);
+    }
+
+    #[test]
+    fn what_was_typed_is_marked_in_the_title() {
+        assert_eq!(marked("Orders API", "api"), ("Orders ", "API", ""));
+        assert_eq!(marked("Café bar", "É"), ("Café bar", "", ""));
+        assert_eq!(marked("Orders", ""), ("Orders", "", ""));
     }
 
     #[test]

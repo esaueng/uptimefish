@@ -38,6 +38,8 @@ struct Message {
     button: Option<&'static str>,
     /// Where to go next: the status page.
     back: Option<(String, String)>,
+    /// Whether it says that something did not work.
+    wrong: bool,
 }
 
 impl Message {
@@ -103,6 +105,7 @@ async fn subscribe(
             ),
             button: None,
             back,
+            wrong: false,
         }),
         Err(error) => refused(&error, back),
     }
@@ -153,6 +156,7 @@ fn refused(error: &ApiError, back: Option<(String, String)>) -> Result<Response,
             message,
             button: None,
             back,
+            wrong: true,
         },
     )
 }
@@ -178,6 +182,7 @@ pub(crate) async fn confirm_form(Path(token): Path<String>) -> Result<Response, 
             .to_owned(),
         button: Some("Confirm subscription"),
         back: None,
+        wrong: false,
     })
 }
 
@@ -200,6 +205,7 @@ pub(crate) async fn confirm(
                 ),
                 button: None,
                 back: back_to(result.page),
+                wrong: false,
             })
         }
         Err(error) => refused(&error, None),
@@ -214,6 +220,7 @@ pub(crate) async fn unsubscribe_form(Path(token): Path<String>) -> Result<Respon
         message: "Stop getting email updates from this status page.".to_owned(),
         button: Some("Unsubscribe"),
         back: None,
+        wrong: false,
     })
 }
 
@@ -229,6 +236,7 @@ pub(crate) async fn unsubscribe(
             message: "You will not get any more email updates from this status page.".to_owned(),
             button: None,
             back: back_to(result.page),
+            wrong: false,
         }),
         Err(error) => refused(&error, None),
     }

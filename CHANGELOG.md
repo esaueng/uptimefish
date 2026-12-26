@@ -11,6 +11,85 @@ cut.
 
 ## Unreleased
 
+- A new design for the whole app, in the harbour style of uptime.fish: a
+  slab headline that says in a sentence what is wrong, a boat on the water
+  that shows how things are, drawings where a list is empty, and one set of
+  buttons, cards and forms on every page. On phones the main pages sit in a
+  tab bar at the bottom. Motion is small, none of it runs for people who ask
+  for less, and a switch keeps the scenery still.
+
+- Themes have a page of their own, **Settings → Appearance**, open to every
+  role for light, dark or matching the device. Owners and admins choose the
+  account's theme there from pictures, and see it on the page before saving.
+  Two new ones: Harbour, quiet greys without scenery, and Lighthouse, the
+  highest contrast.
+
+- The theme editor (`/account/theme`) is now a studio: it makes a whole theme
+  from one brand colour, dark and light, in three strengths, and can undo it.
+  It has samples of the fonts, a switch for the scenery, colours one by one
+  for those who want them, problems in plain words and a button that fixes
+  contrast. An account can keep ten themes of its own; those stored through
+  the API join them, and are kept when another is chosen.
+
+- Theme packs can turn the scenery off (`"scenery": false`) and use the
+  `slab` font, Besley, which is served by the app. It is now the default for
+  headings: a pack without `fonts.headings` shows it instead of Georgia,
+  which `"headings": "serif"` keeps.
+
+- New monitors start from a picture of what to check, with buttons for the
+  usual intervals and the tags in use. A new heartbeat starts at every day
+  with an hour of grace; it was every minute with five.
+
+- The Monitors list loads what an opened row shows when it is opened, so the
+  refresh every 30 seconds is smaller. Replacing a ping URL asks first.
+
+- Incidents are listed by day. Posting an update offers words to start with
+  and says which public pages will show it.
+
+- A status page's form suggests the address from the title. A public page
+  explains its colours, folds older incidents, says when a section is in
+  maintenance, and refreshes itself once a minute while it is open.
+
+- Maintenance is split into in progress, upcoming and past, and is planned
+  in the browser's time zone; it was UTC. When the clocks go back, the form
+  says which of the two hours it means and offers the other. A window can
+  start now with one click. One that has already ended is refused.
+
+- Channels explain where to find each service's URL or token, and keep what
+  was typed when the kind changes. A new channel can be used at once
+  for the monitors that are already there.
+
+- Forms say what to change, all at once, when something is wrong. A notice
+  says when a monitor goes down or recovers while the list is open. Passwords
+  can be shown while typing. An import that is too large says what the limit
+  is.
+
+- Keyboard and screen reader use is better throughout: focus stays where it
+  was, sticky bars do not cover the field you are in, the squares on status
+  pages can be read with the arrow keys, and states keep their shapes in
+  forced colours.
+
+- Channels added to a monitor at the same moment, in the dashboard or with
+  `PUT /monitors/{id}/channels/{channel}`, no longer replace each other.
+
+### Breaking
+
+- The Basic look is gone, and with it the Fish/Basic switch in the account
+  menu and the status page setting. The dashboard and status pages that used
+  it now show Uptime Fish, and a status page that has **Use the account's
+  theme** ticked shows that theme, whose colours anyone can then read. In
+  the API, a status page's `look` is ignored on input and absent from
+  responses and exports; older exports still import.
+
+- Rust code that uses `uptimefish_storage` must drop `PageLook` and the
+  `look` fields of `StatusPage` and `StatusPageInput`, and implementations of
+  `Storage` must add `add_monitor_channel`. In `uptimefish_api`,
+  `ExportStatusPage` has no `look` and `PageInput::look` is a placeholder to
+  fill with `Default::default()`. In
+  `uptimefish_core::theme`, code that builds a `ThemePack` or `Preset` with
+  every field must add `scenery`, exhaustive matches on `FontStack` must
+  handle `Slab`, and `FontStack::ALL` and `PRESETS` are longer.
+
 ## 0.13.0 - 2026-12-26
 
 - **Import and export** under **Settings → Import & export**, for owners and

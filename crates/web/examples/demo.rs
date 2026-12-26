@@ -99,6 +99,7 @@ async fn main() {
     let base = Url::parse(&format!("http://localhost:{port}/")).expect("a base URL");
     let mut config = ApiConfig::new(base);
     config.network = Network::Any;
+    config.agents_enabled = true;
     // Emails are printed, not sent, so subscribing works.
     let dispatcher = Dispatcher::with_mail_transport(
         config.network.clone(),

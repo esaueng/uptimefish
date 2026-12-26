@@ -1,4 +1,5 @@
-{#- The entries of quick search, by heading: `groups` is in scope. Focus
+{#- The entries of quick search, by heading: `groups` and `query`, what was
+    typed, are in scope. The part of a title that has it is marked. Focus
     stays in the search field, which names the current option, so none is a
     tab stop. palette.js presses them, and closes the dialog. -#}
 <ul class="palette-list" id="palette-list" role="listbox" aria-label="Results">
@@ -16,5 +17,5 @@
 {% endfor %}
 </ul>
 {% macro body(entry) -%}
-{% if let Some(dot) = entry.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% else %}{% call i::icon(entry.icon) %}{% endcall %}{% endif %}<span class="title">{{ entry.title }}</span>{% if !entry.about.is_empty() %}<span class="about">{{ entry.about }}</span>{% endif %}{% if !entry.detail.is_empty() %}<span class="meta"{% if let Some(exact) = entry.exact %} title="{{ exact }}"{% endif %}>{{ entry.detail }}</span>{% endif %}
+{% if let Some(dot) = entry.dot %}<span class="dot dot-sm dot-{{ dot }}" aria-hidden="true"></span>{% else %}{% call i::icon(entry.icon) %}{% endcall %}{% endif %}{% let (before, hit, after) = entry.marked(query) %}<span class="title">{{ before }}{% if !hit.is_empty() %}<mark>{{ hit }}</mark>{% endif %}{{ after }}</span>{% if !entry.about.is_empty() %}<span class="about">{{ entry.about }}</span>{% endif %}{% if !entry.detail.is_empty() %}<span class="meta"{% if let Some(exact) = entry.exact %} title="{{ exact }}"{% endif %}>{{ entry.detail }}</span>{% endif %}
 {%- endmacro %}

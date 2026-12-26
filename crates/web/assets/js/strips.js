@@ -22,3 +22,21 @@ function reveal(root) {
 
 reveal(document);
 document.addEventListener("htmx:load", (event) => reveal(event.detail.elt));
+
+// A browser leaves an item that is partly in view where it is, so the
+// keyboard could be on one nobody can read. Clicks do not move the strip.
+document.addEventListener("focusin", (event) => {
+  const item = event.target;
+  const strip = item.closest?.(STRIPS);
+  if (strip && strip.scrollWidth > strip.clientWidth && item.matches(":focus-visible")) {
+    item.scrollIntoView({ inline: "center", block: "nearest" });
+  }
+});
+
+// Of a text area, only the caret's line is brought into view, which can
+// leave the rest under a bar that sticks to the foot of the window.
+document.addEventListener("keyup", (event) => {
+  if (event.key === "Tab" && event.target.matches?.("textarea")) {
+    event.target.scrollIntoView({ block: "nearest" });
+  }
+});

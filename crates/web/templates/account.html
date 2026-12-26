@@ -1,50 +1,40 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% block content %}
-<section class="card form-grid">
-  <header><h2>Profile</h2><p>Who you are signed in as.</p></header>
+<section class="card form-grid" aria-labelledby="profile-heading">
+  <header><h2 id="profile-heading">Profile</h2><p>Who you are logged in as.</p></header>
   <div class="fields">
+    <div class="profile">
+      <span class="tile tile-round tile-large" aria-hidden="true">{{ initial }}</span>
+      <div><b class="profile-name">{{ email }}</b><div class="meta">{{ account }}</div></div>
+    </div>
     <dl class="pairs">
-      <dt>Email</dt><dd>{{ email }}</dd>
-      <dt>Role</dt><dd>{{ role }}</dd>
-      <dt>Account</dt><dd>{{ account }}</dd>
+      <dt>Role</dt><dd><span class="role-name">{{ role }}</span> <span class="meta">{{ role_means }}</span></dd>
     </dl>
+    <p class="hint">{% if layout.can_edit() %}Change your email address under <a href="/users">Users</a>.{% else %}To change your email address or role, ask an owner or admin.{% endif %}</p>
   </div>
 </section>
-<section class="card form-grid" aria-labelledby="theme-heading">
-  <header><h2 id="theme-heading">Theme</h2><p>The account's own colours, fonts and corners over the Uptime Fish look. Basic is never changed.</p></header>
-  <div class="fields">
-    {% if let Some(name) = theme %}
-    <dl class="pairs"><dt>Theme</dt><dd>{{ name }}</dd></dl>
-    {% else %}
-    <p>This account uses the Fish look.</p>
-    {% endif %}
-    {% if let Some(nav) = layout.user %}{% if nav.can_edit %}
-    <p class="hint">Pick colours, fonts and corners in the editor, or have an AI agent write a theme pack with the API: see <code>/api/v1/theme/guide</code>.</p>
-    <div class="actions">
-      <a class="button" href="/account/theme">{% if theme.is_some() %}Edit the theme{% else %}Make a theme{% endif %}</a>
-      {% if theme.is_some() %}
-      <form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
-        <button type="submit" class="button">Reset to the Fish look</button>
-      </form>
-      {% endif %}
-    </div>
-    {% else %}
-    <p class="hint">An owner or admin can change it.</p>
-    {% endif %}{% endif %}
-  </div>
+<section class="card form-grid" aria-labelledby="appearance-heading">
+  <header><h2 id="appearance-heading">Appearance</h2><p>Light or dark, and the account's theme.</p></header>
+  <div class="fields"><div><a class="button" href="/settings/appearance">Open Appearance</a></div></div>
 </section>
 <section class="card form-grid" aria-labelledby="password-heading">
-  <header><h2 id="password-heading">Change password</h2><p>Other sessions are logged out when it changes.</p></header>
+  <header><h2 id="password-heading">Change password</h2><p>Every other browser and phone logged in as you is logged out. This one stays.</p></header>
   <div class="fields narrow-card">
-  {% if changed %}<div class="notice success" role="status">Your password was changed. Other sessions were logged out.</div>{% endif %}
   {% call m::form_error(errors) %}{% endcall %}
-  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
-    {% call m::input("current_password", "Current password", "", "password", "", errors) %}{% endcall %}
-    {% call m::input("new_password", "New password", "", "password", "At least 8 characters.", errors) %}{% endcall %}
-    {% call m::input("confirm_password", "New password again", "", "password", "", errors) %}{% endcall %}
+  <form class="form" method="post" action="/account/password" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
+    {% call m::password("current_password", "Current password", "current-password", "", errors) %}{% endcall %}
+    {% call m::password("new_password", "New password", "new-password", "At least 8 characters. A few random words are easy to remember and hard to guess.", errors) %}{% endcall %}
+    {% call m::password("confirm_password", "New password again", "new-password", "", errors) %}{% endcall %}
     <div><button type="submit" class="button primary">Change password</button></div>
   </form>
+  </div>
+</section>
+<section class="card form-grid" aria-labelledby="logout-heading">
+  <header><h2 id="logout-heading">Log out</h2><p>Of this browser. Monitoring carries on without you.</p></header>
+  <div class="fields">
+    <form method="post" action="/logout" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync"><button type="submit" class="button">{% call i::icon("logout") %}{% endcall %}Log out</button></form>
   </div>
 </section>
 {% endblock %}

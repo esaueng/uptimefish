@@ -1,0 +1,22 @@
+{#- Asks before a bulk Delete: the same question as confirm.html, with the
+    monitors by name and the form that was sent, to send again. -#}
+{% extends "base.html" %}
+{% import "icons.html" as i %}
+{% block content %}
+<section class="card confirm">
+  <span class="empty-icon">{% call i::icon("trash") %}{% endcall %}</span>
+  <h1 tabindex="-1">{{ layout.title }}</h1>
+  <ul class="confirm-list">
+    {% for (_, name) in monitors.iter().take(Self::NAMED) %}<li>{{ name }}</li>{% endfor %}
+    {% if monitors.len() > Self::NAMED %}<li class="meta">and {{ monitors.len() - Self::NAMED }} more</li>{% endif %}
+  </ul>
+  <p>{% if monitors.len() == 1 %}All its check results and incidents go with it.{% else %}All their check results and incidents go with them.{% endif %} This cannot be undone. To stop checking but keep the history, pause instead.</p>
+  <form method="post" action="/monitors/bulk" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="form-actions">
+    {% for (id, _) in monitors %}<input type="hidden" name="id" value="{{ id }}">{% endfor %}
+    <input type="hidden" name="return" value="{{ back }}">
+    <input type="hidden" name="confirmed" value="1">
+    <button type="submit" class="button danger" name="action" value="delete">Delete {% if monitors.len() == 1 %}monitor{% else %}{{ monitors.len() }} monitors{% endif %}</button>
+    <a class="button" href="{{ back }}">Cancel</a>
+  </form>
+</section>
+{% endblock %}

@@ -45,6 +45,10 @@ pub(crate) struct Notice {
     /// A button that takes it back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<Undo>,
+    /// Where to go on, for a notice that waits for the next page: words and
+    /// a path here.
+    #[serde(skip)]
+    pub link: Option<(&'static str, String)>,
     /// Whether a check was started whose result is yet to come, so the page
     /// looks again soon.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -64,6 +68,7 @@ impl Notice {
             kind,
             message: message.into(),
             undo: None,
+            link: None,
             checking: false,
         }
     }
@@ -87,6 +92,13 @@ impl Notice {
         self
     }
 
+    /// Adds a link to `path` to a notice that waits for the next page.
+    pub(crate) fn link(mut self, words: &'static str, path: String) -> Self {
+        debug_assert!(path.starts_with('/') && !path.starts_with("//"), "{path}");
+        self.link = Some((words, path));
+        self
+    }
+
     /// Answers a post: the notice alone when a script asked for JSON,
     /// otherwise the way to `to`, with the notice waiting there.
     fn answer(self, state: &WebState, headers: &HeaderMap, to: &str) -> Response {
@@ -105,18 +117,23 @@ impl Notice {
             Kind::Info => "info",
         };
         let text: String = self.message.chars().take(COOKIE_CHARS).collect();
-        let text: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+        // Form encoding writes a space as `+`, which decodeURIComponent
+        // keeps; a literal plus is already `%2B`.
+        let encoded = |text: &str| {
+            let text: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+            text.replace('+', "%20")
+        };
+        let mut value = format!("{kind}.{}", encoded(&text));
+        if let Some((words, path)) = &self.link {
+            value.push_str(&format!("|{}|{}", encoded(words), encoded(path)));
+        }
         let secure = if state.api().config().is_https() {
             "; Secure"
         } else {
             ""
         };
-        // Form encoding writes a space as `+`, which decodeURIComponent
-        // keeps; a literal plus is already `%2B`.
-        let cookie = format!(
-            "{COOKIE}={kind}.{}; Path=/; Max-Age={COOKIE_SECONDS}; SameSite=Lax{secure}",
-            text.replace('+', "%20")
-        );
+        let cookie =
+            format!("{COOKIE}={value}; Path=/; Max-Age={COOKIE_SECONDS}; SameSite=Lax{secure}");
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }

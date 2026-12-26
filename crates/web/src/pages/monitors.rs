@@ -13,13 +13,15 @@ use serde::Deserialize;
 use serde_json::json;
 use uptimefish_api::actions::{self, PingSecret};
 use uptimefish_core::schedule::first_due;
-use uptimefish_core::{Check, CheckResult, LocationId, MonitorId, MonitorState, Status, Timestamp};
+use uptimefish_core::{
+    Check, CheckResult, JsonExpect, LocationId, MonitorId, MonitorState, Status, Timestamp,
+};
 use uptimefish_storage::{
     AccountId, Bucket, Channel, ChannelId, IncidentFilter, IncidentRecord, MaintenanceFilter,
     MaintenanceWindow, MonitorRecord, Page, TagId, TimeRange, Uptime,
 };
 
-use super::dashboard::{Pct, When, web_address};
+use super::dashboard::{Pct, When};
 use super::{Confirm, StatusView, html, html_with, states, status_of};
 use crate::auth::{SignedIn, see_other};
 use crate::checks;
@@ -28,7 +30,7 @@ use crate::format::{self, ShortStamp, Stamp};
 use crate::forms::FieldErrors;
 use crate::forms::channel::kind_label as channel_kind_label;
 use crate::forms::labels::{self, Labels};
-use crate::forms::monitor::{MonitorForm, kind_label, target, with_scheme};
+use crate::forms::monitor::{MonitorForm, endpoint, kind_label, target, with_scheme};
 use crate::layout::Layout;
 use crate::notice::{self, Notice};
 use crate::state::WebState;
@@ -45,6 +47,8 @@ const FAILURES_SPAN: ChartRange = RANGES[2];
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 /// Incidents shown on a monitor's page. The incidents page lists them all.
 const RECENT_INCIDENTS: u32 = 5;
+/// What an uptime says while nothing is known.
+const NO_FIGURE: &str = "–";
 /// Most outages counted for the downtime figures. A period with more says
 /// how many checks failed instead.
 const MAX_OUTAGES: u32 = 1_000;
@@ -172,8 +176,8 @@ impl View {
 pub(crate) struct TypeQuery {
     #[serde(rename = "type")]
     kind: Option<String>,
-    /// Given when the monitor has a ping URL already, which it keeps.
-    pinged: Option<String>,
+    /// Set while editing a monitor that has a ping URL.
+    ping: Option<String>,
 }
 
 /// `GET /monitors/new`'s query: the check type and starting values for a
@@ -258,7 +262,17 @@ fn copy_name(name: &str, taken: &BTreeSet<&str>) -> String {
         .unwrap_or(first)
 }
 
-/// A link to another view of the page: a chart range, or which results.
+/// A link to a chart range.
+struct RangeLink {
+    key: &'static str,
+    href: String,
+    /// Its response times, for chart.js to change the range in place.
+    series: String,
+    label: &'static str,
+    current: bool,
+}
+
+/// A link to other results: all, or the failed ones.
 struct ViewLink {
     key: &'static str,
     href: String,
@@ -270,6 +284,25 @@ struct ViewLink {
 pub(crate) struct Figure {
     pub label: &'static str,
     pub value: String,
+    /// Written by a person or a machine, so shown as it is spelled.
+    pub code: bool,
+}
+
+impl Figure {
+    fn new(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            code: false,
+        }
+    }
+
+    fn code(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            code: true,
+            ..Self::new(label, value)
+        }
+    }
 }
 
 /// An uptime figure.
@@ -278,8 +311,9 @@ struct UptimeFigure {
     value: String,
     /// `""`, `low` or `bad`, as in the Monitors list.
     class: &'static str,
-    /// What was missing from 100%: `22m down`, or `1 failed check` when that
-    /// was too little for an outage.
+    /// How long it was down: `22m down`.
+    down: Option<String>,
+    /// The checks behind it, in words.
     note: String,
 }
 
@@ -339,10 +373,16 @@ struct NextTime {
 
 /// The outage the monitor is in.
 struct Down {
-    /// The start, as a time and as how long ago.
-    since: Option<(ShortStamp, When)>,
+    since: Option<Timestamp>,
     /// The incident's id and why it failed. A moment may pass between the
     /// status and its incident.
+    incident: Option<(u64, String)>,
+}
+
+/// A [`Down`], as the page's head says it.
+struct DownView {
+    since: Option<ShortStamp>,
+    /// The incident's id and why it failed.
     incident: Option<(u64, String)>,
 }
 
@@ -361,6 +401,11 @@ pub(crate) struct PingView {
 }
 
 impl PingView {
+    /// Whether there is something to do with it: copy it, or create one.
+    fn is_wanted(&self) -> bool {
+        self.fresh || !self.has_token
+    }
+
     /// A command that calls it, for the end of a cron job. Quiet, or cron
     /// would mail its output each time.
     fn command(&self) -> String {
@@ -389,11 +434,12 @@ struct MonitorPage {
     target: Option<String>,
     /// The target to copy, without the words around it.
     address: Option<String>,
-    /// The target, when it is a page a browser can open.
-    open: Option<String>,
+    /// The target as a link, for one a browser can open.
+    target_url: Option<String>,
     status: StatusView,
     since: Option<When>,
-    down: Option<Down>,
+    /// The outage it is in, also during maintenance.
+    down: Option<DownView>,
     /// Why the newest check failed, while that alone does not make it down.
     failing: Option<String>,
     /// How many failed checks in a row make it down.
@@ -412,8 +458,10 @@ struct MonitorPage {
     /// Whether the strip tells the whole story. A heartbeat's pings are not
     /// stored one by one, only the misses.
     strip_shown: bool,
+    /// When the strip's oldest and newest checks ran.
+    strip_span: Option<(When, When)>,
     response: Option<ResponseTimes>,
-    ranges: Vec<ViewLink>,
+    ranges: Vec<RangeLink>,
     range: ChartRange,
     series_url: String,
     uptimes: Vec<UptimeFigure>,
@@ -448,6 +496,31 @@ impl MonitorPage {
     fn someone(&self) -> bool {
         self.channels.iter().any(|c| c.linked && c.enabled)
     }
+
+    /// Whether there is a figure to show: not before the first check.
+    fn has_figures(&self) -> bool {
+        self.response.is_some()
+            || self.certificate.is_some()
+            || self.uptimes.iter().any(|figure| figure.value != NO_FIGURE)
+    }
+
+    /// The strip's kinds of bar other than a healthy one, as its key lists
+    /// them.
+    fn strip_kinds(&self) -> Vec<(&'static str, &'static str)> {
+        [
+            ("s-slow", "Slow"),
+            ("s-down", "Failed"),
+            ("s-maint", "In maintenance"),
+        ]
+        .into_iter()
+        .filter(|(class, _)| self.strip.marks.iter().any(|mark| mark.class == *class))
+        .collect()
+    }
+
+    /// Channels ticked to alert for it, for people who cannot change them.
+    fn linked(&self) -> Vec<&ChannelLink> {
+        self.channels.iter().filter(|c| c.linked).collect()
+    }
 }
 
 /// A newly issued ping URL on its own, for when the monitor's page cannot
@@ -466,8 +539,9 @@ struct PingIssued {
 struct MaintenanceNote {
     id: u64,
     title: String,
-    /// In the window now; otherwise it is planned.
+    /// In the window now, since then; otherwise it is planned.
     active: bool,
+    starts: Timestamp,
     /// When it ends if active, otherwise when it starts.
     at: Stamp,
 }
@@ -480,14 +554,13 @@ struct FormPage {
     errors: FieldErrors,
     action: String,
     cancel: String,
-    editing: bool,
+    /// The monitor being edited, by its saved name; `None` for a new one.
+    editing: Option<String>,
     /// The form starts with values of its own, which another type of check
     /// takes over where it has the same fields.
     filled: bool,
     /// The monitor it starts as a copy of.
     copied: Option<Copied>,
-    /// Saving gives it a new ping URL.
-    issues_ping: bool,
     /// Existing group and tag names, suggested by the fields.
     groups: Vec<String>,
     tag_names: Vec<String>,
@@ -500,6 +573,12 @@ struct FormPage {
 }
 
 impl FormPage {
+    /// Whether only its address and name were given, by a link: the other
+    /// values are still the type's own.
+    fn is_started(&self) -> bool {
+        self.editing.is_none() && self.copied.is_none() && self.errors.is_empty()
+    }
+
     /// Whether "Runs from" has `value` chosen: `server` by default.
     fn runs_from_is(&self, value: &str) -> bool {
         self.form.runs_from.as_deref().unwrap_or("server") == value
@@ -562,13 +641,13 @@ fn runs_from(form: &MonitorForm) -> Result<Option<Option<LocationId>>, FieldErro
     }
 }
 
-/// The type-specific fields alone, swapped in when the type changes.
+/// The parts of the form that depend on the type, swapped in when it
+/// changes.
 #[derive(Template)]
-#[template(path = "monitor_fields.html")]
+#[template(path = "monitor_kind_fields.html")]
 struct CheckFields {
     form: MonitorForm,
     errors: FieldErrors,
-    issues_ping: bool,
 }
 
 /// A path id; anything else is 404, like a missing monitor.
@@ -669,6 +748,10 @@ async fn monitor_page(
                 .map(|failure| sentence(&failure.to_string())),
         })
         .collect();
+    let strip_span = strip_checks
+        .first()
+        .zip(strip_checks.last())
+        .map(|(first, last)| (When::of(now, first.at), When::of(now, last.at)));
     let certificate = match &monitor.check {
         Check::Tls(tls) => recent
             .iter()
@@ -708,7 +791,14 @@ async fn monitor_page(
             label: range.key,
             value: format::uptime(uptime),
             class: Pct::of(uptime).class,
-            note: downtime_note(down, checked, active),
+            down: down
+                .filter(|down| !down.is_zero())
+                .map(|down| format!("{} down", format::duration(down))),
+            note: if active {
+                checks_note(checked)
+            } else {
+                missed_note(checked)
+            },
         });
     }
 
@@ -760,7 +850,7 @@ async fn monitor_page(
         .monitor_incidents(account, id, Page::first(RECENT_INCIDENTS))
         .await?;
     let status = status_of(record, monitor_state);
-    let down = (status == Status::Down).then(|| Down::of(&latest, monitor_state, now));
+    let down = (status == Status::Down).then(|| Down::of(&latest, monitor_state));
     let failing = newest
         .filter(|result| {
             matches!(status, Status::Up | Status::Pending)
@@ -802,6 +892,15 @@ async fn monitor_page(
             .map(|agent| agent.name),
         None => None,
     };
+    let changed = monitor_state
+        .filter(|state| state.status == status)
+        .and_then(|state| state.since);
+    // In maintenance the state's age is not the maintenance's.
+    let since = match (&maintenance, &down) {
+        (Some(note), _) if note.active && !monitor.paused => Some(note.starts),
+        (_, Some(down)) => down.since,
+        _ => changed,
+    };
     let timing = Timing::of(record, monitor_state, newest, agent.as_deref(), now);
     let (group, tags) = labels_of(state, account, record).await?;
     let paused = monitor.paused;
@@ -816,21 +915,17 @@ async fn monitor_page(
             Check::Dns(dns) => Some(dns.name.clone()),
             check => Some(target(check)),
         },
-        open: web_address(&monitor.check),
+        target_url: monitor.check.http().map(|http| http.url.to_string()),
         status: if in_maintenance && !paused {
             StatusView::MAINTENANCE
         } else {
             StatusView::of(status)
         },
-        // The banner says how long it has been down. In maintenance the
-        // state's age is not the maintenance's.
-        since: monitor_state
-            .filter(|state| {
-                state.status == status && status != Status::Down && (paused || !in_maintenance)
-            })
-            .and_then(|state| state.since)
-            .map(|at| When::of(now, at)),
-        down,
+        since: since.map(|at| When::of(now, at)),
+        down: down.map(|down| DownView {
+            since: down.since.map(|at| ShortStamp { now, at }),
+            incident: down.incident,
+        }),
         failing,
         threshold: monitor.failure_threshold.get(),
         paused,
@@ -841,12 +936,14 @@ async fn monitor_page(
         timing: timing.line,
         strip: strip::strip(&strip_checks),
         strip_shown: !misses_only,
+        strip_span,
         response,
         ranges: RANGES
             .into_iter()
-            .map(|range| ViewLink {
+            .map(|range| RangeLink {
                 key: range.key,
                 href: View { range, ..view }.href(""),
+                series: format!("/monitors/{}/series.json?range={}", id.get(), range.key),
                 label: range.label,
                 current: range == view.range,
             })
@@ -1067,13 +1164,12 @@ impl Timing {
 
 impl Down {
     /// The outage of a monitor that is down, from its latest incidents.
-    fn of(latest: &[IncidentRecord], state: Option<&MonitorState>, now: Timestamp) -> Self {
+    fn of(latest: &[IncidentRecord], state: Option<&MonitorState>) -> Self {
         let open = latest.iter().find(|record| record.incident.is_open());
-        let since = open
-            .map(|record| record.incident.started_at)
-            .or_else(|| state.and_then(|state| state.since));
         Self {
-            since: since.map(|at| (ShortStamp { now, at }, When::of(now, at))),
+            since: open
+                .map(|record| record.incident.started_at)
+                .or_else(|| state.and_then(|state| state.since)),
             incident: open.map(|record| {
                 (
                     record.id.get(),
@@ -1111,6 +1207,7 @@ fn maintenance_note(windows: &[MaintenanceWindow], now: Timestamp) -> Option<Mai
             id: window.id.get(),
             title: window.title.clone(),
             active: window.is_active(now),
+            starts: window.starts_at,
             at: Stamp(if window.is_active(now) {
                 window.ends_at
             } else {
@@ -1170,18 +1267,39 @@ pub(super) fn time_up(
     }
 }
 
-/// What was missing from 100%: the time it was down, or how many checks
-/// failed when none of them made an outage.
-fn downtime_note(down: Option<Duration>, checked: Uptime, active: bool) -> String {
-    let failed = checked.checks.saturating_sub(checked.up);
-    match (down, failed, active) {
-        (Some(down), ..) if !down.is_zero() => format!("{} down", format::duration(down)),
-        (_, 0, _) => String::new(),
-        (_, 1, true) => "1 failed check".to_owned(),
-        (_, n, true) => format!("{n} failed checks"),
-        (_, 1, false) => "1 missed ping".to_owned(),
-        (_, n, false) => format!("{n} missed pings"),
+/// The checks behind an uptime figure: a percentage says little about one
+/// failure in ten or in ten thousand.
+fn checks_note(uptime: Uptime) -> String {
+    let failed = uptime.checks.saturating_sub(uptime.up);
+    let checks = grouped(uptime.checks);
+    match (uptime.checks, failed) {
+        (0, _) => "No checks".to_owned(),
+        (1, 0) => "1 check, passed".to_owned(),
+        (_, 0) => format!("All {checks} checks passed"),
+        _ => format!("{} of {checks} failed", grouped(failed)),
     }
+}
+
+/// How many pings did not come. The ones that did are not stored one by one.
+fn missed_note(uptime: Uptime) -> String {
+    match uptime.checks.saturating_sub(uptime.up) {
+        0 => String::new(),
+        1 => "1 missed ping".to_owned(),
+        n => format!("{} missed pings", grouped(n)),
+    }
+}
+
+/// A count with its thousands apart: `1,440`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The mean and the slowest of the up checks in `buckets`; `None` without
@@ -1200,57 +1318,109 @@ fn response_times(buckets: &[Bucket]) -> Option<ResponseTimes> {
     })
 }
 
-/// How long a check took: `140 ms`, and from ten seconds `10 s`, `12.5 s`.
+/// How long a check took, as the chart writes it: `123 ms`, or `1.25 s` from
+/// a second up.
 fn took(length: Duration) -> String {
-    if length < Duration::from_secs(10) {
+    if length < Duration::from_secs(1) {
         return format::millis(length);
     }
-    let tenths = length.as_millis() / 100;
-    match tenths % 10 {
-        0 => format!("{} s", tenths / 10),
-        tenth => format!("{}.{tenth} s", tenths / 10),
+    let seconds = format!("{:.2}", length.as_secs_f64());
+    format!("{} s", seconds.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// What the check looks for beyond an answer, for the page's summary of its
+/// settings. Request headers may hold secrets, so they are not listed.
+fn expectations(check: &Check) -> Vec<Figure> {
+    let mut figures = Vec::new();
+    match check {
+        Check::Keyword { keyword, .. } => figures.push(Figure::code(
+            if keyword.present {
+                "Must say"
+            } else {
+                "Must not say"
+            },
+            &keyword.text,
+        )),
+        Check::Json { json, .. } => {
+            figures.push(match json.pointer.as_str() {
+                "" => Figure::new("Looks at", "The whole answer"),
+                pointer => Figure::code("Looks at", pointer),
+            });
+            figures.push(match &json.expect {
+                JsonExpect::Exists => Figure::new("It must", "Be there, whatever it says"),
+                JsonExpect::Equals(value) => Figure::code("It must be", value.to_string()),
+            });
+        }
+        Check::Dns(dns) if !dns.expected_values.is_empty() => {
+            figures.push(Figure::code("Must answer", dns.expected_values.join(", ")));
+        }
+        Check::Tls(tls) => {
+            // The page's address is the name the certificate is for.
+            if tls.sni.is_some() {
+                figures.push(Figure::code("Connects to", endpoint(&tls.host, tls.port)));
+            }
+            figures.push(Figure::new(
+                "Warns",
+                match tls.min_days_remaining {
+                    1 => "1 day before it expires".to_owned(),
+                    days => format!("{days} days before it expires"),
+                },
+            ));
+        }
+        Check::Heartbeat(heartbeat) => figures.push(Figure::new(
+            "May be late by",
+            format::duration(heartbeat.grace),
+        )),
+        Check::Http(_) | Check::Tcp(_) | Check::Dns(_) => {}
     }
+    if let Some(http) = check.http() {
+        let codes: Vec<String> = http
+            .accepted_status
+            .iter()
+            .map(|range| {
+                if range.min == range.max {
+                    range.min.to_string()
+                } else {
+                    format!("{}–{}", range.min, range.max)
+                }
+            })
+            .collect();
+        figures.push(Figure::new("Up with status", codes.join(", ")));
+    }
+    figures
 }
 
 /// The settings that say how it is checked.
 fn settings(record: &MonitorRecord, agent: Option<String>) -> Vec<Figure> {
     let monitor = &record.monitor;
     let active = monitor.check.is_active();
-    let mut settings = vec![Figure {
-        label: if active {
+    let mut settings = vec![Figure::new(
+        if active {
             "Checked every"
         } else {
-            "Expected every"
+            "Runs every"
         },
-        value: format::duration(monitor.interval.duration()),
-    }];
+        format::duration(monitor.interval.duration()),
+    )];
     if active {
-        settings.push(Figure {
-            label: "Timeout",
-            value: format::duration(monitor.timeout),
-        });
-    }
-    if let Check::Heartbeat(heartbeat) = &monitor.check {
-        settings.push(Figure {
-            label: "Grace period",
-            value: format::duration(heartbeat.grace),
-        });
+        settings.push(Figure::new(
+            "Gives up after",
+            format::duration(monitor.timeout),
+        ));
     }
     if let Some(agent) = agent {
-        settings.push(Figure {
-            label: "Runs from",
-            value: format!("Agent {agent}"),
-        });
+        settings.push(Figure::new("Runs from", format!("Agent {agent}")));
     }
-    settings.push(Figure {
-        label: "Down after",
-        value: match (active, monitor.failure_threshold.get()) {
+    settings.extend(expectations(&monitor.check));
+    settings.push(Figure::new(
+        "Down after",
+        match (active, monitor.failure_threshold.get()) {
             (true, 1) => "1 failed check".to_owned(),
             (true, n) => format!("{n} failed checks in a row"),
             (false, 1) => "1 missed ping".to_owned(),
             (false, n) => format!("{n} missed pings in a row"),
         },
-    });
+    ));
     settings
 }
 
@@ -1357,10 +1527,9 @@ pub(crate) async fn new_form(
         errors: FieldErrors::default(),
         action: "/monitors".to_owned(),
         cancel: "/".to_owned(),
-        editing: false,
+        editing: None,
         filled,
         copied: original.as_ref().map(Copied::of),
-        issues_ping: true,
         groups,
         tag_names,
         agents,
@@ -1403,10 +1572,11 @@ pub(crate) async fn check_fields(
     Query(query): Query<TypeQuery>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let mut form = MonitorForm::new(query.kind.as_deref().unwrap_or("http"));
+    form.has_ping_url = query.ping.is_some();
     html(&CheckFields {
-        form: MonitorForm::new(query.kind.as_deref().unwrap_or("http")),
+        form,
         errors: FieldErrors::default(),
-        issues_ping: query.pinged.is_none(),
     })
 }
 
@@ -1451,10 +1621,9 @@ pub(crate) async fn create(
                 errors,
                 action: "/monitors".to_owned(),
                 cancel: "/".to_owned(),
-                editing: false,
+                editing: None,
                 filled: true,
                 copied: original.as_ref().map(Copied::of),
-                issues_ping: true,
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
                 agents: agents.clone(),
@@ -1498,7 +1667,10 @@ pub(crate) async fn create(
     match ping {
         // Shown once, so render it now rather than redirecting.
         Some(secret) => {
-            let page = with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await;
+            // Read again, as it has its group by now.
+            let record = state.api().storage().monitor(user.account(), id).await;
+            let record = record.map_err(WebError::from);
+            let page = with_fresh_ping(&state, &user, record, id, &secret, labels_failed).await;
             Ok(added.waiting(&state, page))
         }
         None => {
@@ -1659,6 +1831,7 @@ pub(crate) async fn edit_form(
         .monitor(user.account(), MonitorId(id))
         .await?;
     let mut form = MonitorForm::from_monitor(&record.monitor);
+    form.has_ping_url = record.has_ping_token;
     (form.group, form.tags) =
         Labels::of(&state, user.account(), record.monitor.id, record.group).await?;
     form.runs_from = Some(
@@ -1674,10 +1847,9 @@ pub(crate) async fn edit_form(
         errors: FieldErrors::default(),
         action: format!("/monitors/{id}"),
         cancel: format!("/monitors/{id}"),
-        editing: true,
+        editing: Some(record.monitor.name),
         filled: true,
         copied: None,
-        issues_ping: !record.has_ping_token,
         groups,
         tag_names,
         agents,
@@ -1702,7 +1874,8 @@ pub(crate) async fn update(
         .await?;
     let (groups, tag_names) = labels::suggestions(&state, user.account()).await?;
     let agents = agent_choices(&state, &user).await?;
-    let invalid = |form: MonitorForm, errors: FieldErrors| {
+    let invalid = |mut form: MonitorForm, errors: FieldErrors| {
+        form.has_ping_url = existing.has_ping_token;
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
             &FormPage {
@@ -1715,10 +1888,9 @@ pub(crate) async fn update(
                 errors,
                 action: format!("/monitors/{id}"),
                 cancel: format!("/monitors/{id}"),
-                editing: true,
+                editing: Some(existing.monitor.name.clone()),
                 filled: true,
                 copied: None,
-                issues_ping: !existing.has_ping_token,
                 groups: groups.clone(),
                 tag_names: tag_names.clone(),
                 agents: agents.clone(),
@@ -1764,7 +1936,10 @@ pub(crate) async fn update(
     });
     match ping {
         Some(secret) => {
-            let page = with_fresh_ping(&state, &user, Ok(record), id, &secret, labels_failed).await;
+            // Read again, as it has its group by now.
+            let record = state.api().storage().monitor(user.account(), id).await;
+            let record = record.map_err(WebError::from);
+            let page = with_fresh_ping(&state, &user, record, id, &secret, labels_failed).await;
             Ok(saved.waiting(&state, page))
         }
         None => {
@@ -1862,8 +2037,13 @@ pub(crate) async fn confirm_delete(
             &user,
         ),
         message: format!(
-            "This deletes “{}” with all its check results and incidents. It cannot be undone.",
-            record.monitor.name
+            "This deletes “{}” with all its check results and incidents. It cannot be undone.{}",
+            record.monitor.name,
+            if record.monitor.paused {
+                ""
+            } else {
+                " To stop its checks but keep its history, pause it instead."
+            }
         ),
         action: format!("/monitors/{id}/delete"),
         button: "Delete monitor",
@@ -2040,6 +2220,25 @@ mod tests {
             escape_html("https://x.example/a&amp;b/<p>\"'"),
             "https://x.example/a&amp;amp;b/&lt;p&gt;&quot;&#39;"
         );
+    }
+
+    #[test]
+    fn figures_say_what_is_behind_them() {
+        let note = |checks, up| checks_note(Uptime { checks, up });
+        assert_eq!(note(0, 0), "No checks");
+        assert_eq!(note(1, 1), "1 check, passed");
+        assert_eq!(note(1, 0), "1 of 1 failed");
+        assert_eq!(note(999, 999), "All 999 checks passed");
+        assert_eq!(note(1_234_567, 1_233_567), "1,000 of 1,234,567 failed");
+    }
+
+    #[test]
+    fn long_checks_are_in_seconds() {
+        let words = |ms| took(Duration::from_millis(ms));
+        assert_eq!(words(999), "999 ms");
+        assert_eq!(words(1000), "1 s");
+        assert_eq!(words(1254), "1.25 s");
+        assert_eq!(words(10_000), "10 s");
     }
 
     #[test]

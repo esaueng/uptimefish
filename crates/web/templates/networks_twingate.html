@@ -1,6 +1,6 @@
 {#- The Twingate card's status, refreshed while the page is open. The key
     upload form stays outside it, so a refresh never clears a chosen file. -#}
-<div id="twingate-panel" hx-get="/settings/networks/twingate" hx-trigger="{{ twingate.poll }}" hx-swap="outerHTML" aria-live="polite">
+<div class="panel" id="twingate-panel" hx-get="/settings/networks/twingate" hx-trigger="{{ twingate.poll }}" hx-swap="outerHTML" aria-live="polite">
 {% if twingate.network_any %}<p class="notice info">Checks on this server may already reach any address (<code>network = "any"</code>), so Twingate changes nothing for them.</p>{% endif %}
 {% if twingate.kind == "connected" %}
   <p class="notice success" role="status">Connected through <code>{{ twingate.interface }}</code>.</p>

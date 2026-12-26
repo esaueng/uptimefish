@@ -1,4 +1,2 @@
-{#- What quick search lists before anything is typed: `layout` is in scope. -#}
-{% import "icons.html" as i -%}
-{% let groups = crate::pages::shell::commands(layout) %}
-{% include "search_list.html" %}
+{#- What quick search lists before anything is typed; every page has it. -#}
+{% let groups = crate::pages::shell::commands(layout) %}{% let query = "" %}{% include "search_list.html" %}

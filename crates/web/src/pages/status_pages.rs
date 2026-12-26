@@ -12,8 +12,8 @@ use uptimefish_api::ApiError;
 use uptimefish_api::actions::{self, PageInput, PageMonitor, PageSection};
 use uptimefish_core::MonitorId;
 use uptimefish_storage::{
-    BarWindow, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, PageLook, StatusPage,
-    StatusPageId, StatusPageSection,
+    BarWindow, MAX_DESCRIPTION_BYTES, MAX_NAME_BYTES, MAX_PAGE_SECTIONS, MonitorRecord, StatusPage,
+    StatusPageId, StatusPageSection, is_valid_slug, normalize_hostname,
 };
 
 use super::dashboard::in_maintenance;
@@ -33,16 +33,15 @@ pub(crate) struct PageRow {
     pub slug: String,
     pub published: bool,
     pub custom_hostname: Option<String>,
-    /// What to open or copy: the page at its own hostname if it has one,
-    /// otherwise its path here.
-    pub address: String,
-    /// The address as the list shows it.
-    pub shown: String,
-    pub monitors: usize,
+    /// The address to share: the page's own hostname if it has one.
+    pub url: String,
     pub state: PageState,
+    /// What its uptime bars cover.
+    pub bars: &'static str,
+    pub subscriptions: bool,
 }
 
-/// How a page's monitors are doing, in words and with a colour.
+/// How a page's monitors are doing: a glyph's class and the words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageState {
     pub class: &'static str,
@@ -52,23 +51,26 @@ pub(crate) struct PageState {
 impl PageState {
     /// The worst news first, from each monitor's status class.
     fn of(monitors: &[&'static str]) -> Self {
+        let all = monitors.len();
         let count = |class| monitors.iter().filter(|other| **other == class).count();
-        let all = |class| count(class) == monitors.len();
-        let (class, words) = if monitors.is_empty() {
-            ("paused", "No monitors yet".to_owned())
+        // "Its monitor is down", "2 of 5 monitors down", "All 5 monitors down".
+        let some = |n: usize, what: &str| match (all, n) {
+            (1, _) => format!("Its monitor is {what}"),
+            (_, n) if n == all => format!("All {all} monitors {what}"),
+            (_, n) => format!("{n} of {all} monitors {what}"),
+        };
+        let (class, words) = if all == 0 {
+            ("paused", "No monitors on it yet".to_owned())
         } else if count("down") > 0 {
-            ("down", format!("{} down", count("down")))
+            ("down", some(count("down"), "down"))
         } else if count("maint") > 0 {
-            ("maint", format!("{} in maintenance", count("maint")))
-        } else if all("paused") {
-            ("paused", "All paused".to_owned())
-        } else if count("up") == 0 {
-            ("pending", "Not checked yet".to_owned())
+            ("maint", some(count("maint"), "in maintenance"))
+        } else if count("paused") == all {
+            ("paused", some(all, "paused"))
         } else if count("pending") > 0 {
-            // As visitors see it: not all well until each was checked.
-            ("pending", format!("{} not checked yet", count("pending")))
+            ("pending", some(count("pending"), "not checked yet"))
         } else {
-            ("up", "All up".to_owned())
+            ("up", some(count("up"), "up"))
         };
         Self { class, words }
     }
@@ -85,14 +87,46 @@ pub(crate) struct MonitorChoice {
     pub display_name: String,
 }
 
+impl MonitorChoice {
+    /// Its place on the page, last when none is given. `None` if that is
+    /// not a whole number.
+    fn order(&self) -> Option<u32> {
+        if self.position.is_empty() {
+            Some(u32::MAX)
+        } else {
+            self.position.parse().ok()
+        }
+    }
+
+    fn wrong_order(&self) -> bool {
+        self.listed && self.order().is_none()
+    }
+
+    fn name_too_long(&self) -> bool {
+        self.listed && self.display_name.trim().len() > MAX_NAME_BYTES
+    }
+}
+
 /// A section in the form. An empty name shows no heading.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SectionChoice {
     pub name: String,
 }
 
-/// The error for a posted look that is neither plain nor fish.
-const BAD_LOOK: &str = "Choose Basic or Uptime Fish.";
+impl SectionChoice {
+    fn too_long(&self) -> bool {
+        self.name.trim().len() > MAX_NAME_BYTES
+    }
+}
+
+/// `API`, `API and Web`, `API, Web and Mail`.
+fn and(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => name.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
 
 /// The error for posted uptime bars that are neither `24h` nor `90d`.
 const BAD_BAR_WINDOW: &str = "Choose the last 24 hours or the last 90 days.";
@@ -100,25 +134,23 @@ const BAD_BAR_WINDOW: &str = "Choose the last 24 hours or the last 90 days.";
 /// The page form's fields.
 pub(crate) struct PageForm {
     pub slug: String,
+    /// The address was typed, not made from the title by `quickfill.js`,
+    /// which sends this along to know it when the form is shown again.
+    pub slug_typed: bool,
     pub title: String,
     pub description: String,
     pub published: bool,
     pub custom_hostname: String,
     /// `24h` or `90d`.
     pub bar_window: &'static str,
-    /// `plain` or `fish`.
-    pub look: &'static str,
     pub subscriptions_enabled: bool,
-    /// Lay the account's theme pack over the fish look.
+    /// Lay the account's theme pack over the page.
     pub use_theme: bool,
     pub sections: Vec<SectionChoice>,
     pub monitors: Vec<MonitorChoice>,
     /// A `listed_{id}` field named a monitor not on the form: deleted
     /// since, or another account's.
     pub unknown: bool,
-    /// The posted `look` was neither `plain` nor `fish`; `look` keeps the
-    /// page's.
-    pub bad_look: bool,
     /// The posted `bar_window` was neither `24h` nor `90d`; `bar_window`
     /// keeps the page's.
     pub bad_bar_window: bool,
@@ -146,12 +178,56 @@ struct FormPage {
     action: String,
     /// Whether the server can send email, which subscriptions need.
     email: bool,
+    /// What comes before the slug in the page's address.
+    base: String,
+    /// The page itself, when it is published.
+    view: Option<String>,
 }
 
 impl FormPage {
     fn searched(&self) -> bool {
         self.form.monitors.len() > UNSEARCHED
     }
+
+    /// Whether the page is still to be made. Until then its address can
+    /// follow its title.
+    fn is_new(&self) -> bool {
+        self.action == NEW
+    }
+
+    /// The look and extras in brief, shown while they are folded away.
+    fn options_brief(&self) -> String {
+        let bars = if self.form.bar_window == "24h" {
+            "24-hour bars"
+        } else {
+            "90-day bars"
+        };
+        let mut parts = vec![bars];
+        if self.form.use_theme {
+            parts.push("your theme");
+        }
+        if self.form.subscriptions_enabled {
+            parts.push("email updates");
+        }
+        if !self.form.custom_hostname.is_empty() {
+            parts.push("own domain");
+        }
+        parts.join(", ")
+    }
+
+    /// Whether something in the folded options needs fixing.
+    fn options_wrong(&self) -> bool {
+        self.errors.has("bar_window") || self.errors.has("custom_hostname")
+    }
+}
+
+/// Where a new page's form goes.
+const NEW: &str = "/status-pages";
+
+/// Where status pages are: `https://uptime.example/status/`.
+fn base(state: &WebState) -> String {
+    let url = state.api().config().base_url.as_str();
+    format!("{}/status/", url.trim_end_matches('/'))
 }
 
 /// A change to the form's layout that re-shows it instead of saving: a
@@ -236,50 +312,48 @@ impl PageForm {
         match page {
             Some(page) => Self {
                 slug: page.slug.clone(),
+                slug_typed: false,
                 title: page.title.clone(),
                 description: page.description.clone(),
                 published: page.published,
                 custom_hostname: page.custom_hostname.clone().unwrap_or_default(),
                 bar_window: page.bar_window.as_str(),
-                look: page.look.as_str(),
                 subscriptions_enabled: page.subscriptions_enabled,
                 use_theme: page.use_theme,
                 sections,
                 monitors: choices,
                 unknown: false,
-                bad_look: false,
                 bad_bar_window: false,
             },
             None => Self {
                 slug: String::new(),
+                slug_typed: false,
                 title: String::new(),
                 description: String::new(),
                 published: false,
                 custom_hostname: String::new(),
                 bar_window: BarWindow::default().as_str(),
-                look: PageLook::default().as_str(),
                 subscriptions_enabled: false,
                 use_theme: false,
                 sections,
                 monitors: choices,
                 unknown: false,
-                bad_look: false,
                 bad_bar_window: false,
             },
         }
     }
 
-    /// Reads posted fields over the choices: `slug`, `title`,
+    /// Reads posted fields over the choices: `slug`, `slug_typed`, `title`,
     /// `description`, `published`, `custom_hostname`, `bar_window`,
-    /// `look`, `subscriptions_enabled`, `use_theme`, `section_name_{n}` for each section from 1,
-    /// and per monitor `listed_{id}`, `section_{id}`, `position_{id}` and
-    /// `display_name_{id}`. Returns the `op` button pressed, if any.
+    /// `subscriptions_enabled`, `use_theme`, `section_name_{n}` for each
+    /// section from 1, and per monitor `listed_{id}`, `section_{id}`,
+    /// `position_{id}` and `display_name_{id}`. Returns the `op` button
+    /// pressed, if any.
     fn read(&mut self, fields: Vec<(String, String)>) -> Option<Op> {
         self.published = false;
         self.subscriptions_enabled = false;
         self.use_theme = false;
         self.unknown = false;
-        self.bad_look = false;
         self.bad_bar_window = false;
         for choice in &mut self.monitors {
             choice.listed = false;
@@ -295,6 +369,7 @@ impl PageForm {
         for (name, value) in fields {
             match name.as_str() {
                 "slug" => self.slug = value.trim().to_owned(),
+                "slug_typed" => self.slug_typed = !value.is_empty(),
                 "title" => self.title = value,
                 "description" => self.description = value,
                 "published" => self.published = !value.is_empty(),
@@ -302,10 +377,6 @@ impl PageForm {
                 "bar_window" => match value.parse::<BarWindow>() {
                     Ok(window) => self.bar_window = window.as_str(),
                     Err(_) => self.bad_bar_window = true,
-                },
-                "look" => match value.parse::<PageLook>() {
-                    Ok(look) => self.look = look.as_str(),
-                    Err(_) => self.bad_look = true,
                 },
                 "subscriptions_enabled" => self.subscriptions_enabled = !value.is_empty(),
                 "use_theme" => self.use_theme = !value.is_empty(),
@@ -364,9 +435,6 @@ impl PageForm {
     /// monitor that is gone, so it is not dropped unnoticed.
     fn layout_errors(&self) -> FieldErrors {
         let mut errors = FieldErrors::default();
-        if self.bad_look {
-            errors.add("look", BAD_LOOK);
-        }
         if self.bad_bar_window {
             errors.add("bar_window", BAD_BAR_WINDOW);
         }
@@ -419,58 +487,80 @@ impl PageForm {
     /// position, then by their order in the form.
     fn input(&self) -> Result<PageInput, FieldErrors> {
         let mut errors = FieldErrors::default();
-        if self.bad_look {
-            errors.add("look", BAD_LOOK);
-        }
         if self.bad_bar_window {
             errors.add("bar_window", BAD_BAR_WINDOW);
         }
+        // Every one that needs a change, so none turns up on the next try.
+        let which = |wrong: fn(&MonitorChoice) -> bool| -> Vec<String> {
+            let wrong = self.monitors.iter().filter(|choice| wrong(choice));
+            wrong.map(|choice| choice.name.clone()).collect()
+        };
+        let mut fixes = Vec::new();
         if self.unknown {
-            errors.add(
-                "monitors",
-                "A listed monitor no longer exists. Check the list and save again.",
+            fixes.push(
+                "A listed monitor no longer exists. Check the list and save again.".to_owned(),
             );
         }
-        if self
-            .sections
-            .iter()
-            .any(|section| section.name.trim().len() > MAX_NAME_BYTES)
-        {
-            errors.add("sections", "A section name is too long.");
+        let unordered = which(MonitorChoice::wrong_order);
+        if !unordered.is_empty() {
+            fixes.push(format!(
+                "Order is a whole number, such as 1. Change it for {}.",
+                and(&unordered)
+            ));
+        }
+        let long = which(MonitorChoice::name_too_long);
+        if !long.is_empty() {
+            fixes.push(format!("Shorten the name on the page of {}.", and(&long)));
+        }
+        if !fixes.is_empty() {
+            errors.add("monitors", fixes.join(" "));
+        }
+        let long: Vec<String> = (1..)
+            .zip(&self.sections)
+            .filter(|(_, section)| section.too_long())
+            .map(|(n, _)| format!("section {n}"))
+            .collect();
+        if !long.is_empty() {
+            errors.add("sections", format!("Shorten the name of {}.", and(&long)));
         }
         let mut listed: Vec<(usize, u32, usize, PageMonitor)> = Vec::new();
         for (i, choice) in self.monitors.iter().enumerate() {
             if !choice.listed {
                 continue;
             }
-            let position = if choice.position.is_empty() {
-                u32::MAX
-            } else if let Ok(position) = choice.position.parse() {
-                position
-            } else {
-                errors.add(
-                    "monitors",
-                    format!("The position of {} must be a whole number.", choice.name),
-                );
-                continue;
-            };
             let display_name = choice.display_name.trim();
-            if display_name.len() > MAX_NAME_BYTES {
-                errors.add(
-                    "monitors",
-                    format!("The display name of {} is too long.", choice.name),
-                );
-                continue;
-            }
             listed.push((
                 choice.section.clamp(1, self.sections.len().max(1)),
-                position,
+                choice.order().unwrap_or(u32::MAX),
                 i,
                 PageMonitor {
                     monitor: MonitorId(choice.id),
                     display_name: (!display_name.is_empty()).then(|| display_name.to_owned()),
                 },
             ));
+        }
+        if self.title.trim().is_empty() {
+            errors.add("title", "Give the page a title.");
+        } else if self.title.trim().len() > MAX_NAME_BYTES {
+            errors.add("title", "Shorten the title.");
+        }
+        if self.description.len() > MAX_DESCRIPTION_BYTES {
+            errors.add("description", "Shorten the description.");
+        }
+        if !self.custom_hostname.is_empty() && normalize_hostname(&self.custom_hostname).is_err() {
+            errors.add(
+                "custom_hostname",
+                "Enter only the domain, such as status.example.com.",
+            );
+        }
+        if self.slug.is_empty() {
+            errors.add("slug", "Give the page an address.");
+        } else if !is_valid_slug(&self.slug) {
+            errors.add(
+                "slug",
+                "Use up to 63 lowercase letters, digits and hyphens, with no hyphen at \
+                 either end.",
+            );
         }
         if !errors.is_empty() {
             return Err(errors);
@@ -496,7 +586,7 @@ impl PageForm {
             monitors: Vec::new(),
             sections: Some(sections),
             bar_window: self.bar_window.parse().ok(),
-            look: self.look.parse().ok(),
+            look: Default::default(),
             subscriptions_enabled: Some(self.subscriptions_enabled),
             use_theme: Some(self.use_theme),
         })
@@ -526,40 +616,56 @@ pub(crate) async fn list(
             (id, class)
         })
         .collect();
-    let scheme = if state.api().config().is_https() {
-        "https"
-    } else {
-        "http"
-    };
+    let base = base(&state);
+    let scheme = state.api().config().base_url.scheme();
     let mut pages = Vec::new();
     for page in storage.status_pages(account).await? {
         let listed: Vec<&'static str> = storage
             .status_page_monitors(account, page.id)
             .await?
             .iter()
-            .filter_map(|listed| classes.get(&listed.monitor).copied())
+            .filter_map(|entry| classes.get(&entry.monitor).copied())
             .collect();
-        let path = format!("/status/{}", page.slug);
-        let (address, shown) = match &page.custom_hostname {
-            Some(host) => (format!("{scheme}://{host}/"), host.clone()),
-            None => (path.clone(), path),
-        };
         pages.push(PageRow {
             id: page.id.get(),
+            url: match &page.custom_hostname {
+                Some(host) => format!("{scheme}://{host}/"),
+                None => format!("{base}{}", page.slug),
+            },
             title: page.title,
             slug: page.slug,
             published: page.published,
             custom_hostname: page.custom_hostname,
-            address,
-            shown,
-            monitors: listed.len(),
             state: PageState::of(&listed),
+            bars: match page.bar_window {
+                BarWindow::Hours24 => "24-hour bars",
+                BarWindow::Days90 => "90-day bars",
+            },
+            subscriptions: page.subscriptions_enabled,
         });
     }
-    html(&ListPage {
-        layout: Layout::signed_in("Status pages", "status-pages", &user),
-        pages,
-    })
+    let layout = Layout::signed_in("Status pages", "status-pages", &user);
+    html(&ListPage { layout, pages })
+}
+
+/// The form again after one of its section buttons, scrolled where it was.
+fn in_place(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "hx-reswap",
+        axum::http::HeaderValue::from_static("innerHTML show:none"),
+    );
+    response
+}
+
+/// Back to the list, which says who can see the page just saved.
+fn saved_page(state: &WebState, headers: &HeaderMap, page: &StatusPage) -> Response {
+    let saved = if page.published {
+        Notice::good("Status page saved. Everyone can see it.")
+            .link("Open the page", format!("/status/{}", page.slug))
+    } else {
+        Notice::good("Status page saved. Nobody can see it until you publish it.")
+    };
+    saved.waiting(state, see_other(headers, "/status-pages"))
 }
 
 /// `GET /status-pages/new`.
@@ -573,8 +679,10 @@ pub(crate) async fn new_form(
         layout: Layout::signed_in("New status page", "status-pages", &user),
         form: PageForm::new(None, &[], &monitors),
         errors: FieldErrors::default(),
-        action: "/status-pages".to_owned(),
+        action: NEW.to_owned(),
         email: state.api().dispatcher().email_configured(),
+        base: base(&state),
+        view: None,
     })
 }
 
@@ -592,8 +700,10 @@ pub(crate) async fn create(
         layout: Layout::signed_in("New status page", "status-pages", &user),
         form,
         errors,
-        action: "/status-pages".to_owned(),
+        action: NEW.to_owned(),
         email: state.api().dispatcher().email_configured(),
+        base: base(&state),
+        view: None,
     };
     if let Some(op) = form.read(fields) {
         form.apply(op);
@@ -605,41 +715,46 @@ pub(crate) async fn create(
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(saved_notice(&state, &headers, form.published)),
+        Ok(page) => Ok(saved_page(&state, &headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &page(form, errors)),
     }
 }
 
-/// The form again after one of its section buttons, scrolled where it was.
-fn in_place(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        "hx-reswap",
-        axum::http::HeaderValue::from_static("innerHTML show:none"),
-    );
-    response
-}
-
-/// Back to the list, which says the page is saved and who can see it.
-fn saved_notice(state: &WebState, headers: &HeaderMap, published: bool) -> Response {
-    let what = if published {
-        "Status page saved."
-    } else {
-        "Status page saved as a draft. Visitors cannot see it until you publish it."
-    };
-    Notice::good(what).waiting(state, see_other(headers, "/status-pages"))
-}
-
-/// Whether a save worked, with the API's refusal as a form error.
-fn outcome(result: Result<StatusPage, ApiError>) -> Result<Result<(), FieldErrors>, WebError> {
+/// Whether a save worked, with the API's refusal beside the field it is
+/// about, or over the form when it is about none.
+fn outcome(
+    result: Result<StatusPage, ApiError>,
+) -> Result<Result<StatusPage, FieldErrors>, WebError> {
     match result {
-        Ok(_) => Ok(Ok(())),
+        Ok(page) => Ok(Ok(page)),
         Err(error)
             if matches!(
                 error.status(),
                 StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT
             ) =>
         {
-            Ok(Err(FieldErrors::form(sentence(error.message()))))
+            let message = sentence(error.message());
+            let (field, message) = match error.code() {
+                "slug_taken" => (
+                    "slug",
+                    "Another status page already has this address.".to_owned(),
+                ),
+                "hostname_taken" => (
+                    "custom_hostname",
+                    "Another status page already uses this domain.".to_owned(),
+                ),
+                _ if message.contains("own hostname") => (
+                    "custom_hostname",
+                    "Uptime Fish itself is at this domain. Use another, such as \
+                     status.example.com."
+                        .to_owned(),
+                ),
+                _ if message.contains("hostname") => ("custom_hostname", message),
+                _ => ("", message),
+            };
+            let mut errors = FieldErrors::default();
+            errors.add(field, message);
+            Ok(Err(errors))
         }
         Err(error) => Err(error.into()),
     }
@@ -663,6 +778,8 @@ pub(crate) async fn edit_form(
         errors: FieldErrors::default(),
         action: format!("/status-pages/{}", id.get()),
         email: state.api().dispatcher().email_configured(),
+        base: base(&state),
+        view: page.published.then(|| format!("/status/{}", page.slug)),
     })
 }
 
@@ -686,6 +803,8 @@ pub(crate) async fn update(
         errors,
         action: format!("/status-pages/{}", id.get()),
         email: state.api().dispatcher().email_configured(),
+        base: base(&state),
+        view: page.published.then(|| format!("/status/{}", page.slug)),
     };
     if let Some(op) = form.read(fields) {
         form.apply(op);
@@ -697,7 +816,7 @@ pub(crate) async fn update(
         Err(errors) => Err(errors),
     };
     match saved {
-        Ok(()) => Ok(saved_notice(&state, &headers, form.published)),
+        Ok(page) => Ok(saved_page(&state, &headers, &page)),
         Err(errors) => html_with(StatusCode::UNPROCESSABLE_ENTITY, &shown(form, errors)),
     }
 }
@@ -741,8 +860,7 @@ pub(crate) async fn delete(
         .storage()
         .delete_status_page(user.account(), StatusPageId(id))
         .await?;
-    let back = see_other(&headers, "/status-pages");
-    Ok(Notice::good("Status page deleted.").waiting(&state, back))
+    Ok(Notice::good("Status page deleted.").waiting(&state, see_other(&headers, "/status-pages")))
 }
 
 #[cfg(test)]
@@ -751,14 +869,31 @@ mod tests {
 
     #[test]
     fn a_page_says_its_worst_news() {
-        let words = |classes: &[&'static str]| PageState::of(classes).words;
-        assert_eq!(words(&[]), "No monitors yet");
-        assert_eq!(words(&["up", "down", "maint", "down"]), "2 down");
-        assert_eq!(words(&["up", "maint", "paused"]), "1 in maintenance");
-        assert_eq!(words(&["paused", "paused"]), "All paused");
-        assert_eq!(words(&["pending", "paused"]), "Not checked yet");
-        assert_eq!(words(&["up", "paused", "pending"]), "1 not checked yet");
-        assert_eq!(words(&["up", "paused"]), "All up");
+        let state = |classes: &[&'static str]| {
+            let PageState { class, words } = PageState::of(classes);
+            format!("{class}: {words}")
+        };
+        assert_eq!(state(&[]), "paused: No monitors on it yet");
+        assert_eq!(state(&["down"]), "down: Its monitor is down");
+        assert_eq!(
+            state(&["up", "down", "maint", "down"]),
+            "down: 2 of 4 monitors down"
+        );
+        assert_eq!(
+            state(&["up", "maint", "paused"]),
+            "maint: 1 of 3 monitors in maintenance"
+        );
+        assert_eq!(
+            state(&["paused", "paused"]),
+            "paused: All 2 monitors paused"
+        );
+        assert_eq!(
+            state(&["pending", "paused"]),
+            "pending: 1 of 2 monitors not checked yet"
+        );
+        assert_eq!(state(&["up", "paused"]), "up: 1 of 2 monitors up");
+        assert_eq!(state(&["up", "up"]), "up: All 2 monitors up");
+        assert_eq!(state(&["up"]), "up: Its monitor is up");
     }
 
     fn choice(id: u64) -> MonitorChoice {
@@ -793,7 +928,6 @@ mod tests {
             ("title", "Acme"),
             ("published", "on"),
             ("bar_window", "90d"),
-            ("look", "fish"),
             ("listed_1", "on"),
             ("position_1", "2"),
             ("listed_3", "on"),
@@ -806,7 +940,6 @@ mod tests {
         let input = form.input().unwrap();
         assert!(input.published);
         assert_eq!(input.bar_window, Some(BarWindow::Days90));
-        assert_eq!(input.look, Some(PageLook::Fish));
         assert_eq!(input.subscriptions_enabled, Some(false));
         let sections = input.sections.unwrap();
         assert_eq!(sections.len(), 1);
@@ -818,7 +951,15 @@ mod tests {
         assert_eq!(order, vec![(3, Some("API".to_owned())), (1, None)]);
 
         form.monitors[0].position = "first".into();
-        assert!(form.input().unwrap_err().has("monitors"));
+        form.monitors[2].position = "-1".into();
+        assert_eq!(
+            form.input().unwrap_err().get("monitors"),
+            Some("Order is a whole number, such as 1. Change it for m1 and m3.")
+        );
+        // One that is not on the page needs no place on it.
+        form.monitors[0].listed = false;
+        form.monitors[2].listed = false;
+        assert!(form.input().is_ok());
     }
 
     #[test]
@@ -835,48 +976,36 @@ mod tests {
         form.read(fields(&[
             ("slug", "acme"),
             ("title", "Acme"),
-            ("section_name_1", &long),
+            ("description", &"x".repeat(5_001)),
+            ("custom_hostname", "https://status.example.com/"),
+            ("section_name_1", "Fine"),
+            ("section_name_2", &long),
             ("listed_1", "on"),
             ("display_name_1", &long),
+            ("position_1", "x"),
         ]));
+        // All at once, each saying which one it is about.
         let errors = form.input().unwrap_err();
-        assert!(errors.get("sections").is_some());
-        assert!(errors.get("monitors").is_some());
-    }
-
-    #[test]
-    fn an_unknown_look_is_a_field_error() {
-        let mut form = form();
-        form.look = "fish";
-        form.read(fields(&[
-            ("slug", "acme"),
-            ("title", "Acme"),
-            ("look", "Fish"),
-        ]));
-        assert!(form.input().unwrap_err().get("look").is_some());
-        // The form shows the page's look again, not plain.
-        assert_eq!(form.look, "fish");
-        // A layout button, which saves nothing, says so too.
-        let op = form.read(fields(&[
-            ("slug", "acme"),
-            ("title", "Acme"),
-            ("look", "Fish"),
-            ("op", "add"),
-        ]));
-        assert!(op.is_some());
-        assert!(form.layout_errors().get("look").is_some());
-        form.read(fields(&[
-            ("slug", "acme"),
-            ("title", "Acme"),
-            ("look", "plain"),
-        ]));
-        assert_eq!(form.input().unwrap().look, Some(PageLook::Plain));
+        assert_eq!(
+            errors.get("sections"),
+            Some("Shorten the name of section 2.")
+        );
+        assert_eq!(
+            errors.get("monitors"),
+            Some(
+                "Order is a whole number, such as 1. Change it for m1. \
+                 Shorten the name on the page of m1."
+            )
+        );
+        assert!(errors.has("description") && errors.has("custom_hostname"));
     }
 
     #[test]
     fn monitors_go_in_their_sections() {
         let mut form = form();
         form.read(fields(&[
+            ("slug", "acme"),
+            ("title", "Acme"),
             ("section_name_1", "APIs"),
             ("section_name_2", " Websites "),
             ("listed_1", "on"),

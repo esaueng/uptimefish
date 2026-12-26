@@ -1,7 +1,7 @@
 // Drop-down menus are <details> elements, so they open and close with the
 // keyboard without script. This adds what <details> lacks: one open at a
-// time, closing on an outside click or Escape, and focus back on the
-// toggle after Escape.
+// time, closing on an outside click, on Escape or when the focus moves on,
+// and focus back on the toggle after Escape.
 
 function openMenus() {
   return document.querySelectorAll("details.menu[open], details.dropdown[open]");
@@ -34,6 +34,17 @@ document.addEventListener("click", (event) => {
   });
 });
 
+// Tabbed out of, a menu would cover what has the focus next. Focus that goes
+// nowhere (another window, a control that was replaced) closes nothing, and
+// nor does a click on the menu's own text, which moves it to <main>.
+document.addEventListener("focusout", (event) => {
+  const menu = event.target instanceof Element ? event.target.closest("details.menu, details.dropdown") : null;
+  const next = event.relatedTarget;
+  if (menu?.open && next && !menu.contains(next) && !next.contains(menu)) {
+    menu.open = false;
+  }
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") {
     return;
@@ -47,7 +58,7 @@ document.addEventListener("keydown", (event) => {
   });
 });
 
-// Radio groups made of buttons (the account menu's Theme and Look) follow
+// Radio groups made of buttons (the account menu's Theme) follow
 // the ARIA radio-group pattern: one tab stop, on the checked radio, and the
 // arrow keys (or Home and End) move to the next radio and choose it.
 
@@ -89,7 +100,7 @@ document.addEventListener("keydown", (event) => {
   next.click();
 });
 
-// The theme and look scripts set aria-checked; keep the tab stop on it.
+// theme.js sets aria-checked; keep the tab stop on it.
 new MutationObserver(roveAll).observe(document.body, {
   subtree: true,
   attributes: true,

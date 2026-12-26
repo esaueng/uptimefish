@@ -154,7 +154,6 @@ async fn visitors_share_a_built_page() {
         published: true,
         custom_hostname: host.map(str::to_owned),
         bar_window: None,
-        look: Default::default(),
         subscriptions_enabled: None,
         use_theme: None,
     };
@@ -249,7 +248,13 @@ async fn pages_are_managed_from_the_form() {
         .send()
         .await;
     assert_eq!(own_host.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(own_host.text.contains("own hostname"), "{}", own_host.text);
+    assert!(
+        own_host
+            .text
+            .contains("Uptime Fish itself is at this domain."),
+        "{}",
+        own_host.text
+    );
 
     let listed = format!("listed_{first}");
     let listed2 = format!("listed_{second}");

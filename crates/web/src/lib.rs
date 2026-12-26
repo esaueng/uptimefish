@@ -29,18 +29,12 @@
 //! Pages are dark by default and light when the system prefers it. The
 //! theme toggle stores a choice in the `uf_theme` cookie: signed-in pages
 //! are rendered with it, and public status pages, which may be cached,
-//! apply it before painting with `theme-init.js`. Signed-in pages use the
-//! fish look (ocean palette, rounded shapes) unless the look toggle stores
-//! `plain` in the `uf_look` cookie (shown as "Basic"); a public status page
-//! takes the look its owner chose for it, whatever the visitor's cookie.
-//! Collapsed dashboard groups are kept in the `uf_collapsed` cookie the
-//! same way.
+//! apply it before painting with `theme-init.js`. Collapsed dashboard groups
+//! are kept in the `uf_collapsed` cookie the same way.
 //!
 //! An account's theme pack (`PUT /api/v1/theme`) is compiled into a
 //! stylesheet served at `/theme/{account}/{hash}.css` and linked after
-//! `app.css` on signed-in pages, and on status pages that opt in with the
-//! fish look. Its rules apply to the fish look only, so Basic is never
-//! themed.
+//! `app.css` on signed-in pages, and on status pages that opt in.
 //!
 //! # Security
 //!
@@ -87,6 +81,7 @@ mod forms;
 mod gzip;
 mod layout;
 mod notice;
+mod own_themes;
 mod page_cache;
 mod pages;
 mod security;
@@ -109,8 +104,8 @@ use axum::routing::{get, post};
 /// see the crate docs.
 pub fn router(state: WebState) -> Router {
     use pages::{
-        account, agents, auth as login, channels, dashboard, incidents, monitors, public,
-        theme_editor,
+        account, agents, appearance, auth as login, channels, dashboard, incidents, monitors,
+        public, theme_editor,
     };
     use pages::{
         maintenance, networks, shell, status_pages, subscriptions, tokens, transfer, users,
@@ -119,6 +114,7 @@ pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(dashboard::home))
         .route("/fragments/monitors", get(dashboard::rows))
+        .route("/fragments/monitors/{id}", get(dashboard::row_details))
         .route("/fragments/notifications", get(shell::notifications))
         // A background poll: it must not keep an idle session signed in.
         .route(
@@ -127,6 +123,10 @@ pub fn router(state: WebState) -> Router {
         )
         .route("/fragments/search", get(shell::search))
         .route("/settings", get(shell::settings))
+        .route(
+            appearance::ROUTE,
+            get(appearance::show).post(appearance::choose),
+        )
         .route("/settings/networks", get(networks::show))
         .route(
             "/settings/networks/twingate",
@@ -171,17 +171,27 @@ pub fn router(state: WebState) -> Router {
         .route("/logout", post(login::logout))
         .route("/account", get(account::show))
         .route("/account/password", post(account::change_password))
-        .route("/account/theme/reset", post(account::reset_theme))
+        .route(
+            appearance::RESET_ROUTE,
+            get(appearance::confirm_reset).post(appearance::reset),
+        )
+        .route(
+            appearance::DELETE_ROUTE,
+            get(appearance::confirm_delete).post(appearance::delete),
+        )
         .route(
             theme_editor::ROUTE,
             get(theme_editor::show).post(theme_editor::save),
         )
         .route(theme_editor::PREVIEW_ROUTE, get(theme_editor::preview_css))
+        .route(theme_editor::MOODS_ROUTE, get(theme_editor::moods))
+        .route(theme_editor::CHECK_ROUTE, get(theme_editor::check))
+        .route(theme_editor::IMPORT_ROUTE, post(theme_editor::import))
         .route("/monitors/new", get(monitors::new_form))
         .route("/monitors", post(monitors::create))
         .route("/monitors/check-fields", get(monitors::check_fields))
         .route("/monitors/{id}", get(monitors::show).post(monitors::update))
-        // The same page, polled by itself, so it must not keep an idle
+        // The same page, for its own refresh, which must not keep an idle
         // session signed in.
         .route(
             "/monitors/{id}/live",

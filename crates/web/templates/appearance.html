@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% import "icons.html" as i %}
+{% import "theme_mini.html" as mini %}
+{% block content %}
+{% if let Some(why) = refused %}<div class="notice error" role="alert" tabindex="-1">{{ why }}</div>{% endif %}
+<section class="card form-grid" aria-labelledby="view-heading">
+  <header><h2 id="view-heading">Your view</h2><p>Only for you, in this browser.</p></header>
+  <div class="fields">
+  <div class="view-choices" role="radiogroup" aria-labelledby="view-heading">
+    <button type="button" class="look-card" role="radio" data-theme-set="light" aria-checked="{{ layout.theme_is("light") }}">{% call mini::single(view.light, "look-pic") %}{% endcall %}<span class="look-words"><b>{% call i::icon("sun") %}{% endcall %}Light</b></span></button>
+    <button type="button" class="look-card" role="radio" data-theme-set="dark" aria-checked="{{ layout.theme_is("dark") }}">{% call mini::single(view.dark, "look-pic") %}{% endcall %}<span class="look-words"><b>{% call i::icon("moon") %}{% endcall %}Dark</b></span></button>
+    <button type="button" class="look-card" role="radio" data-theme-set="system" aria-checked="{{ layout.theme_is("system") }}">{% call mini::halves(view, "look-pic") %}{% endcall %}<span class="look-words"><b>{% call i::icon("system") %}{% endcall %}Match my device</b></span></button>
+  </div>
+  <div class="switch">
+    <input id="f-still" type="checkbox" role="switch"{% if layout.still %} checked{% endif %} aria-describedby="h-still" autocomplete="off" data-still-switch>
+    <label for="f-still">Keep the scenery still</label>
+    <p class="hint" id="h-still">The boat, the waves and the fish stay where they are.</p>
+  </div>
+  </div>
+</section>
+<section class="card" aria-labelledby="theme-heading">
+  {% if layout.can_edit() %}
+  <div class="card-head"><div><h2 id="theme-heading">Theme for everyone</h2><p class="meta">Colours, type and corners for the whole account, in dark and in light. Pick one to try it on this page; nothing changes for anyone until you save.</p></div></div>
+  <form id="theme-gallery" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" autocomplete="off">
+    <div class="gallery-box"><div class="gallery">
+      <div class="gallery-choices" role="radiogroup" aria-labelledby="theme-heading">
+      {% for card in cards %}
+      <label class="look-card theme-card">
+        <input type="radio" name="theme" value="{{ card.slug }}"{% if card.checked %} checked{% endif %}{% if card.in_use %} data-in-use{% endif %} data-name="{{ card.name }}" data-css="{{ card.css }}" data-studio="{{ card.studio }}" data-delete="{{ card.delete }}">
+        {% call mini::picture(card.picture, "look-pic") %}{% endcall %}
+        <span class="look-words"><b class="{{ card.picture.dark.font }}">{{ card.name }}</b>{% if card.in_use %} <span class="badge badge-up in-use">{% call i::icon("check") %}{% endcall %}In use</span>{% endif %}<span class="hint">{{ card.description }}</span></span>
+      </label>
+      {% endfor %}
+      </div>
+      {#- Its fields belong to a form of their own, further down. -#}
+      <div class="make-own{% if !fills_the_row() %} is-wide{% endif %}">
+        <div><h3>Make your own</h3><p class="hint">Start with your brand colour. Uptime Fish works out the rest, dark and light, and keeps it easy to read.</p></div>
+        <div class="make-own-fields">
+          <label class="colour-pair">Brand colour <input id="f-brand" name="brand" type="color" value="{{ brand }}" form="make-own"></label>
+          <button type="submit" class="button" form="make-own">Make a theme</button>
+        </div>
+      </div>
+    </div></div>
+    <noscript><button type="submit" class="button" formmethod="get">Preview</button></noscript>
+    {#- Sticks to the foot of the window while the gallery is in view and
+        comes to rest under it, so it never hides a card for good. -#}
+    <div class="theme-bar" id="theme-preview-bar"{% if previewed().is_none() %} hidden{% endif %}>
+      <p role="status" id="theme-preview-name">{% if let Some(card) = previewed() %}Previewing <b>{{ card.name }}</b>{% endif %}</p>
+      <div class="actions">
+        {#- Pages to go to, not to be fetched into this one as the form is. -#}
+        <a class="button subtle" href="{{ route }}" hx-boost="false" data-preview-cancel>Cancel</a>
+        <a class="button danger-outline" hx-boost="false" id="theme-preview-delete" href="{% if let Some(card) = previewed() %}{{ card.delete }}{% endif %}"{% if !can_delete() %} hidden{% endif %}>{% call i::icon("trash") %}{% endcall %}<span>Delete</span></a>
+        <a class="button" hx-boost="false" id="theme-preview-studio" href="{% if let Some(card) = previewed() %}{{ card.studio }}{% else %}/account/theme{% endif %}">Customise</a>
+        <button type="submit" class="button primary">Use this theme</button>
+      </div>
+    </div>
+  </form>
+  <form id="make-own" method="get" action="/account/theme" hx-boost="false"></form>
+  <p class="gallery-foot hint">{% if let Some(card) = current() %}<a href="{{ card.studio }}">Customise {{ card.name }}</a>, the theme in use. {% endif %}Status pages can wear it too: turn on “Use the account's theme” when you edit one.</p>
+  {% else %}
+  <div class="card-head"><div><h2 id="theme-heading">Theme for everyone</h2><p class="meta">The colours, type and corners the whole account uses. An owner or admin can change them.</p></div></div>
+  {% if let Some(card) = current() %}
+  <div class="gallery"><div class="look-card theme-card is-still">
+    {% call mini::picture(card.picture, "look-pic") %}{% endcall %}
+    <span class="look-words"><b class="{{ card.picture.dark.font }}">{{ card.name }}</b> <span class="badge badge-up in-use">{% call i::icon("check") %}{% endcall %}In use</span><span class="hint">{{ card.description }}</span></span>
+  </div></div>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

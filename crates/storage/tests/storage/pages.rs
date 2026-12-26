@@ -23,7 +23,6 @@ fn page(slug: &str, host: Option<&str>) -> StatusPageInput {
         published: true,
         custom_hostname: host.map(Into::into),
         bar_window: Some(uptimefish_storage::BarWindow::Days90),
-        look: Default::default(),
         subscriptions_enabled: Some(false),
         use_theme: None,
     }
@@ -146,30 +145,20 @@ async fn the_theme_and_its_pages_are_read_together(store: Arc<dyn Storage>) {
         store.setting_and_theme_shown(acme.id, key).await.unwrap(),
         (Some(pack.clone()), false)
     );
-    // Only a published page with the theme on and the fish look shows it.
+    // Only a published page with the theme on shows it.
     let mut input = page("acme", None);
-    input.look = Some(uptimefish_storage::PageLook::Fish);
     input.use_theme = Some(true);
     input.published = false;
     let created = store
         .create_status_page(acme.id, &input, ts(1))
         .await
         .unwrap();
-    let mut basic = page("basic", None);
-    basic.use_theme = Some(true);
     store
-        .create_status_page(acme.id, &basic, ts(1))
-        .await
-        .unwrap();
-    let mut off = page("off", None);
-    off.look = Some(uptimefish_storage::PageLook::Fish);
-    store
-        .create_status_page(acme.id, &off, ts(1))
+        .create_status_page(acme.id, &page("off", None), ts(1))
         .await
         .unwrap();
     // Another account's page shows only its own theme.
     let mut theirs = page("theirs", None);
-    theirs.look = Some(uptimefish_storage::PageLook::Fish);
     theirs.use_theme = Some(true);
     store
         .create_status_page(other.id, &theirs, ts(1))

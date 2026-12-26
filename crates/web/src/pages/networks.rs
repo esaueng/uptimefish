@@ -22,6 +22,7 @@ use crate::error::WebError;
 use crate::format;
 use crate::forms::FieldErrors;
 use crate::layout::Layout;
+use crate::notice::Notice;
 use crate::state::WebState;
 
 /// What the Tailscale card shows, ready for the template.
@@ -286,7 +287,7 @@ pub(crate) async fn remove_key(
         user = user.user.id.get(),
         "twingate: an owner removed the service key"
     );
-    Ok(see_other(&headers, "/settings/networks"))
+    Ok(Notice::good("Key removed.").waiting(&state, see_other(&headers, "/settings/networks")))
 }
 
 /// A key error as a sentence for the form.

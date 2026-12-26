@@ -2,7 +2,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use uptimefish_storage::{AccountId, PageLook, StatusPageInput};
+use uptimefish_storage::{AccountId, StatusPageInput};
 
 use crate::harness::{App, OWNER, app};
 
@@ -37,18 +37,11 @@ fn theme_link(html: &str) -> Option<String> {
     Some(href[..href.find('"').unwrap()].to_owned())
 }
 
-async fn page(app: &App, account: AccountId, slug: &str, look: PageLook, use_theme: bool) {
-    page_with(app, account, slug, true, look, use_theme).await;
+async fn page(app: &App, account: AccountId, slug: &str, use_theme: bool) {
+    page_with(app, account, slug, true, use_theme).await;
 }
 
-async fn page_with(
-    app: &App,
-    account: AccountId,
-    slug: &str,
-    published: bool,
-    look: PageLook,
-    use_theme: bool,
-) {
+async fn page_with(app: &App, account: AccountId, slug: &str, published: bool, use_theme: bool) {
     app.store
         .create_status_page(
             account,
@@ -59,7 +52,6 @@ async fn page_with(
                 published,
                 custom_hostname: None,
                 bar_window: None,
-                look: Some(look),
                 subscriptions_enabled: None,
                 use_theme: Some(use_theme),
             },
@@ -94,7 +86,6 @@ async fn signed_in_pages_link_the_accounts_stylesheet() {
     assert_eq!(css.header("cache-control"), Some("private, no-cache"));
     assert!(css.text.contains("--bg: #052939;"));
     assert!(css.text.contains("--r-card: 0px;"));
-    assert!(css.text.contains(r#":root:not([data-look="plain"])"#));
     let etag = css.header("etag").unwrap().to_owned();
     let again = app
         .get(&href)
@@ -150,24 +141,21 @@ async fn an_unreadable_stored_pack_is_ignored() {
 }
 
 #[tokio::test]
-async fn status_pages_show_the_theme_only_when_opted_in_with_the_fish_look() {
+async fn status_pages_show_the_theme_only_when_opted_in() {
     let app = app().await;
     app.setup().await;
     let account = app.account_of(OWNER).await;
     set_theme(&app, account, &harbour()).await;
-    page(&app, account, "themed", PageLook::Fish, true).await;
-    page(&app, account, "fish", PageLook::Fish, false).await;
-    page(&app, account, "basic", PageLook::Plain, true).await;
+    page(&app, account, "themed", true).await;
+    page(&app, account, "fish", false).await;
 
     let themed = app.get("/status/themed").send().await;
     let href = theme_link(&themed.ok().text).expect("a theme link");
     let css = app.get(&href).send().await;
     css.ok();
     assert_eq!(css.header("cache-control"), Some("public, max-age=30"));
-    for slug in ["fish", "basic"] {
-        let other = app.get(&format!("/status/{slug}")).send().await;
-        assert_eq!(theme_link(&other.ok().text), None, "{slug}");
-    }
+    let other = app.get("/status/fish").send().await;
+    assert_eq!(theme_link(&other.ok().text), None);
 }
 
 #[tokio::test]
@@ -181,7 +169,6 @@ async fn the_status_page_form_saves_the_choice() {
             ("slug", "acme"),
             ("title", "Acme"),
             ("bar_window", "24h"),
-            ("look", "fish"),
             ("use_theme", "on"),
         ])
         .send()
@@ -207,21 +194,23 @@ async fn the_status_page_form_saves_the_choice() {
 }
 
 #[tokio::test]
-async fn owners_and_admins_can_reset_to_the_fish_look() {
+async fn owners_and_admins_can_reset_to_the_fish_theme() {
     let app = app().await;
     let owner = app.setup().await;
     let viewer = app.user(&owner, "viewer@example.com", "viewer").await;
     let account = app.account_of(OWNER).await;
-    let plain = app.get("/account").cookie(&owner).send().await;
-    assert!(plain.ok().text.contains("This account uses the Fish look."));
+    // With the Fish theme in use there is nothing to reset.
+    let before = app.get("/account/theme").cookie(&owner).send().await;
+    assert!(!before.ok().text.contains("/account/theme/reset"));
 
     set_theme(&app, account, &harbour()).await;
-    let shown = app.get("/account").cookie(&owner).send().await;
-    assert!(shown.ok().text.contains("<dd>Harbour</dd>"));
-    assert!(shown.text.contains(r#"action="/account/theme/reset""#));
-    let seen = app.get("/account").cookie(&viewer).send().await;
-    assert!(seen.ok().text.contains("<dd>Harbour</dd>"));
-    assert!(!seen.text.contains("/account/theme/reset"));
+    let shown = app.get("/account/theme").cookie(&owner).send().await;
+    assert!(shown.ok().text.contains(r#"href="/account/theme/reset""#));
+    // It asks first.
+    let asks = app.get("/account/theme/reset").cookie(&owner).send().await;
+    assert!(asks.ok().text.contains(r#"action="/account/theme/reset""#));
+    let refused = app.get("/account/theme/reset").cookie(&viewer).send().await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
     let refused = app
         .post("/account/theme/reset")
         .cookie(&viewer)
@@ -277,11 +266,10 @@ async fn a_dashboard_only_theme_is_private_to_the_account() {
 
     // Pages that do not show it keep it private; one that does makes it
     // public.
-    page_with(&app, account, "unpublished", false, PageLook::Fish, true).await;
-    page_with(&app, account, "basic", true, PageLook::Plain, true).await;
-    page_with(&app, account, "fish", true, PageLook::Fish, false).await;
+    page_with(&app, account, "unpublished", false, true).await;
+    page_with(&app, account, "fish", true, false).await;
     assert_eq!(app.get(&href).send().await.status, StatusCode::NOT_FOUND);
-    page_with(&app, account, "themed", true, PageLook::Fish, true).await;
+    page_with(&app, account, "themed", true, true).await;
     let public = app.get(&href).send().await;
     public.ok();
     assert_eq!(public.header("cache-control"), Some("public, max-age=30"));
@@ -308,7 +296,7 @@ async fn access_ends_with_the_session_and_the_last_page() {
         .await;
     assert_eq!(after.status, StatusCode::NOT_FOUND);
 
-    page_with(&app, account, "themed", true, PageLook::Fish, true).await;
+    page_with(&app, account, "themed", true, true).await;
     app.get(&href).send().await.ok();
     let pages = app.store.status_pages(account).await.unwrap();
     let mut input = StatusPageInput {
@@ -318,7 +306,6 @@ async fn access_ends_with_the_session_and_the_last_page() {
         published: false,
         custom_hostname: None,
         bar_window: None,
-        look: None,
         subscriptions_enabled: None,
         use_theme: None,
     };
@@ -343,7 +330,7 @@ async fn a_kept_status_page_follows_the_theme() {
     let app = app().await;
     app.setup().await;
     let account = app.account_of(OWNER).await;
-    page(&app, account, "themed", PageLook::Fish, true).await;
+    page(&app, account, "themed", true).await;
     let mut seen = Vec::new();
     for radius in [4, 9] {
         let mut pack = harbour();
@@ -357,7 +344,7 @@ async fn a_kept_status_page_follows_the_theme() {
     assert_ne!(seen[0], seen[1]);
 }
 
-/// The Fish palettes handed out as a starting pack are the Fish look's
+/// The Fish palettes handed out as a starting pack are the Fish theme's
 /// colours in app.css, except for the two light status colours the pack
 /// format needs darker (see `Palette::FISH_LIGHT`).
 #[test]
@@ -385,8 +372,8 @@ fn the_fish_starting_pack_follows_app_css() {
         "danger" => "danger-bg".to_owned(),
         key => key.replace('_', "-"),
     };
-    let dark = block("\n:root {\n");
-    let light = block("\n:root[data-theme=\"light\"] {\n");
+    let dark = block("\n:root, .scheme-dark {\n");
+    let light = block("\n:root[data-theme=\"light\"], .scheme-light {\n");
     for (key, color) in Palette::FISH_DARK.entries() {
         assert_eq!(color.to_string(), dark[&token(key)], "dark {key}");
     }
@@ -400,7 +387,7 @@ fn the_fish_starting_pack_follows_app_css() {
     }
 }
 
-/// The Fish look's dark colours as editor form fields.
+/// The Fish theme's dark colours as editor form fields.
 fn fish_dark_fields() -> Vec<(String, String)> {
     harbour()["dark"]
         .as_object()
@@ -436,7 +423,7 @@ async fn the_editor_starts_from_the_fish_colours_and_previews_them() {
         account
             .ok()
             .text
-            .contains(r#"href="/account/theme">Make a theme"#)
+            .contains(r#"href="/settings/appearance">Open Appearance"#)
     );
 }
 
@@ -448,7 +435,7 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
     let mut form = fish_dark_fields();
     form.extend(
         [
-            ("name", "Harbour"),
+            ("name", "Quayside"),
             ("dark", "on"),
             ("radius", "0"),
             ("body", ""),
@@ -464,27 +451,24 @@ async fn the_editor_saves_a_theme_that_passes_the_checks() {
         .form(&fields(&form))
         .send()
         .await;
-    assert_eq!(
-        saved.redirect(),
-        Some("/account/theme?saved=1"),
-        "{}",
-        saved.text
-    );
+    assert_eq!(saved.redirect(), Some("/account/theme"), "{}", saved.text);
     let stored = app
         .store
         .setting(account, "appearance.theme")
         .await
         .unwrap();
-    assert_eq!(stored, Some(harbour()));
+    let mut expected = harbour();
+    expected["name"] = json!("Quayside");
+    assert_eq!(stored, Some(expected));
 
-    let page = app
-        .get("/account/theme?saved=1")
-        .cookie(&owner)
-        .send()
-        .await;
+    let cookie = saved.header("set-cookie").unwrap();
+    assert!(
+        cookie.contains("|Back%20to%20Appearance|%2Fsettings%2Fappearance;"),
+        "{cookie}"
+    );
+    let page = app.get("/account/theme").cookie(&owner).send().await;
     let html = &page.ok().text;
-    assert!(html.contains("The theme is saved."));
-    assert!(html.contains(r#"value="Harbour""#));
+    assert!(html.contains(r#"value="Quayside""#));
     assert!(html.contains("The saved theme as JSON"));
 }
 
@@ -518,7 +502,7 @@ async fn the_editor_shows_each_problem_by_its_field_and_saves_nothing() {
         "{html}"
     );
     assert!(
-        html.contains("Text #3a5a6a on dark.bg (#052939) is"),
+        html.contains("Hard to read on the page, cards, raised areas"),
         "{html}"
     );
     assert!(
@@ -574,7 +558,7 @@ async fn the_preview_stylesheet_compiles_only_drafts_that_pass() {
 }
 
 /// A malformed radius is reported, never taken as blank: blank would put
-/// the Fish look's corners back without a word.
+/// the Fish theme's corners back without a word.
 #[tokio::test]
 async fn a_malformed_radius_is_refused_not_cleared() {
     let app = app().await;
@@ -636,7 +620,7 @@ async fn saving_keeps_the_name_as_typed() {
     let saved = app
         .post("/account/theme")
         .cookie(&owner)
-        .form(&[("name", " Harbour "), ("radius", "0")])
+        .form(&[("name", " Quayside "), ("radius", "0")])
         .send()
         .await;
     assert!(saved.redirect().is_some(), "{}", saved.text);
@@ -647,7 +631,7 @@ async fn saving_keeps_the_name_as_typed() {
         .unwrap();
     assert_eq!(
         stored,
-        Some(json!({"schema": 1, "name": " Harbour ", "radius": 0}))
+        Some(json!({"schema": 1, "name": " Quayside ", "radius": 0}))
     );
 }
 
@@ -700,7 +684,9 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         );
         assert!(html.contains(preset.name), "{}", preset.name);
     }
-    assert!(!html.contains(r#"aria-current="true""#));
+    // It opens the theme in use, which is the one marked.
+    assert_eq!(html.matches(r#"aria-current="true""#).count(), 1);
+    assert!(html.contains(r#"href="/account/theme?start=fish" aria-current="true""#));
 
     // Opening one fills the form and previews it, but saves nothing.
     let sonar = Preset::find("sonar").unwrap();
@@ -721,7 +707,7 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
     )));
     assert!(html.contains(r#"<option value="mono" selected>"#), "{html}");
     assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
-    assert!(html.contains("This page previews changes that are not saved yet."));
+    assert!(html.contains("Not saved yet."));
     assert!(
         html.contains(
             r#"<link id="theme-pack" rel="stylesheet" href="/account/theme/preview.css?"#
@@ -743,12 +729,7 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         .form(&fields(&form))
         .send()
         .await;
-    assert_eq!(
-        saved.redirect(),
-        Some("/account/theme?saved=1"),
-        "{}",
-        saved.text
-    );
+    assert_eq!(saved.redirect(), Some("/account/theme"), "{}", saved.text);
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -756,7 +737,7 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         .unwrap();
     assert_eq!(stored, Some(serde_json::to_value(sonar.pack()).unwrap()));
 
-    // Starting from the Fish look, or from a theme that does not exist,
+    // Starting from the Fish theme, or from a theme that does not exist,
     // leaves the saved theme alone.
     let page = app
         .get("/account/theme?start=fish")
@@ -773,17 +754,16 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
         .await;
     let html = &page.ok().text;
     assert!(html.contains(r#"value="Sonar""#));
-    assert!(!html.contains(r#"aria-current="true""#));
-    // A link that says "saved" does not mark a theme just opened as saved.
+    assert!(html.contains(r#"href="/account/theme?start=sonar" aria-current="true""#));
+    assert!(html.contains("No changes yet."));
     let page = app
-        .get("/account/theme?start=coral&saved=1")
+        .get("/account/theme?start=coral")
         .cookie(&owner)
         .send()
         .await;
     let html = &page.ok().text;
     assert!(html.contains(r#"value="Coral""#));
-    assert!(!html.contains("The theme is saved."));
-    assert!(html.contains("This page previews changes that are not saved yet."));
+    assert!(html.contains("Not saved yet."));
     let stored = app
         .store
         .setting(account, "appearance.theme")
@@ -795,7 +775,8 @@ async fn the_editor_offers_the_built_in_themes_and_saves_one_only_when_asked() {
 /// After a refused save htmx swaps in a new form but keeps the page's
 /// head, so the script puts back the stylesheet the server chose. Other
 /// swaps on the page settle too, such as the aquarium's poll: they must not
-/// undo a preview, cancel a pending one or clear its notice.
+/// undo a preview or cancel a pending one. What the page says about the
+/// draft comes with the new form.
 #[test]
 fn the_preview_script_restores_the_stylesheet_only_for_a_new_form() {
     let js = std::str::from_utf8(
@@ -818,7 +799,6 @@ fn the_preview_script_restores_the_stylesheet_only_for_a_new_form() {
     for effect in [
         "generation += 1;",
         "clearTimeout(timer);",
-        "say(\"\");",
         "form.dataset.themeCss",
     ] {
         let at = settle.find(effect).unwrap_or_else(|| panic!("{effect}"));

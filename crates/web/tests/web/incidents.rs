@@ -136,16 +136,22 @@ async fn ongoing_incidents_come_first_however_old() {
     let page = get(&s.app, &s.owner, "/incidents").await;
     assert_eq!(listed(&page), [s.ongoing, s.recent, s.week, s.months]);
     assert_eq!(counts(&page), [4, 1, 3]);
-    let now = page.text.find("aria-label=\"Ongoing incidents\"").unwrap();
-    let over = page.text.find("aria-label=\"Resolved incidents\"").unwrap();
+    let now = page
+        .text
+        .find("aria-labelledby=\"ongoing-heading\"")
+        .unwrap();
+    let over = page
+        .text
+        .find("aria-labelledby=\"resolved-heading\"")
+        .unwrap();
     assert!(now < over);
-    assert_eq!(page.text.matches("inc-list is-ongoing").count(), 1);
+    assert_eq!(page.text.matches("<section class=\"ongoing\"").count(), 1);
     // Each says so in words, and how long it has been or was.
     let (ongoing, resolved) = page.text[now..].split_at(over - now);
-    assert!(ongoing.contains("<span class=\"word\">Ongoing</span>"));
-    assert!(ongoing.contains("for <strong>20d"), "{ongoing}");
-    assert!(resolved.contains("<span class=\"word\">Resolved</span>"));
-    assert!(resolved.contains("lasted <strong>5m</strong>"));
+    assert!(ongoing.contains(">Ongoing</h2>"));
+    assert!(ongoing.contains("Down for 20d"), "{ongoing}");
+    assert!(resolved.contains(">Resolved</h2>"));
+    assert!(resolved.contains("Lasted <b>5m</b>"));
     // A row leads to its incident, and has a link to the monitor as well.
     let [api, ..] = s.monitors;
     assert!(ongoing.contains(&format!("href=\"/incidents/{}\"", s.ongoing)));
@@ -216,7 +222,7 @@ async fn the_controls_show_the_filters_in_force() {
         format!("href=\"/incidents?status=resolved&#38;monitor={website}&#38;since=90d\""),
         "href=\"/incidents?status=resolved&#38;q=503&#38;since=90d\"".to_owned(),
         format!("href=\"/incidents?status=resolved&#38;q=503&#38;monitor={website}\""),
-        "<a class=\"clear-filters\" id=\"clear-filters\" href=\"/incidents\">Clear all</a>"
+        "<a class=\"link clear-filters\" id=\"clear-filters\" href=\"/incidents\">Clear all</a>"
             .to_owned(),
         // The chips keep the other filters.
         format!(
@@ -240,9 +246,11 @@ async fn the_filters_work_without_scripts() {
     assert!(page.text.contains(
         "<form id=\"incident-filters\" class=\"toolbar-form\" method=\"get\" action=\"/incidents\""
     ));
-    assert!(page.text.contains(
-        "<noscript><button type=\"submit\" class=\"button small\">Filter</button></noscript>"
-    ));
+    assert!(
+        page.text.contains(
+            "<noscript><button type=\"submit\" class=\"button\">Filter</button></noscript>"
+        )
+    );
     assert!(page.text.contains("data-page-search"));
     // Such a form sends the fields nobody filled in as well.
     let sent = get(
@@ -429,7 +437,7 @@ async fn an_empty_list_says_why() {
     let id = app.http_monitor(account, "A", "https://a.example/").await;
     outage(&app, id, HOUR, Some(MINUTE), Failure::Timeout).await;
     let open = get(&app, &owner, "/incidents?status=open").await;
-    assert!(open.text.contains("<h2>Nothing is ongoing</h2>"));
+    assert!(open.text.contains("<h2>Nothing is down</h2>"));
     let none = get(&app, &owner, "/incidents?q=nothing").await;
     assert!(none.text.contains("<h2>No incidents match</h2>"));
     assert!(none.text.contains("<strong>0</strong> of 1 incidents"));
@@ -539,8 +547,14 @@ async fn whatever_a_refresh_replaces_keeps_the_focus() {
         let (_, rest) = page.text.split_once(part).unwrap();
         let (replaced, _) = rest.split_once("</main>").unwrap();
         let (replaced, _) = replaced
-            .split_once("<div class=\"inc-body")
+            .split_once("<div class=\"incident-grid")
             .unwrap_or((replaced, ""));
+        // The facts beside the timeline are refreshed as well.
+        let facts = page.text.split_once("id=\"facts\"");
+        let replaced = format!(
+            "{replaced}{}",
+            facts.map_or("", |(_, facts)| { facts.split_once("</main>").unwrap().0 })
+        );
         let mut controls = 0;
         for control in replaced.split('<').filter(|tag| {
             tag.starts_with("a ") || tag.starts_with("button ") || tag.starts_with("select ")
@@ -757,7 +771,7 @@ async fn the_bell_has_ongoing_incidents_first() {
     let owner = app.setup().await;
     let account = app.account_of(OWNER).await;
     let bell = async || get(&app, &owner, "/fragments/notifications").await;
-    assert!(bell().await.text.contains("No incidents yet."));
+    assert!(bell().await.text.contains("Nothing has gone down yet."));
 
     let old = app.http_monitor(account, "Old", "https://o.example/").await;
     outage(&app, old, 30 * DAY, None, Failure::Timeout).await;
@@ -771,7 +785,7 @@ async fn the_bell_has_ongoing_incidents_first() {
     let first = menu.text.find("Old: Timed out").unwrap();
     assert!(first < menu.text.find("Busy: ").unwrap());
     assert_eq!(menu.text.matches("Busy: ").count(), 7);
-    assert!(menu.text.contains("Ongoing for 30d"));
+    assert!(menu.text.contains("Down for 30d"));
     assert!(menu.text.contains(", lasted 9m"));
     assert!(menu.text.contains("aria-label=\"Ongoing\""));
     assert!(menu.text.contains("aria-label=\"Resolved\""));
@@ -790,11 +804,11 @@ async fn the_bell_has_ongoing_incidents_first() {
         outage(&app, id, MINUTE, None, Failure::Timeout).await;
     }
     let menu = bell().await;
-    assert_eq!(menu.text.matches("Ongoing for ").count(), 8);
+    assert_eq!(menu.text.matches("Down for ").count(), 8);
     assert!(!menu.text.contains("Busy: "));
     assert!(
         menu.text
-            .contains("<a href=\"/incidents?status=open\"><span class=\"more\">See all 10 ongoing")
+            .contains("href=\"/incidents?status=open\">See all 10 ongoing")
     );
     assert!(menu.text.contains("10 ongoing</span></span>"));
 }

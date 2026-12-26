@@ -1,5 +1,5 @@
-//! What every page's frame needs: its title, the navigation, the theme and
-//! look, and the signed-in user.
+//! What every page's frame needs: its title, the navigation, the theme
+//! and the signed-in user.
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -37,16 +37,15 @@ pub(crate) fn agents_enabled() -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     pub title: String,
-    /// The navigation entry to mark as current, such as `"monitors"`, or a
-    /// settings page: `"channels"`, `"tokens"`, `"users"` or `"account"`.
+    /// The navigation entry to mark as current, such as `"monitors"`, or
+    /// the key of a settings page in [`SETTINGS`].
     pub section: &'static str,
     pub user: Option<NavUser>,
     /// `light` or `dark` when the person chose one; `None` follows the
     /// system.
     pub theme: Option<&'static str>,
-    /// `plain` when the person turned the fish look off; `None` is the
-    /// default fish look.
-    pub look: Option<&'static str>,
+    /// The person wants the scenery to keep still.
+    pub still: bool,
     /// The state of the monitors, for the favicon: `down` while any is
     /// down, `maint` while one is in maintenance,
     /// otherwise `calm`. The dashboard counts them as it renders; other
@@ -70,22 +69,28 @@ pub(crate) struct NavUser {
 impl NavUser {
     /// The avatar's letter: the email's first letter or digit.
     pub(crate) fn initial(&self) -> char {
-        self.email
-            .chars()
-            .find(char::is_ascii_alphanumeric)
-            .unwrap_or('?')
-            .to_ascii_uppercase()
+        initial(&self.email)
     }
 }
 
+/// An avatar's letter for `email`: its first letter or digit.
+pub(crate) fn initial(email: &str) -> char {
+    email
+        .chars()
+        .find(char::is_ascii_alphanumeric)
+        .unwrap_or('?')
+        .to_ascii_uppercase()
+}
+
 /// The settings pages, shown as tabs under Settings.
-pub(crate) const SETTINGS: [(&str, &str, &str); 7] = [
+pub(crate) const SETTINGS: [(&str, &str, &str); 8] = [
     ("channels", "/channels", "Notification channels"),
     ("tokens", "/tokens", "API tokens"),
     ("users", "/users", "Users"),
     ("networks", "/settings/networks", "Private networks"),
     ("agents", "/settings/agents", "Agents"),
     ("transfer", "/settings/transfer", "Import & export"),
+    ("appearance", "/settings/appearance", "Appearance"),
     ("account", "/account", "Account"),
 ];
 
@@ -98,7 +103,7 @@ impl Layout {
             section: "",
             user: None,
             theme: prefs.theme,
-            look: prefs.look,
+            still: prefs.still,
             sea: "calm",
             theme_css: None,
         }
@@ -120,7 +125,7 @@ impl Layout {
                 can_edit: can_edit(current),
             }),
             theme: prefs.theme,
-            look: prefs.look,
+            still: prefs.still,
             sea: "unknown",
             theme_css: current.theme_css().map(str::to_owned),
         }
@@ -168,8 +173,8 @@ impl Layout {
         }
     }
 
-    /// Settings tabs the user may open: viewers see their account, the
-    /// channels list and agents only, private networks are for owners, and
+    /// Settings tabs the user may open: viewers see their account,
+    /// the appearance, the channels list and agents only, private networks are for owners, and
     /// agents are shown only while enabled.
     pub(crate) fn settings_tabs(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let admin = self.can_edit();
@@ -177,7 +182,7 @@ impl Layout {
         SETTINGS
             .into_iter()
             .filter(|(key, _, _)| match *key {
-                "channels" | "account" => true,
+                "channels" | "appearance" | "account" => true,
                 "networks" => owner,
                 "agents" => agents_enabled(),
                 _ => admin,
@@ -185,20 +190,28 @@ impl Layout {
             .collect()
     }
 
+    /// The icon beside a settings page's name.
+    pub(crate) fn settings_icon(&self, key: &str) -> &'static str {
+        match key {
+            "channels" => "bell",
+            "tokens" => "key",
+            "users" => "users",
+            "networks" => "lock",
+            "agents" => "server",
+            "transfer" => "transfer",
+            "appearance" => "palette",
+            _ => "user",
+        }
+    }
+
     /// Whether the person chose `theme`, or the system theme for `system`.
     pub(crate) fn theme_is(&self, theme: &str) -> bool {
         self.theme.unwrap_or("system") == theme
     }
 
-    /// Whether the page uses `look`: `fish` (the default) or `plain`.
-    pub(crate) fn look_is(&self, look: &str) -> bool {
-        self.look.unwrap_or("fish") == look
-    }
-
-    /// The favicon's URL: the logo in the page's look, with a red badge
-    /// while a monitor is down.
+    /// The favicon's URL: the logo, or its bones while a monitor is down.
     pub(crate) fn favicon(&self) -> String {
-        assets::url(favicon(self.look_is("plain"), self.sea == "down"))
+        assets::url(favicon(self.sea == "down"))
     }
 }
 
@@ -213,13 +226,12 @@ pub(crate) fn sea(down: usize, maintenance: usize) -> &'static str {
     }
 }
 
-/// The favicon for a look and status.
-pub(crate) fn favicon(plain: bool, down: bool) -> &'static str {
-    match (plain, down) {
-        (false, false) => "favicon.svg",
-        (false, true) => "favicon-down.svg",
-        (true, false) => "favicon-plain.svg",
-        (true, true) => "favicon-plain-down.svg",
+/// The favicon while a monitor is down, and otherwise.
+pub(crate) fn favicon(down: bool) -> &'static str {
+    if down {
+        "favicon-down.svg"
+    } else {
+        "favicon.svg"
     }
 }
 
@@ -237,9 +249,7 @@ mod tests {
         assert_eq!(sea(0, 0), "calm");
         assert_eq!(sea(0, 2), "maint");
         assert_eq!(sea(1, 2), "down");
-        assert_eq!(favicon(false, false), "favicon.svg");
-        assert_eq!(favicon(false, true), "favicon-down.svg");
-        assert_eq!(favicon(true, false), "favicon-plain.svg");
-        assert_eq!(favicon(true, true), "favicon-plain-down.svg");
+        assert_eq!(favicon(false), "favicon.svg");
+        assert_eq!(favicon(true), "favicon-down.svg");
     }
 }

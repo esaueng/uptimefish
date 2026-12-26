@@ -3,6 +3,7 @@
 pub(crate) mod account;
 pub(crate) mod agent_install;
 pub(crate) mod agents;
+pub(crate) mod appearance;
 pub(crate) mod auth;
 pub(crate) mod channels;
 pub(crate) mod dashboard;

@@ -1,0 +1,8 @@
+{% import "theme_mini.html" as mini -%}
+{% for mood in moods %}
+<label class="look-card">
+  <input type="radio" name="mood" value="{{ mood.value }}"{% if mood.checked %} checked{% endif %} data-palettes="{{ mood.palettes }}">
+  {% call mini::picture(mood.picture, "look-pic") %}{% endcall %}
+  <span class="look-words"><b>{{ mood.label }}</b><span class="hint">{{ mood.hint }}</span></span>
+</label>
+{% endfor %}

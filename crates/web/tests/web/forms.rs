@@ -486,7 +486,7 @@ async fn filled_in_forms_say_so() {
     let id = app
         .http_monitor(account, "Site", "https://example.com/")
         .await;
-    let filled = "id=\"check-fields\" aria-live=\"polite\" data-filled>";
+    let filled = "id=\"check-fields\" data-filled>";
     let new = app.get("/monitors/new").cookie(&owner).send().await;
     assert!(!new.ok().text.contains("data-filled"));
     let edit = format!("/monitors/{id}/edit");
@@ -554,4 +554,65 @@ async fn unchanged_edit_form_keeps_the_check() {
     let record = app.store.monitor(account, id).await.unwrap();
     assert_eq!(record.monitor.name, "Renamed");
     assert_eq!(record.monitor.check, check);
+}
+
+/// Everything wrong with a new user is said at once, in words that help.
+#[tokio::test]
+async fn a_user_form_marks_every_mistake() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let send = async |email: &str, password: &str| {
+        let fields = [("email", email), ("password", password), ("role", "viewer")];
+        let sent = app.post("/users").cookie(&owner).form(&fields);
+        let sent = sent.send().await;
+        assert_eq!(sent.status, StatusCode::UNPROCESSABLE_ENTITY);
+        sent.text
+    };
+    let blank = send(" ", "").await;
+    assert!(blank.contains("Enter their email address."));
+    assert!(blank.contains("Choose a password for them."));
+    let wrong = send("ana", "short").await;
+    assert!(wrong.contains("That is not an email address."), "{wrong}");
+    assert!(wrong.contains("id=\"e-email\"") && wrong.contains("id=\"e-password\""));
+    assert!(wrong.contains("value=\"ana\"") && !wrong.contains("short\""));
+    // On an existing user, a blank password is one to keep.
+    let id = app.store.user_by_email(OWNER).await.unwrap().unwrap().id;
+    let edit = app.post(&format!("/users/{id}")).cookie(&owner);
+    let edit = edit.form(&[("email", "ana"), ("password", ""), ("role", "owner")]);
+    let edit = edit.send().await.text;
+    assert!(edit.contains("id=\"e-email\"") && !edit.contains("id=\"e-password\""));
+}
+
+/// In the words of the field's own label, all at once.
+#[tokio::test]
+async fn an_empty_server_or_domain_says_what_to_enter() {
+    let app = app().await;
+    let owner = app.setup().await;
+    let server = ("e-host", "Enter the server, such as example.com.");
+    let domain = ("e-dns_name", "Enter the domain, such as example.com.");
+    for (kind, (id, words)) in [("tcp", server), ("tls", server), ("dns", domain)] {
+        let sent = app.post("/monitors").cookie(&owner);
+        let sent = sent.form(&[("type", kind), ("name", "Database"), ("port", "")]);
+        let html = sent.send().await.text;
+        assert!(
+            html.contains(&format!("id=\"{id}\">{words}<")),
+            "{kind}: {html}"
+        );
+        assert_eq!(html.contains("id=\"e-port\""), kind != "dns", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_that_is_none_says_what_one_looks_like() {
+    let app = app().await;
+    let owner = app.setup().await;
+    for (url, words) in [
+        ("", "Enter the address, such as example.com."),
+        ("http://", "That is not a web address."),
+    ] {
+        let sent = app.post("/monitors").cookie(&owner);
+        let sent = sent.form(&[("type", "http"), ("url", url)]).send().await;
+        assert_eq!(sent.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(sent.text.contains(words), "{url}: {}", sent.text);
+    }
 }

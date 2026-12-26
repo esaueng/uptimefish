@@ -1,16 +1,25 @@
-// The monitor form. Changing what to check swaps in that type's fields.
-// What was already typed is kept where the new fields have one of the same
-// name, and an address moves to the field for it, so trying another type
-// loses nothing. The values never leave the page: they may hold secrets,
-// such as a header or a URL's query.
+// The monitor form. Picking another kind of check swaps in that kind's
+// fields: its own at #check-fields, and out of band the schedule and the
+// advanced options further down. What was already typed is kept where the
+// new fields have one of the same name, and an address moves to the field
+// for it, so trying another kind loses nothing. The values never leave the
+// page: they may hold secrets, such as a header or a URL's query.
 //
-// It also completes a web address, suggests the name the server would give,
-// and keeps the summary beside "More settings" true.
+// It also completes a web address, suggests the name the server would give
+// and keeps the summary beside "Advanced" true, and it fills fields in for
+// people: the usual lengths of time and the tags in use are buttons beside
+// their fields.
 
 const FIELDS = "check-fields";
+const PARTS = "#check-fields, #schedule-fields, #advanced-fields";
 const NAMED = "input[name], select[name], textarea[name]";
 
 const typed = new Map();
+
+/** Every field that depends on the kind of check. */
+function parts() {
+  return Array.from(document.querySelectorAll(PARTS)).flatMap((part) => Array.from(part.querySelectorAll(NAMED)));
+}
 
 function field(name) {
   return document.getElementById("f-" + name);
@@ -18,6 +27,10 @@ function field(name) {
 
 function value(name) {
   return field(name)?.value.trim() ?? "";
+}
+
+function kind() {
+  return document.querySelector("#f-type input:checked")?.value;
 }
 
 function changed(input) {
@@ -50,19 +63,18 @@ function suggested() {
   if (field("url")) {
     return hostOf(value("url"));
   }
-  if (host && value("type") === "tcp" && value("port")) {
+  if (host && kind() === "tcp" && value("port")) {
     return (host.includes(":") ? "[" + host + "]" : host) + ":" + value("port");
   }
   return host || value("dns_name");
 }
 
-// A number with its noun, as `MonitorForm::held` has them.
+// A value as `MonitorForm::held` has them.
 const HOLDS = {
   timeout: (input) => input.value.trim() + " s",
-  failure_threshold: (input) => input.value.trim() + (input.value.trim() === "1" ? " failure" : " failures"),
   headers: (input) => input.value.split("\n").filter((line) => line.trim()).length || "none",
   follow_redirects: (input) => (input.checked ? "followed" : "not followed"),
-  sni: (input) => input.value.trim() || "the host",
+  sni: (input) => input.value.trim() || "as above",
 };
 
 function describe() {
@@ -78,23 +90,7 @@ function describe() {
   });
 }
 
-document.addEventListener("input", (event) => {
-  if (event.target.closest?.(".monitor-form")) {
-    describe();
-  }
-});
-
-document.addEventListener("change", (event) => {
-  if (!event.target.closest?.(".monitor-form")) {
-    return;
-  }
-  if (event.target === field("url")) {
-    event.target.value = withScheme(value("url"));
-  }
-  describe();
-});
-
-// The address typed for one type, for the fields of another that has none.
+// The address typed for one kind, for the fields of another that has none.
 function carryAddress() {
   const from = typed.get("url") ? hostOf(typed.get("url")) : typed.get("host") || typed.get("dns_name");
   const [url, host, name] = [field("url"), field("host"), field("dns_name")];
@@ -123,11 +119,13 @@ document.addEventListener("htmx:beforeSwap", (event) => {
     return;
   }
   // The type's own defaults stay behind, unless the server filled the form
-  // in: then what it holds is the monitor's, not the type's.
+  // in: then what it holds is the monitor's, not the type's. A link that
+  // starts a new one fills in no more than what to check.
   const filled = target.hasAttribute("data-filled");
+  const start = target.dataset.filled === "start";
   target.removeAttribute("data-filled");
-  target.querySelectorAll(NAMED).forEach((input) => {
-    if ((filled && input.value) || typed.has(input.name) || changed(input)) {
+  parts().forEach((input) => {
+    if ((filled && input.value && (!start || target.contains(input))) || typed.has(input.name) || changed(input)) {
       typed.set(input.name, input.type === "checkbox" ? input.checked : input.value);
     }
   });
@@ -137,7 +135,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
   if (event.detail.target?.id !== FIELDS) {
     return;
   }
-  event.detail.target.querySelectorAll(NAMED).forEach((input) => {
+  parts().forEach((input) => {
     if (!typed.has(input.name)) {
       return;
     }
@@ -155,3 +153,103 @@ document.addEventListener("htmx:afterSwap", (event) => {
   carryAddress();
   describe();
 });
+
+// While editing, the picker is folded away behind the kind it is; keep that
+// line true as another is picked.
+function showKind(radio) {
+  const pick = radio.closest(".pick");
+  const line = radio.closest(".kind-now")?.querySelector("summary");
+  if (!pick || !line) {
+    return;
+  }
+  ["svg", "b", ".hint"].forEach((part) => {
+    line.querySelector(part).replaceWith(pick.querySelector(part).cloneNode(true));
+  });
+}
+
+const UNITS = [
+  [86400, "day"],
+  [3600, "hour"],
+  [60, "minute"],
+  [1, "second"],
+];
+
+/** Seconds as people say them: 5400 is "1 hour 30 minutes". */
+function spell(seconds) {
+  const words = [];
+  let rest = seconds;
+  UNITS.forEach(([size, unit]) => {
+    const n = Math.floor(rest / size);
+    rest -= n * size;
+    if (n) {
+      words.push(n + " " + unit + (n === 1 ? "" : "s"));
+    }
+  });
+  return words.join(" ");
+}
+
+function tagsOf(input) {
+  return input.value.split(",").map((tag) => tag.trim()).filter(Boolean);
+}
+
+const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+/** Marks the choices that match what the fields hold now. */
+function mark(root = document) {
+  root.querySelectorAll("[data-fill]").forEach((button) => {
+    const input = document.getElementById(button.dataset.fill);
+    button.setAttribute("aria-pressed", String(input?.value.trim() === button.value));
+  });
+  root.querySelectorAll("[data-spell]").forEach((words) => {
+    const seconds = Number(document.getElementById(words.dataset.spell)?.value);
+    // Up to a minute the number says it all, and a lit preset says the rest.
+    const said = root.querySelector('[data-fill="' + words.dataset.spell + '"][aria-pressed="true"]');
+    words.textContent = !said && Number.isInteger(seconds) && seconds > 60 ? seconds + " seconds is " + spell(seconds) + "." : "";
+  });
+  const tags = field("tags");
+  root.querySelectorAll("[data-tag]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(tagsOf(tags).some((tag) => same(tag, button.dataset.tag))));
+  });
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target instanceof Element ? event.target.closest("[data-fill], [data-tag]") : null;
+  if (!button) {
+    return;
+  }
+  let input;
+  if (button.dataset.fill) {
+    input = document.getElementById(button.dataset.fill);
+    input.value = button.value;
+  } else {
+    input = field("tags");
+    const tag = button.dataset.tag;
+    const tags = tagsOf(input);
+    const without = tags.filter((other) => !same(other, tag));
+    input.value = (without.length < tags.length ? without : [...tags, tag]).join(", ");
+  }
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.closest?.(".monitor-form")) {
+    mark();
+    describe();
+  }
+});
+
+document.addEventListener("change", (event) => {
+  if (event.target.matches?.('.kind-now input[name="type"]')) {
+    showKind(event.target);
+  }
+  if (!event.target.closest?.(".monitor-form")) {
+    return;
+  }
+  if (event.target === field("url")) {
+    event.target.value = withScheme(value("url"));
+  }
+  describe();
+});
+
+mark();
+document.addEventListener("htmx:afterSettle", () => mark());

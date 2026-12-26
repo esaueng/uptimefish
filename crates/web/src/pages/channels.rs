@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 use uptimefish_api::actions::{self, ChannelChange};
+use uptimefish_core::MonitorId;
 use uptimefish_storage::ChannelId;
 
 use super::monitors::path_id;
@@ -16,7 +17,7 @@ use super::{Confirm, UNSEARCHED, html, html_with};
 use crate::auth::{SignedIn, see_other};
 use crate::error::{WebError, sentence};
 use crate::forms::FieldErrors;
-use crate::forms::channel::{ChannelForm, Stored, kind_label};
+use crate::forms::channel::{ChannelForm, Stored, kind_icon, kind_label};
 use crate::layout::Layout;
 use crate::notice::{self, Notice};
 use crate::state::WebState;
@@ -26,6 +27,7 @@ pub(crate) struct ChannelRow {
     pub id: u64,
     pub name: String,
     pub kind: &'static str,
+    pub icon: &'static str,
     pub enabled: bool,
     /// How many monitors alert through it.
     pub monitors: usize,
@@ -33,11 +35,25 @@ pub(crate) struct ChannelRow {
     pub unused: bool,
 }
 
+impl ChannelRow {
+    /// The button that turns it on or off: where it posts, its words and
+    /// its icon.
+    fn switch(&self) -> (&'static str, &'static str, &'static str) {
+        if self.enabled {
+            ("disable", "Turn off", "bell-off")
+        } else {
+            ("enable", "Turn on", "bell")
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "channels.html")]
 struct ListPage {
     layout: Layout,
     channels: Vec<ChannelRow>,
+    /// Whether there are monitors that could use one.
+    any_monitors: bool,
     /// Monitors without any channel that is on, as `/?alerts=none` lists
     /// them.
     silent: usize,
@@ -59,6 +75,8 @@ struct FormPage {
     action: String,
     /// The channel being edited, for the kind-specific fields' request.
     channel: Option<u64>,
+    /// How many monitors a new channel may be used for straight away.
+    monitors: u32,
 }
 
 #[derive(Template)]
@@ -75,6 +93,10 @@ struct KindFields {
 struct TestResult {
     ok: bool,
     message: String,
+    /// The channel, to link its settings when the test failed.
+    channel: u64,
+    /// Whether it went to the demo's inbox instead of the service.
+    inbox: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -129,6 +151,7 @@ pub(crate) async fn list(
             ChannelRow {
                 id: channel.id.get(),
                 kind: kind_label(&channel.kind),
+                icon: kind_icon(&channel.kind),
                 name: channel.name,
                 enabled: channel.enabled,
                 monitors,
@@ -139,12 +162,14 @@ pub(crate) async fn list(
     html(&ListPage {
         layout: Layout::signed_in("Notification channels", "channels", &user),
         channels,
+        any_monitors: total > 0,
         silent: total.saturating_sub(alerting.len()),
     })
 }
 
 /// `GET /channels/new?kind=`.
 pub(crate) async fn new_form(
+    State(state): State<WebState>,
     user: SignedIn,
     Query(query): Query<KindQuery>,
 ) -> Result<Response, WebError> {
@@ -156,6 +181,7 @@ pub(crate) async fn new_form(
         errors: FieldErrors::default(),
         action: "/channels".to_owned(),
         channel: None,
+        monitors: state.api().storage().count_monitors(user.account()).await?,
     })
 }
 
@@ -202,6 +228,7 @@ pub(crate) async fn create(
     Form(form): Form<ChannelForm>,
 ) -> Result<Response, WebError> {
     user.require_admin()?;
+    let monitors = state.api().storage().monitors(user.account()).await?;
     let invalid = |form: ChannelForm, errors: FieldErrors| {
         html_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -212,6 +239,7 @@ pub(crate) async fn create(
                 errors,
                 action: "/channels".to_owned(),
                 channel: None,
+                monitors: u32::try_from(monitors.len()).unwrap_or(u32::MAX),
             },
         )
     };
@@ -219,18 +247,62 @@ pub(crate) async fn create(
         Ok(config) => config,
         Err(errors) => return invalid(form, errors),
     };
-    let created =
-        actions::create_channel(state.api(), &user, &form.name, form.is_enabled(), config).await;
-    match created {
-        Ok(_) => Ok(
-            Notice::good("Channel added. Choose it on the monitors that should use it.")
-                .waiting(&state, see_other(&headers, "/channels")),
-        ),
+    let enabled = form.is_enabled();
+    let created = actions::create_channel(state.api(), &user, &form.name, enabled, config).await;
+    let channel = match created {
+        Ok(channel) => channel.id,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            invalid(form, FieldErrors::form(sentence(error.message())))
+            return invalid(
+                form,
+                FieldErrors::beside(sentence(error.message()), &["name"]),
+            );
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    let added = |words: &str| {
+        let list = see_other(&headers, "/channels");
+        Ok(Notice::good(format!("Channel added.{words}")).waiting(&state, list))
+    };
+    let mut alerts_for = 0;
+    if form.is_for_existing() {
+        let monitors: Vec<MonitorId> = monitors.iter().map(|record| record.monitor.id).collect();
+        match alert_for(&state, &user, channel, &monitors).await {
+            Ok(()) => alerts_for = monitors.len(),
+            // The channel is there, and the list says how many use it.
+            Err(error) => {
+                tracing::warn!(%error, channel = channel.get(), "could not give monitors a new channel");
+            }
+        }
     }
+    match alerts_for {
+        _ if !enabled => added(" It is off, so it sends no alerts yet."),
+        0 if monitors.is_empty() => added(""),
+        0 => added(" Choose it on the monitors that should use it."),
+        1 => added(" It alerts for 1 monitor."),
+        n => added(&format!(" It alerts for {n} monitors.")),
+    }
+}
+
+/// Adds a channel to those that alert for each of `monitors`, keeping the
+/// others.
+pub(crate) async fn alert_for(
+    state: &WebState,
+    user: &SignedIn,
+    channel: ChannelId,
+    monitors: &[MonitorId],
+) -> Result<(), WebError> {
+    for &monitor in monitors {
+        match actions::add_monitor_channel(state.api(), user, monitor, channel).await {
+            // The monitor was deleted meanwhile, which must not cost the
+            // others theirs. Without the channel there is nothing to add.
+            Err(error) if error.status() == StatusCode::NOT_FOUND => {
+                let storage = state.api().storage();
+                storage.channel(user.account(), channel).await?;
+            }
+            added => added?,
+        }
+    }
+    Ok(())
 }
 
 /// `GET /channels/{id}/edit`.
@@ -254,6 +326,7 @@ pub(crate) async fn edit_form(
         errors: FieldErrors::default(),
         action: format!("/channels/{id}"),
         channel: Some(id),
+        monitors: 0,
     })
 }
 
@@ -283,6 +356,7 @@ pub(crate) async fn update(
                 errors,
                 action: format!("/channels/{id}"),
                 channel: Some(id),
+                monitors: 0,
             },
         )
     };
@@ -299,9 +373,11 @@ pub(crate) async fn update(
         Ok(_) => {
             Ok(Notice::good("Channel saved.").waiting(&state, see_other(&headers, "/channels")))
         }
-        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            invalid(form, FieldErrors::form(sentence(error.message())), stored)
-        }
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => invalid(
+            form,
+            FieldErrors::beside(sentence(error.message()), &["name"]),
+            stored,
+        ),
         Err(error) => Err(error.into()),
     }
 }
@@ -407,16 +483,25 @@ pub(crate) async fn test(
     Path(id): Path<String>,
 ) -> Result<Response, WebError> {
     let id = path_id(&id)?;
+    let inbox = crate::demo::current().is_some();
     let result = match actions::test_channel(state.api(), &user, ChannelId(id)).await {
         Ok(()) => TestResult {
             ok: true,
-            message: "Test notification sent.".to_owned(),
+            message: if inbox {
+                "Test sent.".to_owned()
+            } else {
+                "Test sent. It should arrive within a minute.".to_owned()
+            },
+            channel: id,
+            inbox,
         },
         Err(error) if error.status() == StatusCode::NOT_FOUND => return Err(error.into()),
         Err(error) if error.status() == StatusCode::FORBIDDEN => return Err(error.into()),
         Err(error) => TestResult {
             ok: false,
             message: format!("Not delivered: {}", sentence(error.message())),
+            channel: id,
+            inbox: false,
         },
     };
     html(&result)

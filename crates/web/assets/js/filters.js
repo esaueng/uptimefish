@@ -82,6 +82,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
   if (!menu) {
     return;
   }
+  menu.classList.add("is-kept"); // Without its animation.
   menu.open = true;
   menu.querySelector(".menu-panel").scrollTop = was.scroll;
   if (was.focus) {
@@ -114,7 +115,8 @@ document.addEventListener("htmx:beforeSwap", (event) => {
 
 function shown() {
   const list = document.querySelector("#monitors, #incidents");
-  const text = (list?.querySelector(".empty-state h2") || list?.querySelector(".active-filters .shown"))?.innerText;
+  const chip = list?.querySelector('.chips [aria-current="true"]:not(#chip-all)');
+  const text = (list?.querySelector(".empty-state h2") || list?.querySelector(".active-filters .shown") || chip)?.innerText;
   return text?.replace(/\s+/g, " ").trim() || "All shown";
 }
 
@@ -127,6 +129,10 @@ document.addEventListener("htmx:afterSettle", (event) => {
     near?.focus({ preventScroll: true });
   }
   left = "";
+  // The list's own refresh has nothing to announce.
+  if (event.detail.requestConfig?.elt?.id === "incident-results") {
+    return;
+  }
   const status = document.getElementById("list-status");
   const now = shown();
   if (status && status.textContent !== now) {

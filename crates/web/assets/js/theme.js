@@ -3,6 +3,9 @@
 //
 // [data-theme-set="light|dark|system"] buttons choose one;
 // [data-theme-toggle] switches between light and dark.
+//
+// [data-still-switch] keeps the scenery from moving, in the uf_still cookie,
+// which the server reads back.
 
 const root = document.documentElement;
 const prefersLight = window.matchMedia("(prefers-color-scheme: light)");
@@ -21,12 +24,10 @@ export function effective() {
   return prefersLight.matches ? "light" : "dark";
 }
 
-function remember(theme) {
+/** Keeps a choice for a year, or forgets it for "". */
+function remember(name, value) {
   const secure = location.protocol === "https:" ? "; Secure" : "";
-  document.cookie =
-    theme === "system"
-      ? "uf_theme=; Path=/; Max-Age=0; SameSite=Lax" + secure
-      : "uf_theme=" + theme + "; Path=/; Max-Age=31536000; SameSite=Lax" + secure;
+  document.cookie = name + "=" + value + "; Path=/; Max-Age=" + (value ? 31536000 : 0) + "; SameSite=Lax" + secure;
 }
 
 function sync() {
@@ -46,7 +47,7 @@ export function set(theme) {
   } else {
     root.setAttribute("data-theme", theme);
   }
-  remember(theme);
+  remember("uf_theme", theme === "system" ? "" : theme);
   sync();
   document.dispatchEvent(new CustomEvent("uf:theme", { detail: { theme: effective() } }));
 }
@@ -62,6 +63,13 @@ document.addEventListener("click", (event) => {
   }
 });
 
+document.addEventListener("change", (event) => {
+  if (event.target.matches("[data-still-switch]")) {
+    root.toggleAttribute("data-still", event.target.checked);
+    remember("uf_still", event.target.checked ? "1" : "");
+  }
+});
+
 prefersLight.addEventListener("change", () => {
   if (chosen() === "system") {
     sync();
@@ -70,3 +78,9 @@ prefersLight.addEventListener("change", () => {
 });
 
 sync();
+// A form's answer can replace the page, the toggles with it.
+document.addEventListener("htmx:afterSettle", (event) => {
+  if (event.detail.target === document.body) {
+    sync();
+  }
+});

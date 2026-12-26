@@ -1,0 +1,6 @@
+{#- Another kind of check was picked: its own fields, and the parts of the
+    form further down that depend on the kind. -#}
+{% include "monitor_fields.html" %}
+<p class="hint" id="h-name" hx-swap-oob="true">{{ form.name_hint() }}</p>
+<div id="schedule-fields" hx-swap-oob="true">{% include "monitor_schedule_fields.html" %}</div>
+<div id="advanced-fields" hx-swap-oob="true">{% include "monitor_advanced_fields.html" %}</div>

@@ -324,6 +324,8 @@ async fn an_address_offers_a_new_monitor() {
     ] {
         let found = search(&app, &owner, typed).await;
         let offer = entry(&found, "pa-new");
+        // What was typed is marked.
+        let offer = offer.replace("<mark>", "").replace("</mark>", "");
         assert!(offer.contains(words), "{typed}: {offer}");
         assert!(
             offer.contains(&format!("href=\"{path}\"")),
@@ -377,7 +379,9 @@ async fn results_are_text_and_stay_in_the_account() {
         .http_monitor(other, "Tills elsewhere", "https://till.example.org/")
         .await;
     for typed in ["till", "pause till", "check", "till.example"] {
+        // What was typed is marked in a title, by tags of the page's own.
         let found = search(&app, &owner, typed).await;
+        let found = found.replace("<mark>", "").replace("</mark>", "");
         assert!(found.contains("&#60;b&#62;Tills"), "{typed}: {found}");
         assert!(!found.contains("<b>") && !found.contains("<i>"), "{typed}");
         assert!(!found.contains("elsewhere"), "{typed}");
@@ -552,7 +556,7 @@ async fn a_copy_has_the_settings_but_not_the_secrets() {
     assert!(copy.text.contains("Not copied, as they may be secret"));
     assert!(copy.text.contains("<code>Authorization</code>"));
     assert!(copy.text.contains("<code>X-Api-Key</code>"));
-    assert!(copy.text.contains("id=\"more-settings\" open"));
+    assert!(copy.text.contains("id=\"advanced\" open"));
 
     // An error keeps saying so, for what has not been entered since.
     let refused = app
@@ -806,39 +810,41 @@ async fn the_form_starts_with_what_matters() {
         "f-type",
         "f-url",
         "f-name",
-        "f-interval",
-        "more-settings",
-        "f-timeout",
-        "f-failure_threshold",
-        "f-headers",
         "alerts",
+        "f-interval",
+        "f-failure_threshold",
         "f-group",
+        "advanced",
+        "f-timeout",
+        "f-headers",
     ]
     .iter()
     .map(|id| new.find(&format!("id=\"{id}\"")).expect(id))
     .collect();
     assert!(order.is_sorted(), "{order:?}");
-    // How often it checks is not one of the settings of a keyword or value.
+    // A word or a value to look for belongs with the address it is at.
     for (kind, field) in [("keyword", "f-keyword"), ("json", "f-json_pointer")] {
         let page = form(&format!("/monitors/new?type={kind}")).await;
-        let order = ["f-name", "f-interval", field, "more-settings"]
+        let order = ["f-url", field, "f-name", "f-interval"]
             .map(|id| page.find(&format!("id=\"{id}\"")).expect(id));
         assert!(order.is_sorted(), "{kind}: {order:?}");
     }
-    let closed = "id=\"more-settings\">";
-    let open = "id=\"more-settings\" open>";
+    let closed = "id=\"advanced\">";
+    let open = "id=\"advanced\" open>";
     assert!(new.contains(closed));
     for held in [
         "Timeout <span data-holds=\"timeout\">10 s</span>",
-        "Down after <span data-holds=\"failure_threshold\">1 failure</span>",
         "Headers <span data-holds=\"headers\">none</span>",
     ] {
         assert!(new.contains(held), "{held}");
     }
-    for kind in ["tcp", "dns", "tls", "heartbeat", "keyword", "json"] {
+    for kind in ["tcp", "dns", "tls", "keyword", "json"] {
         let page = form(&format!("/monitors/new?type={kind}")).await;
         assert!(page.contains(closed), "{kind}");
     }
+    // Everything a heartbeat has is asked for outright.
+    let page = form("/monitors/new?type=heartbeat").await;
+    assert!(page.contains("id=\"f-grace\"") && !page.contains("id=\"advanced\""));
 
     // An address without a scheme is a website there.
     let filled = form("/monitors/new?url=shop.example%2Fhealth").await;
@@ -885,7 +891,7 @@ async fn the_form_starts_with_what_matters() {
 async fn only_a_new_heartbeat_promises_a_ping_url() {
     let app = app().await;
     let owner = app.setup().await;
-    let promise = "After saving, you get a ping URL";
+    let promise = "Save this monitor to get its ping URL";
     let new = app
         .get("/monitors/new?type=heartbeat")
         .cookie(&owner)
@@ -894,7 +900,7 @@ async fn only_a_new_heartbeat_promises_a_ping_url() {
     let new = &new.ok().text;
     assert!(new.contains(promise));
     // The address stands in for the name of any other type.
-    assert!(new.contains("A heartbeat has no address, so it needs one."));
+    assert!(new.contains("A job has no address, so it needs one."));
     app.post("/monitors")
         .cookie(&owner)
         .form(&[
@@ -917,7 +923,7 @@ async fn only_a_new_heartbeat_promises_a_ping_url() {
     let edit = &edit.ok().text;
     assert!(!edit.contains(promise));
     // Nor once another type was tried and it is a heartbeat again.
-    let fields = "/monitors/check-fields?pinged=1";
+    let fields = "/monitors/check-fields?ping=1";
     assert!(edit.contains(&format!("hx-get=\"{fields}\"")));
     for (path, promised) in [
         (format!("{fields}&type=heartbeat"), false),

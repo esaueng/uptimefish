@@ -19,15 +19,107 @@ use super::{
     FieldErrors, SelectOption, checked, exact_lines, header_lines, header_text, lines, options,
 };
 
-/// Check types, as the form's `type` values.
-pub(crate) const CHECK_TYPES: &[(&str, &str)] = &[
-    ("http", "Website or API (HTTP)"),
-    ("keyword", "Keyword on a page"),
-    ("json", "JSON value"),
-    ("tcp", "TCP port"),
-    ("dns", "DNS record"),
-    ("tls", "TLS certificate"),
-    ("heartbeat", "Heartbeat (cron job pings us)"),
+/// A kind of check, as the form offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckType {
+    /// The form's `type` value.
+    pub value: &'static str,
+    /// Its drawing in `icons.html`.
+    pub icon: &'static str,
+    /// What it watches, in the words of someone who has not met it before.
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+/// Check types, the most used first.
+pub(crate) const CHECK_TYPES: &[CheckType] = &[
+    CheckType {
+        value: "http",
+        icon: "globe",
+        label: "Website or API",
+        hint: "An address is up and answers as it should",
+    },
+    CheckType {
+        value: "keyword",
+        icon: "text",
+        label: "Words on a page",
+        hint: "A page still says what it should",
+    },
+    CheckType {
+        value: "heartbeat",
+        icon: "heart",
+        label: "Cron job or script",
+        hint: "Your job tells us it ran",
+    },
+    CheckType {
+        value: "tcp",
+        icon: "plug",
+        label: "Is a port open?",
+        hint: "Any TCP port on a server",
+    },
+    CheckType {
+        value: "tls",
+        icon: "lock",
+        label: "Certificate expiry",
+        hint: "A warning before it lapses",
+    },
+    CheckType {
+        value: "dns",
+        icon: "server",
+        label: "DNS record",
+        hint: "A name still points where it should",
+    },
+    CheckType {
+        value: "json",
+        icon: "braces",
+        label: "Value in an API answer",
+        hint: "A field in the JSON is what it should be",
+    },
+];
+
+/// A length of time to choose with one click, in place of counting seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Preset {
+    pub seconds: u32,
+    pub label: &'static str,
+}
+
+impl Preset {
+    /// Whether the field holds this length of time.
+    pub(crate) fn is(&self, value: &str) -> bool {
+        value.trim().parse() == Ok(self.seconds)
+    }
+}
+
+const fn preset(seconds: u32, label: &'static str) -> Preset {
+    Preset { seconds, label }
+}
+
+/// How often to check.
+const CHECK_PRESETS: &[Preset] = &[
+    preset(30, "30 sec"),
+    preset(60, "1 min"),
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(3600, "1 hour"),
+];
+
+/// How often a job runs.
+const JOB_PRESETS: &[Preset] = &[
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(3600, "1 hour"),
+    preset(21_600, "6 hours"),
+    preset(86_400, "1 day"),
+];
+
+/// How late a job may be.
+const GRACE_PRESETS: &[Preset] = &[
+    preset(60, "1 min"),
+    preset(300, "5 min"),
+    preset(900, "15 min"),
+    preset(1800, "30 min"),
+    preset(3600, "1 hour"),
 ];
 
 const METHODS: &[(&str, &str)] = &[("GET", "GET"), ("HEAD", "HEAD")];
@@ -42,8 +134,8 @@ const RECORD_TYPES: &[(&str, &str)] = &[
 ];
 
 const JSON_EXPECTS: &[(&str, &str)] = &[
-    ("exists", "has any value"),
-    ("equals", "equals the value below"),
+    ("exists", "be there, whatever it says"),
+    ("equals", "be exactly the value below"),
 ];
 
 /// A monitor as the form's fields. Durations are in whole seconds.
@@ -82,6 +174,9 @@ pub(crate) struct MonitorForm {
     /// Where it runs from: `server`, or an agent's id. Left out (while
     /// agents are disabled) keeps where it runs from.
     pub runs_from: Option<String>,
+    /// The monitor being edited has a ping URL, which saving keeps.
+    #[serde(skip)]
+    pub has_ping_url: bool,
     /// The names of a copied monitor's headers whose values were left
     /// behind, see [`Self::copy_of`].
     #[serde(skip)]
@@ -93,7 +188,7 @@ pub(crate) struct MonitorForm {
     pub ticked: BTreeMap<String, String>,
 }
 
-/// A setting folded away under "More settings", for its summary.
+/// A setting folded away under "Advanced", for its summary.
 pub(crate) struct Held {
     /// The field, by which `fields.js` keeps the value current.
     pub field: &'static str,
@@ -121,14 +216,15 @@ fn is_plain(header: &str) -> bool {
 impl MonitorForm {
     /// A blank form for a new monitor of `kind`, with sensible defaults.
     pub(crate) fn new(kind: &str) -> Self {
-        let kind = if CHECK_TYPES.iter().any(|(value, _)| *value == kind) {
+        let kind = if CHECK_TYPES.iter().any(|check| check.value == kind) {
             kind
         } else {
             "http"
         };
         Self {
             kind: kind.to_owned(),
-            interval: "60".into(),
+            // A website is worth a look each minute; most jobs run each day.
+            interval: if kind == "heartbeat" { "86400" } else { "60" }.into(),
             timeout: "10".into(),
             failure_threshold: "1".into(),
             method: "GET".into(),
@@ -142,7 +238,7 @@ impl MonitorForm {
             },
             record_type: "A".into(),
             min_days: "14".into(),
-            grace: "300".into(),
+            grace: "3600".into(),
             ..Self::default()
         }
     }
@@ -311,9 +407,40 @@ impl MonitorForm {
             }
     }
 
-    /// The type choices, with this form's selected.
-    pub(crate) fn type_options(&self) -> Vec<SelectOption> {
-        options(CHECK_TYPES, &self.kind)
+    /// The kinds of check to pick from.
+    pub(crate) fn types(&self) -> &'static [CheckType] {
+        CHECK_TYPES
+    }
+
+    /// This form's kind of check. A form posted with an unknown one shows
+    /// none as picked, but still reads as the first.
+    pub(crate) fn chosen(&self) -> &'static CheckType {
+        CHECK_TYPES
+            .iter()
+            .find(|check| check.value == self.kind)
+            .unwrap_or(&CHECK_TYPES[0])
+    }
+
+    /// What the name is for. Only a heartbeat has no address to be named
+    /// after.
+    pub(crate) fn name_hint(&self) -> &'static str {
+        if self.is_active() {
+            "Shown in alerts and on status pages. Leave it blank to use the address."
+        } else {
+            "Shown in alerts and on status pages. A job has no address, so it needs one."
+        }
+    }
+
+    pub(crate) fn interval_presets(&self) -> &'static [Preset] {
+        if self.is_active() {
+            CHECK_PRESETS
+        } else {
+            JOB_PRESETS
+        }
+    }
+
+    pub(crate) fn grace_presets(&self) -> &'static [Preset] {
+        GRACE_PRESETS
     }
 
     pub(crate) fn method_options(&self) -> Vec<SelectOption> {
@@ -328,35 +455,28 @@ impl MonitorForm {
         options(JSON_EXPECTS, &self.json_expect)
     }
 
-    /// The fields under "More settings".
-    const MORE: [&'static str; 6] = [
-        "timeout",
-        "failure_threshold",
-        "method",
-        "accepted_status",
-        "headers",
-        "sni",
-    ];
-
-    /// Whether "More settings" starts open: something in it is not the
-    /// usual value, has an error, or needs entering again.
-    pub(crate) fn opens_more(&self, errors: &FieldErrors) -> bool {
-        let usual = Self::new(&self.kind);
-        let request = || {
-            self.method != usual.method
-                || self.accepted_status.trim() != usual.accepted_status
-                || !self.headers.trim().is_empty()
-                || !self.follows_redirects()
-        };
+    /// Whether an option most people leave alone was changed, or needs
+    /// putting right or entering again, so the form shows them unfolded.
+    pub(crate) fn shows_advanced(&self, errors: &FieldErrors) -> bool {
         !self.withheld.is_empty()
-            || Self::MORE.iter().any(|field| errors.has(field))
-            || self.failure_threshold.trim() != usual.failure_threshold
-            || (self.is_active() && self.timeout.trim() != usual.timeout)
-            || (self.is_http() && request())
+            || ["timeout", "method", "accepted_status", "headers", "sni"]
+                .iter()
+                .any(|field| errors.has(field))
+            || self.timeout.trim() != Self::new(&self.kind).timeout
+            || (self.is_http() && self.has_request_options())
             || (self.kind == "tls" && !self.sni.trim().is_empty())
     }
 
-    /// What "More settings" holds, said beside it while it is closed.
+    /// Whether the request differs from a plain GET.
+    fn has_request_options(&self) -> bool {
+        let plain = Self::new(&self.kind);
+        self.method != plain.method
+            || self.accepted_status.trim() != plain.accepted_status
+            || !self.headers.trim().is_empty()
+            || !self.follows_redirects()
+    }
+
+    /// What "Advanced" holds, said beside it while it is closed.
     pub(crate) fn held(&self) -> Vec<Held> {
         let held = |field, label, value| Held {
             field,
@@ -368,11 +488,6 @@ impl MonitorForm {
             let timeout = format!("{} s", self.timeout.trim());
             all.push(held("timeout", "Timeout", timeout));
         }
-        let failures = match self.failure_threshold.trim() {
-            "1" => "1 failure".to_owned(),
-            n => format!("{n} failures"),
-        };
-        all.push(held("failure_threshold", "Down after", failures));
         if self.is_http() {
             let redirects = if self.follows_redirects() {
                 "followed"
@@ -391,7 +506,7 @@ impl MonitorForm {
         }
         if self.kind == "tls" {
             let sni = match self.sni.trim() {
-                "" => "the host".to_owned(),
+                "" => "as above".to_owned(),
                 name => name.to_owned(),
             };
             all.push(held("sni", "Server name", sni));
@@ -552,10 +667,11 @@ impl MonitorForm {
                 })
             }
             "tcp" => {
-                let port = self.port(errors)?;
+                let host = self.server(errors);
+                let port = self.port(errors);
                 Some(Check::Tcp(TcpCheck {
-                    host: self.host.trim().to_owned(),
-                    port,
+                    host: host?,
+                    port: port?,
                 }))
             }
             "dns" => {
@@ -567,8 +683,14 @@ impl MonitorForm {
                     "NS" => DnsRecordType::Ns,
                     _ => DnsRecordType::A,
                 };
+                let name = filled(
+                    &self.dns_name,
+                    "dns_name",
+                    "Enter the domain, such as example.com.",
+                    errors,
+                );
                 Some(Check::Dns(DnsCheck {
-                    name: self.dns_name.trim().to_owned(),
+                    name: name?,
                     record_type,
                     // TXT values match byte for byte, outer spaces included.
                     expected_values: if record_type == DnsRecordType::Txt {
@@ -579,11 +701,12 @@ impl MonitorForm {
                 }))
             }
             "tls" => {
+                let host = self.server(errors);
                 let port = self.port(errors);
                 let min_days = number::<u32>(&self.min_days, "min_days", errors);
                 let sni = self.sni.trim();
                 Some(Check::Tls(TlsCheck {
-                    host: self.host.trim().to_owned(),
+                    host: host?,
                     port: port?,
                     sni: (!sni.is_empty()).then(|| sni.to_owned()),
                     min_days_remaining: min_days?,
@@ -602,25 +725,22 @@ impl MonitorForm {
         }
     }
 
+    fn server(&self, errors: &mut FieldErrors) -> Option<String> {
+        let message = "Enter the server, such as example.com.";
+        filled(&self.host, "host", message, errors)
+    }
+
     fn port(&self, errors: &mut FieldErrors) -> Option<u16> {
         number::<u16>(&self.port, "port", errors)
     }
 
     fn http(&self, errors: &mut FieldErrors) -> Option<HttpCheck> {
-        let url = match parse_url(self.url.trim()) {
-            Ok(url) => Some(url),
-            Err(_) => {
-                errors.add(
-                    "url",
-                    if self.url.trim().is_empty() {
-                        "Enter an address, such as example.com."
-                    } else {
-                        "Enter a full URL, such as https://example.com/health."
-                    },
-                );
-                None
-            }
+        let url = match self.url.trim() {
+            "" => Err("Enter the address, such as example.com."),
+            typed => parse_url(typed)
+                .map_err(|_| "That is not a web address. Try something like example.com."),
         };
+        let url = url.map_err(|message| errors.add("url", message)).ok();
         let method = match self.method.as_str() {
             "HEAD" => HttpMethod::Head,
             _ => HttpMethod::Get,
@@ -868,7 +988,22 @@ pub(crate) fn target(check: &Check) -> String {
     }
 }
 
-fn endpoint(host: &str, port: u16) -> String {
+/// A field that may not be empty, trimmed.
+fn filled(
+    value: &str,
+    field: &'static str,
+    message: &'static str,
+    errors: &mut FieldErrors,
+) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        errors.add(field, message);
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+pub(crate) fn endpoint(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -1289,7 +1424,7 @@ mod tests {
         let mut copy = MonitorForm::copy_of(&original);
         assert_eq!(copy.headers, "Accept: application/json");
         assert_eq!(copy.withheld, ["X-Token", "cookie"]);
-        assert!(copy.opens_more(&FieldErrors::default()));
+        assert!(copy.shows_advanced(&FieldErrors::default()));
         // One entered again is no longer missing.
         copy.headers.push_str("\nCookie: id=new");
         copy.still_withheld(&original);

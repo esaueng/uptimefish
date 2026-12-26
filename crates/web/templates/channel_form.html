@@ -1,23 +1,35 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% block content %}
-
-<div class="page-head"><h2>{{ layout.title }}</h2></div>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/channels">Notification channels</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ layout.title }}</span></nav>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form" novalidate>
-  {% call m::input("name", "Name", form.name, "text", "Such as On-call or #alerts.", errors) %}{% endcall %}
-  <div class="field">
-    <label for="f-kind">Kind</label>
-    <select id="f-kind" autocomplete="off" name="kind" hx-get="/channels/fields" hx-target="#kind-fields" hx-swap="innerHTML" hx-trigger="change"{% if let Some(id) = channel %} hx-vals='{"channel": "{{ id }}"}'{% endif %}>
-      {% for option in form.kind_options() %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-    </select>
-  </div>
-  <div id="kind-fields" aria-live="polite">
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="card form" novalidate>
+  <h2>{{ layout.title }}</h2>
+  {#- Radio cards that swap in the kind's own fields. The request is the
+      group's, so it sends the kind alone, never what was typed below. -#}
+  <fieldset class="choice" id="f-kind" hx-get="/channels/fields" hx-include="this" hx-target="#kind-fields" hx-swap="innerHTML" hx-trigger="change" hx-sync="this:replace"{% if let Some(id) = channel %} hx-vals='{"channel": "{{ id }}"}'{% endif %}>
+    <legend class="label">Where should alerts go?</legend>
+    <div class="picker picker-kinds">
+      {% for option in form.kind_choices() %}
+      <label class="pick"><input type="radio" name="kind" value="{{ option.value }}"{% if option.selected %} checked{% endif %} autocomplete="off">{% call i::icon(option.icon) %}{% endcall %}<b>{{ option.label }}</b><span class="hint">{{ option.hint }}</span></label>
+      {% endfor %}
+    </div>
+    {% if let Some(message) = errors.get("kind") %}<p class="error" id="e-kind">{{ message }}</p>{% endif %}
+  </fieldset>
+  {% call m::input("name", "Name", form.name, "text", "How you will recognise it, such as On-call or #alerts.", errors) %}{% endcall %}
+  <div id="kind-fields">
     {% include "channel_fields.html" %}
   </div>
-  {% call m::checkbox("enabled", "Enabled", form.is_enabled(), "Disabled channels send nothing.") %}{% endcall %}
+  {% call m::checkbox("enabled", "Send alerts through this channel", form.is_enabled(), "Turn it off to keep its settings but send nothing.") %}{% endcall %}
+  {% if monitors > 0 %}
+  <div class="field check">
+    <input id="f-existing" name="existing" type="checkbox" value="on"{% if form.is_for_existing() %} checked{% endif %}>
+    <label for="f-existing">Also use it for the {% if monitors == 1 %}monitor{% else %}{{ monitors }} monitors{% endif %} I already have <span class="hint">Their other channels stay as they are.</span></label>
+  </div>
+  {% endif %}
   <div class="form-actions">
-    <button type="submit" class="button primary">Save channel</button>
+    <button type="submit" class="button primary">{% if channel.is_some() %}Save changes{% else %}Add channel{% endif %}</button>
     <a class="button subtle" href="/channels">Cancel</a>
   </div>
 </form>

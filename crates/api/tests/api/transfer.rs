@@ -129,6 +129,7 @@ async fn native_export_and_import_round_trip_across_accounts() {
     assert!(redacted.body["channels"][0].get("config").is_none());
     assert_eq!(redacted.body["channels"][0]["redacted"]["kind"], "slack");
     assert!(!redacted.body.to_string().contains("SECRET"));
+    assert_eq!(redacted.body["status_pages"][0].get("look"), None);
 
     // Secrets are never served over HTTP, even to the owner.
     app.get("/api/v1/export?include_secrets=true")
@@ -151,6 +152,8 @@ async fn native_export_and_import_round_trip_across_accounts() {
         "config": {"kind": "slack", "url": "https://hooks.slack.com/services/T00/B00/SECRET"}
     });
     bundle["status_pages"][0]["slug"] = json!("other-status");
+    // Exports made while pages had a choice of looks still import.
+    bundle["status_pages"][0]["look"] = json!("plain");
 
     // Dry-run first writes nothing.
     let preview = app

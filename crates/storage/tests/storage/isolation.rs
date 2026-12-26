@@ -116,7 +116,6 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
         published: true,
         custom_hostname: None,
         bar_window: Some(uptimefish_storage::BarWindow::Days90),
-        look: Default::default(),
         subscriptions_enabled: Some(false),
         use_theme: None,
     };
@@ -243,7 +242,9 @@ async fn accounts_cannot_touch_each_other(store: Arc<dyn Storage>) {
     );
     not_found(store.delete_channel(b.id, a_channel.id).await);
     not_found(store.set_monitor_channels(b.id, m, &[]).await);
+    not_found(store.add_monitor_channel(b.id, m, a_channel.id).await);
     not_found(store.monitor_channels(b.id, m).await);
+    assert!(store.channel_links(b.id).await.unwrap().is_empty());
     assert!(
         store
             .deliveries(b.id, Page::first(10))

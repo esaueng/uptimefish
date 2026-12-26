@@ -1,8 +1,13 @@
-{#- The banner over the dashboard table naming the monitors that are down.
-    The page renders it in place; the table's poll carries it out of band
-    (`oob`), so a filter, which swaps the whole #monitors, never strands it. -#}
-{% macro incident_banner(down, oob) -%}
-<div id="incident-banner"{% if oob %} hx-swap-oob="true"{% endif %}>{% if !down.is_empty() %}<p class="notice error incident-note"><a class="signal" href="/incidents" aria-label="View incidents, {{ down.len() }} down">{{ down.len() }} down</a>
-{%- for monitor in down.iter().take(3) %}{% if loop.index0 > 0 %},{% endif %} <a href="/monitors/{{ monitor.id }}">{{ monitor.name }}</a>{% if let Some(since) = monitor.since %} <time datetime="{{ since.iso }}" data-relative title="{{ since.exact }}">{{ since.words }}</time>{% endif %}{% endfor %}
-{%- if down.len() > 3 %} and {{ down.len() - 3 }} more{% endif %}</p>{% endif %}</div>
+{#- The dashboard's headline: how the monitors are doing, in a sentence, and
+    the ones that are down by name. The page renders it in place; the
+    table's poll carries it out of band (`oob`), so it is never older than
+    the rows. Filters bring it along too (`hx-select-oob`). -#}
+{% macro incident_banner(table, oob) -%}
+<div id="incident-banner"{% if oob %} hx-swap-oob="true"{% endif %}>
+<h1>{{ table.headline }}</h1>
+{% if table.down.is_empty() %}<p class="hero-detail">{{ table.detail }}</p>{% else -%}
+<p class="hero-detail">{% for monitor in table.down.iter().take(3) %}<span><a class="link" id="down-{{ monitor.id }}" href="/monitors/{{ monitor.id }}">{{ monitor.name }}</a>{% if let Some(since) = monitor.since %} <time datetime="{{ since.iso }}" data-relative title="{{ since.exact }}">{{ since.words }}</time>{% endif %}{% if !loop.last %},{% endif %}</span> {% endfor %}
+{%- if table.down.len() > 3 %}<span>and <a class="link" id="down-more" href="/?status=down">{{ table.down.len() - 3 }} more</a></span>{% endif %}</p>
+{%- endif %}
+</div>
 {%- endmacro %}

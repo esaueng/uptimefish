@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::harness::app;
 
-/// The Fish look's own dark colours: a pack that passes every check.
+/// The Fish theme's own dark colours: a pack that passes every check.
 pub fn harbour() -> Value {
     json!({
         "schema": 1,
@@ -210,7 +210,7 @@ async fn status_pages_opt_into_the_theme_and_keep_it_when_left_out() {
     let created = app
         .post("/api/v1/status-pages")
         .auth(&owner)
-        .json(json!({ "slug": "acme", "title": "Acme", "look": "fish" }))
+        .json(json!({ "slug": "acme", "title": "Acme" }))
         .send()
         .await;
     created.expect(StatusCode::CREATED, "");
@@ -233,7 +233,6 @@ async fn status_pages_opt_into_the_theme_and_keep_it_when_left_out() {
         .await;
     kept.expect(StatusCode::OK, "");
     assert_eq!(kept.body["use_theme"], true);
-    assert_eq!(kept.body["look"], "fish");
 }
 
 /// Agents start from the Fish colours rather than inventing all of them:
@@ -361,7 +360,7 @@ async fn the_guides_status_page_steps_keep_the_page() {
     let read = app.get(&path).auth(&owner).send().await;
 
     // As THEMING.md says: keep these, drop section ids and the rest, and
-    // set the look and the theme.
+    // set the theme.
     let mut body = read.body.clone();
     let page = body.as_object_mut().unwrap();
     for key in [
@@ -376,13 +375,11 @@ async fn the_guides_status_page_steps_keep_the_page() {
     for section in page["sections"].as_array_mut().unwrap() {
         section.as_object_mut().unwrap().remove("id");
     }
-    page.insert("look".into(), json!("fish"));
     page.insert("use_theme".into(), json!(true));
 
     let updated = app.put(&path).auth(&owner).json(body).send().await;
     updated.expect(StatusCode::OK, "");
     assert_eq!(updated.body["use_theme"], true);
-    assert_eq!(updated.body["look"], "fish");
     for key in [
         "slug",
         "title",

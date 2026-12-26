@@ -2,7 +2,10 @@
 //! from Uptime Fish, Uptime Worker (`wgsglobalservices/uptimeworker`), or
 //! Uptime Kuma JSON backups.
 
+use std::error::Error;
+
 use askama::Template;
+use axum::extract::multipart::MultipartError;
 use axum::extract::{Multipart, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +24,8 @@ use crate::state::WebState;
 /// Extra multipart overhead allowed above `MAX_IMPORT_BYTES` for boundaries
 /// and form fields.
 pub(crate) const MAX_MULTIPART_BYTES: usize = MAX_IMPORT_BYTES + 256 * 1024;
+
+const NOT_JSON: &str = "This is not a JSON file. Choose the .json file you exported.";
 
 /// Keep the uploaded/pasted JSON in the form after a dry-run preview up to
 /// this size so the user can review and click Import immediately.
@@ -47,8 +52,6 @@ struct PingIssuedView {
 
 struct ReportView {
     dry_run: bool,
-    source_format: &'static str,
-    mode: &'static str,
     summary_class: &'static str,
     headline: String,
     details: Vec<String>,
@@ -59,128 +62,84 @@ struct ReportView {
 impl ReportView {
     fn from_report(report: ImportReport) -> Self {
         let c = &report.counts;
-        let mut details = Vec::new();
-        let push_part = |list: &mut Vec<String>, count: usize, singular: &str, plural: &str| {
-            if count > 0 {
-                list.push(format!(
-                    "{count} {}",
-                    if count == 1 { singular } else { plural }
-                ));
-            }
-        };
-        let verb = if report.dry_run {
-            "to create"
+        let (create, update) = if report.dry_run {
+            ("to create", "to update")
         } else {
-            "created"
+            ("created", "updated")
         };
-        let upd_verb = if report.dry_run {
-            "to update"
-        } else {
-            "updated"
-        };
-        if c.monitors_created > 0 {
-            details.push(format!("{} monitors {verb}", c.monitors_created));
-        }
-        if c.monitors_updated > 0 {
-            details.push(format!("{} monitors {upd_verb}", c.monitors_updated));
-        }
-        push_part(
-            &mut details,
-            c.monitors_skipped,
-            "monitor skipped",
-            "monitors skipped",
-        );
-        push_part(
-            &mut details,
-            c.monitors_unsupported,
-            "monitor unsupported",
-            "monitors unsupported",
-        );
-        push_part(
-            &mut details,
-            c.monitors_failed,
-            "monitor failed",
-            "monitors failed",
-        );
-        if c.groups_created > 0 {
-            details.push(format!("{} groups {verb}", c.groups_created));
-        }
-        if c.tags_created > 0 {
-            details.push(format!("{} tags {verb}", c.tags_created));
-        }
-        if c.channels_created > 0 {
-            details.push(format!("{} channels {verb}", c.channels_created));
-        }
-        if c.channels_updated > 0 {
-            details.push(format!("{} channels {upd_verb}", c.channels_updated));
-        }
-        push_part(
-            &mut details,
-            c.channels_skipped,
-            "channel skipped",
-            "channels skipped",
-        );
-        push_part(
-            &mut details,
-            c.channels_unsupported,
-            "channel unsupported",
-            "channels unsupported",
-        );
-        push_part(
-            &mut details,
-            c.channels_failed,
-            "channel failed",
-            "channels failed",
-        );
-        if c.status_pages_created > 0 {
-            details.push(format!("{} status pages {verb}", c.status_pages_created));
-        }
-        if c.status_pages_updated > 0 {
-            details.push(format!(
-                "{} status pages {upd_verb}",
-                c.status_pages_updated
-            ));
-        }
-        push_part(
-            &mut details,
-            c.status_pages_skipped,
-            "status page skipped",
-            "status pages skipped",
-        );
-        push_part(
-            &mut details,
-            c.status_pages_failed,
-            "status page failed",
-            "status pages failed",
-        );
-        if c.maintenance_created > 0 {
-            details.push(format!(
-                "{} maintenance windows {verb}",
-                c.maintenance_created
-            ));
-        }
-        push_part(
-            &mut details,
-            c.maintenance_skipped,
-            "maintenance window skipped",
-            "maintenance windows skipped",
-        );
-        push_part(
-            &mut details,
-            c.maintenance_unsupported,
-            "maintenance window unsupported",
-            "maintenance windows unsupported",
-        );
-        push_part(
-            &mut details,
-            c.maintenance_failed,
-            "maintenance window failed",
-            "maintenance windows failed",
-        );
+        let parts = [
+            (c.monitors_created, "monitor", "monitors", create),
+            (c.monitors_updated, "monitor", "monitors", update),
+            (c.monitors_skipped, "monitor", "monitors", "skipped"),
+            (c.monitors_unsupported, "monitor", "monitors", "unsupported"),
+            (c.monitors_failed, "monitor", "monitors", "failed"),
+            (c.groups_created, "group", "groups", create),
+            (c.tags_created, "tag", "tags", create),
+            (c.channels_created, "channel", "channels", create),
+            (c.channels_updated, "channel", "channels", update),
+            (c.channels_skipped, "channel", "channels", "skipped"),
+            (c.channels_unsupported, "channel", "channels", "unsupported"),
+            (c.channels_failed, "channel", "channels", "failed"),
+            (
+                c.status_pages_created,
+                "status page",
+                "status pages",
+                create,
+            ),
+            (
+                c.status_pages_updated,
+                "status page",
+                "status pages",
+                update,
+            ),
+            (
+                c.status_pages_skipped,
+                "status page",
+                "status pages",
+                "skipped",
+            ),
+            (
+                c.status_pages_failed,
+                "status page",
+                "status pages",
+                "failed",
+            ),
+            (
+                c.maintenance_created,
+                "maintenance window",
+                "maintenance windows",
+                create,
+            ),
+            (
+                c.maintenance_skipped,
+                "maintenance window",
+                "maintenance windows",
+                "skipped",
+            ),
+            (
+                c.maintenance_unsupported,
+                "maintenance window",
+                "maintenance windows",
+                "unsupported",
+            ),
+            (
+                c.maintenance_failed,
+                "maintenance window",
+                "maintenance windows",
+                "failed",
+            ),
+        ];
+        let details = parts
+            .into_iter()
+            .filter(|(count, ..)| *count > 0)
+            .map(|(count, one, many, what)| {
+                format!("{count} {} {what}", if count == 1 { one } else { many })
+            })
+            .collect();
 
         let headline = if report.dry_run {
             format!(
-                "Preview ready ({} format) — nothing has been saved yet.",
+                "Preview ready ({} format). Nothing has been saved yet.",
                 report.source_format.label()
             )
         } else {
@@ -209,8 +168,6 @@ impl ReportView {
 
         Self {
             dry_run: report.dry_run,
-            source_format: report.source_format.label(),
-            mode: report.mode.as_str(),
             summary_class,
             headline,
             details,
@@ -257,6 +214,47 @@ struct TransferPage {
     uptimeworker_snippet: &'static str,
     errors: FieldErrors,
     report: Option<ReportView>,
+}
+
+impl TransferPage {
+    /// Whether this page answers a preview.
+    fn previewed(&self) -> bool {
+        self.report.as_ref().is_some_and(|report| report.dry_run)
+    }
+
+    /// Whether what was previewed is still in the form, ready to import. A
+    /// large file is not echoed, so it has to be chosen again.
+    fn can_import_now(&self) -> bool {
+        self.previewed() && !self.pasted_json.is_empty()
+    }
+
+    /// Whether the steps are folded away under a report, which is then what
+    /// matters on the page.
+    fn steps_folded(&self) -> bool {
+        self.report.is_some() && (self.can_import_now() || !self.previewed())
+    }
+}
+
+/// Whether an upload could not be read because it goes over the body limit.
+/// `MultipartError::status` misses it once a layer has wrapped the body.
+fn is_too_large(error: &MultipartError) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// The answer to an upload that could not be read.
+fn refused(too_large: bool) -> StatusCode {
+    if too_large {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
 }
 
 async fn render_page(
@@ -343,11 +341,19 @@ pub(crate) async fn import_submit(
         let field = match form.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(_) => {
+            Err(error) => {
+                let too_large = is_too_large(&error);
                 let mut errors = FieldErrors::default();
-                errors.add("", "The upload could not be read. Try again.");
+                errors.add(
+                    "",
+                    if too_large {
+                        "The upload is larger than the 10 MiB limit."
+                    } else {
+                        "The upload could not be read. Try again."
+                    },
+                );
                 let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
-                return html_with(StatusCode::BAD_REQUEST, &page);
+                return html_with(refused(too_large), &page);
             }
         };
         let Some(name) = field.name().map(str::to_owned) else {
@@ -371,13 +377,21 @@ pub(crate) async fn import_submit(
                             bytes.extend_from_slice(&chunk);
                         }
                         Ok(None) => break,
-                        Err(_) => {
+                        Err(error) => {
+                            let too_large = is_too_large(&error);
                             let mut errors = FieldErrors::default();
-                            errors.add("file", "The uploaded file could not be read.");
+                            errors.add(
+                                "file",
+                                if too_large {
+                                    "The file is larger than the 10 MiB limit."
+                                } else {
+                                    "The uploaded file could not be read."
+                                },
+                            );
                             let page =
                                 render_page(&state, &user, mode_str, pasted_text, errors, None)
                                     .await?;
-                            return html_with(StatusCode::BAD_REQUEST, &page);
+                            return html_with(refused(too_large), &page);
                         }
                     }
                 }
@@ -397,12 +411,20 @@ pub(crate) async fn import_submit(
                     }
                     pasted_text = text;
                 }
-                Err(_) => {
+                Err(error) => {
+                    let too_large = is_too_large(&error);
                     let mut errors = FieldErrors::default();
-                    errors.add("json", "The pasted JSON could not be read.");
+                    errors.add(
+                        "json",
+                        if too_large {
+                            "The pasted JSON is larger than the 10 MiB limit."
+                        } else {
+                            "The pasted JSON could not be read."
+                        },
+                    );
                     let page =
                         render_page(&state, &user, mode_str, String::new(), errors, None).await?;
-                    return html_with(StatusCode::BAD_REQUEST, &page);
+                    return html_with(refused(too_large), &page);
                 }
             },
             "mode" => {
@@ -428,12 +450,13 @@ pub(crate) async fn import_submit(
     };
     let dry_run = action.trim().eq_ignore_ascii_case("preview");
 
+    let from_file = file_bytes.is_some();
     let raw_text = if let Some(bytes) = file_bytes {
         match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => {
                 let mut errors = FieldErrors::default();
-                errors.add("file", "The file must be UTF-8 encoded JSON.");
+                errors.add("file", NOT_JSON);
                 let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
                 return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
             }
@@ -444,7 +467,10 @@ pub(crate) async fn import_submit(
 
     if raw_text.trim().is_empty() {
         let mut errors = FieldErrors::default();
-        errors.add("file", "Choose a JSON file or paste JSON below.");
+        errors.add(
+            "file",
+            "Choose the .json file you exported, or paste its JSON below.",
+        );
         let page = render_page(&state, &user, mode_str, pasted_text, errors, None).await?;
         return html_with(StatusCode::UNPROCESSABLE_ENTITY, &page);
     }
@@ -453,8 +479,17 @@ pub(crate) async fn import_submit(
         Ok(value) => value,
         Err(error) => {
             let mut errors = FieldErrors::default();
-            errors.add("json", format!("Invalid JSON: {error}"));
-            let echo = if raw_text.len() <= MAX_PREVIEW_ECHO_BYTES {
+            let (field, message) = if from_file {
+                ("file", NOT_JSON)
+            } else {
+                (
+                    "json",
+                    "This is not JSON. Paste everything in the .json file you exported.",
+                )
+            };
+            errors.add(field, format!("{message} What went wrong: {error}."));
+            // What was pasted stays to be corrected; another file is chosen.
+            let echo = if !from_file && raw_text.len() <= MAX_PREVIEW_ECHO_BYTES {
                 raw_text
             } else {
                 String::new()

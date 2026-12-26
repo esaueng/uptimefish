@@ -1,7 +1,8 @@
 //! Maintenance windows: planned periods when some monitors are expected to
 //! fail. Their checks still run and are shown, but do not count towards
-//! uptime, change status or alert. Times are entered in UTC; the list shows
-//! them in the reader's own zone and the form says what they are there.
+//! uptime, change status or alert. Times are in UTC here; the list shows
+//! them in the reader's own time zone (`time.js`), in which they are entered
+//! too (`quickfill.js`).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,7 +14,8 @@ use axum::response::Response;
 use uptimefish_api::actions::{self, WindowInput};
 use uptimefish_core::{MonitorId, Timestamp};
 use uptimefish_storage::{
-    MaintenanceFilter, MaintenanceId, MaintenanceWindow, MonitorRecord, Page,
+    MAX_DESCRIPTION_BYTES, MAX_NAME_BYTES, MaintenanceFilter, MaintenanceId, MaintenanceWindow,
+    MonitorRecord, Page,
 };
 
 use super::monitors::path_id;
@@ -30,6 +32,8 @@ use crate::state::WebState;
 const LIST_LIMIT: u32 = 100;
 /// Monitors named in a list row before "and N more".
 const NAMED: usize = 3;
+/// Past windows shown before the rest are folded away.
+const PAST_SHOWN: usize = 5;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
@@ -82,13 +86,17 @@ pub(crate) struct WindowForm {
 #[template(path = "maintenance.html")]
 struct ListPage {
     layout: Layout,
-    current: Vec<WindowRow>,
+    active: Vec<WindowRow>,
+    /// The next one first.
+    upcoming: Vec<WindowRow>,
     past: Vec<WindowRow>,
+    /// Past windows folded away.
+    older: Vec<WindowRow>,
 }
 
 impl ListPage {
     fn searched(&self) -> bool {
-        self.current.len() + self.past.len() > UNSEARCHED
+        self.active.len() + self.upcoming.len() + self.past.len() + self.older.len() > UNSEARCHED
     }
 }
 
@@ -107,9 +115,14 @@ impl FormPage {
         self.form.monitors.len() > UNSEARCHED
     }
 
-    /// The lengths offered next to the end, in minutes.
+    /// The lengths offered under the times, in minutes.
     fn lengths(&self) -> &'static [(u32, &'static str)] {
-        &[(30, "30 min"), (60, "1 h"), (120, "2 h"), (240, "4 h")]
+        &[
+            (30, "30 min"),
+            (60, "1 hour"),
+            (120, "2 hours"),
+            (240, "4 hours"),
+        ]
     }
 }
 
@@ -210,14 +223,36 @@ impl WindowForm {
         }
     }
 
-    /// The window to store, or what is wrong with the fields.
-    fn input(&self) -> Result<WindowInput, FieldErrors> {
+    /// The window to store, or what is wrong with the fields. `stored` is
+    /// the one being edited.
+    fn input(
+        &self,
+        stored: Option<&MaintenanceWindow>,
+        now: Timestamp,
+    ) -> Result<WindowInput, FieldErrors> {
         let mut errors = FieldErrors::default();
         if self.title.trim().is_empty() {
             errors.add("title", "Give the window a title.");
+        } else if self.title.trim().len() > MAX_NAME_BYTES {
+            errors.add("title", "Shorten the title.");
         }
-        let starts = format::parse_datetime_local(&self.starts_at);
-        let ends = format::parse_datetime_local(&self.ends_at);
+        if self.description.trim().len() > MAX_DESCRIPTION_BYTES {
+            errors.add("description", "Shorten the description.");
+        }
+        // Times left alone stay as they are, seconds and all, so a window
+        // that is over can still have its words changed.
+        let kept = stored.filter(|window| {
+            format::datetime_local(window.starts_at) == self.starts_at
+                && format::datetime_local(window.ends_at) == self.ends_at
+        });
+        let starts = kept.map_or_else(
+            || format::parse_datetime_local(&self.starts_at),
+            |window| Some(window.starts_at),
+        );
+        let ends = kept.map_or_else(
+            || format::parse_datetime_local(&self.ends_at),
+            |window| Some(window.ends_at),
+        );
         if starts.is_none() {
             errors.add("starts_at", "Enter a date and time.");
         }
@@ -228,6 +263,9 @@ impl WindowForm {
             && ends <= starts
         {
             errors.add("ends_at", "The window must end after it starts.");
+        } else if kept.is_none() && ends.is_some_and(|ends| ends <= now) {
+            // It would silence nobody.
+            errors.add("ends_at", "This has already ended. Choose a later time.");
         }
         let monitors: Vec<MonitorId> = self
             .monitors
@@ -302,7 +340,7 @@ fn row(window: &MaintenanceWindow, names: &HashMap<MonitorId, &str>, now: Timest
     }
 }
 
-/// `GET /maintenance`: current and planned windows, then past ones.
+/// `GET /maintenance`: windows in progress, then planned, then past ones.
 pub(crate) async fn list(
     State(state): State<WebState>,
     user: SignedIn,
@@ -329,16 +367,21 @@ pub(crate) async fn list(
             Page::first(LIST_LIMIT),
         )
         .await?;
-    let mut current: Vec<&MaintenanceWindow> = current.iter().collect();
-    // In progress first, the one that ends next on top, then what is next.
-    current.sort_by_key(|w| {
-        let active = w.is_active(now);
-        (!active, if active { w.ends_at } else { w.starts_at })
-    });
+    let (mut active, mut upcoming): (Vec<_>, Vec<_>) =
+        current.iter().partition(|window| window.is_active(now));
+    // What ends next and what starts next on top.
+    active.sort_by_key(|window| window.ends_at);
+    upcoming.sort_by_key(|window| window.starts_at);
+    let rows = |windows: Vec<&MaintenanceWindow>| -> Vec<WindowRow> {
+        windows.into_iter().map(|w| row(w, &names, now)).collect()
+    };
+    let mut past = rows(past.iter().collect());
     html(&ListPage {
         layout: Layout::signed_in("Maintenance", "maintenance", &user),
-        current: current.iter().map(|w| row(w, &names, now)).collect(),
-        past: past.iter().map(|w| row(w, &names, now)).collect(),
+        active: rows(active),
+        upcoming: rows(upcoming),
+        older: past.split_off(past.len().min(PAST_SHOWN)),
+        past,
     })
 }
 
@@ -447,14 +490,15 @@ async fn save(
     let storage = state.api().storage();
     let account = user.account();
     let now = state.api().now();
-    if let Some(id) = id {
-        // 404 for another account's window before reading the form.
-        storage.maintenance(account, MaintenanceId(id)).await?;
-    }
+    // 404 for another account's window before reading the form.
+    let stored = match id {
+        Some(id) => Some(storage.maintenance(account, MaintenanceId(id)).await?),
+        None => None,
+    };
     let records = storage.monitors(account).await?;
     let mut form = WindowForm::new(None, &records, now);
     form.read(fields);
-    let input = match form.input() {
+    let input = match form.input(stored.as_ref(), now) {
         Ok(input) => input,
         Err(errors) => {
             return html_with(
@@ -483,9 +527,15 @@ async fn save(
             if error.status() == StatusCode::UNPROCESSABLE_ENTITY
                 || error.code() == "window_too_short" =>
         {
+            let field = match error.code() {
+                "window_too_short" => "ends_at",
+                _ => "",
+            };
+            let mut errors = FieldErrors::default();
+            errors.add(field, sentence(error.message()));
             html_with(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &form_page(user, form, FieldErrors::form(sentence(error.message())), id),
+                &form_page(user, form, errors, id),
             )
         }
         Err(error) => Err(error.into()),
@@ -556,6 +606,8 @@ pub(crate) async fn delete(
 
 #[cfg(test)]
 mod tests {
+    use uptimefish_storage::AccountId;
+
     use super::*;
 
     fn form() -> WindowForm {
@@ -581,7 +633,7 @@ mod tests {
 
     #[test]
     fn forms_become_windows() {
-        let input = form().input().unwrap();
+        let input = form().input(None, Timestamp::EPOCH).unwrap();
         assert_eq!(input.title, "Database upgrade");
         assert_eq!(input.monitors, vec![MonitorId(1)]);
         assert_eq!(
@@ -594,15 +646,54 @@ mod tests {
     fn bad_forms_say_why() {
         let mut backwards = form();
         backwards.ends_at = "2026-12-07T01:00".into();
-        assert!(backwards.input().unwrap_err().has("ends_at"));
+        assert!(
+            backwards
+                .input(None, Timestamp::EPOCH)
+                .unwrap_err()
+                .has("ends_at")
+        );
         let mut none = form();
         none.monitors[0].checked = false;
         none.title = " ".into();
-        let errors = none.input().unwrap_err();
+        let errors = none.input(None, Timestamp::EPOCH).unwrap_err();
         assert!(errors.has("monitors") && errors.has("title"));
         let mut garbled = form();
         garbled.starts_at = "tomorrow".into();
-        assert!(garbled.input().unwrap_err().has("starts_at"));
+        assert!(
+            garbled
+                .input(None, Timestamp::EPOCH)
+                .unwrap_err()
+                .has("starts_at")
+        );
+    }
+
+    #[test]
+    fn a_window_that_is_over_is_refused_unless_it_was_already() {
+        let form = form();
+        let at = |text| format::parse_datetime_local(text).unwrap();
+        let after = at("2026-12-07T03:30");
+        let refused = form.input(None, after).unwrap_err();
+        assert!(refused.get("ends_at").unwrap().contains("already ended"));
+        assert!(form.input(None, at("2026-12-07T03:29")).is_ok());
+
+        // Ended early, half a minute after the time the form can show.
+        let mut stored = MaintenanceWindow {
+            id: MaintenanceId(1),
+            account: AccountId(1),
+            title: "Upgrade".into(),
+            description: String::new(),
+            starts_at: at("2026-12-07T02:00"),
+            ends_at: at("2026-12-07T03:30:30"),
+            monitors: vec![],
+            start_notified: true,
+            created_at: Timestamp::EPOCH,
+            updated_at: Timestamp::EPOCH,
+        };
+        let later = at("2027-01-01T00:00");
+        let kept = form.input(Some(&stored), later).unwrap();
+        assert_eq!(kept.ends_at, stored.ends_at);
+        stored.ends_at = at("2026-12-07T04:00");
+        assert!(form.input(Some(&stored), later).is_err());
     }
 
     #[test]
@@ -610,7 +701,7 @@ mod tests {
         let at = Timestamp::from_unix_millis;
         let window = |start: i64, end: i64| MaintenanceWindow {
             id: MaintenanceId(1),
-            account: uptimefish_storage::AccountId(1),
+            account: AccountId(1),
             title: "Backup".into(),
             description: String::new(),
             starts_at: at(start),

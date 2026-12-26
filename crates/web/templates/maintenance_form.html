@@ -1,40 +1,64 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
+{% import "icons.html" as i %}
 {% import "lists.html" as l %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/maintenance">Maintenance</a></nav>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/maintenance">Maintenance</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{% if editing.is_some() %}Edit{% else %}Schedule{% endif %}</span></nav>
 <div class="page-head"><h1>{{ layout.title }}</h1></div>
 {% call m::form_error(errors) %}{% endcall %}
-<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form" novalidate>
-  {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade.", errors) %}{% endcall %}
-  {% call m::textarea("description", "Description", form.description, "Optional. Status pages show it to visitors.", errors) %}{% endcall %}
-  <div class="row">
-    {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
-    {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
-    <div class="lengths" role="group" aria-label="End it this long after the start">
-      <span class="hint" aria-hidden="true">or after</span>
-      {% for (minutes, label) in lengths() %}<button type="button" class="button small subtle" data-length="{{ minutes }}" aria-pressed="false">{{ label }}</button>{% endfor %}
+<form method="post" action="{{ action }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="card form" novalidate>
+  {% call m::input("title", "Title", form.title, "text", "Such as Database upgrade. Visitors see it on status pages.", errors) %}{% endcall %}
+  <fieldset class="group" data-window>
+    <legend>When</legend>
+    {#- In UTC without a script; quickfill.js turns the fields and what their
+        labels say into the reader's own time. -#}
+    <div class="row">
+      {% call m::input("starts_at", "Starts (UTC)", form.starts_at, "datetime-local", "", errors) %}{% endcall %}
+      {% call m::input("ends_at", "Ends (UTC)", form.ends_at, "datetime-local", "", errors) %}{% endcall %}
     </div>
-  </div>
-  <p class="hint" data-window-words aria-live="polite" hidden></p>
+    <div class="quick-times lengths">
+      <div class="chips" role="group" aria-label="How long">
+        {% for (minutes, label) in lengths() %}<button type="button" class="chip" data-minutes="{{ minutes }}" aria-pressed="false">{{ label }}</button>
+        {% endfor %}
+      </div>
+      <button type="button" class="button small" data-start-now>{% call i::icon("clock") %}{% endcall %}Start now</button>
+    </div>
+    <p class="window-words" data-window-words aria-live="polite"></p>
+    {#- For an hour that comes twice when the clocks go back. -#}
+    <div class="twins">
+      <button type="button" class="button small" data-twin="#f-starts_at" hidden></button>
+      <button type="button" class="button small" data-twin="#f-ends_at" hidden></button>
+    </div>
+  </fieldset>
   <fieldset class="group">
     <legend>Monitors</legend>
+    <p class="hint">These stay quiet during the window.</p>
     {% if let Some(message) = errors.get("monitors") %}<p class="error" id="e-monitors">{{ message }}</p>{% endif %}
     {% if form.monitors.is_empty() %}
-    <p class="meta">Create monitors first.</p>
+    <p class="muted">You have no monitors yet. <a href="/monitors/new">Add one first</a>.</p>
     {% else %}
-    <div data-chooser>
-      {% if searched() %}{% call l::chooser("window-monitor-search", "window-monitors") %}{% endcall %}{% endif %}
-      <div class="checklist" id="window-monitors"{% if errors.has("monitors") %} aria-describedby="e-monitors"{% endif %}>
+    <div class="chooser" data-chooser>
+      {% call l::chooser("window-monitor-search", "window-monitors", searched()) %}{% endcall %}
+      <div class="checklist" id="window-monitors"{% if errors.has("monitors") %} role="group" aria-label="Monitors" aria-describedby="e-monitors"{% endif %}>
         {% for choice in form.monitors %}
-        <label class="check" data-item="{{ choice.name }}"><input type="checkbox" name="monitor" value="{{ choice.id }}"{% if choice.checked %} checked{% endif %}>{{ choice.name }}</label>
+        <label class="check" data-item="{{ choice.name }}"><input type="checkbox" name="monitor" value="{{ choice.id }}"{% if choice.checked %} checked{% endif %}><span>{{ choice.name }}</span></label>
         {% endfor %}
-        {% call l::nothing("window-monitors") %}{% endcall %}
       </div>
+      {% call l::nothing("window-monitors") %}{% endcall %}
     </div>
     {% endif %}
   </fieldset>
-  <div class="form-actions">
+  <fieldset class="group">
+    <legend>Note for visitors</legend>
+    <div class="field{% if errors.has("description") %} has-error{% endif %}">
+      <label for="f-description">Description <span class="optional">optional</span></label>
+      <textarea id="f-description" class="prose" name="description" rows="3" placeholder="What is happening, and what people may notice"{% if errors.has("description") %} aria-invalid="true" aria-describedby="e-description h-description"{% else %} aria-describedby="h-description"{% endif %}>
+{{ form.description }}</textarea>
+      {% if let Some(message) = errors.get("description") %}<p class="error" id="e-description">{{ message }}</p>{% endif %}
+      <p class="hint" id="h-description">Shown on status pages that list these monitors.</p>
+    </div>
+  </fieldset>
+  <div class="form-actions save-bar">
     <button type="submit" class="button primary">{% if editing.is_some() %}Save changes{% else %}Schedule{% endif %}</button>
     <a class="button subtle" href="/maintenance">Cancel</a>
   </div>

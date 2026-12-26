@@ -1,13 +1,14 @@
 {% import "icons.html" as i -%}
+{% import "art.html" as art -%}
 <!doctype html>
-<html lang="en" data-look="plain">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta name="robots" content="noindex">
 <title>{{ title }}</title>
-<link rel="icon" href="{{ asset("favicon-plain.svg") }}" type="image/svg+xml">
+<link rel="icon" href="{{ asset("favicon.svg") }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ asset("app.css") }}">
 <script src="{{ asset("theme-init.js") }}"></script>
 <script type="module" src="{{ asset("public.js") }}"></script>
@@ -17,18 +18,16 @@
     Email Obfuscation, leave this alone: their decoding script would need a
     Content-Security-Policy exception, so the addresses would show as
     "[email protected]". #}<!--email_off-->
-<main id="main" class="auth-wrap">
-  <section class="card narrow sub-card">
-    <div class="sp-top">{% call i::theme_toggle() %}{% endcall %}</div>
-    <span class="empty-icon">{% call i::icon("mail") %}{% endcall %}</span>
+<main id="main" class="sub-page">
+  <div class="sp-tools">{% call i::theme_toggle() %}{% endcall %}</div>
+  <section class="card sub-card">
+    {% if wrong %}{% call art::bones("spot") %}{% endcall %}{% else %}{% call art::fish("spot") %}{% endcall %}{% endif %}
     <h1>{{ title }}</h1>
-    <p class="meta">{{ message }}</p>
+    <p>{{ message }}</p>
     {% if let Some(button) = button %}
-    <form method="post" class="form-actions">
-      <button type="submit" class="button primary">{{ button }}</button>
-    </form>
+    <form method="post"><button type="submit" class="button primary large">{{ button }}</button></form>
     {% endif %}
-    {% if let Some((href, name)) = back %}<p><a href="{{ href }}">Back to {{ name }}</a></p>{% endif %}
+    {% if let Some((href, name)) = back %}<a class="button" href="{{ href }}">Back to {{ name }}</a>{% endif %}
   </section>
 </main>
 <!--/email_off-->

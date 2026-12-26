@@ -37,6 +37,12 @@ pub const ASSETS: &[Asset] = &[
         content_type: "text/css; charset=utf-8",
         bytes: include_bytes!("../assets/app.css"),
     },
+    // Beside app.css, which names it by a relative URL.
+    Asset {
+        name: "besley-700.woff2",
+        content_type: "font/woff2",
+        bytes: include_bytes!("../assets/fonts/besley-700.woff2"),
+    },
     Asset {
         name: "favicon.svg",
         content_type: "image/svg+xml",
@@ -46,16 +52,6 @@ pub const ASSETS: &[Asset] = &[
         name: "favicon-down.svg",
         content_type: "image/svg+xml",
         bytes: include_bytes!("../assets/favicon-down.svg"),
-    },
-    Asset {
-        name: "favicon-plain.svg",
-        content_type: "image/svg+xml",
-        bytes: include_bytes!("../assets/favicon-plain.svg"),
-    },
-    Asset {
-        name: "favicon-plain-down.svg",
-        content_type: "image/svg+xml",
-        bytes: include_bytes!("../assets/favicon-plain-down.svg"),
     },
     Asset {
         name: "theme-init.js",
@@ -71,11 +67,6 @@ pub const ASSETS: &[Asset] = &[
         name: "theme.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/theme.js"),
-    },
-    Asset {
-        name: "look.js",
-        content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../assets/js/look.js"),
     },
     Asset {
         name: "fish.js",
@@ -108,19 +99,19 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/copy.js"),
     },
     Asset {
-        name: "filters.js",
+        name: "clicks.js",
         content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../assets/js/filters.js"),
-    },
-    Asset {
-        name: "settings.js",
-        content_type: "text/javascript; charset=utf-8",
-        bytes: include_bytes!("../assets/js/settings.js"),
+        bytes: include_bytes!("../assets/js/clicks.js"),
     },
     Asset {
         name: "shortcuts.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/shortcuts.js"),
+    },
+    Asset {
+        name: "settings.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/settings.js"),
     },
     Asset {
         name: "palette.js",
@@ -131,6 +122,16 @@ pub const ASSETS: &[Asset] = &[
         name: "groups.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/groups.js"),
+    },
+    Asset {
+        name: "filters.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/filters.js"),
+    },
+    Asset {
+        name: "place.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/place.js"),
     },
     Asset {
         name: "bulk.js",
@@ -148,9 +149,24 @@ pub const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../assets/js/fields.js"),
     },
     Asset {
+        name: "quickfill.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/quickfill.js"),
+    },
+    Asset {
+        name: "kinds.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/kinds.js"),
+    },
+    Asset {
         name: "strips.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../assets/js/strips.js"),
+    },
+    Asset {
+        name: "appearance.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../assets/js/appearance.js"),
     },
     Asset {
         name: "theme_editor.js",

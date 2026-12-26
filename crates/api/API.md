@@ -430,23 +430,24 @@ A test notification is logged in the delivery log and answers:
 
 Body: `{slug, title, description?, published?, custom_hostname?, monitors?:
 [{monitor, display_name?}], sections?: [{name, monitors}], bar_window?,
-look?, subscriptions_enabled?, use_theme?}`. Slugs are 1–63 lowercase letters, digits or
-inner hyphens, unique across all accounts (409 `slug_taken`). Monitors are
-shown in the given order, each once across the page, and must be the
-account's.
+subscriptions_enabled?, use_theme?}`. Slugs are 1–63 lowercase letters,
+digits or inner hyphens, unique across all accounts (409 `slug_taken`).
+Monitors are shown in the given order, each once across the page, and must
+be the account's.
 
 A page lists its monitors in named, ordered sections (at most 50; a blank
 name shows no heading). Give either `sections` or a flat `monitors` list,
 not both: a flat list fills a single section, keeping the current first
 section's name. Pages made before sections have one unnamed section.
 `bar_window` is `24h` (24 hourly bars, the default for new pages) or `90d`
-(90 daily bars). `look` is `plain` (the default) or `fish`, the Uptime
-Fish look; visitors' own theme and look choices never change it.
-`subscriptions_enabled` (default false) lets visitors subscribe by email.
-`use_theme` (default false) lays the account's [theme pack](#theme-pack)
-over the page; it applies to the `fish` look only. On update, `bar_window`,
-`look`, `subscriptions_enabled` and `use_theme` keep their values when left
-out.
+(90 daily bars). `subscriptions_enabled` (default false) lets visitors
+subscribe by email. `use_theme` (default false) lays the account's
+[theme pack](#theme-pack) over the page. On update, `bar_window`,
+`subscriptions_enabled` and `use_theme` keep their values when left out.
+
+`look`, which chose between two looks before the Basic one was removed, is
+deprecated: it is still accepted with any value, ignored, and no longer in
+responses.
 
 A page is the body's fields plus `id`, `created_at`, `updated_at`,
 `sections: [{id, name, monitors}]`, `monitors` (every section's, flattened,
@@ -458,27 +459,26 @@ confirmed subscribers get email.
 
 ## Theme pack
 
-An account can lay its own colours, fonts and corner radius over the Fish
-look: on every signed-in page, and on status pages with `use_theme` on and
-the `fish` look. The Basic look is never changed, so a person can always
-switch to it. A pack is data, never code, so it is safe to let an AI agent
-write one: give the agent an API token with the admin role and point it at
+An account can lay its own colours, fonts, corner radius and scenery over
+the Fish theme: on every signed-in page, and on status pages with `use_theme` on. A
+pack is data, never code, so it is safe to let an AI agent write one: give
+the agent an API token with the admin role and point it at
 `GET /theme/guide` ([THEMING.md](THEMING.md)). It starts from
 `GET /theme/fish` and `POST`s to `/theme/validate` until the pack is valid,
 then `PUT`s it.
 
 | Method and path | Role | Result |
 |---|---|---|
-| `GET /theme` | any | `{"theme": pack}`, or `{"theme": null}` for the Fish look |
+| `GET /theme` | any | `{"theme": pack}`, or `{"theme": null}` for the Fish theme |
 | `PUT /theme` | admin | `{"theme": pack}`; 422 `invalid_theme` listing every problem |
-| `DELETE /theme` | admin | 204, back to the Fish look |
+| `DELETE /theme` | admin | 204, back to the Fish theme |
 | `POST /theme/validate` | any | `{"valid", "problems": [{path, message}], "css"?}`; stores nothing |
 | `GET /theme/schema` | any | the format as a JSON Schema (`application/schema+json`) |
-| `GET /theme/fish` | any | `{"theme": pack}`: the Fish look's colours as a valid pack to start from |
+| `GET /theme/fish` | any | `{"theme": pack}`: the Fish theme's colours as a valid pack to start from |
 | `GET /theme/guide` | any | the theming guide for people and agents (`text/markdown`) |
 
 A pack is `{schema: 1, name, dark?, light?, fonts?: {body?, headings?},
-radius?}`:
+radius?, scenery?}`:
 
 - `name`: 1–60 characters.
 - `dark` and `light`: the colours for each scheme, every one `#rrggbb`. A
@@ -486,14 +486,16 @@ radius?}`:
   `border`, `border_strong`, `text`, `text_2`, `muted`, `accent`, `focus`,
   `primary`, `primary_text`, `button`, `danger`, `danger_text`, `up`,
   `warn`, `down`, `paused` and `maint`; hover and pressed shades are
-  derived. A scheme left out keeps the Fish look's colours.
-- `fonts.body` and `fonts.headings`: one of `system`, `serif`, `book`,
-  `rounded`, `humanist`, `geometric` or `mono`, stacks of fonts that ship
-  with common systems. Nothing is downloaded.
+  derived. A scheme left out keeps the Fish theme's colours.
+- `fonts.body` and `fonts.headings`: one of `system`, `slab`, `serif`,
+  `book`, `rounded`, `humanist`, `geometric` or `mono`. `slab` is Besley,
+  which the app serves itself; the others are stacks of fonts that ship with
+  common systems. Nothing comes from another server.
 - `radius`: corners in CSS pixels, 0–16.
+- `scenery`: `false` leaves out the boat, the waves and the fish.
 
 Unknown keys are refused. Each palette must also pass the contrast checks
-the built-in looks do: 4.5:1 for `text`, `text_2`, `muted`, `accent` and
+the Fish theme does: 4.5:1 for `text`, `text_2`, `muted`, `accent` and
 the five status colours against `bg` and the three surfaces; 3:1 for
 `focus` and `border_strong` against them; 4.5:1 for `primary_text` on
 `primary`, `danger_text` on `danger`, `text`, `text_2` and `muted` on
@@ -504,8 +506,12 @@ over `bg`, `surface` and `surface_2`, where badges and notices sit, 4.5:1
 for that colour itself and for `text`. A dark palette's `bg` must be
 darker than its `text`, and a light one's lighter. Links in `accent` are
 held to the same 4.5:1 on those tints. `null` is not accepted in place of
-a part; leave it out. Every problem is reported at once, each with its path, such as `dark.muted`, and for
-contrast the ratio it reached.
+a part; leave it out. Every problem is reported at once, each with its
+path, such as `dark.muted`, and for contrast the ratio it reached.
+
+`PUT` and `DELETE` replace the theme for good. The dashboard keeps a theme
+the account made when another is chosen there, so `GET /theme` first to keep
+one from here.
 
 Pages load the compiled pack from `/theme/{account}/{hash}.css`, a
 same-origin stylesheet named by its content, so the Content Security Policy
@@ -819,7 +825,8 @@ monitors by name, so a repeated name is exported with a suffix such as
 Admin or owner. Accepts JSON payloads up to 10 MiB and automatically
 detects:
 
-- **Uptime Fish** native exports (`format: "uptimefish"`, `version: 1`)
+- **Uptime Fish** native exports (`format: "uptimefish"`, `version: 1`).
+  A status page's `look`, which older exports carry, is ignored
 - **Uptime Worker** (`wgsglobalservices/uptimeworker`) API responses
   (`GET /api/monitors`, `GET /api/dashboard/bootstrap`, or a combined
   bundle with `monitors`, `notifications`, `tags`, `statusPages`,

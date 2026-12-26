@@ -10,12 +10,13 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use uptimefish_storage::{IncidentFilter, Page};
 
-pub(crate) use self::palette::{Does, commands, search};
 use super::html;
 use super::incidents::{IncidentRow, incident_rows};
 use crate::auth::SignedIn;
 use crate::error::WebError;
 use crate::state::WebState;
+
+pub(crate) use self::palette::{Does, commands, search};
 
 /// Incidents in the notification menu.
 const RECENT: usize = 8;

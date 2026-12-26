@@ -1,73 +1,156 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
-{#- A small card in a scheme's colours. SVG fills are attributes, not styles, so the page's style policy allows them. -#}
-{% macro swatch(s) %}<svg viewBox="0 0 72 40" aria-hidden="true" focusable="false"><rect width="72" height="40" fill="{{ s.bg }}"/><rect x="6" y="6" width="60" height="28" rx="3" fill="{{ s.surface }}"/><rect x="12" y="12" width="30" height="4" rx="1" fill="{{ s.text }}"/><rect x="12" y="22" width="18" height="6" rx="1" fill="{{ s.primary }}"/><rect x="40" y="22" width="6" height="6" fill="{{ s.up }}"/><rect x="48" y="22" width="6" height="6" fill="{{ s.warn }}"/><rect x="56" y="22" width="6" height="6" fill="{{ s.down }}"/></svg>{% endmacro %}
+{% import "icons.html" as i %}
+{% import "art.html" as art %}
+{% import "theme_mini.html" as mini %}
 {% block content %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/account">Your account</a></nav>
-<div class="page-head"><div><h1>{{ layout.title }}</h1><p class="subtitle">The account's colours, fonts and corners. This page previews them as you go, in the Uptime Fish look; Basic is never changed.</p></div></div>
-{% if saved %}<div class="notice success" role="status">The theme is saved. Every signed-in page uses it, and status pages that use the account's theme.</div>{% endif %}
-{% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>
-{% else %}{% if previewing %}<div class="notice info" role="status">This page previews changes that are not saved yet.</div>{% endif %}{% endif %}
-<section class="card presets" aria-labelledby="start-from">
-  <h2 id="start-from">Start from</h2>
-  <p class="hint">Opens a theme here to preview and change. Nothing is saved until you save the theme.</p>
-  <ul class="preset-list">
-    {% for theme in start_from %}
-    <li><a class="preset" href="{{ route }}?start={{ theme.slug }}"{% if theme.current %} aria-current="true"{% endif %}>
-      <span class="preset-swatches">{% call swatch(theme.dark) %}{% endcall %}{% call swatch(theme.light) %}{% endcall %}</span>
-      <span class="preset-name">{{ theme.name }}</span>
-      <span class="hint">{{ theme.description }}</span>
-    </a></li>
-    {% endfor %}
-  </ul>
-</section>
-<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" class="card form" data-preview="{{ preview_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}" novalidate>
-  {#- Enter in a text field presses the first submit button: make that Save. -#}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/appearance">Appearance</a>{% call i::icon("chevron-right") %}{% endcall %}<span aria-current="page">{{ layout.title }}</span></nav>
+<div class="page-head"><div><h2 class="studio-title">{{ layout.title }}</h2><p class="subtitle">Make a theme for everyone in the account. This page wears it as you go.</p></div></div>
+{% if let Some(count) = full %}<div class="notice warn">You have {{ count }} themes of your own, which is as many as an account keeps. Delete one in <a href="/settings/appearance">Appearance</a> before you make another.</div>{% endif %}
+{% if has_problems %}<div class="notice error" role="alert" tabindex="-1">The theme was not saved. Please correct the fields marked below.{% for problem in general %}<br>{{ problem }}{% endfor %}</div>{% endif %}
+{% if !fixed.is_empty() %}<div class="notice success" role="status" tabindex="-1">Everything reads well now. {{ fixed.join(", ") }}. Save the theme to keep it.</div>{% endif %}
+<form id="theme-editor" method="post" action="{{ route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" class="studio" data-preview="{{ preview_route }}" data-check="{{ check_route }}" data-theme-css="{% if let Some(href) = layout.theme_css %}{{ href }}{% endif %}"{% if unsaved %} data-unsaved{% endif %}{% if let Some((name, ours)) = ready_made %} data-ready-made="{{ name }}" data-own-name="{{ ours }}"{% endif %} autocomplete="off" novalidate>
+  <input type="hidden" name="started_from" value="{{ started_from }}">
+  {% if let Some(own) = replaces %}<input type="hidden" name="replaces" value="{{ own.id }}">{% endif %}
+  {#- Links in here say hx-boost="false": they are pages to go to, and would
+      take after the form otherwise.
+      Enter in a text field presses the first submit button: make that Save. -#}
   <button type="submit" class="visually-hidden" tabindex="-1">Save theme</button>
-  {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
-  <div class="row">
-    {% for font in fonts %}
-    <div class="field{% if errors.has(font.name) %} has-error{% endif %}">
-      <label for="f-{{ font.name }}">{{ font.label }}</label>
-      <select id="f-{{ font.name }}" name="{{ font.name }}"{% if errors.has(font.name) %} aria-invalid="true" aria-describedby="e-{{ font.name }}"{% endif %}>
-        {% for option in font.options %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
-      </select>
-      {% if let Some(message) = errors.get(font.name) %}<p class="error" id="e-{{ font.name }}">{{ message }}</p>{% endif %}
-    </div>
-    {% endfor %}
-    {% call m::input("radius", "Corner radius", radius, "text", "In pixels: 0 for square, up to 16. Blank keeps the Fish look's.", errors) %}{% endcall %}
-  </div>
-  {% for scheme in schemes %}
-  <fieldset class="group">
-    <legend>{{ scheme.title }}</legend>
-    {% call m::checkbox(scheme.scheme, "Use these colours", scheme.on, "Otherwise this scheme keeps the Fish look's colours.") %}{% endcall %}
-    <div class="colour-grid">
-      {% for colour in scheme.colours %}
-      <div class="field colour{% if !colour.problems.is_empty() %} has-error{% endif %}">
-        <label for="f-{{ colour.name }}">{{ colour.label }}</label>
-        <input id="f-{{ colour.name }}" name="{{ colour.name }}" type="color" value="{{ colour.value }}"{% if !colour.problems.is_empty() %} aria-invalid="true" aria-describedby="e-{{ colour.name }}"{% else %}{% if !colour.hint.is_empty() %} aria-describedby="h-{{ colour.name }}"{% endif %}{% endif %}>
-        {% if !colour.hint.is_empty() %}<p class="hint" id="h-{{ colour.name }}">{{ colour.hint }}</p>{% endif %}
-        {% if !colour.problems.is_empty() %}<div class="error" id="e-{{ colour.name }}">{% for problem in colour.problems %}<p>{{ problem }}</p>{% endfor %}</div>{% endif %}
+  <div class="card form studio-main">
+    <section aria-labelledby="start-heading">
+      <h3 class="studio-step" id="start-heading">Start from</h3>
+      <p class="hint">Opens a theme here to change. Nothing is saved yet.</p>
+      <ul class="start-list" hx-boost="false">
+        {% for theme in start_from %}
+        <li><a class="start-chip" href="{{ route }}?start={{ theme.slug }}"{% if theme.current %} aria-current="true"{% endif %}>{% call mini::token(theme.picture) %}{% endcall %}<span>{{ theme.name }}</span>{% if theme.in_use %} <span class="hint">in use</span>{% endif %}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+    <fieldset class="group">
+      <legend class="studio-step">Your brand colour</legend>
+      <p class="hint">Pick one colour and how much of it you want. It fills in every other colour, dark and light, so that all of it can be read.</p>
+      <div class="colour-well brand-well">
+        <label for="f-brand">Colour</label>
+        <input id="f-brand" name="brand" type="color" value="{{ brand }}">
+        <input type="text" class="hex" value="{{ brand }}" data-hex-for="f-brand" aria-label="Brand colour as a code" maxlength="7" spellcheck="false" autocapitalize="off">
+        <button type="button" class="button small subtle" id="undo-colours" hidden>{% call i::icon("undo") %}{% endcall %}Undo</button>
       </div>
-      {% endfor %}
+      <div class="moods" id="theme-moods" role="radiogroup" aria-label="How much of it" hx-get="{{ moods_route }}" hx-trigger="input delay:200ms from:#f-brand, moods" hx-include="#f-brand, #theme-moods input:checked" hx-sync="this:replace" hx-swap="innerHTML">
+        {% include "theme_moods.html" %}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend class="studio-step">Type</legend>
+      <div class="row">
+        {% for font in fonts %}
+        <div class="field font-field{% if errors.has(font.name) %} has-error{% endif %}">
+          <label for="f-{{ font.name }}">{{ font.label }}</label>
+          <select id="f-{{ font.name }}" name="{{ font.name }}"{% if errors.has(font.name) %} aria-invalid="true" aria-describedby="e-{{ font.name }}"{% endif %}>
+            {% for option in font.options %}<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+          </select>
+          {% if let Some(message) = errors.get(font.name) %}<p class="error" id="e-{{ font.name }}">{{ message }}</p>{% endif %}
+          <p class="font-sample {{ font.name }}-sample" aria-hidden="true">{{ font.sample }}</p>
+        </div>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend class="studio-step">Corners and scenery</legend>
+      <div class="field{% if errors.has("radius") %} has-error{% endif %}">
+        <label for="f-radius">Corners</label>
+        <div class="corners">
+          <div class="segmented" role="group" aria-label="Corners">{% for (value, label) in corners %}<button type="button" data-radius="{{ value }}" aria-pressed="{{ radius == *value }}">{{ label }}</button>{% endfor %}</div>
+          <span class="with-unit"><input id="f-radius" name="radius" type="text" value="{{ radius }}"{% if errors.has("radius") %} aria-invalid="true" aria-describedby="e-radius"{% else %} aria-describedby="h-radius"{% endif %} inputmode="numeric" maxlength="4"><span class="unit">px</span></span>
+        </div>
+        <p class="hint" id="h-radius">Or your own, from 0 to 16. Blank is soft, as in Fish.</p>
+        {% if let Some(message) = errors.get("radius") %}<p class="error" id="e-radius">{{ message }}</p>{% endif %}
+      </div>
+      <div class="switch">
+        <input type="hidden" name="scenery" value="off">
+        <input id="f-scenery" name="scenery" type="checkbox" role="switch" value="{{ scenery_value }}"{% if scenery %} checked{% endif %} aria-describedby="h-scenery">
+        <label for="f-scenery">Scenery</label>
+        <p class="hint" id="h-scenery">The boat, the waves and the fish. Turn it off for a plain page.</p>
+      </div>
+    </fieldset>
+  </div>
+  <aside class="card studio-sample" aria-labelledby="sample-heading">
+    <div class="card-head"><h3 id="sample-heading">Sample</h3>
+      <div class="segmented" role="group" aria-label="Show the sample in">
+        <button type="button" data-sample="dark" aria-pressed="{{ !layout.theme_is("light") }}">Dark</button>
+        <button type="button" data-sample="light" aria-pressed="{{ layout.theme_is("light") }}">Light</button>
+      </div>
     </div>
-  </fieldset>
-  {% endfor %}
-  {#- Always present and empty until needed, so screen readers announce it. -#}
-  <div id="theme-preview-status" role="status"></div>
-  <div class="form-actions">
-    <button type="submit" class="button primary">Save theme</button>
-    <a class="button" href="/account" hx-boost="false">Cancel</a>
+    {% include "theme_sample.html" %}
+  </aside>
+  <div class="card form studio-rest">
+    <details class="more fine-tune" id="fine-tune"{% if colour_problems %} open{% endif %}>
+      <summary>{% call i::icon("chevron-right") %}{% endcall %}<span class="studio-step">Fine-tune colours</span><span class="hint">Every colour by itself, for dark and for light</span></summary>
+      <div class="colour-table">
+        <p class="hint">Colours are checked as you go. Contrast says how far apart two of them are: 1 cannot be seen, 21 is black on white, and words need 4.5.</p>
+        <div class="colour-heads">
+          <span class="micro">Use my colours for</span>
+          {% call m::checkbox("dark", "Dark", dark, "") %}{% endcall %}
+          {% call m::checkbox("light", "Light", light, "") %}{% endcall %}
+        </div>
+        {% for group in groups %}
+        <h4>{{ group.title }}</h4>
+        {% for row in group.rows %}
+        <div class="colour-row">
+          <div class="colour-name"><b>{{ row.label }}</b>{% if !row.hint.is_empty() %}<span class="hint">{{ row.hint }}</span>{% endif %}</div>
+          {% for colour in row.fields %}
+          <div class="field colour{% if !colour.problems.is_empty() %} has-error{% endif %}">
+            <div class="colour-well">
+              <input id="f-{{ colour.name }}" name="{{ colour.name }}" type="color" value="{{ colour.value }}"{% if !colour.problems.is_empty() %} aria-invalid="true" aria-describedby="e-{{ colour.name }}"{% endif %} aria-label="{{ colour.label }}">
+              <input type="text" class="hex" value="{{ colour.value }}" data-hex-for="f-{{ colour.name }}" aria-label="{{ colour.label }}, as a code" maxlength="7" spellcheck="false" autocapitalize="off">
+            </div>
+            {% if !colour.problems.is_empty() %}<div class="error" id="e-{{ colour.name }}">{% for problem in colour.problems %}<p>{{ colour.scheme }}: {{ problem }}</p>{% endfor %}</div>{% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endfor %}
+        {% endfor %}
+      </div>
+    </details>
+    <fieldset class="group">
+      <legend class="studio-step">Name it</legend>
+      {% call m::input("name", "Name", theme_name, "text", "Such as Acme brand.", errors) %}{% endcall %}
+      {% if let Some(name) = changes %}<p class="hint">Saving changes {{ name }}. To make another theme, start from a different one above.</p>{% endif %}
+      {% if let Some(own) = replaces %}<p class="hint">Saving writes over {{ own.pack.name }}, the theme you have with this name. Give this one another name to keep both.</p>{% endif %}
+    </fieldset>
+  </div>
+  <div class="theme-bar">
+    {#- Always present, so screen readers announce what is put in it. -#}
+    <div id="theme-preview-status" role="status">{% if colour_problems %}Some colours are hard to read.{% else if previewing %}Not saved yet.{% else %}No changes yet.{% endif %}</div>
+    <div class="actions">
+      <button type="submit" class="button" name="fix" value="on" id="fix-contrast"{% if !colour_problems %} hidden{% endif %}>{% call i::icon("contrast") %}{% endcall %}Fix contrast for me</button>
+      <a class="button subtle" href="/settings/appearance" hx-boost="false">Discard</a>
+      <button type="submit" class="button primary">Save theme</button>
+    </div>
   </div>
 </form>
-{% if let Some(json) = stored_json %}
-<details class="card theme-json">
-  <summary>The saved theme as JSON</summary>
-  <p class="hint">The same pack the API and the <code>uptimefish theme</code> command read and write. An AI agent can start from it: see the theming guide at <code>/api/v1/theme/guide</code>.</p>
-  <pre class="snippet"><code>{{ json }}</code></pre>
-</details>
-<form method="post" action="/account/theme/reset" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync">
-  <button type="submit" class="button">Reset to the Fish look</button>
-</form>
+<section class="card studio-files" id="studio-files" aria-labelledby="files-heading">
+  <h3 class="studio-step" id="files-heading">As a file</h3>
+  <p class="hint">A theme is a small piece of JSON, so you can keep it, share it or have a tool write it. The API reads and writes the same one; its guide is at <code class="nowrap">/api/v1/theme/guide</code>.</p>
+  {% if let Some((name, json)) = saved_json %}
+  <details class="more">
+    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Copy {{ name }}</span><span class="hint">The saved theme as JSON</span></summary>
+    <div class="snippet-box"><pre class="snippet" id="theme-json" tabindex="0"><code>{{ json }}</code></pre><button type="button" class="button small" data-copy="#theme-json">{% call i::icon("copy") %}{% endcall %}<span>Copy</span></button></div>
+  </details>
+  {% endif %}
+  <details class="more"{% if paste_error.is_some() %} open{% endif %}>
+    <summary>{% call i::icon("chevron-right") %}{% endcall %}<span>Open a theme from JSON</span><span class="hint">Shows it here first; nothing is saved</span></summary>
+    <form class="form" method="post" action="{{ import_route }}" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
+      <div class="field{% if paste_error.is_some() %} has-error{% endif %}">
+        <label for="f-json">Theme JSON</label>
+        <textarea id="f-json" name="json" rows="6" spellcheck="false"{% if paste_error.is_some() %} aria-invalid="true" aria-describedby="e-json"{% endif %}>
+{{ pasted }}</textarea>
+        {% if let Some(message) = paste_error %}<p class="error" id="e-json">{{ message }}</p>{% endif %}
+      </div>
+      <div><button type="submit" class="button">Open it</button></div>
+    </form>
+  </details>
+</section>
+{% if can_reset %}
+<p class="studio-reset"><a class="button small danger-outline" href="/account/theme/reset">Reset to the Fish theme</a></p>
 {% endif %}
 {% endblock %}

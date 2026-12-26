@@ -3,10 +3,10 @@
 //! A pack ([`uptimefish_core::theme`]) is compiled to CSS on the server and
 //! served at `/theme/{account}/{hash}.css`, where `hash` is taken from the
 //! CSS itself. Pages link it after `app.css`: signed-in pages always, and a
-//! public status page when its owner turned "Use the account's theme" on
-//! and it has the fish look. The URL changes whenever the CSS does, and the
-//! Content Security Policy needs no change: it is a same-origin stylesheet,
-//! never an inline style.
+//! public status page when its owner turned "Use the account's theme"
+//! on. The URL changes whenever the CSS does, and the Content Security
+//! Policy needs no change: it is a same-origin stylesheet, never an inline
+//! style.
 //!
 //! Who may load it: the account's own signed-in users, and anyone while
 //! the account has a published status page that shows the theme.
@@ -18,7 +18,7 @@
 //! reused after signing out, and a public copy lives as long as the status
 //! page that links it (30 seconds), so it is not served long after the last
 //! page stops showing the theme. A page left open across a change falls
-//! back to the Fish look until it reloads.
+//! back to the Fish theme until it reloads.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -52,7 +52,7 @@ fn compiled(pack: &ThemePack) -> (String, String) {
 
 /// The URL of the account's theme stylesheet, or `None` when it has no
 /// pack. A storage failure is logged and also gives `None`, so pages still
-/// render, in the Fish look.
+/// render, in the Fish theme.
 pub(crate) async fn link(state: &WebState, account: AccountId) -> Option<String> {
     match actions::account_theme(state.api(), account).await {
         Ok(pack) => pack.map(|pack| url(account, &pack)),
@@ -150,6 +150,8 @@ fn cache(member: bool, shown: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use uptimefish_core::theme::PRESETS;
+
     use super::*;
 
     #[test]
@@ -158,6 +160,20 @@ mod tests {
         assert_eq!(cache(true, true), Some(PRIVATE_CACHE));
         assert_eq!(cache(false, true), Some(PUBLIC_CACHE));
         assert_eq!(cache(false, false), None);
+    }
+
+    /// The URL names the text of the stylesheet, not the pack: a release
+    /// that writes the same pack differently gets a new URL too.
+    #[test]
+    fn the_url_changes_with_the_stylesheets_text() {
+        let pack = PRESETS[0].pack();
+        let (css, hash) = compiled(&pack);
+        assert_eq!(hash, hex(&Sha256::digest(css.as_bytes())[..16]));
+        assert_ne!(
+            hash,
+            hex(&Sha256::digest(format!("{css}\n").as_bytes())[..16])
+        );
+        assert_eq!(url(AccountId(7), &pack), format!("/theme/7/{hash}.css"));
     }
 
     #[test]

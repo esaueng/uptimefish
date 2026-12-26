@@ -1,14 +1,15 @@
-//! The person's chosen theme, look and other small display preferences,
-//! read from cookies the page scripts set.
+//! The person's chosen theme and other small display preferences, read from
+//! cookies the page scripts set.
 //!
 //! `uf_theme` is `light` or `dark`; without it pages follow the system's
-//! preference. `uf_look` is `plain` to turn the fish look off; without it
-//! signed-in pages use the fish look. Signed-in pages render `data-theme`
-//! and `data-look` on `<html>` from them, so there is no flash of the wrong
-//! theme and no inline script. Public status pages are cached by shared
-//! caches, so they never vary by cookie: their `theme-init.js` applies the
-//! theme cookie before first paint instead, and their look is a setting of
-//! the page, not the visitor's cookie.
+//! preference. Signed-in pages render `data-theme` on `<html>` from it, so
+//! there is no flash of the wrong theme and no inline script. Public status
+//! pages are cached by shared caches, so they never vary by cookie: their
+//! `theme-init.js` applies the cookie before first paint instead.
+//!
+//! `uf_still` is `1` for somebody who wants the scenery to keep still, which
+//! signed-in pages render as `data-still`. On public status pages it never
+//! moves.
 //!
 //! The cookies are read once per request by [`layer`], which makes them
 //! available to [`Layout`](crate::layout::Layout) through a task-local, so
@@ -21,8 +22,8 @@ use axum::response::Response;
 
 /// The theme cookie's name.
 pub const THEME_COOKIE: &str = "uf_theme";
-/// The look cookie's name.
-pub const LOOK_COOKIE: &str = "uf_look";
+/// The cookie of somebody who wants the scenery to keep still.
+pub const STILL_COOKIE: &str = "uf_still";
 /// The cookie listing collapsed dashboard groups.
 pub const COLLAPSED_COOKIE: &str = "uf_collapsed";
 
@@ -31,8 +32,8 @@ pub const COLLAPSED_COOKIE: &str = "uf_collapsed";
 pub(crate) struct Prefs {
     /// `Some("light")`, `Some("dark")`, or `None` to follow the system.
     pub theme: Option<&'static str>,
-    /// `Some("plain")`, or `None` for the default fish look.
-    pub look: Option<&'static str>,
+    /// The scenery keeps still.
+    pub still: bool,
 }
 
 tokio::task_local! {
@@ -59,11 +60,8 @@ pub(crate) fn from_headers(headers: &HeaderMap) -> Prefs {
         Some("dark") => Some("dark"),
         _ => None,
     };
-    let look = match cookie(headers, LOOK_COOKIE) {
-        Some("plain") => Some("plain"),
-        _ => None,
-    };
-    Prefs { theme, look }
+    let still = cookie(headers, STILL_COOKIE) == Some("1");
+    Prefs { theme, still }
 }
 
 /// The value of the first cookie called `name`.
@@ -94,10 +92,6 @@ mod tests {
         from_headers(&headers(cookie)).theme
     }
 
-    fn look(cookie: &str) -> Option<&'static str> {
-        from_headers(&headers(cookie)).look
-    }
-
     #[test]
     fn themes_from_cookies() {
         assert_eq!(theme("uf_theme=light"), Some("light"));
@@ -105,23 +99,9 @@ mod tests {
         assert_eq!(theme("uf_theme=\"><script>"), None);
         assert_eq!(theme("xuf_theme=light"), None);
         assert_eq!(theme("uw_theme=light"), None, "the old name is gone");
+        assert!(from_headers(&headers("uf_theme=dark; uf_still=1")).still);
+        assert!(!from_headers(&headers("uf_still=0")).still);
         assert_eq!(from_headers(&HeaderMap::new()), Prefs::default());
         assert_eq!(current(), Prefs::default(), "outside a request");
-    }
-
-    #[test]
-    fn looks_from_cookies() {
-        assert_eq!(look("uf_look=plain"), Some("plain"));
-        assert_eq!(
-            from_headers(&headers("uf_theme=light; uf_look=plain")),
-            Prefs {
-                theme: Some("light"),
-                look: Some("plain"),
-            }
-        );
-        // Fish is the default, so only `plain` is ever stored.
-        assert_eq!(look("uf_look=fish"), None);
-        assert_eq!(look("uf_look=\"><script>"), None);
-        assert_eq!(look("xuf_look=plain"), None);
     }
 }

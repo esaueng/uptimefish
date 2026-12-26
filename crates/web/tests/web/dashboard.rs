@@ -22,18 +22,15 @@ fn names(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// The part of the page about one monitor: its row and what it opens to.
+/// A monitor's row. What it opens to is asked for apart, see
+/// [`Seeded::row`].
 fn row(html: &str, id: MonitorId) -> &str {
     let link = html
         .find(&format!("class=\"row-link\" href=\"/monitors/{id}\""))
         .unwrap();
     let start = html[..link].rfind("<tr class=\"mon-row").unwrap();
-    let details = html[start..]
-        .find(&format!("id=\"checks-{id}\""))
-        .map(|at| start + at)
-        .unwrap();
-    let end = html[details..].find("</tr>").unwrap();
-    &html[start..details + end]
+    let end = html[start..].find("</tr>").unwrap();
+    &html[start..start + end]
 }
 
 struct Seeded {
@@ -101,6 +98,14 @@ impl Seeded {
         let page = self.app.get(path).cookie(&self.owner).send().await;
         page.ok();
         page.text
+    }
+
+    /// Everything the list has about one monitor: its row on the page, and
+    /// what it opens to.
+    async fn row(&self, page: &str, id: MonitorId) -> String {
+        let details = self.list(&format!("/fragments/monitors/{id}")).await;
+        assert!(details.contains("class=\"check-summary\""));
+        format!("{}{details}", row(page, id))
     }
 
     /// Posts as a button with `data-act` does, and reads its answer.
@@ -235,10 +240,10 @@ async fn a_down_monitor_says_why() {
     assert!(row(&page, seeded.web).contains(">shop.example/health</span>"));
     seeded.app.incident(seeded.web).await;
     let page = seeded.list("/").await;
-    let down = row(&page, seeded.web);
+    let down = seeded.row(&page, seeded.web).await;
     assert!(down.contains("<span class=\"row-sub t-down\" title=\"HTTP 503\">HTTP 503</span>"));
-    assert!(down.contains("<dt>Reason</dt>"));
-    assert!(!row(&page, seeded.port).contains("t-down"));
+    assert!(down.contains("<dt>Reason</dt><dd class=\"t-down\">HTTP 503</dd>"));
+    assert!(!seeded.row(&page, seeded.port).await.contains("t-down"));
 }
 
 #[tokio::test]
@@ -246,9 +251,18 @@ async fn rows_offer_the_action_that_fits() {
     let seeded = seeded().await;
     let check = |id| format!("data-act=\"/monitors/{id}/check\"");
     let page = seeded.list("/").await;
-    assert!(row(&page, seeded.web).contains(&check(seeded.web)));
+    let web = seeded.row(&page, seeded.web).await;
+    assert_eq!(web.matches(&check(seeded.web)).count(), 2);
+    for part in [
+        format!("href=\"/monitors/{}/edit\"", seeded.web),
+        format!("href=\"/monitors/new?copy={}\"", seeded.web),
+        format!("data-act=\"/monitors/{}/pause\"", seeded.web),
+    ] {
+        assert!(web.contains(&part), "{part}");
+    }
     // Nothing to run for a job that calls in.
-    assert!(!row(&page, seeded.job).contains(&check(seeded.job)));
+    let job = seeded.row(&page, seeded.job).await;
+    assert!(!job.contains(&check(seeded.job)));
     seeded
         .act(
             &seeded.owner,
@@ -257,7 +271,7 @@ async fn rows_offer_the_action_that_fits() {
         )
         .await;
     let page = seeded.list("/").await;
-    let paused = row(&page, seeded.web);
+    let paused = seeded.row(&page, seeded.web).await;
     assert!(!paused.contains(&check(seeded.web)));
     assert!(paused.contains(&format!("data-act=\"/monitors/{}/resume\"", seeded.web)));
 
@@ -268,6 +282,10 @@ async fn rows_offer_the_action_that_fits() {
     let page = seeded.app.get("/").cookie(&viewer).send().await;
     assert!(!page.ok().text.contains("data-act="));
     assert!(!page.text.contains("/edit\""));
+    let details = format!("/fragments/monitors/{}", seeded.web);
+    let details = seeded.app.get(&details).cookie(&viewer).send().await;
+    assert!(!details.ok().text.contains("data-act="));
+    assert!(!details.text.contains("/edit\""));
 }
 
 #[tokio::test]
@@ -385,7 +403,7 @@ async fn a_heartbeat_is_counted_by_the_clock() {
     seeded.app.results(seeded.job, 1, false).await;
     seeded.app.incident(seeded.job).await;
     let page = seeded.list("/").await;
-    let job = row(&page, seeded.job);
+    let job = seeded.row(&page, seeded.job).await;
     assert!(job.contains(">98.33%</span>"), "{job}");
     assert!(
         !job.contains("Recent checks") && job.contains("strip-cell\"><span class=\"row-ping\">"),
@@ -401,7 +419,8 @@ async fn a_heartbeat_is_counted_by_the_clock() {
 
 /// The rows' checkboxes are named `id` and belong to the bulk form, so in a
 /// script the form's `id` is the checkboxes. A script that compares it never
-/// knows the form, and deletes without asking.
+/// knows the form, and the quick buttons would load the list again. Deleting
+/// asks first in any case: the server does, see `lists.rs`.
 #[tokio::test]
 async fn the_bulk_script_knows_its_form() {
     let seeded = seeded().await;
@@ -410,10 +429,9 @@ async fn the_bulk_script_knows_its_form() {
     let script = include_str!("../../assets/js/bulk.js");
     let submit = script
         .split_once(r#"addEventListener("submit""#)
-        .expect("asks before it deletes")
+        .expect("keeps the page")
         .1;
     assert!(submit.contains("event.target !== form()"));
-    assert!(submit.contains("window.confirm("));
     assert!(!submit.contains("if (event.target.id"));
 }
 
@@ -518,7 +536,7 @@ async fn a_check_during_maintenance_is_not_called_up() {
     let store = &seeded.app.store;
     store.append_maintenance_results(&[seen]).await.unwrap();
     let page = seeded.list("/").await;
-    let web = row(&page, seeded.web);
+    let web = seeded.row(&page, seeded.web).await;
     assert!(web.contains("during maintenance"), "{web}");
     assert!(!web.contains("up in "));
 }

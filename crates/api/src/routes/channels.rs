@@ -359,9 +359,13 @@ pub(super) async fn link(
     current: RequireRole<Admin>,
     Path((id, channel)): Path<(u64, u64)>,
 ) -> Result<Response, ApiError> {
-    let mut ids = linked(&state, &current, MonitorId(id)).await?;
-    ids.insert(ChannelId(channel));
-    replace(&state, &current, MonitorId(id), ids).await
+    let monitor = MonitorId(id);
+    add_monitor_channel(&state, &current, monitor, ChannelId(channel)).await?;
+    let channels = state
+        .storage()
+        .monitor_channels(current.account(), monitor)
+        .await?;
+    Ok(List::all(channels.into_iter().map(ChannelView::from).collect()).into_response())
 }
 
 /// `DELETE /monitors/{id}/channels/{channel}`: removes one channel.
@@ -417,6 +421,26 @@ pub async fn set_monitor_channels(
         .await?;
     state.events().monitor_changed(monitor);
     Ok(state.storage().monitor_channels(account, monitor).await?)
+}
+
+/// Adds a channel to those that alert for a monitor, for an owner or admin,
+/// keeping the others, and tells the engine. 404, changing nothing, if the
+/// monitor or the channel is not the caller's.
+pub async fn add_monitor_channel(
+    state: &ApiState,
+    current: &CurrentUser,
+    monitor: MonitorId,
+    channel: ChannelId,
+) -> Result<(), ApiError> {
+    current.require(Role::Admin)?;
+    let added = state
+        .storage()
+        .add_monitor_channel(current.account(), monitor, channel)
+        .await?;
+    if added {
+        state.events().monitor_changed(monitor);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

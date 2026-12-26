@@ -2,138 +2,145 @@
 {% import "icons.html" as i %}
 {% import "macros.html" as m %}
 {% block content %}
-<section class="card form-grid" aria-labelledby="export-heading">
-  <header>
-    <h2 id="export-heading">Export</h2>
-    <p>Download this account's monitors, groups, tags, notification channels, status pages and upcoming maintenance windows as a portable JSON file.</p>
-  </header>
-  <div class="fields">
-    <dl class="pairs">
-      <dt>Monitors</dt><dd>{{ counts.monitors }}</dd>
-      <dt>Groups</dt><dd>{{ counts.groups }}</dd>
-      <dt>Tags</dt><dd>{{ counts.tags }}</dd>
-      <dt>Channels</dt><dd>{{ counts.channels }}</dd>
-      <dt>Status pages</dt><dd>{{ counts.status_pages }}</dd>
-      <dt>Maintenance</dt><dd>{{ counts.maintenance }}</dd>
-    </dl>
-    <form class="form" method="get" action="/settings/transfer/export" hx-boost="false">
-      <p class="hint">Notification channel secrets, such as webhook URLs, bot tokens and API keys, are left out: enter them again after importing. A server operator can include them with <code>uptimefish export --include-secrets</code>.</p>
-      <p class="hint">Heartbeat ping tokens are stored hashed only and are never exported; imported heartbeat monitors receive fresh ping URLs.</p>
-      <div class="form-actions">
-        <button type="submit" class="button primary">{% call i::icon("arrow-down") %}{% endcall %}Download JSON export</button>
-      </div>
-    </form>
-  </div>
-</section>
-
-<section class="card form-grid" aria-labelledby="import-heading">
-  <header>
+<section class="card" aria-labelledby="import-heading">
+  <header class="section-intro">
     <h2 id="import-heading">Import</h2>
-    <p>Import from an Uptime Fish export, a legacy Uptime Worker export or API response, or an Uptime Kuma JSON backup. The format is detected automatically.</p>
+    <p>Bring your monitors over from another Uptime Fish, Uptime Kuma or Uptime Worker. You see everything that would change before any of it is saved.</p>
   </header>
-  <div class="fields">
-    {% call m::form_error(errors) %}{% endcall %}
-
+  {% call m::form_error(errors) %}{% endcall %}
+  <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-boost hx-push-url hx-sync" novalidate>
+    {#- The form's default button, for the Enter key: only ever a preview. -#}
+    <button type="submit" name="action" value="preview" tabindex="-1" hidden>Preview import</button>
     {% if let Some(report) = report %}
-    <div class="notice {{ report.summary_class }}" role="status" tabindex="-1">
-      <p><strong>{{ report.headline }}</strong></p>
-      {% if !report.details.is_empty() %}
-      <p>{{ report.details.join(" · ") }}</p>
-      {% endif %}
+    <div class="report">
+      <div class="notice {{ report.summary_class }}" role="status" tabindex="-1">
+        <p><strong>{{ report.headline }}</strong></p>
+        {% if !report.details.is_empty() %}<p>{{ report.details.join(" · ") }}</p>
+        {% else %}<p>There is nothing in it to add or change.</p>{% endif %}
+        {% if report.dry_run %}<p>{% if mode == "overwrite" %}Anything here with the same name is replaced.{% else %}Anything you already have stays as it is.{% endif %}</p>{% endif %}
+      </div>
       {% if report.dry_run %}
-      <p class="hint">Format: {{ report.source_format }} · Mode: {{ report.mode }}. Select <strong>Import</strong> below to apply these changes.</p>
+      {% if self.can_import_now() %}
+      <div class="actions">
+        <button type="submit" class="button primary" name="action" value="import">{% call i::icon("check") %}{% endcall %}Import now</button>
+        <a class="button subtle" href="/settings/transfer">Cancel</a>
+      </div>
+      {% else %}
+      <p>This file is too large to keep on the page. To go ahead, choose it again below and select <strong>Import</strong>.</p>
+      {% endif %}
+      {% endif %}
+      {% if !report.pings.is_empty() %}
+      <div class="secret-card">
+        <h3>Copy these heartbeat ping URLs now</h3>
+        <p>They are shown only this once. Put each one in the job it watches, in place of its old URL.</p>
+        {% for ping in report.pings %}
+        <div class="field"><span class="label">{{ ping.name }}</span><div class="copy-row"><code class="secret" tabindex="0">{{ ping.url }}</code>{% call m::copy("", ping.name) %}{% endcall %}</div></div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if !report.items.is_empty() %}
+      <h3 id="report-heading">{% if report.dry_run %}What would happen{% else %}What happened{% endif %}</h3>
+      <div class="table-wrap report-table" tabindex="0" role="region" aria-labelledby="report-heading">
+        <table class="stacked">
+          <thead><tr><th scope="col">Name</th><th scope="col">Result</th><th scope="col">Kind</th><th scope="col">Notes</th></tr></thead>
+          <tbody>
+            {% for item in report.items %}
+            <tr>
+              <td data-label="Name"><b>{{ item.name }}</b></td>
+              <td data-label="Result"><span class="badge {{ item.badge_class }}">{{ item.status_label }}</span></td>
+              <td data-label="Kind"><span>{{ item.kind }}{% if !item.source_type.is_empty() %} <code>{{ item.source_type }}</code>{% endif %}</span></td>
+              <td data-label="Notes" class="meta{% if item.notes.is_empty() %} no-notes{% endif %}">{{ item.notes.join("; ") }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
       {% endif %}
     </div>
-
-    {% if !report.pings.is_empty() %}
-    <div class="notice success" role="status">
-      <p><strong>Copy these heartbeat ping URLs now.</strong> They are shown once; only hashes are stored.</p>
-      <dl class="pairs">
-        {% for ping in report.pings %}
-        <dt>{{ ping.name }}</dt><dd><code class="secret" tabindex="0">{{ ping.url }}</code></dd>
-        {% endfor %}
-      </dl>
-    </div>
     {% endif %}
-    {% endif %}
-
-    <form class="form" method="post" action="/settings/transfer/import" enctype="multipart/form-data" hx-boost="true" hx-push-url="false" hx-sync="this:drop" hx-disinherit="hx-push-url hx-sync" novalidate>
-      <div class="field{% if errors.has("file") %} has-error{% endif %}">
-        <label for="f-file">JSON file</label>
-        <p class="hint" id="h-file">Upload an Uptime Fish export, an Uptime Worker JSON export (<code>/api/monitors</code>, <code>/api/dashboard/bootstrap</code> or combined bundle), or an Uptime Kuma backup (up to 10 MiB).</p>
-        <input id="f-file" name="file" type="file" accept=".json,application/json" aria-describedby="h-file"{% if errors.has("file") %} aria-invalid="true"{% endif %}>
-        {% if let Some(message) = errors.get("file") %}<p class="error" id="e-file">{{ message }}</p>{% endif %}
-      </div>
-
-      <div class="field{% if errors.has("json") %} has-error{% endif %}">
-        <label for="f-json">Or paste JSON</label>
-        <p class="hint" id="h-json">Paste the JSON directly if you prefer not to upload a file. If both are provided, the uploaded file is used.</p>
-        <textarea id="f-json" name="json" rows="8" spellcheck="false" aria-describedby="h-json"{% if errors.has("json") %} aria-invalid="true"{% endif %}>
+    {% if self.steps_folded() %}<details class="more"><summary>{% call i::icon("chevron-right") %}{% endcall %}<span>{% if self.can_import_now() %}Change what to import{% else %}Import something else{% endif %}</span></summary>{% endif %}
+    <ol class="steps big-steps">
+      <li>
+        <h3>Choose the file</h3>
+        <div class="field{% if errors.has("file") %} has-error{% endif %}">
+          <label class="visually-hidden" for="f-file">JSON file</label>
+          <input class="drop" id="f-file" name="file" type="file" accept=".json,application/json" aria-describedby="h-file{% if errors.has("file") %} e-file{% endif %}"{% if errors.has("file") %} aria-invalid="true"{% endif %}>
+          <p class="hint" id="h-file">Choose it or drop it here. A <code>.json</code> file, up to 10 MiB; what made it is worked out for you.</p>
+          {% if let Some(message) = errors.get("file") %}<p class="error" id="e-file">{{ message }}</p>{% endif %}
+        </div>
+        <details class="fold"{% if errors.has("json") || !pasted_json.is_empty() %} open{% endif %}>
+          <summary>{% call i::icon("chevron-right") %}{% endcall %}Paste the JSON instead</summary>
+          <div class="field{% if errors.has("json") %} has-error{% endif %}">
+            <label class="visually-hidden" for="f-json">JSON to import</label>
+            <textarea id="f-json" name="json" rows="8" spellcheck="false" aria-describedby="h-json{% if errors.has("json") %} e-json{% endif %}"{% if errors.has("json") %} aria-invalid="true"{% endif %}>
 {{ pasted_json }}</textarea>
-        {% if let Some(message) = errors.get("json") %}<p class="error" id="e-json">{{ message }}</p>{% endif %}
-      </div>
-
-      <div class="field">
-        <label for="f-mode">Existing items</label>
-        <p class="hint" id="h-mode">How to handle monitors, channels or status pages whose name or slug already exists in this account.</p>
-        <select id="f-mode" name="mode" aria-describedby="h-mode">
-          <option value="skip"{% if mode != "overwrite" %} selected{% endif %}>Skip existing</option>
-          <option value="overwrite"{% if mode == "overwrite" %} selected{% endif %}>Replace existing</option>
-        </select>
-      </div>
-
-      <div class="form-actions">
-        <button type="submit" class="button" name="action" value="preview">Preview import</button>
-        <button type="submit" class="button primary" name="action" value="import">{% call i::icon("arrow-up") %}{% endcall %}Import</button>
-      </div>
-    </form>
-
-    <details class="transfer-guide">
-      <summary>How to export from legacy Uptime Worker</summary>
-      <div class="transfer-guide-body">
-        <p>Uptime Worker does not have a built-in export button, so you can export directly from your signed-in Uptime Worker browser tab:</p>
-        <ol class="steps">
-          <li><p><strong>Quickest (monitors, groups and tags):</strong> while signed in to your Uptime Worker site, open <code>/api/monitors</code> in your browser, save the page as <code>monitors.json</code>, and upload it above.</p></li>
-          <li><p><strong>Full export (monitors, groups, tags, status pages, maintenance and channel names):</strong> open your Uptime Worker dashboard, open the browser developer console, and run this snippet to download <code>uptimeworker-export.json</code>:</p>
-            <pre class="snippet" tabindex="0"><code>{{ uptimeworker_snippet }}</code></pre>
-            <p class="hint">Uptime Worker redacts notification webhook URLs and tokens in its API responses, so notification channels must be recreated in Uptime Fish after import. Legacy ICMP <code>ping</code> and <code>websocket-upgrade</code> monitors are listed as unsupported in the import report so nothing is lost silently.</p>
-          </li>
-          <li><p><strong>Uptime Kuma backup:</strong> if you have an Uptime Kuma JSON export, upload or paste it directly above.</p></li>
-        </ol>
-      </div>
-    </details>
-  </div>
+            <p class="hint" id="h-json">If you also choose a file, the file is used.</p>
+            {% if let Some(message) = errors.get("json") %}<p class="error" id="e-json">{{ message }}</p>{% endif %}
+          </div>
+        </details>
+        <details class="fold">
+          <summary>{% call i::icon("chevron-right") %}{% endcall %}Where do I get the file?</summary>
+          <div class="fold-body">
+            <h4>From another Uptime Fish</h4>
+            <p>Open this page there and choose Download JSON export.</p>
+            <h4>From Uptime Kuma</h4>
+            <p>In version 1, open <b>Settings</b>, then <b>Backup</b>, and choose <b>Export</b>.</p>
+            <h4>How to export from legacy Uptime Worker</h4>
+            <p>It has no export button, but its site can hand you the data while you are signed in.</p>
+            <ul>
+              <li><b>Monitors, groups and tags:</b> open <code>/api/monitors</code> on your Uptime Worker site and save the page as <code>monitors.json</code>.</li>
+              <li><b>Status pages, maintenance and channel names too:</b> open its dashboard, then the browser’s developer console, and run this. It downloads <code>uptimeworker-export.json</code>.</li>
+            </ul>
+            <div class="snippet-box"><pre class="snippet wrap" tabindex="0"><code>{{ uptimeworker_snippet }}</code></pre>{% call m::copy("", "the snippet") %}{% endcall %}</div>
+            <p class="hint">Uptime Worker hides webhook URLs and tokens, so add its notification channels again afterwards. Its <code>ping</code> and <code>websocket-upgrade</code> monitors have no match here; the preview lists each one.</p>
+          </div>
+        </details>
+      </li>
+      <li>
+        <fieldset class="choice" id="f-mode">
+          <legend>If something with the same name is already here</legend>
+          <div class="segmented-choice">
+            <label><input type="radio" name="mode" value="skip"{% if mode != "overwrite" %} checked{% endif %}><span><b>Keep mine</b><span class="hint">Only add what is new.</span></span></label>
+            <label><input type="radio" name="mode" value="overwrite"{% if mode == "overwrite" %} checked{% endif %}><span><b>Replace mine</b><span class="hint">Use the file’s settings instead.</span></span></label>
+          </div>
+        </fieldset>
+      </li>
+      <li>
+        <h3>See what would change</h3>
+        <p class="hint">A preview saves nothing. You confirm it on the next screen.</p>
+        <div class="actions">
+          <button type="submit" class="button{% if !self.can_import_now() %} primary{% endif %}" name="action" value="preview">{% call i::icon("eye") %}{% endcall %}Preview import</button>
+          {% if !self.can_import_now() %}<button type="submit" class="button subtle" name="action" value="import">{% if self.previewed() %}Import{% else %}Import without a preview{% endif %}</button>{% endif %}
+        </div>
+      </li>
+    </ol>
+    {% if self.steps_folded() %}</details>{% endif %}
+  </form>
 </section>
 
-{% if let Some(report) = report %}
-{% if !report.items.is_empty() %}
-<section class="card" aria-labelledby="report-heading">
-  <h2 id="report-heading">{% if report.dry_run %}Import preview{% else %}Import report{% endif %}</h2>
-  <div class="table-wrap">
-    <table class="table">
-      <thead>
-        <tr>
-          <th scope="col">Kind</th>
-          <th scope="col">Name</th>
-          <th scope="col">Type</th>
-          <th scope="col">Status</th>
-          <th scope="col">Notes</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for item in report.items %}
-        <tr>
-          <td>{{ item.kind }}</td>
-          <td>{{ item.name }}</td>
-          <td>{% if !item.source_type.is_empty() %}<code>{{ item.source_type }}</code>{% else %}—{% endif %}</td>
-          <td><span class="badge {{ item.badge_class }}">{{ item.status_label }}</span></td>
-          <td>{% if !item.notes.is_empty() %}{{ item.notes.join("; ") }}{% else %}—{% endif %}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+<section class="card" aria-labelledby="export-heading">
+  <header class="section-intro">
+    <h2 id="export-heading">Export</h2>
+    <p>Everything you have set up here, in one JSON file: a backup, or a way to move to another server.</p>
+  </header>
+  <dl class="tally">
+    <div><dt>Monitors</dt><dd>{{ counts.monitors }}</dd></div>
+    <div><dt>Groups</dt><dd>{{ counts.groups }}</dd></div>
+    <div><dt>Tags</dt><dd>{{ counts.tags }}</dd></div>
+    <div><dt>Channels</dt><dd>{{ counts.channels }}</dd></div>
+    <div><dt>Status pages</dt><dd>{{ counts.status_pages }}</dd></div>
+    <div><dt>Maintenance</dt><dd>{{ counts.maintenance }}</dd></div>
+  </dl>
+  <form method="get" action="/settings/transfer/export" hx-boost="false">
+    <button type="submit" class="button">{% call i::icon("arrow-down") %}{% endcall %}Download JSON export</button>
+  </form>
+  <details class="fold">
+    <summary>{% call i::icon("chevron-right") %}{% endcall %}What is left out</summary>
+    <div class="fold-body">
+      <p>Check history, incidents, users, API tokens and the theme.</p>
+      <p>Channel secrets, such as webhook URLs, bot tokens and API keys: enter them again after importing. Whoever runs the server can include them with <code>uptimefish export --include-secrets</code>.</p>
+      <p>Heartbeat ping URLs: imported heartbeat monitors get fresh ones.</p>
+    </div>
+  </details>
 </section>
-{% endif %}
-{% endif %}
 {% endblock %}
