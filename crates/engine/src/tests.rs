@@ -120,6 +120,8 @@ struct StoreInner {
     pruned: Vec<(&'static str, Timestamp)>,
     /// Results stored as maintenance.
     maintenance_results: Vec<CheckResult>,
+    /// Those of `results` stored as beyond the schedule.
+    extra_results: Vec<CheckResult>,
     windows: Vec<MaintenanceWindow>,
     /// How long reading the maintenance windows takes.
     maintenance_delay: Duration,
@@ -966,6 +968,12 @@ impl Store for FakeStore {
         })
     }
 
+    async fn append_extra_result(&self, result: &CheckResult) -> Result<()> {
+        self.append(result, true).await?;
+        self.with(|s| s.extra_results.push(result.clone()));
+        Ok(())
+    }
+
     async fn current_maintenance(&self, now: Timestamp) -> Result<Vec<MaintenanceWindow>> {
         let delay = self.with(|s| s.maintenance_delay);
         tokio::time::sleep(delay).await;
@@ -1379,6 +1387,12 @@ impl TestClock {
             back_ms: AtomicI64::new(0),
             interrupted: Default::default(),
         }
+    }
+
+    /// As after the process was stopped for a while.
+    fn step_forward(&self, by: Duration) {
+        let by = i64::try_from(by.as_millis()).unwrap();
+        self.back_ms.fetch_sub(by, Ordering::Relaxed);
     }
 
     fn step_back(&self, by: Duration) {
@@ -5829,6 +5843,7 @@ async fn a_task_first_run_after_a_stop_or_hand_over_applies_nothing() {
     }
 }
 
+mod check_now;
 mod outbox;
 
 #[tokio::test(start_paused = true)]

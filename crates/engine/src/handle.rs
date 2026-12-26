@@ -20,7 +20,36 @@ pub(crate) enum Command {
     Heartbeat(MonitorId, Timestamp),
     MaintenanceChanged,
     AgentResult(Box<CheckResult>, AgentAck),
+    CheckNow(MonitorId, CheckRequest),
 }
+
+/// A request to check a monitor now. The monitor's task answers it with
+/// the result of a check that started after it arrived. Dropped without an
+/// answer, whoever asked learns that no check was run.
+#[derive(Debug)]
+pub(crate) struct CheckRequest(oneshot::Sender<CheckResult>);
+
+impl CheckRequest {
+    pub(crate) fn new() -> (Self, oneshot::Receiver<CheckResult>) {
+        let (reply, result) = oneshot::channel();
+        (Self(reply), result)
+    }
+
+    /// Answers with `result`. Nobody may be waiting for it any more, which
+    /// is no error: the check was still asked for.
+    pub(crate) fn answer(self, result: CheckResult) {
+        let _ = self.0.send(result);
+    }
+}
+
+/// Requests carry no data worth comparing.
+impl PartialEq for CheckRequest {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CheckRequest {}
 
 /// The most agent results the engine holds queued or in progress at once,
 /// across all agents: ten full batches. A batch that would take it past
@@ -222,6 +251,34 @@ impl EngineHandle {
             drop(reply);
         }
         async move { handled.await.unwrap_or(false) }
+    }
+
+    /// Checks a monitor now, besides its schedule. See the crate docs on
+    /// checks on request.
+    ///
+    /// The request is queued by the call itself, so dropping the future
+    /// does not take it back. The future resolves to the result once the
+    /// check has gone through the pipeline: stored and applied to the state,
+    /// with any incident opened or resolved. It gives the result even when
+    /// storage refused it, as the check did run. It resolves to `None` when
+    /// no check was run: the engine has stopped, or stops first; it has no
+    /// such monitor, or the monitor is paused, suspended, a heartbeat, run by
+    /// an agent, or of a type this node cannot check;
+    /// [`LimitsSource::admit_check`](crate::LimitsSource::admit_check)
+    /// refused it; or the monitor was deleted before its result was stored.
+    ///
+    /// It can take as long as the check, a check already running for the
+    /// monitor, and the wait for a permit together, or longer while the
+    /// monitor's settings cannot be read from storage, so bound the wait.
+    /// Requests are not limited here: whoever passes on people's requests
+    /// limits how often one monitor is checked.
+    pub fn check_now(
+        &self,
+        id: MonitorId,
+    ) -> impl Future<Output = Option<CheckResult>> + Send + 'static {
+        let (request, result) = CheckRequest::new();
+        self.send(Command::CheckNow(id, request));
+        async move { result.await.ok() }
     }
 
     /// Counts `count` more agent results as queued, unless that would pass
@@ -488,6 +545,17 @@ mod tests {
         first.done(true);
         second.done(false);
         assert!(!block_on(handled));
+        // A check asked for resolves with its answer, or without one once
+        // the request is dropped.
+        let checked = handle.check_now(MonitorId(5));
+        let Ok(Command::CheckNow(MonitorId(5), request)) = rx.try_recv() else {
+            panic!("a request for a check");
+        };
+        request.answer(pushed.clone());
+        assert_eq!(block_on(checked), Some(pushed.clone()));
+        let unanswered = handle.check_now(MonitorId(5));
+        drop(rx.try_recv());
+        assert_eq!(block_on(unanswered), None);
         // Nothing to handle is handled.
         assert!(block_on(handle.agent_results([])));
 
@@ -514,6 +582,7 @@ mod tests {
         // Once the engine is gone, calls are ignored rather than failing.
         drop(rx);
         handle.monitor_changed(MonitorId(1));
+        assert_eq!(block_on(handle.check_now(MonitorId(1))), None);
         // And agent results are not confirmed.
         assert!(!block_on(handle.agent_results([pushed])));
     }

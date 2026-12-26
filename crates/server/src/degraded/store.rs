@@ -695,6 +695,13 @@ impl EngineStore for JournalStore {
         Ok(())
     }
 
+    /// Nobody can ask for a check while the database is away, as asking
+    /// reads the monitor from it. One asked for just before counts in full,
+    /// as the spool has no word for it.
+    async fn append_extra_result(&self, result: &CheckResult) -> Result<()> {
+        self.append_result(result).await
+    }
+
     async fn save_state(&self, id: MonitorId, state: &MonitorState) -> Result<()> {
         let mut inner = self.inner.lock().await;
         inner.account(id)?;

@@ -42,6 +42,42 @@
 //! are not part of it: a heartbeat deadline reads the last ping again (see
 //! below), and maintenance windows have their own refresh.
 //!
+//! # Checks on request
+//!
+//! [`EngineHandle::check_now`] has a monitor checked at once, for a person
+//! who does not want to wait for its next slot. The request goes to the
+//! monitor's task like a reported change, so the check never overlaps
+//! another of the same monitor. It takes a permit like any other, and also
+//! one of a quarter as many for checks ahead of their slot, so that a
+//! thousand asked for at once leave room for the schedule.
+//!
+//! Its result goes through the pipeline below: it can open or resolve an
+//! incident and send alerts. But asking often changes no figure and trips no
+//! alarm. A failure adds nothing toward a `failure_threshold` above 1, which
+//! only the schedule reaches. And the result counts toward uptime only if
+//! none has for an interval, as for a monitor just created or resumed, or if
+//! it opens an incident; otherwise it is stored as an extra one, which shows
+//! in the history alone.
+//!
+//! It is extra to the schedule. The slot booked stays booked, and one that
+//! falls due while the check runs is run right after it. The result is
+//! credited to no slot, so [`Throughput`] counts it neither as expected nor
+//! as stored. Nor does it cost a slot, however slow it is: if it and the
+//! slot's own check together run past the slot after that, that one runs
+//! late too, and so on until the schedule has caught up. If the process was
+//! stopped meanwhile, for longer than an interval, the slots gone by are
+//! skipped as usual.
+//!
+//! The next check to start, a slot's included, answers every request
+//! waiting by then, so many requests at once cost one check. One that
+//! arrives while a check runs waits for the next, as it asked for a result
+//! newer than that check's.
+//!
+//! A request starts nothing for a monitor this engine does not check: one
+//! that is paused, suspended, a heartbeat, run by an agent, of a type this
+//! node cannot check, or unknown. It resolves to `None` then, as it does
+//! when the engine stops first.
+//!
 //! # The per-result pipeline
 //!
 //! 1. Apply the [`CheckResult`](uptimefish_core::CheckResult) to a copy of
