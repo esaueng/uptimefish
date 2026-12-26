@@ -69,7 +69,7 @@ mod state;
 pub use config::ApiConfig;
 pub use email_quota::{EmailPauses, Pause};
 pub use error::ApiError;
-pub use events::{AgentResultsHandled, MonitorEvents, NoopMonitorEvents};
+pub use events::{AgentResultsHandled, CheckNowFinished, MonitorEvents, NoopMonitorEvents};
 pub use routes::router;
 pub use state::ApiState;
 pub use uptimefish_core::clock::{Clock, ManualClock, SystemClock};

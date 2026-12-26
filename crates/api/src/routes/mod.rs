@@ -4,6 +4,7 @@ pub(crate) mod agent;
 pub(crate) mod agents;
 pub(crate) mod auth;
 pub(crate) mod channels;
+pub(crate) mod checks;
 pub(crate) mod dashboard;
 pub(crate) mod groups;
 mod incidents;
@@ -101,6 +102,7 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/monitors/{id}/pause", post(monitors::pause))
         .route("/monitors/{id}/resume", post(monitors::resume))
+        .route("/monitors/{id}/check", post(checks::check))
         .route(
             "/monitors/{id}/ping-token",
             post(monitors::regenerate_ping_token),

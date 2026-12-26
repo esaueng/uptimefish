@@ -96,10 +96,19 @@ async fn other_accounts_objects_are_not_found() {
         ("PUT", format!("/api/v1/monitors/{theirs}")),
         ("DELETE", format!("/api/v1/monitors/{theirs}")),
         ("POST", format!("/api/v1/monitors/{theirs}/pause")),
+        ("POST", format!("/api/v1/monitors/{theirs}/check")),
         ("GET", format!("/api/v1/monitors/{theirs}/results")),
+        (
+            "GET",
+            format!("/api/v1/monitors/{theirs}/results?outcome=down"),
+        ),
         ("GET", format!("/api/v1/monitors/{theirs}/uptime")),
         ("GET", format!("/api/v1/monitors/{theirs}/series")),
         ("GET", format!("/api/v1/monitors/{theirs}/incidents")),
+        (
+            "GET",
+            format!("/api/v1/monitors/{theirs}/incidents?status=open"),
+        ),
         ("GET", format!("/api/v1/monitors/{theirs}/channels")),
         ("GET", format!("/api/v1/channels/{}", channel.id)),
         ("PATCH", format!("/api/v1/channels/{}", channel.id)),
@@ -146,6 +155,20 @@ async fn other_accounts_objects_are_not_found() {
             "{path}: {}",
             response.text
         );
+    }
+    // Nor does any incident filter reach theirs.
+    for query in [
+        format!("monitor_id={theirs}"),
+        "status=open".to_owned(),
+        "q=timed%20out".to_owned(),
+        "since=0".to_owned(),
+    ] {
+        let path = format!("/api/v1/incidents?{query}");
+        let response = app.get(&path).auth(&owner).send().await;
+        response.expect(StatusCode::OK, "");
+        assert_eq!(response.body["items"], json!([]), "{path}");
+        let response = app.get(&path).auth(&eve).send().await;
+        assert_eq!(response.body["items"][0]["id"], incident.id.get(), "{path}");
     }
     // And the other way round.
     app.get(&format!("/api/v1/monitors/{mine}"))

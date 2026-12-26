@@ -519,6 +519,68 @@ async fn an_outage_opens_an_incident_and_alerts_down_then_recovered() {
     app.running.shutdown().await.unwrap();
 }
 
+/// A check asked for runs without waiting for the monitor's slot, and what
+/// it finds is acted on as any other's: an incident opens, then closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_asked_for_runs_at_once_and_counts() {
+    let (mock, mock_addr) = Mock::start().await;
+    let mut app = Harness::start().await;
+    app.set_up_owner().await;
+    let created = app
+        .call(
+            reqwest::Method::POST,
+            "/api/v1/monitors",
+            json!({
+                "name": "Target",
+                "check": {
+                    "type": "http",
+                    "url": format!("http://{mock_addr}/health"),
+                    "method": "GET",
+                    "headers": [],
+                    "accepted_status": [{"min": 200, "max": 299}],
+                    "follow_redirects": false
+                },
+                "interval": 3600,
+                "timeout": 5000,
+                "failure_threshold": 1
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+    let check = format!("/api/v1/monitors/{id}/check");
+    eventually("the engine to start", || async {
+        app.running
+            .engine()
+            .is_some_and(|engine| engine.scheduling())
+    })
+    .await;
+
+    for (status, state, open) in [
+        (200, "up", None),
+        (503, "down", Some(true)),
+        (200, "up", Some(false)),
+    ] {
+        mock.set_status(status);
+        let result = app
+            .call(reqwest::Method::POST, &check, json!({}), StatusCode::OK)
+            .await;
+        assert_eq!(result["monitor"], id);
+        assert_eq!(result["outcome"]["state"], state, "{result}");
+        // All of it is in place by the time the answer comes.
+        assert!(app.results(id).await.contains(&result));
+        let monitor = app.get(&format!("/api/v1/monitors/{id}")).await;
+        assert_eq!(monitor["state"]["status"], state, "{monitor}");
+        let incidents = app.get("/api/v1/incidents").await;
+        let incidents = incidents["items"].as_array().unwrap();
+        assert_eq!(
+            incidents.first().map(|i| i["open"].as_bool().unwrap()),
+            open
+        );
+    }
+    app.running.shutdown().await.unwrap();
+}
+
 /// The node's `[checks] location_id` is stored with each of its results.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn results_are_stored_under_the_configured_location() {
@@ -1107,6 +1169,22 @@ async fn a_node_checks_and_alerts_only_while_it_holds_the_alert_lease() {
     mock.set_status(503);
     app.check_soon(id, &mut monitor, 21).await;
     tokio::time::sleep(LEAD + Duration::from_millis(1500)).await;
+    let not_checked = || async {
+        // Not even when asked to, and it says so at once.
+        let path = format!("/api/v1/monitors/{id}/check");
+        let answered = tokio::time::timeout(
+            Duration::from_secs(5),
+            app.call(
+                reqwest::Method::POST,
+                &path,
+                json!({}),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        );
+        let body = answered.await.expect("an answer at once");
+        assert_eq!(body["error"]["code"], "check_not_run", "{body}");
+    };
+    not_checked().await;
     assert!(app.results(id).await.is_empty());
     assert!(mock.events().is_empty());
 
@@ -1133,6 +1211,7 @@ async fn a_node_checks_and_alerts_only_while_it_holds_the_alert_lease() {
     let checked = app.results(id).await.len();
     app.check_soon(id, &mut monitor, 21).await;
     tokio::time::sleep(LEAD + Duration::from_millis(1500)).await;
+    not_checked().await;
     assert_eq!(app.results(id).await.len(), checked);
 
     // Granted again: a new engine, which loads the monitor down with its
