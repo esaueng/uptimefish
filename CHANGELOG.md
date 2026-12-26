@@ -11,6 +11,20 @@ cut.
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-26
+
+- **Import and export** under **Settings → Import & export**, for owners and
+  admins: move monitors, groups, alert channels, status pages and maintenance
+  windows here from Uptime Worker, Uptime Kuma or another Uptime Fish. The
+  file's kind is recognised, a preview lists what would be created or left
+  out before anything is saved, and duplicates are skipped or overwritten.
+  Check history is not imported, heartbeats get new ping URLs, shown once,
+  and Uptime Worker's alert channels must be added again, because it does not
+  export their secrets. Exports leave out channel secrets. The same is
+  available as `GET /api/v1/export`, `POST /api/v1/import`,
+  `uptimefish export` and `uptimefish import`; only
+  `uptimefish export --include-secrets` writes secrets.
+
 - **Check now:** a monitor can be checked at once from its row, its page,
   an incident, quick search or, for many, the bulk bar, and through
   `POST /api/v1/monitors/{id}/check`. The result is listed with the others and
@@ -162,7 +176,8 @@ cut.
 - Migration 0010 drops the SQLite index on raw results by time and, on
   Postgres, adds an index on incidents. After migrating, an older build
   refuses to start against the database: back up first, and upgrade both
-  nodes of a pair together.
+  nodes of a pair together. Migrations 0009 (themed status pages) and 0011
+  (checks made on request are left out of uptime) apply at the same time.
 
 - Rust implementations of `Storage` must add `active_monitor`,
   `monitor_state` and `recent_incidents`, and code that builds a
