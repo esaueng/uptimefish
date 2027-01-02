@@ -1515,10 +1515,13 @@ impl TwoNodeWitness {
     }
 }
 
-/// A local port nothing listens on, for a listener started later.
-async fn free_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+/// Two different local ports nothing listens on, for listeners started later.
+/// Both are held until both are chosen, since a port that has been released
+/// can be the next one handed out.
+async fn free_ports() -> (SocketAddr, SocketAddr) {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    (first.local_addr().unwrap(), second.local_addr().unwrap())
 }
 
 /// `/readyz` of a running server.
@@ -1538,7 +1541,7 @@ async fn readyz(running: &Running) -> Value {
 async fn node_b_hands_the_lease_back_to_node_a_and_one_engine_runs_at_a_time() {
     let (witness, witness_addr) = TwoNodeWitness::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let (peer_a, peer_b) = (free_port().await, free_port().await);
+    let (peer_a, peer_b) = free_ports().await;
     let config = |node: &str, token: &str, listen: SocketAddr, other: SocketAddr| {
         let mut config = test_config(dir.path());
         let toml = format!(
